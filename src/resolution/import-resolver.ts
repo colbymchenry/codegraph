@@ -50,7 +50,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
-import { clearPythonPathMemos, isModuleOnOwnPath, pythonPathFolders } from './python-path';
+import { clearPythonPathMemos, pythonOwnPath } from './python-path';
 import { dropKernelImportMemos, helperResolved, jsonAnswer, nodeOfAnswer, nodeOfHelperArg, registerHostHelper, routed, routedJson, routedStrings } from './kernel-route';
 
 /**
@@ -1250,7 +1250,7 @@ function resolvePythonModule(
 /**
  * The module in a folder the importer puts on `sys.path` itself (#3855):
  * `import report` in `app.py`, below `sys.path.insert(0, str(Path(__file__).parent
- * / "scripts"))`, is `scripts/report.py`. See {@link pythonPathFolders} for
+ * / "scripts"))`, is `scripts/report.py`. See {@link pythonOwnPath} for
  * the folders. It answers this file alone, and only what no root does: a line
  * that runs after the import, or is undone before it, then moves nothing. The
  * folder holding `head` must be the only one, the importer's own counted, and
@@ -1269,7 +1269,7 @@ function pythonModuleOnOwnPath(
 ): string | null {
   // The importer is read only for a name the project has: most imports are of outside packages.
   if (PYTHON_STDLIB_MODULES.has(head) || !pythonIndexHolds(head, index)) return null;
-  const folders = pythonPathFolders(fromFile, context);
+  const { folders } = pythonOwnPath(fromFile, context);
   if (folders.length === 0) return null;
   const holders = { concrete: [] as string[], namespace: [] as string[] };
   for (const folder of new Set([...folders, importerDir])) {
@@ -1362,32 +1362,71 @@ export function pythonReopenScope(
 
 /**
  * What an import bound through its file's own `sys.path` ({@link
- * pythonModuleOnOwnPath}) can move by when one of `changedFiles` comes or goes.
- * No root names such a module by the specifier its importers write, so the
- * importers are asked: those that set their path and import a name whose head
- * is a folder of the changed file or the file (`from kit.store import load`,
- * for `two/kit.py`). Every module below that head re-opens, and so do the
- * importers' parked failures: `rp.load` doesn't say which module it waits for.
+ * pythonModuleOnOwnPath}) can move by when `changedFiles` come or go. No root
+ * names such a module by the specifier its importers write, so the importers
+ * are asked, and by their text: an import in a function has no node. `S`
+ * moves when a module along its path below one of the folders that may answer
+ * it came or went, or when its first folder there did (`two/kit/` makes the
+ * `kit` of `one/` ambiguous). Then every module at or below `S`, wherever it
+ * is, re-opens, and so do the importer's parked failures: `rp.load` doesn't
+ * say which module it waits for. Nothing else does: a file added to `app/`
+ * leaves `from app.models import User` where it is.
  */
 function pythonOwnPathScope(context: ResolutionContext, changedFiles: string[]): { targetFiles: string[]; importers: string[] } {
-  const segments = (raw: string): string[] | null => {
+  const moduleOf = (raw: string): string | null => {
     const file = raw.replace(/\\/g, '/');
-    return PYTHON_MODULE_FILE.test(file) ? file.replace(/(?:^|\/)__init__\.py$/, '').replace(/\.py$/, '').split('/') : null;
+    return PYTHON_MODULE_FILE.test(file) ? file.replace(/(?:^|\/)__init__\.py$/, '').replace(/\.py$/, '') : null;
   };
-  const changed = new Set(changedFiles.flatMap((file) => segments(file) ?? []));
-  const heads = new Set<string>();
-  const importers = new Set<string>();
-  if (changed.size > 0) {
-    for (const n of context.getNodesByKind('import')) {
-      const head = n.name.split('.', 1)[0]!;
-      if (!changed.has(head) || PYTHON_STDLIB_MODULES.has(head) || !PYTHON_MODULE_FILE.test(n.filePath)) continue;
-      if (pythonPathFolders(n.filePath, context).length === 0) continue;
-      heads.add(head);
-      importers.add(n.filePath);
+  const foldersOf = (module: string): string[] => {
+    const out: string[] = [];
+    for (let dir = parentDir(module); dir; dir = parentDir(dir)) out.push(dir);
+    return out;
+  };
+  const changed = new Set(changedFiles.map(moduleOf).filter((m): m is string => !!m));
+  // Per name on a changed path, the folders it is in.
+  const holders = new Map<string, Set<string>>();
+  for (const module of changed) {
+    for (const path of [module, ...foldersOf(module)]) {
+      const name = path.slice(path.lastIndexOf('/') + 1);
+      let held = holders.get(name);
+      if (!held) holders.set(name, (held = new Set()));
+      held.add(parentDir(path));
     }
   }
-  const targetFiles = heads.size === 0 ? [] : context.getAllFiles().filter((file) => segments(file)?.some((s) => heads.has(s)));
-  return { targetFiles, importers: [...importers] };
+  if (holders.size === 0) return { targetFiles: [], importers: [] };
+  const setters = new Set(context.getNodesByName('sys')
+    .filter((n) => n.kind === 'import' && PYTHON_MODULE_FILE.test(n.filePath)).map((n) => n.filePath));
+
+  const index = pythonModuleIndex(context);
+  const modules = context.getAllFiles().map((file) => ({ file, module: moduleOf(file) }));
+  const above = new Set([...changed].flatMap(foldersOf));
+  let standing: Set<string> | undefined;
+  /** Whether `folder` holds Python only since the change, or no longer does. */
+  const cameOrWent = (folder: string): boolean => {
+    standing ??= new Set(modules.flatMap(({ module }) => (module && !changed.has(module) ? foldersOf(module) : [])));
+    return above.has(folder) && !standing.has(folder);
+  };
+
+  const moved = new Set<string>();
+  const importers = new Set<string>();
+  for (const importer of setters) {
+    const own = pythonOwnPath(importer, context);
+    const importerDir = parentDir(importer.replace(/\\/g, '/'));
+    for (const specifier of own.imports) {
+      const parts = specifier.split('.');
+      for (const base of holders.get(parts[0]!) ?? []) {
+        if (!own.folders.includes(base) && !index.projectRoots.has(base) && !index.localRoots.has(base) && !isWithin(importerDir, base)) continue;
+        const along = parts.map((_, i) => joinRel(base, parts.slice(0, i + 1).join('/')));
+        const moves = along.some((path) => changed.has(path)) || cameOrWent(along[0]!);
+        if (moves) moved.add(`/${parts.join('/')}/`);
+        // `import app`, then `app.new.f()`: only what is parked can wait for `app/new.py`.
+        if (moves || above.has(along[along.length - 1]!)) importers.add(importer);
+      }
+    }
+  }
+  const paths = [...moved];
+  const targetFiles = modules.filter(({ module }) => module && paths.some((path) => `/${module}/`.includes(path))).map(({ file }) => file);
+  return { targetFiles: paths.length > 0 ? targetFiles : [], importers: [...importers] };
 }
 
 export function pythonReopenScopeReference(
@@ -4365,8 +4404,11 @@ function resolvePythonModuleMember(
     // The module from the package roots, and its member as the module binds it,
     // the same lookup as for a module-level binding below.
     const localPath = resolveImportPath(local, ref.filePath, ref.language, context);
-    if (localPath && localPath !== ref.filePath && ref.referenceKind === 'calls' && isModuleOnOwnPath(local, ref.filePath, context)) {
-      const called = pythonCalledThrough(local, localPath, ref.referenceName.substring(dotIdx + 1).split('.'), ref, context);
+    const rest = ref.referenceName.substring(dotIdx + 1).split('.');
+    // An undotted module is one on the file's own `sys.path` (#3855). The
+    // native kernel's port leaves this case to the reference.
+    if (!local.includes('.') && ref.referenceKind === 'calls' && rest.length > 1) {
+      const called = localPath && localPath !== ref.filePath ? pythonCalledThrough(local, localPath, rest, ref, context) : undefined;
       return called ? { original: ref, targetNodeId: called.id, confidence: 0.85, resolvedBy: 'import' } : null;
     }
     const target = localPath && localPath !== ref.filePath

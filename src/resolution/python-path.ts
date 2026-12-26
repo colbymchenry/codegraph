@@ -29,29 +29,37 @@ const MAX_DEPTH = 24;
 
 const SYS_PATH_CALL = /\.\s*path\s*\.\s*(?:insert|append)\b/;
 
-const foldersByFile = new WeakMap<ResolutionContext, Map<string, readonly string[]>>();
+/** What a file adds to `sys.path`, each folder once ('' is the top of the repo), and what it imports. */
+interface OwnPath {
+  folders: readonly string[];
+  /** Every absolute import, in any scope: `a.b` for `import a.b`, `m` and `m.n` for `from m import n`. */
+  imports: readonly string[];
+}
+
+const NO_PATH: OwnPath = { folders: [], imports: [] };
+const pathsByFile = new WeakMap<ResolutionContext, Map<string, OwnPath>>();
 
 /** Drop the memo of a context (see `clearImportResolverMemos`). */
 export function clearPythonPathMemos(context: ResolutionContext): void {
-  foldersByFile.delete(context);
+  pathsByFile.delete(context);
 }
 
-/** The repo folders `filePath` adds to its own `sys.path`, each once ('' is the top of the repo). */
-export function pythonPathFolders(filePath: string, context: ResolutionContext): readonly string[] {
-  let memo = foldersByFile.get(context);
-  if (!memo) foldersByFile.set(context, (memo = new Map()));
-  let folders = memo.get(filePath);
-  if (!folders) {
+/** What `filePath` adds to its own `sys.path`, and what it imports where it adds anything. */
+export function pythonOwnPath(filePath: string, context: ResolutionContext): OwnPath {
+  let memo = pathsByFile.get(context);
+  if (!memo) pathsByFile.set(context, (memo = new Map()));
+  let own = memo.get(filePath);
+  if (!own) {
     const text = context.readFile(filePath);
-    folders = text?.includes('sys') ? sysPathFolders(text, filePath.replace(/\\/g, '/')) : [];
-    memo.set(filePath, folders);
+    own = text?.includes('sys') ? ownPathOf(text, filePath.replace(/\\/g, '/')) : NO_PATH;
+    memo.set(filePath, own);
   }
-  return folders;
+  return own;
 }
 
 /** Whether `import module` in `filePath` finds the module in a folder the file puts on `sys.path` itself. */
 export function isModuleOnOwnPath(module: string, filePath: string, context: ResolutionContext): boolean {
-  const folders = pythonPathFolders(filePath, context);
+  const { folders } = pythonOwnPath(filePath, context);
   if (folders.length === 0) return false;
   const file = context.resolveModuleFile?.(module, filePath, 'python');
   if (!file) return false;
@@ -64,9 +72,15 @@ export function isModuleOnOwnPath(module: string, filePath: string, context: Res
 
 /** The folders the text of the file at `filePath` adds to `sys.path`. Exported for the tests. */
 export function sysPathFolders(text: string, filePath: string): string[] {
-  if (!SYS_PATH_CALL.test(text)) return [];
-  const reader = new PathReader(pythonTokens(text), filePath);
-  return [...new Set(reader.folders())];
+  return [...ownPathOf(text, filePath).folders];
+}
+
+function ownPathOf(text: string, filePath: string): OwnPath {
+  if (!SYS_PATH_CALL.test(text)) return NO_PATH;
+  const tokens = pythonTokens(text);
+  const names = boundNames(tokens);
+  const folders = [...new Set(new PathReader(tokens, names, filePath).folders())];
+  return folders.length > 0 ? { folders, imports: [...names.imports] } : NO_PATH;
 }
 
 const enum Kind { Name, Number, Text, Op, End }
@@ -95,35 +109,38 @@ function matchAt(pattern: RegExp, text: string, at: number): string | null {
  * Past the string whose quotes start at `at`. One quote ends at its line's
  * end, if nothing closed it. An f-string's `{…}` is code: a quote in it opens
  * a string of its own, also the quote around it (Python 3.12), up to the `:`
- * of its format (`{x:'>8}`).
+ * of its format (`{x:'>8}`), which is text with fields of its own.
  */
 function endOfText(text: string, at: number, quote: string, formatted: boolean): number {
-  interface Open { quote: string; formatted: boolean; braces: number; brackets: number; format: boolean }
-  const opened = (q: string, f: boolean): Open => ({ quote: q, formatted: f, braces: 0, brackets: 0, format: false });
-  // Innermost last.
-  const open = [opened(quote, formatted)];
+  interface Open { quote: string; formatted: boolean; fields: Array<{ brackets: number; format: boolean }> }
+  // Innermost last, and so are the fields of each.
+  const open: Open[] = [{ quote, formatted, fields: [] }];
   let i = at + quote.length;
   while (i < text.length) {
     const top = open[open.length - 1]!;
+    const field = top.fields[top.fields.length - 1];
     const c = text[i]!;
     if (c === '\\') {
       // Before a `{` it is only a backslash: `f"\{x}"` reads `x`.
       i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 3 : top.formatted && text[i + 1] === '{' ? 1 : 2;
-    } else if (top.braces > 0) {
-      if ((c === '"' || c === "'") && !(top.format && top.braces === 1)) {
+    } else if (field && !field.format) {
+      if (c === '"' || c === "'") {
         const inner = matchAt(QUOTE, text, i)!;
-        open.push(opened(inner, /[ft]/i.test(/[A-Za-z]{0,2}$/.exec(text.slice(Math.max(0, i - 2), i))![0])));
+        const prefix = /(?:^|\W)([A-Za-z]{1,2})$/.exec(text.slice(Math.max(0, i - 3), i))?.[1] ?? '';
+        open.push({ quote: inner, formatted: TEXT_PREFIX.test(prefix) && /[ft]/i.test(prefix), fields: [] });
         i += inner.length;
         continue;
       }
-      if (c === '{') top.braces++;
-      else if (c === '}') {
-        if (--top.braces === 0) top.format = false;
-      } else if (c === '(' || c === '[') top.brackets++;
-      else if (c === ')' || c === ']') top.brackets--;
-      else if (c === ':' && top.braces === 1 && top.brackets === 0) top.format = true;
+      if (c === '#') {
+        while (i < text.length && text[i] !== '\n') i++;
+        continue;
+      }
+      if (OPENS.has(c)) field.brackets++;
+      else if (c === '}' && field.brackets === 0) top.fields.pop();
+      else if (CLOSES.has(c)) field.brackets--;
+      else if (c === ':' && field.brackets === 0) field.format = true;
       i++;
-    } else if (text.startsWith(top.quote, i)) {
+    } else if (!field && text.startsWith(top.quote, i)) {
       i += top.quote.length;
       open.pop();
       if (open.length === 0) return i;
@@ -132,12 +149,9 @@ function endOfText(text: string, at: number, quote: string, formatted: boolean):
       if (open.length === 0) return i;
     } else {
       if (top.formatted && c === '{') {
-        if (text[i + 1] === '{') i++;
-        else {
-          top.braces = 1;
-          top.brackets = 0;
-        }
-      }
+        if (!field && text[i + 1] === '{') i++;
+        else top.fields.push({ brackets: 0, format: false });
+      } else if (field && c === '}') top.fields.pop();
       i++;
     }
   }
@@ -228,15 +242,13 @@ class PathReader {
   private depth = 0;
   /** The last `import *` that has run where the call being read stands; -1 for none. */
   private star = -1;
-  private readonly names: Names;
   private readonly values = new Map<string, PathValue | null>();
 
   constructor(
     private readonly tokens: Tokens,
+    private readonly names: Names,
     private readonly filePath: string
-  ) {
-    this.names = boundNames(tokens);
-  }
+  ) {}
 
   /** The folder of each `sys.path.insert(0, …)` and `sys.path.append(…)` that names one. */
   folders(): string[] {
@@ -244,9 +256,10 @@ class PathReader {
     const out: string[] = [];
     const { stars } = this.names;
     let passed = 0;
-    let atMargin = false;
+    let inFunction = false;
     for (let i = 0; i < texts.length - 1; i++) {
-      if (i === 0 || kinds[i - 1] === Kind.End) atMargin = this.tokens.atMargin[i]!;
+      if (this.tokens.atMargin[i]) inFunction = false;
+      if (kinds[i] === Kind.Name && (texts[i] === 'def' || texts[i] === 'lambda')) inFunction = true;
       const insert = texts[i] === 'insert';
       if ((!insert && texts[i] !== 'append') || texts[i + 1] !== '(' || kinds[i] !== Kind.Name) continue;
       let from = i;
@@ -254,20 +267,24 @@ class PathReader {
       if (texts[from - 1] === '.') continue;
       if (this.meaning(texts.slice(from, i).join('')) !== 'sys.path.') continue;
       while (passed < stars.length && stars[passed]! < i) passed++;
-      // What is indented may be a function's, and run after all of them.
-      this.star = (atMargin ? stars[passed - 1] : stars[stars.length - 1]) ?? -1;
+      // A function may run after all of them.
+      this.star = (inFunction ? stars[stars.length - 1] : stars[passed - 1]) ?? -1;
       const folder = this.folderOf(i + 2, insert);
       if (folder !== null) out.push(folder);
     }
     return out;
   }
 
-  /** The folder a `sys.path` call names, its arguments starting at token `at`; null where it can't be told. */
+  /**
+   * The folder a `sys.path` call names, its arguments starting at token `at`;
+   * null where it can't be told. Python skips an entry that is no string, so
+   * a bare `Path(__file__).parent` adds nothing.
+   */
   private folderOf(at: number, insert: boolean): string | null {
     this.at = at;
     if (insert && (this.number() === null || !this.take(','))) return null;
     const value = this.expression();
-    if (!value || 'literal' in value) return null;
+    if (!value || 'literal' in value || value.isPath) return null;
     this.take(',');
     if (!this.take(')')) return null;
     return collapse(value.segments)?.join('/') ?? null;
@@ -433,6 +450,8 @@ interface Names {
   assigned: Map<string, number>;
   /** Each `from m import *`, by token: it may bind any name again. */
   stars: number[];
+  /** See {@link OwnPath.imports}. */
+  imports: Set<string>;
 }
 
 /** Statements with a body, which can follow the `:` on the same line. */
@@ -446,7 +465,7 @@ const ASSIGNS = /^(?:=|\*\*=|\/\/=|>>=|<<=|[-+*/%@&|^]=)$/;
  * whatever stands where a target does.
  */
 function boundNames({ kinds, texts, atMargin }: Tokens): Names {
-  const names: Names = { bound: new Map(), assigned: new Map(), stars: [] };
+  const names: Names = { bound: new Map(), assigned: new Map(), stars: [], imports: new Set() };
   const bind = (name: string, origin = ''): void => {
     const held = names.bound.get(name);
     if (!held) names.bound.set(name, { times: 1, origin });
@@ -485,6 +504,7 @@ function boundNames({ kinds, texts, atMargin }: Tokens): Names {
     if (texts[from] === 'from') {
       module = dotted();
       i++;
+      if (!module.startsWith('.')) names.imports.add(module);
     }
     for (; i < to; i++) {
       if (isOp(i, '*')) names.stars.push(i);
@@ -492,6 +512,7 @@ function boundNames({ kinds, texts, atMargin }: Tokens): Names {
       const what = dotted();
       const alias = texts[i] === 'as' ? texts[++i] : undefined;
       if (!what) continue;
+      if (!module.startsWith('.')) names.imports.add(module ? `${module}.${what}` : what);
       if (module) bind(alias ?? what, module.endsWith('.') ? module + what : `${module}.${what}`);
       else if (alias) bind(alias, what);
       else bind(what.split('.')[0]!, what.split('.')[0]!);
@@ -518,6 +539,8 @@ function boundNames({ kinds, texts, atMargin }: Tokens): Names {
     const loops: Array<{ depth: number; at: number }> = [];
     let lastAssign = -1;
     let annotation = -1;
+    // Whether a bracket after an `as` never closes: then no later one is looked for.
+    let unclosed = false;
     for (let i = from; i < to; i++) {
       const text = texts[i]!;
       if (kinds[i] === Kind.Op) {
@@ -548,12 +571,14 @@ function boundNames({ kinds, texts, atMargin }: Tokens): Names {
           bindTargets(loop.at, i);
         } else if (text === 'as') {
           let end = i + 2;
-          if (kinds[i + 1] === Kind.Op && OPENS.has(texts[i + 1]!)) {
-            for (let open = 1; end < to && open > 0; end++) {
+          if (!unclosed && kinds[i + 1] === Kind.Op && OPENS.has(texts[i + 1]!)) {
+            let open = 1;
+            for (; end < to && open > 0; end++) {
               if (kinds[end] !== Kind.Op) continue;
               if (OPENS.has(texts[end]!)) open++;
               else if (CLOSES.has(texts[end]!)) open--;
             }
+            unclosed = open > 0;
           }
           bindTargets(i + 1, end);
         } else {

@@ -160,6 +160,11 @@ pub fn resolve_python_module_member(cx: &Cx, imports: &Mappings) -> X<Option<Res
         _ => return Err("pythonFunctionModuleAlias answered neither a string nor null".into()),
     };
     if let Some(local) = truthy(local) {
+        // An undotted alias is a module on the file's own `sys.path`, whose
+        // longer calls the reference follows (`pythonCalledThrough`).
+        if !local.contains('.') && r.reference_kind == "calls" && name[dot + 1..].contains('.') {
+            return Err("a call through a module on the file's own sys.path".into());
+        }
         let local_path = truthy(cx.rip(&local, &r.file_path, &r.language)?);
         let target = match local_path {
             Some(p) if p != r.file_path => find_exported_symbol(cx, &p, &plain(member), "python", &mut HashSet::new(), 0, MemberAnswers::After)?,

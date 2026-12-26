@@ -84,6 +84,8 @@ describe('the folders a file puts on sys.path', () => {
     ['sys.path.insert(0, os.path.dirname(os.path.join(os.path.dirname(__file__), "..")))', ['a/b']],
     ['sys.path.insert(0, str((Path(__file__).parent / "..").parent))', ['a/b']],
     ['sys.path.insert(0, str((Path(__file__).parent / "..").resolve().parent))', ['']],
+    ['HERE = Path(__file__).parent\nif str(HERE) not in sys.path:\n    sys.path.insert(0, str(HERE / "lib"))\nfrom helpers import *', ['a/b/lib']],
+    ['x = f"{a:{w:\'>8}}" + f"{a if\'{\'else 2}"; sys.path.insert(0, str(Path(__file__).parent / "lib"))', ['a/b/lib']],
     // A string ends where Python ends it, and a target is one wherever it stands.
     ['import os.path as osp, sys as _sys\nROOT = osp.dirname(__file__)\n_sys.path.insert(0, osp.join(ROOT, "lib"))', ['a/b/lib']],
     ['from pathlib import Path as P\nsys.path.insert(0, str(P(__file__).parent / "lib"))', ['a/b/lib']],
@@ -115,6 +117,8 @@ describe('the folders a file puts on sys.path', () => {
     ['a join of the file', 'from os.path import join, dirname\ndef join(a, b):\n    return "/x"\nsys.path.insert(0, join(dirname(__file__), "lib"))'],
     ['a str of the file', 'def str(x):\n    return "/x"\nsys.path.insert(0, str(Path(__file__).parent))'],
     ['a __file__ of the file', '__file__ = "/x/y.py"\nsys.path.insert(0, str(Path(__file__).parent))'],
+    ['a Path that is no string, which Python skips', 'sys.path.insert(0, Path(__file__).parent / "lib")'],
+    ['a brace in a comment of an f-string', 'LIB = str(Path(__file__).parent)\nx = f"""{a # }\n}"""; LIB = "/x"\nsys.path.insert(0, LIB)'],
     ['a value that goes on', 'LIB = str(Path(__file__).parent) + "/lib"\nsys.path.insert(0, LIB)'],
   ])('reads none from %s', (_label, code) => expect(folders(code)).toEqual([]));
 
@@ -170,6 +174,7 @@ describe('the folders a file puts on sys.path', () => {
     ['text', `DATA = """\n${'x'.repeat(600_000)}${' '.repeat(600_000)}\n"""`],
     ['a nest', `DATA = ${'['.repeat(100_000)}${']'.repeat(100_000)}`],
     ['open f-strings', 'f"{\'{'.repeat(150_000)],
+    ['open targets', 'f(a as ('.repeat(60_000)],
   ])('reads a long line of %s once', (_label, line) => {
     const start = Date.now();
     expect(folders(`LIB = Path(__file__).parent / "lib"\nsys.path.insert(0, str(LIB))\n${line}\n`)).toEqual(['a/b/lib']);
@@ -245,6 +250,18 @@ describe('an import from a folder the file puts on sys.path (#3855)', () => {
     expect(got).toEqual(['run@app.py -> open@scripts/report.py']);
     const run = cg!.getNodesByKind('function').find((n) => n.name === 'run')!;
     expect(cg!.getOutgoingEdges(run.id).filter((e) => e.kind === 'calls')).toHaveLength(1);
+  });
+
+  it('keeps a call of a variable, and what a root answers, through an import in a function', async () => {
+    await index({
+      'scripts/report.py': 'from functools import partial\nload = partial(max, 1)\n',
+      'pkg/__init__.py': '',
+      'pkg/mod.py': 'from functools import partial\nhandler = partial(max, 1)\n',
+      'app.py': `${SCRIPTS}sys.path.insert(0, str(Path(__file__).parent))\n\ndef run():\n    import report as rp\n    import pkg.mod as m\n    return rp.load(m.handler(2))\n`,
+    });
+    const run = cg!.getNodesByKind('function').find((n) => n.name === 'run')!;
+    const called = cg!.getOutgoingEdges(run.id).filter((e) => e.kind === 'calls').map((e) => cg!.getNode(e.target)!);
+    expect(called.map((n) => `${n.name}@${n.filePath}`).sort()).toEqual(['handler@pkg/mod.py', 'load@scripts/report.py']);
   });
 
   it('links nothing for two folders with the module, or for a stdlib name', async () => {
@@ -325,6 +342,36 @@ describe('a sync', () => {
     fs.rmSync(path.join(dir!, 'two/report.py'));
     await cg!.sync();
     expect(calls(cg!)).toEqual(['run@app.py -> load@one/report.py']);
+  });
+
+  it.each([
+    ['import report as rp', 'rp.load(1)'], ['import report', 'report.load(1)'], ['from report import load', 'load(1)'],
+  ])('follows `%s` written in a function', async (line, call) => {
+    const app = `${KIT}\ndef run():\n    ${line}\n    return ${call}\n`;
+    const linked = ['run@app.py -> load@one/report.py'];
+    expect(await index({ 'app.py': app, 'one/report.py': LOAD, 'two/x.py': 'X = 1\n' })).toEqual(linked);
+    write({ 'two/report.py': 'X = 1\n' });
+    await cg!.sync();
+    expect(calls(cg!)).toEqual(await fresh());
+    expect(calls(cg!)).toEqual([]);
+    fs.rmSync(path.join(dir!, 'two/report.py'));
+    await cg!.sync();
+    expect(calls(cg!)).toEqual(linked);
+  });
+
+  it('re-opens only what the changed file can move', async () => {
+    await index({
+      'app/__init__.py': '', 'app/models.py': LOAD, 'app/other.py': LOAD, 'lib/kit/a.py': LOAD, 'lib/kit/b.py': LOAD,
+      'scripts/seed.py': `${PATH}ROOT = Path(__file__).parent.parent\nsys.path.insert(0, str(ROOT))\nsys.path.insert(0, str(ROOT / "lib"))\nfrom app.models import load\nfrom kit.a import load as other\n`,
+    });
+    const { resolver } = cg as unknown as { resolver: { getPythonReopenScope(files: string[]): { targetFiles: string[]; retryFiles: string[] } } };
+    write({ 'app/view.py': LOAD, 'lib/kit/c.py': LOAD });
+    await cg!.sync();
+    const scope = (file: string) => resolver.getPythonReopenScope([file]);
+    expect(scope('app/view.py')).toMatchObject({ targetFiles: ['app/view.py'], retryFiles: [] });
+    expect(scope('lib/kit/c.py').retryFiles).toEqual([]);
+    expect(scope('lib/kit/a.py')).toMatchObject({ targetFiles: ['lib/kit/a.py'], retryFiles: ['scripts/seed.py'] });
+    expect(scope('scripts/kit.py').targetFiles).toEqual(expect.arrayContaining(['lib/kit/a.py']));
   });
 
   it('reads an edited line again', async () => {
