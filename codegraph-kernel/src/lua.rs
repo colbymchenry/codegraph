@@ -418,16 +418,15 @@ impl<'t> Walker<'t> {
         let params = node.child_by_field_name("parameters")?;
         let mut sig = self.text(params).to_string();
         if self.is_luau {
-            // Return type = the named child AFTER `parameters` (found by
-            // startIndex match), unless it's the block.
+            // Skip comments between the parameters and the return type or body.
             let mut cursor = node.walk();
-            let kids: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
-            if let Some(idx) = kids.iter().position(|k| k.start_byte() == params.start_byte()) {
-                if let Some(ret) = kids.get(idx + 1) {
-                    if ret.kind() != "block" {
-                        sig.push_str(": ");
-                        sig.push_str(self.text(*ret));
-                    }
+            let ret = node
+                .named_children(&mut cursor)
+                .find(|c| c.start_byte() >= params.end_byte() && c.kind() != "comment");
+            if let Some(ret) = ret {
+                if ret.kind() != "block" {
+                    sig.push_str(": ");
+                    sig.push_str(self.text(ret));
                 }
             }
         }

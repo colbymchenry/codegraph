@@ -110,6 +110,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a Ruby file no longer slows sharply as more classes in it use mixins.
 - Swift files with Windows (CRLF) line endings no longer lose the type around a regex literal written over several lines (`#/` … `/#`) and the members below it; re-index such projects to pick them up.
 - With the native engine turned off or not available, a COBOL file with a very long run of blanks before an `END-EXEC` no longer holds up indexing for seconds.
+- Luau function signatures no longer show a comment as the return type (re-index such projects to pick it up).
 
 ## [1.6.7] - 2026-11-30
 

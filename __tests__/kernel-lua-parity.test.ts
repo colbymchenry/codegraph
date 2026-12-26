@@ -31,6 +31,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { extractFromSource } from '../src/extraction';
+import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { tryKernelExtract, resetKernelForTests } from '../src/extraction/kernel';
 import type { ExtractionResult, Language } from '../src/types';
@@ -46,6 +47,32 @@ const KERNEL_PATH = path.join(
 const kernelBuilt = fs.existsSync(KERNEL_PATH);
 
 const FIXTURE_DIR = path.join(__dirname, 'fixtures', 'kernel-parity');
+
+const commentedReturns = `function f(a): --note
+  number
+  return a
+end
+function untyped(a)
+  -- body
+  return a
+end
+function pair<T>(a: T): -- first
+  --[[second]] (T, T)
+  return a, a
+end
+`;
+
+it('Luau signatures skip comments before a return type or body', async () => {
+  await initGrammars();
+  await loadGrammarsForLanguages(['luau']);
+  const result = new TreeSitterExtractor('returns.luau', commentedReturns, 'luau').extract();
+  expect(result.errors).toEqual([]);
+  expect(result.nodes.filter((n) => n.kind === 'function').map((n) => [n.name, n.signature])).toEqual([
+    ['f', '(a): number'],
+    ['untyped', '(a)'],
+    ['pair', '(a: T): (T, T)'],
+  ]);
+});
 
 function canon(result: ExtractionResult): { nodes: string[]; edges: string[]; refs: string[] } {
   return {
@@ -171,6 +198,10 @@ describe.skipIf(!kernelBuilt)('kernel Lua/Luau extraction parity', () => {
     if (method) expect(method.isExported).toBeUndefined();
     // export type → isExported true.
     expect(result.nodes.some((n) => n.kind === 'type_alias' && n.isExported === true)).toBe(true);
+  });
+
+  it('agrees on Luau signatures with comments after the parameters', () => {
+    assertParity('returns.luau', commentedReturns, 'luau', 4);
   });
 
   it('torture.luau CRLF parity', () => {
