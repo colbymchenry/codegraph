@@ -9068,7 +9068,6 @@ export class ToolHandler {
     if (node.signature) {
       lines.push(`**Signature:** \`${node.signature}\``);
     }
-    lines.push(...this.typeRelationLines(cg, node));
     lines.push('');
     let embedded = false;
     if (includeCode) {
@@ -9100,6 +9099,10 @@ export class ToolHandler {
         `> ⚠ \`${node.filePath}\` changed on disk after it was last indexed — the indexed line range for this symbol no longer reliably matches, so its body is omitted rather than risk showing a different symbol's code. For current content, call codegraph_node with \`file: "${node.filePath}"\` (no symbol; \`offset\`/\`limit\` narrow it like Read), or Read the file. The change is picked up automatically on that project's next index sync.`,
       );
     }
+    // Below the source, so they can't push the end of it past the output cap,
+    // and dated, since the edit may have changed what the type extends.
+    const relations = this.typeRelationLines(cg, node);
+    if (relations.length > 0) lines.push('', '> As of the last index sync:', ...relations);
     return lines.join('\n') + this.formatTrail(cg, node);
   }
 
@@ -9112,8 +9115,12 @@ export class ToolHandler {
   private typeRelationLines(cg: CodeGraph, node: Node): string[] {
     const RELATION_CAP = 12;
     const { supertypes, subtypes } = directTypeRelations(cg, node);
+    const isAnonymous = (e: HierarchyEntry): boolean => e.node.name.includes('$anon@');
     const line = (label: string, all: HierarchyEntry[], relation: HierarchyRelation): string[] => {
-      const entries = all.filter((e) => e.relation === relation);
+      // The types a reader can open by name come before the anonymous ones, and
+      // test doubles last, so neither fills the capped line on its own.
+      const named = all.filter((e) => e.relation === relation).sort((a, b) => Number(isAnonymous(a)) - Number(isAnonymous(b)));
+      const entries = nonTestFirst(named, (e) => isTestFile(e.node.filePath));
       if (entries.length === 0) return [];
       const shown = entries.slice(0, RELATION_CAP).map((e) => {
         // Not the trail's `dynamic:` note: nothing is dispatched here, and the

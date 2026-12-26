@@ -346,7 +346,8 @@ export interface DirectTypeRelations {
  * tree is never drawn from one.
  */
 export function directTypeRelations(cg: CodeGraph, focus: Node): DirectTypeRelations {
-  if (!canHaveHierarchy(focus) && !MODULE_KINDS_WITH_RELATIONS.has(focus.kind)) return { supertypes: [], subtypes: [] };
+  const isType = (node: Node): boolean => canHaveHierarchy(node) || MODULE_KINDS_WITH_RELATIONS.has(node.kind);
+  if (!isType(focus)) return { supertypes: [], subtypes: [] };
   const step = (direction: 'up' | 'down'): HierarchyEntry[] => {
     const byId = new Map<string, Edge>();
     for (const edge of hierarchyEdges(cg, [focus.id], direction)) {
@@ -359,7 +360,9 @@ export function directTypeRelations(cg: CodeGraph, focus: Node): DirectTypeRelat
     const entries: HierarchyEntry[] = [];
     for (const [id, edge] of byId) {
       const node = nodes.get(id);
-      if (node) entries.push(toEntry(node, 1, focus.id, edge));
+      // A Ruby script that includes a module at the top level holds the edge on
+      // its file, which is no subtype.
+      if (node && isType(node)) entries.push(toEntry(node, 1, focus.id, edge));
     }
     sortLevel(entries);
     return entries;

@@ -118,7 +118,9 @@ describe('codegraph_node names the types above and below a type', () => {
     try {
       const text = await node('CameraProcessor');
       expect(text).toContain('changed on disk');
-      expect(text).toContain('**Extends:** BinaryProcessor (BinaryProcessor.java:2)');
+      // Dated, and below the source they could otherwise push out.
+      expect(text).toContain('> As of the last index sync:\n**Extends:** BinaryProcessor (BinaryProcessor.java:2)');
+      expect(text.indexOf('**Extends:**')).toBeGreaterThan(text.indexOf('// moved'));
     } finally {
       fs.writeFileSync(file, before);
     }
@@ -158,6 +160,43 @@ describe('codegraph_node type relations in other shapes', () => {
     }
   });
 
+  it('named types come before anonymous ones, and test doubles last', async () => {
+    const anon = Array.from({ length: 13 }, (_, i) => `  Handler h${i} = new Handler() { public void handle() { } };`);
+    const { cg, node } = await index({
+      'Handler.java': 'interface Handler {\n  void handle();\n}\n',
+      'Wiring.java': `class Wiring {\n${anon.join('\n')}\n}\n`,
+      'HttpHandler.java': 'class HttpHandler implements Handler {\n  public void handle() { }\n}\n',
+      'AFakeHandlerTest.java': 'class AFakeHandlerTest implements Handler {\n  public void handle() { }\n}\n',
+    });
+    try {
+      const line = (await node('Handler')).split('\n').find((l) => l.startsWith('**Implemented by:**') || l.startsWith('**Extended by:**'))!;
+      expect(line).toMatch(/:\*\* HttpHandler \(HttpHandler\.java:1\), <Handler\$anon@/);
+      expect(line).not.toContain('AFakeHandlerTest');
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('the end of an edited file\'s source is not pushed out by its type\'s subclasses', async () => {
+    const pad = Array.from({ length: 277 }, (_, i) => `  // line ${i} ${'x'.repeat(28)}`);
+    const subs = Array.from({ length: 14 }, (_, i) => `export class SubclassWithALongName${i}${'y'.repeat(150)} extends Wide {}`);
+    // Just under what an edited file is shown whole at.
+    const wide = ['export class Wide {', ...pad, '}', '// the last line', ''].join('\n');
+    const { cg, node } = await index({ 'wide.ts': wide, 'subs.ts': ["import { Wide } from './wide';", ...subs, ''].join('\n') });
+    expect(wide.length).toBeGreaterThan(11000);
+    expect(wide.length).toBeLessThan(11900);
+    try {
+      fs.writeFileSync(path.join(cg.getProjectRoot(), 'wide.ts'), `// edited\n${wide}`);
+      const text = await node('Wide');
+      expect(text).toContain('// the last line\n```');
+      // This close to the limit the source wins, and the lines are what is cut.
+      expect(text).toContain('output truncated');
+      expect(text).not.toContain('**Extended by:** ');
+    } finally {
+      cg.close();
+    }
+  });
+
   it('a trait implemented twice for one generic type names the type once', async () => {
     const { cg, node } = await index({
       'lib.rs': `pub trait Named { fn name(&self); }
@@ -176,9 +215,13 @@ impl Named for Wrap<u16> { fn name(&self) {} }
   it('a Ruby module names the classes that include it', async () => {
     const { cg, node } = await index({
       'greet.rb': 'module Greet\n  def hi; end\nend\n\nclass Person\n  include Greet\n  def walk; end\nend\n',
+      // Included into the script itself, which is no type.
+      'script.rb': 'include Greet\nhi\n',
     });
     try {
-      expect(await node('Greet')).toContain('**Implemented by:** Person (greet.rb:5)');
+      const script = cg.getNodesInFile('script.rb').find((n) => n.kind === 'file')!;
+      expect(cg.getOutgoingEdges(script.id).map((e) => e.kind)).toContain('implements');
+      expect(await node('Greet')).toMatch(/^\*\*Implemented by:\*\* Person \(greet\.rb:5\)$/m);
       expect(await node('Person')).toContain('**Implements:** Greet (greet.rb:1)');
     } finally {
       cg.close();
