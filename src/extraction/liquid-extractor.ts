@@ -419,9 +419,10 @@ export class LiquidExtractor {
         const schemaJson = JSON.parse(schemaContent!);
         if (schemaJson.name) {
           // Shopify schema names can be translation objects like {"en": "...", "fr": "..."}
-          schemaName = typeof schemaJson.name === 'string'
+          const selected = typeof schemaJson.name === 'string'
             ? schemaJson.name
-            : schemaJson.name.en || Object.values(schemaJson.name)[0] as string || 'schema';
+            : schemaJson.name.en || Object.values(schemaJson.name)[0];
+          if (typeof selected === 'string' && selected.length > 0) schemaName = selected;
         }
       } catch {
         // Schema isn't valid JSON, use default name
