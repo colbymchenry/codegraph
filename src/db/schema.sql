@@ -120,7 +120,9 @@ CREATE TABLE IF NOT EXISTS object_members (
 -- =============================================================================
 
 -- Node indexes
-CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind, file_path, start_line, id);
+-- `name` last: the name scan of codegraph_explore is answered from the index
+-- alone, without a row read per node (#3837).
+CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind, file_path, start_line, id, name);
 CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
 CREATE INDEX IF NOT EXISTS idx_nodes_qualified_name ON nodes(qualified_name);
 CREATE INDEX IF NOT EXISTS idx_nodes_file_path ON nodes(file_path);
@@ -267,3 +269,31 @@ CREATE TABLE IF NOT EXISTS project_metadata (
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+-- A writer records the dominant file (getDominantFile) under 'dominant_file'
+-- (#3837). Any change to what it is computed from removes the record in the
+-- same transaction, whoever writes, an older release included.
+CREATE TRIGGER IF NOT EXISTS dominant_file_edges_ai AFTER INSERT ON edges BEGIN
+  DELETE FROM project_metadata WHERE key = 'dominant_file';
+END;
+CREATE TRIGGER IF NOT EXISTS dominant_file_edges_ad AFTER DELETE ON edges BEGIN
+  DELETE FROM project_metadata WHERE key = 'dominant_file';
+END;
+CREATE TRIGGER IF NOT EXISTS dominant_file_edges_au AFTER UPDATE OF source, target ON edges BEGIN
+  DELETE FROM project_metadata WHERE key = 'dominant_file';
+END;
+CREATE TRIGGER IF NOT EXISTS dominant_file_nodes_ad AFTER DELETE ON nodes BEGIN
+  DELETE FROM project_metadata WHERE key = 'dominant_file';
+END;
+CREATE TRIGGER IF NOT EXISTS dominant_file_nodes_au AFTER UPDATE OF id, file_path ON nodes BEGIN
+  DELETE FROM project_metadata WHERE key = 'dominant_file';
+END;
+CREATE TRIGGER IF NOT EXISTS dominant_file_files_ai AFTER INSERT ON files BEGIN
+  DELETE FROM project_metadata WHERE key = 'dominant_file';
+END;
+CREATE TRIGGER IF NOT EXISTS dominant_file_files_ad AFTER DELETE ON files BEGIN
+  DELETE FROM project_metadata WHERE key = 'dominant_file';
+END;
+CREATE TRIGGER IF NOT EXISTS dominant_file_files_au AFTER UPDATE OF path, generated ON files BEGIN
+  DELETE FROM project_metadata WHERE key = 'dominant_file';
+END;
