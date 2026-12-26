@@ -486,6 +486,21 @@ type LockHolder =
   | { state: 'held'; pid?: number }
   | { state: 'stale' };
 
+/** Best-effort release, retrying one transient unlink refusal after checking ownership again. */
+export function releaseOwnedFileSync(filePath: string, isOwned: () => boolean): void {
+  try {
+    if (!isOwned()) return;
+    try {
+      fs.unlinkSync(filePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if ((code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') && isOwned()) {
+        fs.unlinkSync(filePath);
+      }
+    }
+  } catch { /* best-effort */ }
+}
+
 /**
  * Cross-process file lock using a lock file with PID tracking.
  *
@@ -617,15 +632,10 @@ export class FileLock {
    */
   release(): void {
     if (!this.held) return;
-    try {
-      // Only remove if we still own it (check PID)
+    releaseOwnedFileSync(this.lockPath, () => {
       const content = readRegularFileSync(this.lockPath, 'utf-8').trim();
-      if (parseInt(content, 10) === process.pid) {
-        fs.unlinkSync(this.lockPath);
-      }
-    } catch {
-      // Lock file already gone - that's fine
-    }
+      return parseInt(content, 10) === process.pid;
+    });
     this.held = false;
   }
 
