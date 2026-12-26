@@ -53,7 +53,7 @@ private:
   // `ChangelogWriter` and `auditTrail` are seen only through a docstring and a
   // folder name, never as a symbol.
   'src/auditTrail/trail.ts': `/** Hands the audit entries to the ChangelogWriter. */
-export function recordTrail(): number { return 1; }
+export function recordTrail(): string { return "eventRecorded"; }
 `,
   // Indexed as `handle`, with no `app.` on it, as express's own is.
   'src/server/app.js': `const app = {};
@@ -140,13 +140,21 @@ describe('#2462 — explore says which named symbols are not in the index', () =
     const { text, isError } = await explore(QUERY);
     expect(isError).toBe(false);
     expect(text).toContain(`**Not in the index:** ${MISSING.map((n) => `\`${n}\``).join(', ')}.`);
-    expect(text).toContain("so the code below matches the query's other words, not them");
+    expect(text).toContain('The code below may match only part of the query.');
     // Above the source, where it is read first.
     expect(text.indexOf('**Not in the index:**')).toBeLessThan(text.indexOf('**`src/Agent/Program.cs`**'));
     // Where to look, never "Read"; including a skipped folder is the user's call.
-    expect(text).toContain('`codegraph status` shows what is.');
+    expect(text).toContain('`codegraph status` shows index statistics.');
     expect(text).toContain('the user can include that folder by adding a re-include such as `!/build/` to `.gitignore`.');
     expect(text).not.toMatch(/\bRead (?:the|these|those|it)\b/);
+  });
+
+  it('distinguishes an index miss from absence in the source it returns (#3842)', async () => {
+    const { text } = await explore('recordTrail eventRecorded');
+    expect(text).toContain('return "eventRecorded"');
+    expect(text).toContain('**Not in the index:** `eventRecorded`.');
+    expect(text).toContain('An indexed file can still contain the name');
+    expect(text).not.toContain('the file defining it is not indexed');
   });
 
   it('never names a single word, which may be English, nor a name the index has', async () => {
@@ -172,6 +180,8 @@ describe('#2462 — explore says which named symbols are not in the index', () =
     expect(isError).toBe(false);
     expect(text).toContain('No relevant code found');
     expect(text).toContain('**Not in the index:** `ReleaseNotesBuilder`, `PersistentData`.');
+    expect(text).toContain('An indexed file can still contain the names');
+    expect(text).not.toContain('the files defining them are not indexed');
     expect(text).not.toContain('the code below');
   });
 

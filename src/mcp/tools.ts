@@ -1248,22 +1248,17 @@ export function isIdentifierShapedToken(token: string): boolean {
 }
 
 /**
- * The note explore gives for names the query spelled that the index has never
- * seen (#2462). With results, they match the query's other words, and an agent
- * reading them as the answer to the missing names reads the wrong code. It
- * points at what decides the answer — whether those files are indexed — and
- * never at Read. Including a skipped folder is worded as the user's choice:
- * indexing scope is the user's call, never the agent's (AGENTS.md).
+ * Flag names that getUnseenNames missed so agents know when other terms
+ * may have led to the results (#2462). Even the returned source can contain
+ * a missing name (#3842). Including a skipped folder is the user's choice.
  */
 export function notInIndexNote(names: readonly string[], withResults: boolean): string {
   const one = names.length === 1;
   const list = names.map((n) => `\`${n}\``).join(', ');
-  const effect = withResults
-    ? `, so the code below matches the query's other words, not ${one ? 'it' : 'them'}.`
-    : '.';
-  return `> **Not in the index:** ${list}. No indexed symbol, file, signature or comment uses ${one ? 'this name' : 'these names'}${effect}`
-    + ` If ${one ? 'it is' : 'they are'} defined in this project, the file${one ? '' : 's'} defining ${one ? 'it' : 'them'} ${one ? 'is' : 'are'} not indexed:`
-    + ` \`codegraph status\` shows what is. If ${one ? 'it lives' : 'they live'} in a folder skipped by default, like \`build/\` or \`dist/\`,`
+  return `> **Not in the index:** ${list}. No match in indexed symbol names, paths, signatures or docstrings.`
+    + (withResults ? ' The code below may match only part of the query.' : '')
+    + ` An indexed file can still contain the name${one ? '' : 's'} in fields, tags, strings or local bindings.`
+    + ' `codegraph status` shows index statistics. For a folder skipped by default, like `build/` or `dist/`,'
     + ' the user can include that folder by adding a re-include such as `!/build/` to `.gitignore`.';
 }
 
