@@ -7,8 +7,8 @@
  * is now walked with the function on the stack — for functions, arrows,
  * methods, constructors, class-field arrows, object-literal methods and the
  * render functions of React wrappers — in the kernel and the wasm extractor
- * alike. The names a parameter binds and its type are not code, and a Python
- * default, which runs once when the `def` does, is left as it was.
+ * alike. Python defaults run once when the `def` does, so they belong to the
+ * enclosing scope rather than the function (#3686).
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
@@ -235,7 +235,7 @@ describe('the default value links to what it calls', () => {
     root = '';
   });
 
-  it('gives buildNote its callers from defaults, and leaves a Python default alone', async () => {
+  it('attributes defaults to their execution scopes in JS and Python', async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-param-default-'));
     const files: Record<string, string> = {
       'package.json': JSON.stringify({ name: 'app' }),
@@ -264,6 +264,6 @@ describe('the default value links to what it calls', () => {
         .sort();
     };
     expect(callers('src/f.ts', 'buildNote')).toEqual(['arrow', 'destr', 'inBody', 'm', 'renderWithNote']);
-    expect(callers('tool/ctl.py', 'build')).toEqual(['in_body']);
+    expect(callers('tool/ctl.py', 'build')).toEqual(['ctl.py', 'in_body']);
   }, 120_000);
 });
