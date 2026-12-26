@@ -2039,7 +2039,8 @@ export class ReferenceResolver {
     // is it the including file, which a file-name match can land on (Wheels'
     // `views/wheels/wheels.cfm` including `../../wheels/public/wheels.cfm`).
     if ((ref.language === 'cfml' || ref.language === 'cfscript') && ref.referenceKind === 'imports' && isCfmlTemplatePath(ref.referenceName)) {
-      const included = this.resolveCfmlIncludePath(ref) ?? matchByFilePath(ref, this.context);
+      const included = this.resolveCfmlIncludePath(ref) ??
+        (this.isCfmlCustomTagCall(ref) ? this.resolveCfmlCustomTag(ref) : matchByFilePath(ref, this.context));
       if (included && this.nodeById(included.targetNodeId)?.filePath === ref.filePath) return null;
       return this.gateLanguage(included, ref);
     }
@@ -4459,6 +4460,25 @@ export class ReferenceResolver {
     return folded.length === 1
       ? { original: ref, targetNodeId: folded[0]!.id, confidence: fromRoot ? 0.8 : 0.9, resolvedBy: 'file-path' }
       : null;
+  }
+
+  /** Whether a CFML `imports` reference is written as a custom tag (`<cf_greet>`), not an include. */
+  private isCfmlCustomTagCall(ref: UnresolvedRef): boolean {
+    const line = (this.context.getFileLines?.(ref.filePath) ?? this.context.readFile(ref.filePath)?.split(/\r?\n/))?.[ref.line - 1];
+    const tag = `<cf_${ref.referenceName.replace(/\.cfm$/i, '')}`;
+    return line !== undefined && line.slice(ref.column, ref.column + tag.length).toLowerCase() === tag.toLowerCase();
+  }
+
+  /**
+   * The file a custom tag runs (#3816) when none beside the calling file has
+   * its name. CFML then looks in the custom tag folders, which the server's
+   * settings or `this.customTagPaths` name and the index doesn't read: the
+   * project's only file of the name is taken for it, and among several
+   * nothing tells which.
+   */
+  private resolveCfmlCustomTag(ref: UnresolvedRef): ResolvedRef | null {
+    const files = this.context.getNodesByLowerName(ref.referenceName.toLowerCase()).filter((n) => n.kind === 'file');
+    return files.length === 1 ? { original: ref, targetNodeId: files[0]!.id, confidence: 0.7, resolvedBy: 'file-path' } : null;
   }
 
   /**

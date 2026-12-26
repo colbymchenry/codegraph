@@ -123,6 +123,8 @@ export class CfmlExtractor {
   private source: string;
   private language: Language;
   private nodes: Node[] = [];
+  /** `nodes` by id, as far as nodeOf has read them. */
+  private nodesById: { of: Node[]; read: number; byId: Map<string, Node> } = { of: [], read: 0, byId: new Map() };
   private nodeIds = new NodeIdAllocator();
   private edges: Edge[] = [];
   private unresolvedReferences: UnresolvedReference[] = [];
@@ -627,6 +629,10 @@ export class CfmlExtractor {
           const condition = this.tagAttrValueNode(this.cfStartTag(node) ?? node, 'condition');
           if (condition) this.addTagExpression(condition, containerId);
         }
+        // `<cfmodule template="…">` and `<cf_name>` run another template
+        // (#3816). Both can hold a body, which is walked below as this file's.
+        if (name === 'module') this.extractIncludeTag(this.cfStartTag(node) ?? node, containerId);
+        else if (name?.startsWith('_')) this.extractCustomTag(node, containerId);
         break;
       }
       default:
@@ -772,14 +778,40 @@ export class CfmlExtractor {
    * component, or the file of a template) and an `imports` reference from
    * that scope, which the resolver links to the file. A template built at
    * runtime (`template="#dir#/x.cfm"`) names no file the index can link.
+   * `<cfmodule template="…">` names its template the same way; `<cfmodule
+   * name="a.b">` names one by the server's custom tag folders, and is none.
    */
   private extractIncludeTag(tag: SyntaxNode, scopeId: string): void {
     const valueNode = this.tagAttrValueNode(tag, 'template', true);
     const template = valueNode ? this.source.substring(valueNode.startIndex, valueNode.endIndex).trim() : '';
-    if (!template) return;
+    if (template) this.addTemplateImport(tag, template, scopeId);
+  }
+
+  /** `<cf_greet name="World">` runs the custom tag `greet.cfm` (#3816). */
+  private extractCustomTag(tag: SyntaxNode, scopeId: string): void {
+    const start = this.cfStartTag(tag);
+    const nameNode = start?.namedChildren.find((c: SyntaxNode) => c.type === 'cf_tag_name');
+    if (!start || !nameNode) return;
+    const name = this.source.substring(nameNode.startIndex + 1, nameNode.endIndex);
+    if (name) this.addTemplateImport(start, `${name}.cfm`, scopeId);
+  }
+
+  /** The first node with `id`, without a scan of the file's nodes per tag: a large file can hold thousands of both. */
+  private nodeOf(id: string): Node | undefined {
+    if (this.nodesById.of !== this.nodes) this.nodesById = { of: this.nodes, read: 0, byId: new Map() };
+    const index = this.nodesById;
+    for (; index.read < this.nodes.length; index.read++) {
+      const node = this.nodes[index.read]!;
+      if (!index.byId.has(node.id)) index.byId.set(node.id, node);
+    }
+    return index.byId.get(id);
+  }
+
+  /** The import node and `imports` reference of a tag that runs `template`. */
+  private addTemplateImport(tag: SyntaxNode, template: string, scopeId: string): void {
     // Qualified like the generic extractor's import nodes: under the scope's
     // own name, without the file path (`baseform::formlistshared.cfm`).
-    const scope = this.nodes.find((n) => n.id === scopeId);
+    const scope = this.nodeOf(scopeId);
     const prefix = !scope || scope.kind === 'file' ? '' : scope.kind === 'method' ? scope.qualifiedName : scope.name;
     const line = tag.startPosition.row + 1;
     const column = tag.startPosition.column;

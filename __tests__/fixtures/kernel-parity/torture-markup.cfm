@@ -43,3 +43,9 @@
 <p>𝒳𝒳 <cfoutput>#afterAstral()#</cfoutput> é</p>
 </body>
 </html>
+<cf_greet name="World">
+<CF_Row id="#rowId()#" />
+<cf_box title="é𝒳"><cfset boxed = inBox()><cf_a><cf_b></cf_box>
+<cf_>
+<cfmodule template="tags/one.cfm" n="1"><cfmodule template="#dir#/x.cfm"><cfmodule name="a.b"/>
+<CFMODULE TEMPLATE=bare.cfm></CFMODULE>
