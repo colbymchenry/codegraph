@@ -65,6 +65,7 @@ import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
+import { loadFallbackEncoding, readAsSource, readBoundedAsSource } from '../source-encoding';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
@@ -870,6 +871,7 @@ export class ReferenceResolver {
     this.nodeCache.clear();
     this.namedLookups.clear();
     this.fileCache.clear();
+    this.fallbackEncoding = undefined;
     this.importMappingCache.clear();
     this.reExportCache.clear();
     this.nameCache.clear();
@@ -969,6 +971,14 @@ export class ReferenceResolver {
     return this.goModules;
   }
 
+  /** loadFallbackEncoding's answer, kept as long as the file cache is: undefined until asked. */
+  private fallbackEncoding: string | null | undefined;
+
+  private sourceEncoding(): string | null {
+    if (this.fallbackEncoding === undefined) this.fallbackEncoding = loadFallbackEncoding(this.projectRoot);
+    return this.fallbackEncoding;
+  }
+
   /** `readFile` through the LRU content cache (null = read failed, also cached). */
   private readFileCached(filePath: string): string | null {
     if (this.fileCache.has(filePath)) {
@@ -980,7 +990,7 @@ export class ReferenceResolver {
       // for example). Reject anything extraction would not accept before UTF-8
       // decoding can multiply a large binary blob into gigabytes of V8 heap.
       // Read for names, never for a megabyte of hex (see withoutLongRuns).
-      const source = readSourceText(fullPath);
+      const source = readBoundedAsSource(fullPath, this.sourceEncoding());
       const content = source === null ? null : withoutLongRuns(source);
       this.fileCache.set(filePath, content);
       return content;
@@ -3716,7 +3726,7 @@ export class ReferenceResolver {
       readFile: (filePath: string) => {
         try {
           const abs = path.join(this.projectRoot, filePath);
-          return fs.statSync(abs).isFile() ? fs.readFileSync(abs, 'utf-8') : null;
+          return fs.statSync(abs).isFile() ? readAsSource(abs, this.sourceEncoding()) : null;
         } catch {
           return null;
         }

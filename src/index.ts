@@ -58,6 +58,7 @@ import { getCodeGraphDir } from './directory';
 import { deriveProjectNameTokens } from './search/query-utils';
 import ignore from 'ignore';
 import { loadDeprioritizePatterns } from './project-config';
+import { readSourceFileSync } from './source-encoding';
 import { CodeGraphPackageVersion } from './mcp/version';
 import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegments } from './search/identifier-segments';
 import { createYielder } from './resolution/cooperative-yield';
@@ -1663,7 +1664,7 @@ export class CodeGraph {
             const throughMembers = editedModules.length === 0 || process.env.CODEGRAPH_NO_REBIND === '1' ? 0
               : reopenReferencesThroughObjectMembers(this.queries, importReader, editedModules, (filePath) => {
                 try {
-                  return fs.readFileSync(path.join(this.projectRoot, filePath), 'utf-8').split('\n');
+                  return readSourceFileSync(path.join(this.projectRoot, filePath), this.projectRoot).split('\n');
                 } catch {
                   return null;
                 }

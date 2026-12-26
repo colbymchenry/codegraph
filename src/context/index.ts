@@ -25,6 +25,7 @@ import { GraphTraverser } from '../graph';
 import { formatContextAsMarkdown, formatContextAsJson } from './formatter';
 import { logDebug } from '../errors';
 import { validatePathWithinRoot, isConfigLeafNode } from '../utils';
+import { readSourceFileSync } from '../source-encoding';
 import {
   isTestFile, extractSearchTerms, scorePathRelevance, getStemVariants, isDistinctiveIdentifier,
   blankNonAsciiWords, splitAtCjkSwitches, meetsQueryWordFloor,
@@ -1645,7 +1646,7 @@ export class ContextBuilder {
     }
 
     try {
-      const content = fs.readFileSync(filePath, 'utf-8');
+      const content = readSourceFileSync(filePath, this.projectRoot);
       const lines = content.split('\n');
 
       // Extract lines (1-indexed to 0-indexed)

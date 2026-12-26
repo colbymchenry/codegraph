@@ -4461,6 +4461,20 @@ export class QueryBuilder {
   // ===========================================================================
 
   /**
+   * Make these files' rows fail the size/mtime check, so a sync reads them.
+   * No file has a negative modification time.
+   */
+  expireFileModifiedAt(paths: string[]): void {
+    const expire = this.db.prepare('UPDATE files SET modified_at = -1 WHERE path = ?');
+    for (const filePath of paths) expire.run(filePath);
+  }
+
+  /** Record the size and time of a file whose content the row already holds. */
+  setFileStat(filePath: string, size: number, modifiedAt: number): void {
+    this.db.prepare('UPDATE files SET size = ?, modified_at = ? WHERE path = ?').run(size, modifiedAt, filePath);
+  }
+
+  /**
    * Insert or update a file record
    */
   upsertFile(file: FileRecord): void {

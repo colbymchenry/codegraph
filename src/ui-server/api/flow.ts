@@ -63,7 +63,7 @@ import {
   type WireList,
   type WireNodeRef,
 } from './wire';
-import * as fs from 'fs';
+import { readSourceFileSync } from '../../source-encoding';
 
 /** Lines shown either side of the call site on a card (design spec §3.5). */
 export const SOURCE_WINDOW = 3;
@@ -380,7 +380,7 @@ function loadFile(
       // The chokepoint, before anything is opened — see `source.ts`.
       const absolute = resolveProjectFile(projectRoot, found.storedPath);
       entry = {
-        lines: splitLines(fs.readFileSync(absolute, 'utf-8')),
+        lines: splitLines(readSourceFileSync(absolute, projectRoot)),
         language: found.record.language,
         abs: absolute,
         drift: false,
@@ -461,7 +461,7 @@ async function whenAt(
   const file = loadFile(cg, projectRoot, cache, siteNode.filePath);
   if (!file || file.drift || !file.abs) return '';
   const site = { line: edge.line, column: typeof edge.column === 'number' ? edge.column : null };
-  const guards = await guardsForFile(file.abs, file.language as Language, [site]);
+  const guards = await guardsForFile(file.abs, file.language as Language, [site], projectRoot);
   const g = guards.get(siteKey(site));
   return g ? guardLabel(g) : '';
 }

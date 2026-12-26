@@ -17,8 +17,8 @@
  * too, as deep as the resolver chases a name through such modules.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
+import { loadFallbackEncoding, readAsSource } from '../source-encoding';
 import type { QueryBuilder } from '../db/queries';
 import type { Edge, Language, Node, UnresolvedReference } from '../types';
 import type { ImportMapping, ReExport } from './types';
@@ -93,13 +93,15 @@ export interface ImportReader {
 }
 
 export function createImportReader(rootDir: string): ImportReader {
+  // Kept as long as the texts are.
+  const encoding = loadFallbackEncoding(rootDir);
   const memo = new Map<string, { content: string; mappings: ImportMapping[]; reExports: ReExport[]; starImports: string[]; exported?: Map<string, string[]> }>();
   const read = (file: string, language: Language) => {
     let entry = memo.get(file);
     if (!entry) {
       let content = '';
       try {
-        content = fs.readFileSync(path.join(rootDir, file), 'utf8');
+        content = readAsSource(path.join(rootDir, file), encoding);
       } catch {
         // Gone or unreadable: it imports nothing.
       }
@@ -217,11 +219,12 @@ export function reopenReferencesThroughDeclaredPackages(
   resolvedUpToEdgeId: number,
 ): number {
   const specifiers = new Set<string>();
+  const encoding = loadFallbackEncoding(rootDir);
   for (const file of changed) {
     if (!isDeclarationFile(file)) continue;
     let content = '';
     try {
-      content = fs.readFileSync(path.join(rootDir, file), 'utf8');
+      content = readAsSource(path.join(rootDir, file), encoding);
     } catch {
       continue;
     }

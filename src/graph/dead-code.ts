@@ -104,6 +104,7 @@ import type CodeGraph from '../index';
 import type { EdgeKind, Node, NodeKind } from '../types';
 import { isTestFile } from '../search/query-utils';
 import { lexicalPathWithinRoot } from '../utils';
+import { loadFallbackEncoding, readAsSource } from '../source-encoding';
 import { isObjectDataMember } from '../resolution/object-members';
 
 // =============================================================================
@@ -711,6 +712,7 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
  */
 function defaultSourceReader(cg: CodeGraph): (filePath: string) => string | null {
   const root = cg.getProjectRoot();
+  const encoding = loadFallbackEncoding(root);
   return (filePath: string): string | null => {
     try {
       // The shared containment check, which also holds for a project at a
@@ -719,7 +721,7 @@ function defaultSourceReader(cg: CodeGraph): (filePath: string) => string | null
       if (absolute === null) return null;
       const stat = fs.statSync(absolute);
       if (!stat.isFile() || stat.size > MAX_CORROBORATION_BYTES) return null;
-      return fs.readFileSync(absolute, 'utf8');
+      return readAsSource(absolute, encoding);
     } catch {
       return null;
     }

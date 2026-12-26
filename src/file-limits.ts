@@ -46,11 +46,20 @@ export function indexedHashInput(size: number, content: () => string): string {
  * open itself. Throws what a failed open or read throws.
  */
 export function readSourceText(file: string, encoding: BufferEncoding = 'utf-8'): string | null {
+  return readOpenSource(file, (fd) => fs.readFileSync(fd, encoding));
+}
+
+/** The bytes readSourceText reads, for a caller that decodes them itself (source-encoding.ts). */
+export function readSourceBytes(file: string): Buffer | null {
+  return readOpenSource(file, (fd) => fs.readFileSync(fd));
+}
+
+function readOpenSource<T>(file: string, read: (fd: number) => T): T | null {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
     const stats = fs.fstatSync(fd);
     if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return null;
-    return fs.readFileSync(fd, encoding);
+    return read(fd);
   } finally {
     fs.closeSync(fd);
   }

@@ -776,6 +776,30 @@ could be a different file of the same name. The next sync applies a change.
 Includes built from the including file's own folder, like
 `__DIR__ . '/inc/a.php'`, need neither.
 
+### Source files that are not UTF-8
+
+CodeGraph reads source files as UTF-8. Projects that have lived a long time,
+Pascal and Delphi ones among them, often mix UTF-8 files with files saved in
+an ANSI code page, and the accented letters in those come out as replacement
+characters. Name the encoding they are written in, in `codegraph.json`:
+
+```json
+{
+  "fallbackEncoding": "windows-1250"
+}
+```
+
+It is decided file by file: a file with a byte-order mark, or whose bytes are
+valid UTF-8, is read as before, and any other file is decoded with this
+encoding. The rule is per whole file, so a UTF-8 file with a single invalid
+byte is decoded with this encoding too. The name is the WHATWG label of an
+encoding that extends ASCII, such as `"windows-1250"`, `"windows-1252"`,
+`"iso-8859-2"` or `"shift_jis"` (UTF-16 and ISO-2022-JP don't work here); an
+unknown name is warned about and skipped. Without the key every file is read
+as UTF-8, and no encoding is guessed. CodeGraph only reads your files, never
+rewrites them. The next full sync applies a change: `codegraph sync`, or the
+file watcher while it runs.
+
 ## Telemetry
 
 CodeGraph collects **anonymous usage statistics** — which tools and commands get

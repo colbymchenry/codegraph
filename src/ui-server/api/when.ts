@@ -11,6 +11,7 @@
  */
 
 import * as fs from 'fs';
+import { readSourceFileSync } from '../../source-encoding';
 import type CodeGraph from '../../index';
 import type { Language, Node } from '../../types';
 import {
@@ -84,7 +85,8 @@ export async function annotateWhen(cg: CodeGraph, projectRoot: string, batches: 
     const guards = await guardsForFile(
       abs,
       found.record.language as Language,
-      withLine.map((e) => ({ line: e.line!, column: typeof e.col === 'number' ? e.col : null }))
+      withLine.map((e) => ({ line: e.line!, column: typeof e.col === 'number' ? e.col : null })),
+      projectRoot
     );
     for (const edge of withLine) {
       const g = guards.get(siteKey({ line: edge.line!, column: typeof edge.col === 'number' ? edge.col : null }));
@@ -173,7 +175,7 @@ export function createSiteReader(cg: CodeGraph, projectRoot: string, maxSites = 
     let text = texts.get(abs);
     if (text === undefined) {
       try {
-        text = fs.statSync(abs).size <= MAX_DIRECTIVE_FILE ? fs.readFileSync(abs, 'utf8') : null;
+        text = fs.statSync(abs).size <= MAX_DIRECTIVE_FILE ? readSourceFileSync(abs, projectRoot) : null;
       } catch {
         text = null;
       }
@@ -192,7 +194,7 @@ export function createSiteReader(cg: CodeGraph, projectRoot: string, maxSites = 
     if (!file) return [];
     sites++;
     const key = { line: site.line, column: typeof site.column === 'number' ? site.column : null };
-    return (await guardsForFile(file.abs, file.language, [key])).get(siteKey(key)) ?? [];
+    return (await guardsForFile(file.abs, file.language, [key], projectRoot)).get(siteKey(key)) ?? [];
   };
   return {
     guards,
@@ -206,7 +208,7 @@ export function createSiteReader(cg: CodeGraph, projectRoot: string, maxSites = 
       const file = resolve(caller);
       if (!file) return [];
       const key = { line: site.line, column: typeof site.column === 'number' ? site.column : null };
-      return (await loopsForFile(file.abs, file.language, [key])).get(siteKey(key)) ?? [];
+      return (await loopsForFile(file.abs, file.language, [key], projectRoot)).get(siteKey(key)) ?? [];
     },
     async args(caller, site) {
       if (!site.line || sites >= maxSites || !supportsBranchGuards(caller.language)) return null;
@@ -214,7 +216,7 @@ export function createSiteReader(cg: CodeGraph, projectRoot: string, maxSites = 
       if (!file) return null;
       sites++;
       const key = { line: site.line, column: typeof site.column === 'number' ? site.column : null };
-      return (await callArgumentsForFile(file.abs, file.language, [key])).get(siteKey(key)) ?? null;
+      return (await callArgumentsForFile(file.abs, file.language, [key], projectRoot)).get(siteKey(key)) ?? null;
     },
     async trigger(caller, site) {
       // Not counted against the budget: the tree is already parsed for the
@@ -223,7 +225,7 @@ export function createSiteReader(cg: CodeGraph, projectRoot: string, maxSites = 
       const file = resolve(caller);
       if (!file) return null;
       const key = { line: site.line, column: typeof site.column === 'number' ? site.column : null };
-      return (await triggersForFile(file.abs, file.language, [key])).get(siteKey(key)) ?? null;
+      return (await triggersForFile(file.abs, file.language, [key], projectRoot)).get(siteKey(key)) ?? null;
     },
     async callSite(caller, site) {
       if (!site.line || sites >= maxSites || !supportsBranchGuards(caller.language)) return null;
@@ -231,27 +233,27 @@ export function createSiteReader(cg: CodeGraph, projectRoot: string, maxSites = 
       if (!file) return null;
       sites++;
       const key = { line: site.line, column: typeof site.column === 'number' ? site.column : null, ...(site.callee ? { callee: site.callee } : {}) };
-      return (await callSitesForFile(file.abs, file.language, [key])).get(siteKey(key)) ?? null;
+      return (await callSitesForFile(file.abs, file.language, [key], projectRoot)).get(siteKey(key)) ?? null;
     },
     async decorators(definition) {
       // Not counted: one lookup per step, on a tree the walk has parsed anyway.
       if (!definition.startLine || !supportsBranchGuards(definition.language)) return null;
       const file = resolve(definition);
       if (!file) return null;
-      return (await decoratorsForFile(file.abs, file.language, [definition.startLine])).get(definition.startLine) ?? null;
+      return (await decoratorsForFile(file.abs, file.language, [definition.startLine], projectRoot)).get(definition.startLine) ?? null;
     },
     async memberTypes(definition) {
       if (!definition.startLine || !supportsBranchGuards(definition.language)) return new Map();
       const file = resolve(definition);
       if (!file) return new Map();
-      return memberTypesForFile(file.abs, file.language, definition.startLine);
+      return memberTypesForFile(file.abs, file.language, definition.startLine, projectRoot);
     },
     async returns(definition) {
       // Not counted: one read per handler, on a tree the walk has parsed anyway.
       if (!definition.startLine || !supportsBranchGuards(definition.language)) return [];
       const file = resolve(definition);
       if (!file) return [];
-      return returnsForFile(file.abs, file.language, definition.startLine);
+      return returnsForFile(file.abs, file.language, definition.startLine, projectRoot);
     },
     async directive(definition) {
       // Not counted: a text read, cached per file, no tree.

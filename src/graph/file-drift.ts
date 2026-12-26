@@ -5,11 +5,12 @@
  * index; once a file's bytes move on, they can point at other code.
  *
  * Kept light: the CLI's read commands load it, so it reaches for nothing but
- * the files table and the file on disk (no extraction, no MCP tools).
+ * the files table, the file on disk and its encoding (no extraction, no MCP tools).
  */
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, statSync } from 'fs';
+import { existsSync, statSync } from 'fs';
 import { indexedHashInput } from '../file-limits';
+import { readSourceFileSync } from '../source-encoding';
 import { lexicalPathWithinRoot, validatePathWithinRoot } from '../utils';
 
 /** What the check reads from an open index. */
@@ -27,7 +28,7 @@ export interface DriftIndex {
  *
  * One stat per file, the sync fast path's test (equal size and floored mtime
  * means unchanged). Only a mismatch reads and hashes the file, sha256 over its
- * UTF-8 text as extraction's `hashContent` does (mcp-stale-slice.test.ts pins
+ * decoded text (see source-encoding.ts) as extraction's `hashContent` does (mcp-stale-slice.test.ts pins
  * the parity), so a checkout that rewrote identical bytes is still `current`.
  * A file over the index's size limit is stored as its size stamp (#1910) and
  * compared as one, without a read. `content`, when the caller already holds
@@ -49,7 +50,7 @@ export function fileDrift(index: DriftIndex, relPath: string, content?: string):
     if (st.size === rec.size && Math.floor(st.mtimeMs) === Math.floor(rec.modifiedAt)) return 'current';
     const absPath = validatePathWithinRoot(root, relPath);
     if (!absPath) return 'unknown';
-    const data = indexedHashInput(st.size, () => content ?? readFileSync(absPath, 'utf-8'));
+    const data = indexedHashInput(st.size, () => content ?? readSourceFileSync(absPath, root));
     return createHash('sha256').update(data).digest('hex') === rec.contentHash ? 'current' : 'changed';
   } catch {
     return 'unknown';

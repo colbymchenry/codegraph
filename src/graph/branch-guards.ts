@@ -32,6 +32,7 @@
 import * as fs from 'fs';
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 import type { Language } from '../types';
+import { loadFallbackEncoding, readAsSource } from '../source-encoding';
 import { getParser, loadGrammarsForLanguages } from '../extraction/grammars';
 import { parseWithinBudget } from '../extraction/parse-budget';
 import { escapeRegExp } from '../utils';
@@ -186,20 +187,29 @@ function remember(path: string, entry: CachedTree): void {
   }
 }
 
-async function treeFor(absPath: string, language: Language): Promise<CachedTree | null> {
+/**
+ * The encoding of a project's non-UTF-8 files, for the readers below. Without
+ * a `rootDir` a file is read as UTF-8: a path alone names no project.
+ */
+function encodingOf(rootDir: string | undefined): string | null {
+  return rootDir === undefined ? null : loadFallbackEncoding(rootDir);
+}
+
+async function treeFor(absPath: string, language: Language, rootDir: string | undefined): Promise<CachedTree | null> {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(absPath);
   } catch {
     return null;
   }
-  const key = `${language}:${stat.mtimeMs}:${stat.size}`;
+  const encoding = encodingOf(rootDir);
+  const key = `${language}:${stat.mtimeMs}:${stat.size}:${encoding}`;
   const hit = treeCache.get(absPath);
   if (hit && hit.key === key) return hit;
   if (stat.size > MAX_PARSE_BYTES) return null;
   let source: string;
   try {
-    source = fs.readFileSync(absPath, 'utf8');
+    source = readAsSource(absPath, encoding);
   } catch {
     return null;
   }
@@ -250,11 +260,12 @@ export function siteKey(site: CallSite): string {
 export async function guardsForFile(
   absPath: string,
   language: Language,
-  sites: readonly CallSite[]
+  sites: readonly CallSite[],
+  rootDir?: string
 ): Promise<Map<string, BranchGuard[]>> {
   const out = new Map<string, BranchGuard[]>();
   if (!supportsBranchGuards(language) || sites.length === 0) return out;
-  const cached = await treeFor(absPath, language);
+  const cached = await treeFor(absPath, language, rootDir);
   if (!cached) return out;
   for (const site of sites) {
     const key = siteKey(site);
@@ -273,7 +284,8 @@ export async function guardsForFile(
 export function guardsForFileSync(
   absPath: string,
   language: Language,
-  sites: readonly CallSite[]
+  sites: readonly CallSite[],
+  rootDir?: string
 ): Map<string, BranchGuard[]> {
   const out = new Map<string, BranchGuard[]>();
   if (!supportsBranchGuards(language) || sites.length === 0) return out;
@@ -283,7 +295,8 @@ export function guardsForFileSync(
   } catch {
     return out;
   }
-  const key = `${language}:${stat.mtimeMs}:${stat.size}`;
+  const encoding = encodingOf(rootDir);
+  const key = `${language}:${stat.mtimeMs}:${stat.size}:${encoding}`;
   let cached = treeCache.get(absPath);
   if (!cached || cached.key !== key) {
     if (stat.size > MAX_PARSE_BYTES) return out;
@@ -291,7 +304,7 @@ export function guardsForFileSync(
     if (!parser) return out;
     let source: string;
     try {
-      source = fs.readFileSync(absPath, 'utf8');
+      source = readAsSource(absPath, encoding);
     } catch {
       return out;
     }
@@ -398,11 +411,12 @@ const FUNCTION_TYPES: ReadonlySet<string> = new Set([
 export async function callArgumentsForFile(
   absPath: string,
   language: Language,
-  sites: readonly CallSite[]
+  sites: readonly CallSite[],
+  rootDir?: string
 ): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   if (!supportsBranchGuards(language) || sites.length === 0) return out;
-  const cached = await treeFor(absPath, language);
+  const cached = await treeFor(absPath, language, rootDir);
   if (!cached) return out;
   for (const site of sites) {
     const key = siteKey(site);
@@ -616,11 +630,12 @@ function calleeChainText(call: SyntaxNode, container: SyntaxNode): string {
 export async function callSitesForFile(
   absPath: string,
   language: Language,
-  sites: readonly CallSite[]
+  sites: readonly CallSite[],
+  rootDir?: string
 ): Promise<Map<string, CallSiteText>> {
   const out = new Map<string, CallSiteText>();
   if (!supportsBranchGuards(language) || sites.length === 0) return out;
-  const cached = await treeFor(absPath, language);
+  const cached = await treeFor(absPath, language, rootDir);
   if (!cached) return out;
   for (const site of sites) {
     const key = siteKey(site);
@@ -800,11 +815,12 @@ const MAX_TRIGGER_CLIMB = 24;
 export async function triggersForFile(
   absPath: string,
   language: Language,
-  sites: readonly CallSite[]
+  sites: readonly CallSite[],
+  rootDir?: string
 ): Promise<Map<string, SiteTrigger>> {
   const out = new Map<string, SiteTrigger>();
   if (!JS_FAMILY.has(language) || sites.length === 0) return out;
-  const cached = await treeFor(absPath, language);
+  const cached = await treeFor(absPath, language, rootDir);
   if (!cached) return out;
   for (const site of sites) {
     const key = siteKey(site);
@@ -1031,10 +1047,10 @@ export function loopsInTree(root: SyntaxNode, source: string, language: Language
 }
 
 /** Loops for many sites in one file, keyed by {@link siteKey}. */
-export async function loopsForFile(absPath: string, language: Language, sites: readonly CallSite[]): Promise<Map<string, SiteLoop[]>> {
+export async function loopsForFile(absPath: string, language: Language, sites: readonly CallSite[], rootDir?: string): Promise<Map<string, SiteLoop[]>> {
   const out = new Map<string, SiteLoop[]>();
   if (!supportsBranchGuards(language) || sites.length === 0) return out;
-  const cached = await treeFor(absPath, language);
+  const cached = await treeFor(absPath, language, rootDir);
   if (!cached) return out;
   for (const site of sites) {
     const key = siteKey(site);
@@ -2101,9 +2117,9 @@ const NESTED_SCOPE_TYPES: ReadonlySet<string> = new Set([
   'lambda',
 ]);
 
-export async function returnsForFile(absPath: string, language: Language, line: number): Promise<ReturnSite[]> {
+export async function returnsForFile(absPath: string, language: Language, line: number, rootDir?: string): Promise<ReturnSite[]> {
   if (!supportsBranchGuards(language)) return [];
-  const cached = await treeFor(absPath, language);
+  const cached = await treeFor(absPath, language, rootDir);
   if (!cached) return [];
   return returnsInTree(cached.tree.rootNode, line);
 }
@@ -2194,11 +2210,12 @@ const MAX_DECORATOR_TEXT = 80;
 export async function decoratorsForFile(
   absPath: string,
   language: Language,
-  lines: readonly number[]
+  lines: readonly number[],
+  rootDir?: string
 ): Promise<Map<number, DefinitionDecorators>> {
   const out = new Map<number, DefinitionDecorators>();
   if (!supportsBranchGuards(language) || lines.length === 0) return out;
-  const cached = await treeFor(absPath, language);
+  const cached = await treeFor(absPath, language, rootDir);
   if (!cached) return out;
   for (const line of lines) {
     if (out.has(line)) continue;
@@ -2294,10 +2311,10 @@ function decoratorText(node: SyntaxNode): string {
  * arguments (`Repository<Cat>` → `Repository<Cat>` is kept whole; callers
  * strip what they need).
  */
-export async function memberTypesForFile(absPath: string, language: Language, line: number): Promise<Map<string, string>> {
+export async function memberTypesForFile(absPath: string, language: Language, line: number, rootDir?: string): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   if (!supportsBranchGuards(language)) return out;
-  const cached = await treeFor(absPath, language);
+  const cached = await treeFor(absPath, language, rootDir);
   if (!cached) return out;
   return memberTypesInTree(cached.tree.rootNode, cached.source, line);
 }
