@@ -102,6 +102,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When the installer replaces a config file it cannot use, an earlier `.backup` of that file is no longer overwritten (the new copy is named `.backup.1`, `.backup.2` and so on), and if no backup can be made the file is left as it is and that agent is reported as not installed.
 - A malformed translation of a Shopify section name no longer stops indexing the entire project.
 - In C projects with numbered folders, calls to functions behind feature flags no longer link to different definitions depending on file order (re-index such projects to pick it up).
+- Declarations below multiline CUDA launch bounds or Metal attributes no longer disappear from the index when preprocessor directives follow (re-index such projects to pick it up).
 
 ## [1.6.7] - 2026-11-30
 

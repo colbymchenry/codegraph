@@ -65,10 +65,9 @@ pub struct Prepared {
 }
 
 /// The `defer:` a hook's output that is not well-formed UTF-16 gives (half of
-/// a surrogate pair, which a Rust string cannot hold). C's and C++'s hooks
-/// can write one, where a fault of the reference changes the text's length
-/// (`docs/design/kernel-preparse.md`); no other hook this binary applies
-/// can. The reference reads such a file.
+/// a surrogate pair, which a Rust string cannot hold). C's hook can write
+/// one where a fault of the reference changes the text's length
+/// (`docs/design/kernel-preparse.md`). The reference reads such a file.
 pub const ILL_FORMED: &str = "defer: preparse-ill-formed: the text a pre-parse hook wrote is not well-formed UTF-16";
 
 /// `EXTRACTORS[language].preParse(text, filePath)`, for a language of

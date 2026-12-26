@@ -1517,15 +1517,14 @@ const CUDA_SPECIFIERS: [&[u8]; 10] = [
 /// `blankCudaConstructs(source)` on the buffer: whether it wrote. Three
 /// `replace` calls in a row, each over the last one's output.
 ///
-/// 1. `\b__launch_bounds__\s*\([^()\n]*\)`, every unit of a match a space
-///    (a line feed `\s*` took too): greedy runs followed by units outside
-///    them.
+/// 1. `\b__launch_bounds__\s*\([^()\n]*\)`, preserving CR and LF so
+///    directive lines still match by index.
 /// 2. `\b__(?:global|…|launch_bounds)__\b`: every unit of the pattern is a
 ///    word unit and `\b` ends it, so a match is a whole run of word units
 ///    (with a boundary before it) that is one of the ten names.
 /// 3. `<<<[^;]{0,400}?>>>`, the lazy run the shortest that reaches a `>>>`
 ///    with no `;` in it and at most 400 units; a match whose braces balance
-///    is written as spaces but its line feeds. A failed start moves one unit
+///    is written as spaces except for CR and LF. A failed start moves one unit
 ///    on.
 ///
 /// Each pass finds a match after the last one's end; the unit before a
@@ -1549,7 +1548,7 @@ pub fn blank_cuda_constructs<T: Unit>(v: &mut [T]) -> bool {
             if !is(v, c, b')') {
                 continue;
             }
-            blank_all(v, k, c + 1);
+            blank_keep_crlf(v, k, c + 1);
             changed = true;
             i = c + 1;
         }
@@ -1599,11 +1598,7 @@ pub fn blank_cuda_constructs<T: Unit>(v: &mut [T]) -> bool {
                 }
             }
             if balanced && depth == 0 {
-                for c in &mut v[k..end] {
-                    if c.u() != 0x0A {
-                        *c = T::of(b' ');
-                    }
-                }
+                blank_keep_crlf(v, k, end);
                 changed = true;
             }
             i = end;
