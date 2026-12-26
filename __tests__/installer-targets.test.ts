@@ -5651,3 +5651,183 @@ describe('Installer targets — Codex prompt hook (#3335)', () => {
     expect(ALL_TARGETS.filter((t) => t.supportsPromptHook).map((t) => t.id).sort()).toEqual(['claude', 'codex']);
   });
 });
+
+describe('Installer — a config that is JSON but not an object', () => {
+  let tmpHome: string;
+  let homeRestore: { restore: () => void };
+
+  beforeEach(() => {
+    tmpHome = mkTmpDir('json-home');
+    homeRestore = setHome(tmpHome);
+  });
+
+  afterEach(() => {
+    homeRestore.restore();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  });
+
+  const shapes = [
+    { bytes: 'null', backup: true },
+    { bytes: '[]', backup: true },
+    { bytes: '[{ "mcpServers": {} }]', backup: true },
+    { bytes: '"text"', backup: true },
+    { bytes: '3', backup: true },
+    { bytes: 'true', backup: true },
+    { bytes: '{ "mcpServers": [] }\n', backup: true },
+    { bytes: '{ "mcpServers": "text" }\n', backup: true },
+    { bytes: '{ "mcpServers": 3 }\n', backup: true },
+    { bytes: '{ "mcpServers": false }\n', backup: true },
+    { bytes: '{ "mcpServers": 0 }\n', backup: true },
+    { bytes: '{ "mcpServers": "" }\n', backup: true },
+    { bytes: '{ "other": 1, "mcpServers": [] }\n', backup: true, other: 1 },
+    { bytes: '{ "mcpServers": null }\n', backup: false },
+    { bytes: '{ "other": 1 }\n', backup: false, other: 1 },
+  ];
+
+  for (const id of ['copilot-cli', 'claude', 'cursor', 'gemini', 'kiro', 'antigravity']) {
+    const target = getTarget(id)!;
+    let expectedEntry: unknown;
+
+    function freshEntry() {
+      if (expectedEntry !== undefined) return expectedEntry;
+      const home = mkTmpDir('fresh');
+      const previous = setHome(home);
+      try {
+        const file = target.detect('global').configPath!;
+        target.install('global', { autoAllow: true });
+        expectedEntry = JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.codegraph;
+        expect(expectedEntry).toMatchObject({ command: expect.any(String), args: expect.any(Array) });
+        return expectedEntry;
+      } finally {
+        previous.restore();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    }
+
+    function seedConfig(bytes: string): string {
+      const file = target.detect('global').configPath!;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, bytes);
+      return file;
+    }
+
+    function expectWorkingConfig(file: string) {
+      const config = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      expect(config.mcpServers.codegraph).toEqual(freshEntry());
+      expect(target.detect('global').alreadyConfigured).toBe(true);
+      return config;
+    }
+
+    for (const { bytes, backup, other } of shapes) {
+      it(`${id} handles ${bytes.trim()}`, () => {
+        const file = seedConfig(bytes);
+
+        expect(target.detect('global').alreadyConfigured).toBe(false);
+        expect(target.uninstall('global').files).toContainEqual({ path: file, action: 'not-found' });
+        expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+        expect(fs.existsSync(file + '.backup')).toBe(false);
+
+        target.install('global', { autoAllow: true });
+        const config = expectWorkingConfig(file);
+        expect(config).toBeInstanceOf(Object);
+        expect(Array.isArray(config)).toBe(false);
+        if (backup) {
+          expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(bytes);
+        } else {
+          expect(fs.existsSync(file + '.backup')).toBe(false);
+        }
+        if (other !== undefined) expect(config.other).toBe(other);
+
+        const second = target.install('global', { autoAllow: true });
+        expect(second.files).toContainEqual({ path: file, action: 'unchanged' });
+        target.uninstall('global');
+        if (fs.existsSync(file)) {
+          expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers?.codegraph).toBeUndefined();
+        }
+      });
+    }
+
+    if (id !== 'cursor' && id !== 'copilot-cli') continue;
+
+    it(`${id} keeps an earlier backup`, () => {
+      const file = seedConfig('["mine"]');
+      fs.writeFileSync(file + '.backup', 'OLDER');
+      target.install('global', { autoAllow: true });
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe('OLDER');
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe('["mine"]');
+      expectWorkingConfig(file);
+    });
+
+    it(`${id} keeps both originals after two repairs`, () => {
+      const file = seedConfig('{ half');
+      target.install('global', { autoAllow: true });
+      fs.writeFileSync(file, '["mine"]');
+      target.install('global', { autoAllow: true });
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe('{ half');
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe('["mine"]');
+      expectWorkingConfig(file);
+    });
+
+    it.runIf(process.platform !== 'win32')(`${id} never writes through a backup symlink`, () => {
+      const file = seedConfig('null');
+      const other = path.join(tmpHome, 'other');
+      fs.writeFileSync(other, 'MY TEXT');
+      fs.symlinkSync(other, file + '.backup');
+      target.install('global', { autoAllow: true });
+      expect(fs.readFileSync(other, 'utf-8')).toBe('MY TEXT');
+      expect(fs.lstatSync(file + '.backup').isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe('null');
+      expectWorkingConfig(file);
+    });
+
+    it(`${id} skips a directory at the backup path`, () => {
+      const file = seedConfig('["mine"]');
+      fs.mkdirSync(file + '.backup');
+      target.install('global', { autoAllow: true });
+      expect(fs.statSync(file + '.backup').isDirectory()).toBe(true);
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe('["mine"]');
+      expectWorkingConfig(file);
+    });
+
+    it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)(
+      `${id} leaves the config alone when a backup cannot be made`, async () => {
+        const { ConfigNotEditableError } = await import('../src/installer/targets/in-place-config');
+        const file = seedConfig('["mine"]');
+        const dir = path.dirname(file);
+        let error: unknown;
+        fs.chmodSync(dir, 0o555);
+        try {
+          target.install('global', { autoAllow: true });
+        } catch (err) {
+          error = err;
+        } finally {
+          fs.chmodSync(dir, 0o755);
+        }
+        expect(error).toBeInstanceOf(ConfigNotEditableError);
+        expect(error).toMatchObject({ message: expect.stringContaining(file) });
+        expect(fs.readFileSync(file, 'utf-8')).toBe('["mine"]');
+        expect(fs.readdirSync(dir).filter(name => name.startsWith(path.basename(file) + '.backup'))).toEqual([]);
+      },
+    );
+  }
+
+  it('refresh skips copilot-cli with null and still refreshes claude', () => {
+    const copilot = getTarget('copilot-cli')!;
+    const file = copilot.detect('global').configPath!;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'null');
+
+    const claude = getTarget('claude')!;
+    claude.install('global', { autoAllow: true });
+    const claudeMd = path.join(tmpHome, '.claude', 'CLAUDE.md');
+    fs.writeFileSync(claudeMd, LEGACY_BLOCK + '\n');
+
+    const reports = refreshTargets([copilot, claude], 'global');
+    expect(reports[0].status).toBe('not-configured');
+    expect(fs.readFileSync(file, 'utf-8')).toBe('null');
+    expect(fs.existsSync(file + '.backup')).toBe(false);
+    expect(reports[1].status).toBe('refreshed');
+    expect(reports[1].changedPaths).toContain(claudeMd);
+    expect(fs.readFileSync(claudeMd, 'utf-8')).toContain('codegraph_explore');
+  });
+});

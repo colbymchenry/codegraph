@@ -11,9 +11,45 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
+import { isCFeatureVariant } from '../src/resolution/c-feature-variants';
+import type { ResolutionContext } from '../src/resolution/types';
 import type { Node } from '../src/types';
 
 const lines = (...l: string[]): string => [...l, ''].join('\n');
+
+describe('C feature guards and numeric caller directories', () => {
+  const files: Record<string, string> = {
+    'guarded.c': lines(
+      '#ifdef NEVER_SET',
+      'void fn(void) {',
+      '}',
+      '',
+      'void inside(void)',
+      '{',
+      '  fn();',
+      '}',
+      '#endif',
+    ),
+    '7/other.c': lines('void outside(void) { fn(); }'),
+  };
+  const context = () => ({
+    readFile: (file: string) => files[file] ?? null,
+    getAllFiles: () => Object.keys(files),
+  } as ResolutionContext);
+  const fn = { id: 'fn', filePath: 'guarded.c', startLine: 2 } as Node;
+  const inside = { filePath: 'guarded.c', line: 7 };
+  const outside = { filePath: '7/other.c', line: 1 };
+
+  it.each([
+    { first: 'line 7', refs: [inside, outside], expected: [false, true] },
+    { first: 'directory 7', refs: [outside, inside], expected: [true, false] },
+  ])('keeps the two answers separate with $first queried first', ({ refs, expected }) => {
+    const isolated = refs.map((ref) => isCFeatureVariant(fn, ref, context()));
+    expect(isolated).toEqual(expected);
+    const shared = context();
+    expect(refs.map((ref) => isCFeatureVariant(fn, ref, shared))).toEqual(isolated);
+  });
+});
 
 describe('a C call past a definition only a flag nothing sets compiles', () => {
   let root: string;

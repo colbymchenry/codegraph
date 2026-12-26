@@ -99,6 +99,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Swift files with Windows (CRLF) line endings no longer lose types and functions around a multi-line string that continues a line with a backslash; re-index such projects to pick them up.
 - COBOL files with Windows (CRLF) line endings no longer lose the paragraphs and `PERFORM` calls below an `EXEC SQL INCLUDE … END-EXEC` written without a period; re-index such projects to pick them up.
 - TypeScript and JavaScript: a value whose name starts with `_`, such as `_ky.create()`, is no longer linked to a static method of the class it is named like, the same as `ky.create()`, and a sync that makes a method `static`, or stops it being one, now gives the same calls as indexing the project again. Thanks @inth3shadows for the report. (#3438)
+- `codegraph install` no longer fails with a JavaScript error, or reports "Updated" without writing anything, when the config file of Claude Code, Cursor, Gemini CLI, Kiro, Antigravity or GitHub Copilot CLI holds JSON that is not an object, such as `null` or a list: the file is copied to a `.backup` beside it and replaced with a working config, and `install --refresh` and `uninstall` now leave such a file alone instead of failing.
+- When the installer replaces a config file it cannot use, an earlier `.backup` of that file is no longer overwritten (the new copy is named `.backup.1`, `.backup.2` and so on), and if no backup can be made the file is left as it is and that agent is reported as not installed.
+- A malformed translation of a Shopify section name no longer stops indexing the entire project.
+- In C projects with numbered folders, calls to functions behind feature flags no longer link to different definitions depending on file order (re-index such projects to pick it up).
 
 ## [1.6.7] - 2026-11-30
 
