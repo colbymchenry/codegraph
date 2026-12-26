@@ -1,5 +1,5 @@
-tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies to src/scanner.c,
-src/grammar.json and src/parser.c
+tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies to src/scanner.c and
+src/grammar.json. src/parser.c is generated from the patched src/grammar.json
 (docs/grammars/tree-sitter-swift.md has the hashes, the reasons and the rebuild).
 
 1. tree_sitter_swift_external_scanner_create returns calloc's result instead of reporting a
@@ -14,10 +14,13 @@ src/grammar.json and src/parser.c
    the directive's string in the same way.
 
 3. A backslash before a carriage return is an escaped character, as one before a line feed is: the
-   class of the rule _escaped_identifier in src/grammar.json, and the one entry in src/parser.c that
-   `tree-sitter generate` writes for it (the line numbers are the generated file's). In a file with
-   CRLF line endings a line of a multi-line string that ends in a backslash broke the string.
-   CodeGraph's own change; upstream has the same rule.
+   class of the rule _escaped_identifier in src/grammar.json. In a file with CRLF line endings a
+   line of a multi-line string that ends in a backslash broke the string. CodeGraph's own change;
+   upstream has the same rule.
+
+4. An extended regex literal over several lines may open before a carriage return, as before a line
+   feed: the first pattern of the rule _multiline_regex_literal in src/grammar.json. In a file with
+   CRLF line endings such a literal broke at its first line. CodeGraph's own change.
 
 --- a/src/scanner.c
 +++ b/src/scanner.c
@@ -58,13 +61,12 @@ src/grammar.json and src/parser.c
      },
      "multi_line_str_text": {
        "type": "PATTERN",
---- a/src/parser.c
-+++ b/src/parser.c
-@@ -34381,6 +34381,7 @@
-       ADVANCE_MAP(
-         '(', 1803,
-         '\n', 1805,
-+        '\r', 1805,
-         '"', 1805,
-         '\'', 1805,
-         '0', 1805,
+@@ -1159,7 +1159,7 @@
+         },
+         {
+           "type": "PATTERN",
+-          "value": "\\/\\n"
++          "value": "\\/[\\r\\n]"
+         },
+         {
+           "type": "PATTERN",

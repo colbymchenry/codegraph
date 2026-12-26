@@ -105,6 +105,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Declarations below multiline CUDA launch bounds or Metal attributes no longer disappear from the index when preprocessor directives follow (re-index such projects to pick it up).
 - Indexing spends far less time on long lines with many short comments, or with repeated slashes that look like the start of an unfinished regular expression.
 - Indexing a Ruby file no longer slows sharply as more classes in it use mixins.
+- Swift files with Windows (CRLF) line endings no longer lose the type around a regex literal written over several lines (`#/` … `/#`) and the members below it; re-index such projects to pick them up.
 
 ## [1.6.7] - 2026-11-30
 
