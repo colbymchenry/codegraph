@@ -1555,9 +1555,14 @@ export class TreeSitterExtractor {
         switch (n.type) {
           case 'variable_declarator': // TS/JS/tsx
           case 'const_spec':          // Go  `const X = …`
-          case 'var_spec':            // Go  `var X = …`
-            bump(n.namedChild(0));
+          case 'var_spec': {          // Go  `var X = …`
+            for (let i = 0; i < n.namedChildCount; i++) {
+              const child = n.namedChild(i);
+              if (!child || child.type !== 'identifier') break;
+              bump(child);
+            }
             break;
+          }
           case 'const_item':          // Rust  `const X: T = …`
           case 'static_item':         // Rust  `static X: T = …`
             bump(getChildByField(n, 'name'));
@@ -4832,24 +4837,35 @@ export class TreeSitterExtractor {
         .filter((c) => c.type === 'var_spec' || c.type === 'const_spec');
 
       for (const spec of specs) {
-        const nameNode = spec.namedChild(0);
+        // A spec can declare several names on one line:
+        // `const Pending, Running, Done = "p", "r", "d"` or `var Typed, second int`.
+        // Its leading identifier children are the declared names (the `type` /
+        // `value` fields follow them); each is its own node, exported by its
+        // own name's case.
+        const nameNodes: SyntaxNode[] = [];
+        for (let i = 0; i < spec.namedChildCount; i++) {
+          const child = spec.namedChild(i);
+          if (!child || child.type !== 'identifier') break;
+          nameNodes.push(child);
+        }
         let varNode: Node | null = null;
-        if (nameNode && nameNode.type === 'identifier') {
-          const name = getNodeText(nameNode, this.source);
+        if (nameNodes.length > 0) {
           const valueNode = spec.namedChildCount > 1 ? spec.namedChild(spec.namedChildCount - 1) : null;
           const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
 
           // A member of a `const ( … )` or `var ( … )` group has its own doc
           // comment beside it in the parentheses; one without keeps the group's.
-          // Exported by its own name's case, read from the spec: the
-          // declaration around it has no name, so `var Hook = …` and
-          // `const Limit = 3` read as unexported and `a.Hook()` from another
-          // package linked to nothing.
-          varNode = this.createNode(node.type === 'const_declaration' ? 'constant' : 'variable', name, spec, {
-            docstring: this.docstringFor(spec) ?? docstring,
-            signature: initSignature,
-            isExported: this.extractor.isExported?.(spec, this.source),
-          });
+          const specDoc = this.docstringFor(spec) ?? docstring;
+          for (const nameNode of nameNodes) {
+            const name = getNodeText(nameNode, this.source);
+            const first = name.charCodeAt(0);
+            const created = this.createNode(node.type === 'const_declaration' ? 'constant' : 'variable', name, spec, {
+              docstring: specDoc,
+              signature: initSignature,
+              isExported: first >= 65 && first <= 90,
+            });
+            if (!varNode) varNode = created;
+          }
         }
         // Walk the initializer so composite literals and calls in a
         // package-level `var Query Binding = queryBinding{}` (a registry of

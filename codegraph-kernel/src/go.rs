@@ -729,29 +729,42 @@ impl<'t> Walker<'t> {
             if !matches!(spec.kind(), "var_spec" | "const_spec") {
                 continue;
             }
+            // A spec can declare several names on one line:
+            // `const Pending, Running, Done = "p", "r", "d"` or `var Typed, second int`.
+            // Its leading identifier children are the declared names (the
+            // `type` / `value` fields follow them); each is its own node,
+            // exported by its own name's case.
+            let mut name_nodes: Vec<Node> = Vec::new();
+            for i in 0..spec.named_child_count() {
+                match spec.named_child(i) {
+                    Some(child) if child.kind() == "identifier" => name_nodes.push(child),
+                    _ => break,
+                }
+            }
             let mut var_row: Option<u32> = None;
-            if let Some(name_node) = spec.named_child(0) {
-                if name_node.kind() == "identifier" {
+            if !name_nodes.is_empty() {
+                let value_node = if spec.named_child_count() > 1 {
+                    spec.named_child(spec.named_child_count() - 1)
+                } else {
+                    None
+                };
+                let signature = value_node.and_then(|v| util::init_signature(self.text(v)));
+                // A member of a `const ( … )` or `var ( … )` group has its
+                // own doc comment beside it in the parentheses; one without
+                // keeps the group's.
+                let doc = self.docstring_of(spec).or_else(|| docstring.clone());
+                for name_node in name_nodes {
                     let name = self.text(name_node).to_string();
-                    let value_node = if spec.named_child_count() > 1 {
-                        spec.named_child(spec.named_child_count() - 1)
-                    } else {
-                        None
-                    };
-                    let signature = value_node.and_then(|v| util::init_signature(self.text(v)));
-                    // A member of a `const ( … )` or `var ( … )` group has its
-                    // own doc comment beside it in the parentheses; one without
-                    // keeps the group's.
-                    let doc = self.docstring_of(spec).or_else(|| docstring.clone());
-                    // Exported by its own name's case, read from the spec (the
-                    // declaration around it has no name).
-                    let is_exported = Some(self.is_exported(spec));
-                    var_row = self.create_node(
+                    let is_exported = Some(name.as_bytes().first().map(|b| b.is_ascii_uppercase()).unwrap_or(false));
+                    let row = self.create_node(
                         if is_const_decl { "constant" } else { "variable" },
                         &name,
                         spec,
-                        Extra { docstring: doc, signature, is_exported, ..Extra::default() },
+                        Extra { docstring: doc.clone(), signature: signature.clone(), is_exported, ..Extra::default() },
                     );
+                    if var_row.is_none() {
+                        var_row = row;
+                    }
                 }
             }
             // Walk the initializer ATTRIBUTED to the declared symbol (#693).
@@ -1426,7 +1439,14 @@ impl<'t> Walker<'t> {
             }
             dvisited += 1;
             match n.kind() {
-                "const_spec" | "var_spec" => bump(&mut decl_counts, n.named_child(0), self.src, &targets),
+                "const_spec" | "var_spec" => {
+                    for i in 0..n.named_child_count() {
+                        match n.named_child(i) {
+                            Some(child) if child.kind() == "identifier" => bump(&mut decl_counts, Some(child), self.src, &targets),
+                            _ => break,
+                        }
+                    }
+                }
                 "short_var_declaration" => {
                     let left = n
                         .child_by_field_name("left")
