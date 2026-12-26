@@ -67,6 +67,17 @@ const RETIRE_TIMEOUT_MS = 5_000;
  */
 const DEFAULT_IDLE_KEEP_BYTES = 256 * 1024 * 1024;
 
+/**
+ * What the default size allows each worker: a base, plus a share of the
+ * database, whose size decides what a query holds. Measured with every worker
+ * running explore (macOS, peak footprint): about 160 MB a worker on a 67 MB
+ * database and 420 MB on a 1.2 GB one.
+ */
+const WORKER_BASE_BYTES = 256 * 1024 * 1024;
+const WORKER_DB_SHARE = 0.15;
+/** The share of the memory budget the workers may take; the main thread keeps the rest. */
+const MEMORY_SHARE = 0.7;
+
 /** Hard ceiling on pool size regardless of core count / env. */
 const MAX_POOL_SIZE = 16;
 
@@ -150,19 +161,27 @@ export interface QueryPoolOptions {
 }
 
 /**
- * Resolve the pool size from the `CODEGRAPH_QUERY_POOL_SIZE` override and the
- * machine's core count. `0` (or a negative) explicitly disables the pool (the
- * caller serves in-process — today's behavior). Unset → `clamp(cores-1, 1, 16)`:
- * leave a core for the main loop + OS, but never zero, since even one worker
- * frees the transport and lets responses flush incrementally.
+ * Resolve the pool size from the `CODEGRAPH_QUERY_POOL_SIZE` override, the
+ * machine's core count and its memory (`memoryBudgetBytes`, with the size of
+ * the database the workers will open). `0` (or a negative) explicitly disables
+ * the pool (the caller serves in-process — today's behavior). Unset →
+ * `clamp(cores-1, 1, 16)`, no more than the memory carries: leave a core for
+ * the main loop + OS, but never zero, since even one worker frees the transport
+ * and lets responses flush incrementally.
  */
-export function resolvePoolSize(envVal: string | undefined, cpuCount: number): number {
+export function resolvePoolSize(
+  envVal: string | undefined,
+  cpuCount: number,
+  memory: { budget: number; dbSizeBytes: number } = { budget: Infinity, dbSizeBytes: 0 },
+): number {
   if (envVal !== undefined && envVal !== '') {
     const n = Number(envVal);
     if (Number.isFinite(n) && n >= 0) return Math.min(Math.floor(n), MAX_POOL_SIZE);
     // non-numeric / negative → fall through to the default
   }
-  return Math.max(1, Math.min(cpuCount - 1, MAX_POOL_SIZE));
+  const perWorker = WORKER_BASE_BYTES + memory.dbSizeBytes * WORKER_DB_SHARE;
+  const carried = Math.floor((memory.budget * MEMORY_SHARE) / perWorker);
+  return Math.max(1, Math.min(cpuCount - 1, MAX_POOL_SIZE, carried));
 }
 
 function resolveBusyTimeoutMs(): number {
