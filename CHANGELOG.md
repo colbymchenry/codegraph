@@ -63,6 +63,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- In WordPress code, an include built from a path constant, `require_once MY_PLUGIN_PATH . 'includes/x.php'` with `define('MY_PLUGIN_PATH', plugin_dir_path(__FILE__))`, or from `get_stylesheet_directory()` or `get_template_directory()`, now links the file it loads.
 
 ### Fixes
 
