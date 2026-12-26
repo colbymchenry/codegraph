@@ -5,7 +5,9 @@
 //! `pytestPythonPath`, `pyrightExtraPaths`, `tomlPathList`, `iniPathList`,
 //! `iniTables`, `tableBodies`, `pythonImportRootAt`), the walk of a dotted
 //! path (`pythonModuleAt`, `pythonModuleUnder`, `pythonHeadKind`,
-//! `pythonRootHeads`) and a script's own folder (`pythonModuleOfScript`).
+//! `pythonRootHeads`) and a script's own folder (`pythonModuleOfScript`). A
+//! folder the importer puts on `sys.path` itself is the reference's to read
+//! (`own_path_defers`).
 //!
 //! The index is the reference's `pythonModuleIndexes` entry of the context
 //! (`ImportMemos::python`), built once and kept with its `headsByName`. Every
@@ -131,9 +133,18 @@ pub struct PythonModuleIndex {
     pub local_roots: OrderedMap,
     /// `headsByName`: per top-level name, the roots providing it (concrete, namespace).
     pub heads_by_name: RefCell<HashMap<String, Rc<(Vec<String>, Vec<String>)>>>,
+    /// Every name a module or a folder of the index has, read when first asked for.
+    names: std::cell::OnceCell<HashSet<String>>,
 }
 
 impl PythonModuleIndex {
+    /// Whether some folder of the index holds `head`, as a module or a package.
+    fn holds(&self, head: &str) -> bool {
+        self.names
+            .get_or_init(|| self.file_order.iter().flat_map(|f| f.strip_suffix(".py").unwrap_or(f).split('/')).map(str::to_string).collect())
+            .contains(head)
+    }
+
     /// About the bytes the index holds (its strings and a few words each).
     pub fn bytes(&self) -> usize {
         let s = |x: &String| x.len() + 32;
@@ -143,6 +154,7 @@ impl PythonModuleIndex {
             + self.project_roots.iter().map(s).sum::<usize>()
             + self.local_roots.keys().map(|k| 2 * s(k)).sum::<usize>()
             + self.heads_by_name.borrow().iter().map(|(k, v)| s(k) + v.0.iter().chain(v.1.iter()).map(s).sum::<usize>()).sum::<usize>()
+            + self.names.get().map_or(0, |n| n.iter().map(s).sum::<usize>())
     }
 }
 
@@ -325,7 +337,7 @@ pub(crate) fn build_python_module_index(run: &Run) -> X<PythonModuleIndex> {
     for root in project_roots.iter() {
         local_roots.delete(root);
     }
-    Ok(PythonModuleIndex { files, file_order, package_dirs, dirs, project_roots, local_roots, heads_by_name: RefCell::new(HashMap::new()) })
+    Ok(PythonModuleIndex { files, file_order, package_dirs, dirs, project_roots, local_roots, heads_by_name: RefCell::new(HashMap::new()), names: Default::default() })
 }
 
 fn re(r: Option<&'static JsRegex>) -> X<&'static JsRegex> {
@@ -827,7 +839,11 @@ pub fn resolve_python_module(run: &Run, specifier: &str, from_file: &str) -> X<O
     };
     let concrete: Vec<&String> = heads.0.iter().filter(|r| reaches(r)).collect();
     if !concrete.is_empty() {
-        return Ok(if concrete.len() == 1 { python_module_under(concrete[0], &rel_path, &index) } else { None });
+        let hit = if concrete.len() == 1 { python_module_under(concrete[0], &rel_path, &index) } else { None };
+        if hit.is_none() {
+            own_path_defers(run, head, from_file, &index)?;
+        }
+        return Ok(hit);
     }
     let mut found: Option<String> = None;
     for root in &heads.1 {
@@ -836,13 +852,32 @@ pub fn resolve_python_module(run: &Run, specifier: &str, from_file: &str) -> X<O
         }
         let Some(hit) = python_module_under(root, &rel_path, &index) else { continue };
         if found.as_ref().is_some_and(|f| *f != hit) {
+            own_path_defers(run, head, from_file, &index)?;
             return Ok(None);
         }
         found = Some(hit);
     }
     match found {
         Some(f) => Ok(Some(f)),
-        None => python_module_of_script(run, specifier, &rel_path, from_file, &importer_dir, &index),
+        None => {
+            own_path_defers(run, head, from_file, &index)?;
+            python_module_of_script(run, specifier, &rel_path, from_file, &importer_dir, &index)
+        }
+    }
+}
+
+/// `pythonModuleOnOwnPath`, which stays with the reference: it evaluates the
+/// importer's own `sys.path` lines (python-path.ts), as few files have any.
+/// `Err` where it could answer: no root did, the file's text has the words,
+/// `head` is no stdlib name, and some folder of the index holds it.
+fn own_path_defers(run: &Run, head: &str, from_file: &str, index: &PythonModuleIndex) -> X<()> {
+    if PYTHON_STDLIB_MODULES.contains(&head) || !index.holds(head) {
+        return Ok(());
+    }
+    let sys: Vec<u16> = "sys".encode_utf16().collect();
+    match run.ctx.read_file(from_file) {
+        Some(text) if text.to_vec().windows(sys.len()).any(|w| w == sys) => Err("a file that may set its own sys.path".into()),
+        _ => Ok(()),
     }
 }
 

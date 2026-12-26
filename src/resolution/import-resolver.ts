@@ -50,6 +50,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
+import { clearPythonPathMemos, pythonPathFolders } from './python-path';
 import { dropKernelImportMemos, helperResolved, jsonAnswer, nodeOfAnswer, nodeOfHelperArg, registerHostHelper, routed, routedJson, routedStrings } from './kernel-route';
 
 /**
@@ -432,6 +433,7 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   PROJECT_FOLDER_SUFFIXES.delete(context);
   pythonModuleIndexes.delete(context);
   pythonStarExportMemos.delete(context);
+  clearPythonPathMemos(context);
   // The native kernel's port keeps the same memos for this context object: they go together.
   dropKernelImportMemos(context);
 }
@@ -1221,17 +1223,51 @@ function resolvePythonModule(
     (index.projectRoots.has(root) || isWithin(importerDir, index.localRoots.get(root)!));
   const concrete = heads.concrete.filter(reaches);
   if (concrete.length > 0) {
-    return concrete.length === 1 ? pythonModuleUnder(concrete[0]!, relPath, index) : null;
+    const hit = concrete.length === 1 ? pythonModuleUnder(concrete[0]!, relPath, index) : null;
+    return hit ?? pythonModuleOnOwnPath(relPath, head, fromFile, importerDir, index, context);
   }
   let found: string | null = null;
   for (const root of heads.namespace) {
     if (!reaches(root)) continue;
     const hit = pythonModuleUnder(root, relPath, index);
     if (!hit) continue;
-    if (found !== null && found !== hit) return null;
+    if (found !== null && found !== hit) return pythonModuleOnOwnPath(relPath, head, fromFile, importerDir, index, context);
     found = hit;
   }
-  return found ?? pythonModuleOfScript(specifier, relPath, fromFile, importerDir, index, context);
+  return found ??
+    pythonModuleOnOwnPath(relPath, head, fromFile, importerDir, index, context) ??
+    pythonModuleOfScript(specifier, relPath, fromFile, importerDir, index, context);
+}
+
+/**
+ * The module in a folder the importer puts on `sys.path` itself (#3855):
+ * `import report` in `app.py`, below `sys.path.insert(0, str(Path(__file__).parent
+ * / "scripts"))`, is `scripts/report.py`. See {@link pythonPathFolders} for
+ * the folders. It answers this file alone, and only what no root does: a line
+ * that runs after the import, or is undone before it, then moves nothing. The
+ * folder holding `head` must be the only one, the importer's own counted, and
+ * a namespace portion counts only where none holds it concretely. A stdlib
+ * name is the stdlib's, which most of these lines leave in front.
+ */
+function pythonModuleOnOwnPath(
+  relPath: string,
+  head: string,
+  fromFile: string,
+  importerDir: string,
+  index: PythonModuleIndex,
+  context: ResolutionContext
+): string | null {
+  if (PYTHON_STDLIB_MODULES.has(head)) return null;
+  const folders = pythonPathFolders(fromFile, context);
+  if (folders.length === 0) return null;
+  const holders = { concrete: [] as string[], namespace: [] as string[] };
+  for (const folder of new Set([...folders, importerDir])) {
+    const kind = pythonHeadKind(folder, head, index);
+    if (kind) holders[kind].push(folder);
+  }
+  const [holder, other] = holders.concrete.length > 0 ? holders.concrete : holders.namespace;
+  if (holder === undefined || other !== undefined || !folders.includes(holder)) return null;
+  return pythonModuleUnder(holder, relPath, index);
 }
 
 /**
@@ -1308,7 +1344,48 @@ export function pythonReopenScope(
   context: ResolutionContext,
   changedFiles: string[]
 ): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
-  return pythonReopenScopeRoute(undefined, context, undefined, changedFiles);
+  const scope = pythonReopenScopeRoute(undefined, context, undefined, changedFiles);
+  const targetFiles = new Set([...scope.targetFiles, ...pythonOwnPathTargets(context, changedFiles)]);
+  return { ...scope, targetFiles: [...targetFiles] };
+}
+
+/**
+ * The modules an import may have bound through its file's own `sys.path`
+ * ({@link pythonModuleOnOwnPath}) that one of `changedFiles` now answers, or
+ * makes ambiguous, or no longer does. No root names such a module by the
+ * specifier its importers write, so the importers do: each name the changed
+ * file has below some folder, if a file that sets its path imports it, opens
+ * every module of that name.
+ */
+function pythonOwnPathTargets(context: ResolutionContext, changedFiles: string[]): string[] {
+  const asked = new Map<string, boolean>();
+  const imported = (specifier: string): boolean => {
+    let answer = asked.get(specifier);
+    if (answer === undefined) {
+      answer = !PYTHON_STDLIB_MODULES.has(specifier.split('.')[0]!) && context.getNodesByName(specifier).some((n) =>
+        n.kind === 'import' && PYTHON_MODULE_FILE.test(n.filePath) && pythonPathFolders(n.filePath, context).length > 0);
+      asked.set(specifier, answer);
+    }
+    return answer;
+  };
+  // `lib/pkg/mod.py` is `pkg.mod` below `lib`, inside `pkg`.
+  const names = (file: string): string[] => {
+    const segments = file.replace(/(?:^|\/)__init__\.py$/, '').replace(/\.py$/, '').split('/');
+    return segments.flatMap((_, from) => segments.slice(from).map((_s, i) => segments.slice(from, from + i + 1).join('.')));
+  };
+  const heads = new Set<string>();
+  for (const raw of changedFiles) {
+    const file = raw.replace(/\\/g, '/');
+    if (!PYTHON_MODULE_FILE.test(file)) continue;
+    for (const name of names(file)) if (imported(name)) heads.add(name);
+  }
+  if (heads.size === 0) return [];
+  const targets: string[] = [];
+  for (const raw of context.getAllFiles()) {
+    const file = raw.replace(/\\/g, '/');
+    if (PYTHON_MODULE_FILE.test(file) && names(file).some((name) => heads.has(name))) targets.push(file);
+  }
+  return targets;
 }
 
 export function pythonReopenScopeReference(
