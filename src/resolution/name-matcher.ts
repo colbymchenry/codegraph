@@ -4,6 +4,7 @@
  * Handles symbol name matching for reference resolution.
  */
 
+import { isModuleOnOwnPath, onlyOwnPathAnswers } from './python-path';
 import { importsBoundTo } from './import-lookup';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -532,7 +533,8 @@ function pythonReturnsOnlySelf(method: Node, context: ResolutionContext): boolea
  * Whether every import binding a Python name in `filePath` is of a module
  * Python's search doesn't find in the project: `class Color(Enum)` after `from
  * enum import Enum` is not the project's own `Enum`. That search can miss a
- * project module only on a path the program sets up itself (`sys.path`), so a
+ * project module only on a path the program sets up itself (`sys.path`) in a
+ * way it doesn't read (python-path.ts), so a
  * `target` in a file the import path names stays, as does one in `filePath`,
  * which may rebind the name (`class Enum(Enum)`). A relative import is the
  * project's. `import a.b` binds `a`.
@@ -996,7 +998,8 @@ function pythonBindsLocally(name: string, ref: UnresolvedRef, context: Resolutio
  * Import mappings are per file and read only module-level `import` lines, so
  * such a function-local alias has none. Null when that function binds `name`
  * any other way, binds it to several modules, or imports an undotted module
- * (an optional dependency's name can match any project file's basename).
+ * (an optional dependency's name can match any project file's basename), but
+ * for one in a folder the file puts on `sys.path` itself (#3855).
  */
 export function pythonFunctionModuleAlias(name: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
   if (ref.language !== 'python' || !/^\w+$/.test(name)) return null;
@@ -1008,7 +1011,8 @@ export function pythonFunctionModuleAlias(name: string, ref: UnresolvedRef, cont
     if (bindings.length === 0) continue;
     const modules = new Set(bindings.map(b => b.kind === 'import' && b.key.endsWith(':*') ? b.key.slice(0, -2) : ''));
     const [module] = modules;
-    return modules.size === 1 && module && module.includes('.') && !pythonBindsLocally(name, ref, context, false) ? module : null;
+    return modules.size === 1 && module && (module.includes('.') || isModuleOnOwnPath(module, ref.filePath, context)) &&
+      !pythonBindsLocally(name, ref, context, false) ? module : null;
   }
   return null;
 }
@@ -6046,11 +6050,16 @@ function isPythonOutsideModuleName(name: string, filePath: string, context: Reso
 /**
  * Whether `a.b.c` is a project module from some import root: `a/b/c.py`, or —
  * with the package itself indexed as the root — `b/c.py` or `c.py`. Erring
- * toward "project" only leaves a call to the name strategies, as before.
+ * toward "project" only leaves a call to the name strategies, as before. A
+ * shorter form that only the file's own `sys.path` answers is another module:
+ * `from botocore.client import Config` beside a `client.py` on the path.
  */
 function isPythonProjectModuleAnyRoot(module: string, fromFile: string, context: ResolutionContext): boolean {
   const parts = module.split('.');
-  return parts.some((_, i) => isPythonProjectModule(parts.slice(i).join('.'), fromFile, context));
+  return parts.some((_, i) => {
+    const name = parts.slice(i).join('.');
+    return isPythonProjectModule(name, fromFile, context) && (i === 0 || !onlyOwnPathAnswers(name, fromFile, context));
+  });
 }
 
 const JAVA_TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'enum', 'struct', 'record', 'trait']);

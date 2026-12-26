@@ -3930,19 +3930,22 @@ export class ExtractionOrchestrator {
   /**
    * The narrow form, for modules or packages that appeared or vanished below
    * an unchanged set of roots: re-open the edges whose target lies in
-   * `targetFiles` or whose source lies under `sourceDirs`, and re-queue the
-   * parked failures naming one of `moduleLeaves`. Returns the files whose
-   * references were re-opened.
+   * `targetFiles` or whose source lies under `sourceDirs` or in one of
+   * `sourceFiles`, and re-queue the parked failures naming one of
+   * `moduleLeaves` or written in one of `sourceFiles` or `retryFiles`. Returns the files whose references were re-opened.
    */
   resurrectResolutionEdgesTouching(
     language: Language,
-    scope: { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] }
+    scope: { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[]; sourceFiles?: string[]; retryFiles?: string[] }
   ): string[] {
     const files = new Set<string>();
-    const edges = this.queries.getResolutionEdgesTouchingFiles(language, scope.targetFiles, scope.sourceDirs, scope.moduleLeaves);
+    const sourceFiles = scope.sourceFiles ?? [];
+    const touching = this.queries.getResolutionEdgesTouchingFiles(language, scope.targetFiles, scope.sourceDirs, scope.moduleLeaves);
+    const seen = new Set(touching.map((e) => e.edgeId));
+    const edges = [...touching, ...this.queries.getResolutionEdgesFromFiles(language, sourceFiles).filter((e) => !seen.has(e.edgeId))];
     for (const e of edges) files.add(e.sourceFilePath);
     this.reopenEdges(edges);
-    this.queries.requeueFailedReferencesByLanguage(language, scope.moduleLeaves, files);
+    this.queries.requeueFailedReferencesByLanguage(language, scope.moduleLeaves, files, [...sourceFiles, ...(scope.retryFiles ?? [])]);
     return [...files];
   }
 

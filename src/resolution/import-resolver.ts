@@ -50,6 +50,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
+import { clearPythonPathMemos, noteOwnPathAnswer, pythonOwnPath } from './python-path';
 import { dropKernelImportMemos, helperResolved, jsonAnswer, nodeOfAnswer, nodeOfHelperArg, registerHostHelper, routed, routedJson, routedStrings } from './kernel-route';
 
 /**
@@ -432,6 +433,7 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   PROJECT_FOLDER_SUFFIXES.delete(context);
   pythonModuleIndexes.delete(context);
   pythonStarExportMemos.delete(context);
+  clearPythonPathMemos(context);
   // The native kernel's port keeps the same memos for this context object: they go together.
   dropKernelImportMemos(context);
 }
@@ -648,6 +650,8 @@ interface PythonModuleIndex {
    * large monorepo pays for the scan once per name, not once per reference.
    */
   headsByName: Map<string, { concrete: string[]; namespace: string[] }>;
+  /** Every name a module or a folder has, read when first asked for ({@link pythonIndexHolds}). */
+  names?: Set<string>;
 }
 
 const pythonModuleIndexes = new WeakMap<ResolutionContext, PythonModuleIndex>();
@@ -1136,6 +1140,12 @@ function pythonHeadKind(root: string, head: string, index: PythonModuleIndex): '
   return index.dirs.has(base) ? 'namespace' : null;
 }
 
+/** Whether some folder of the index holds `head`, as a module or a package. */
+function pythonIndexHolds(head: string, index: PythonModuleIndex): boolean {
+  index.names ??= new Set([...index.files].flatMap((file) => file.replace(PYTHON_MODULE_FILE, '').split('/')));
+  return index.names.has(head);
+}
+
 /** Every root (project or local) providing the top-level name `head`, by kind. */
 function pythonRootHeads(head: string, index: PythonModuleIndex): { concrete: string[]; namespace: string[] } {
   let heads = index.headsByName.get(head);
@@ -1221,17 +1231,56 @@ function resolvePythonModule(
     (index.projectRoots.has(root) || isWithin(importerDir, index.localRoots.get(root)!));
   const concrete = heads.concrete.filter(reaches);
   if (concrete.length > 0) {
-    return concrete.length === 1 ? pythonModuleUnder(concrete[0]!, relPath, index) : null;
+    const hit = concrete.length === 1 ? pythonModuleUnder(concrete[0]!, relPath, index) : null;
+    return hit ?? pythonModuleOnOwnPath(relPath, head, fromFile, importerDir, index, context, true);
   }
   let found: string | null = null;
   for (const root of heads.namespace) {
     if (!reaches(root)) continue;
     const hit = pythonModuleUnder(root, relPath, index);
     if (!hit) continue;
-    if (found !== null && found !== hit) return null;
+    if (found !== null && found !== hit) return pythonModuleOnOwnPath(relPath, head, fromFile, importerDir, index, context);
     found = hit;
   }
-  return found ?? pythonModuleOfScript(specifier, relPath, fromFile, importerDir, index, context);
+  return found ??
+    pythonModuleOnOwnPath(relPath, head, fromFile, importerDir, index, context) ??
+    pythonModuleOfScript(specifier, relPath, fromFile, importerDir, index, context);
+}
+
+/**
+ * The module in a folder the importer puts on `sys.path` itself (#3855):
+ * `import report` in `app.py`, below `sys.path.insert(0, str(Path(__file__).parent
+ * / "scripts"))`, is `scripts/report.py`. See {@link pythonOwnPath} for
+ * the folders. It answers this file alone, and only what no root does: a line
+ * that runs after the import, or is undone before it, then moves nothing. The
+ * folder holding `head` must be the only one, the importer's own counted, and
+ * a namespace portion counts only where none holds it concretely, a root
+ * (`concreteOnly`) included. A stdlib name is the stdlib's, which most of these
+ * lines leave in front.
+ */
+function pythonModuleOnOwnPath(
+  relPath: string,
+  head: string,
+  fromFile: string,
+  importerDir: string,
+  index: PythonModuleIndex,
+  context: ResolutionContext,
+  concreteOnly = false
+): string | null {
+  // The importer is read only for a name the project has: most imports are of outside packages.
+  if (PYTHON_STDLIB_MODULES.has(head) || !pythonIndexHolds(head, index)) return null;
+  const { folders } = pythonOwnPath(fromFile, context);
+  if (folders.length === 0) return null;
+  const holders = { concrete: [] as string[], namespace: [] as string[] };
+  for (const folder of new Set([...folders, importerDir])) {
+    const kind = pythonHeadKind(folder, head, index);
+    if (kind) holders[kind].push(folder);
+  }
+  const [holder, other] = holders.concrete.length > 0 || concreteOnly ? holders.concrete : holders.namespace;
+  if (holder === undefined || other !== undefined || !folders.includes(holder)) return null;
+  const hit = pythonModuleUnder(holder, relPath, index);
+  if (hit) noteOwnPathAnswer(relPath.replace(/\//g, '.'), fromFile, context);
+  return hit;
 }
 
 /**
@@ -1307,8 +1356,83 @@ export function pythonRootFingerprintReference(context: ResolutionContext): stri
 export function pythonReopenScope(
   context: ResolutionContext,
   changedFiles: string[]
-): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
-  return pythonReopenScopeRoute(undefined, context, undefined, changedFiles);
+): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[]; sourceFiles?: string[]; retryFiles?: string[] } {
+  const scope = pythonReopenScopeRoute(undefined, context, undefined, changedFiles);
+  return { ...scope, ...pythonOwnPathScope(context, changedFiles) };
+}
+
+/**
+ * What an import bound through its file's own `sys.path` ({@link
+ * pythonModuleOnOwnPath}) can move by when `changedFiles` come or go. No root
+ * names such a module by the specifier its importers write, so the importers
+ * are asked, and by their text: an import in a function has no node. `S`
+ * moves when a module along its path below one of the folders that may answer
+ * it came or went, or when its first folder there did (`two/kit/` makes the
+ * `kit` of `one/` ambiguous). Then all the importer links re-opens
+ * (`sourceFiles`): what a name of `S` lands on can lie anywhere, as `S` may
+ * take it from another module. So do its parked failures, as `rp.load` doesn't
+ * say which module it waits for. A module that came or went below `S` can only
+ * be what a parked call waits for (`retryFiles`), and a file added to `app/`
+ * leaves `from app.models import User` where it is.
+ */
+function pythonOwnPathScope(context: ResolutionContext, changedFiles: string[]): { sourceFiles?: string[]; retryFiles?: string[] } {
+  const moduleOf = (raw: string): string | null => {
+    const file = raw.replace(/\\/g, '/');
+    return PYTHON_MODULE_FILE.test(file) ? file.replace(/(?:^|\/)__init__\.py$/, '').replace(/\.py$/, '') : null;
+  };
+  const foldersOf = (module: string): string[] => {
+    const out: string[] = [];
+    for (let dir = parentDir(module); dir; dir = parentDir(dir)) out.push(dir);
+    return out;
+  };
+  const changed = new Set(changedFiles.map(moduleOf).filter((m): m is string => !!m));
+  // Per name on a changed path, the folders it is in.
+  const holders = new Map<string, Set<string>>();
+  for (const module of changed) {
+    for (const path of [module, ...foldersOf(module)]) {
+      const name = path.slice(path.lastIndexOf('/') + 1);
+      let held = holders.get(name);
+      if (!held) holders.set(name, (held = new Set()));
+      held.add(parentDir(path));
+    }
+  }
+  if (holders.size === 0) return {};
+  const setters = new Set(context.getNodesByName('sys')
+    .filter((n) => n.kind === 'import' && PYTHON_MODULE_FILE.test(n.filePath)).map((n) => n.filePath));
+
+  const index = pythonModuleIndex(context);
+  const above = new Set([...changed].flatMap(foldersOf));
+  let standing: Set<string> | undefined;
+  /** Whether `folder` holds Python only since the change, or no longer does. */
+  const cameOrWent = (folder: string): boolean => {
+    standing ??= new Set(context.getAllFiles().flatMap((file) => {
+      const module = moduleOf(file);
+      return module && !changed.has(module) ? foldersOf(module) : [];
+    }));
+    return above.has(folder) && !standing.has(folder);
+  };
+
+  const sourceFiles: string[] = [];
+  const retryFiles: string[] = [];
+  for (const importer of setters) {
+    const own = pythonOwnPath(importer, context);
+    const importerDir = parentDir(importer.replace(/\\/g, '/'));
+    const mayAnswer = (base: string): boolean =>
+      own.folders.includes(base) || index.projectRoots.has(base) || index.localRoots.has(base) || isWithin(importerDir, base);
+    let waits = false;
+    const moves = own.imports.some((specifier) => {
+      const parts = specifier.split('.');
+      return [...(holders.get(parts[0]!) ?? [])].some((base) => {
+        if (!mayAnswer(base)) return false;
+        const along = parts.map((_, i) => joinRel(base, parts.slice(0, i + 1).join('/')));
+        waits ||= above.has(along[along.length - 1]!);
+        return along.some((path) => changed.has(path)) || cameOrWent(along[0]!);
+      });
+    });
+    if (moves) sourceFiles.push(importer);
+    else if (waits) retryFiles.push(importer);
+  }
+  return { ...(sourceFiles.length > 0 && { sourceFiles }), ...(retryFiles.length > 0 && { retryFiles }) };
 }
 
 export function pythonReopenScopeReference(
@@ -4286,6 +4410,13 @@ function resolvePythonModuleMember(
     // The module from the package roots, and its member as the module binds it,
     // the same lookup as for a module-level binding below.
     const localPath = resolveImportPath(local, ref.filePath, ref.language, context);
+    const rest = ref.referenceName.substring(dotIdx + 1).split('.');
+    // An undotted module is one on the file's own `sys.path` (#3855). The
+    // native kernel's port leaves this case to the reference.
+    if (!local.includes('.') && ref.referenceKind === 'calls' && rest.length > 1) {
+      const called = localPath && localPath !== ref.filePath ? pythonCalledThrough(local, localPath, rest, ref, context) : undefined;
+      return called ? { original: ref, targetNodeId: called.id, confidence: 0.85, resolvedBy: 'import' } : null;
+    }
     const target = localPath && localPath !== ref.filePath
       ? findExportedSymbol(localPath, { isDefault: false, isNamespace: false, exportedName: member, memberName: null }, 'python', context, new Set())
       : null;
@@ -4311,7 +4442,7 @@ function resolvePythonModuleMember(
     // form (where the two names coincide) worked (#1626). For an unaliased
     // import the two are identical, so this changes nothing there.
     const moduleName = imp.exportedName === '*' ? imp.localName : imp.exportedName;
-    let modulePath = imp.isNamespace
+    const modulePath = imp.isNamespace
       ? imp.source
       : imp.source.endsWith('.')
         ? imp.source + moduleName
@@ -4321,57 +4452,72 @@ function resolvePythonModuleMember(
       .split('.');
 
     if (!imp.isNamespace && pythonPackageBinds(imp, ref.filePath, context)) continue;
-    let resolvedPath = resolveImportPath(modulePath, ref.filePath, ref.language, context);
+    const resolvedPath = resolveImportPath(modulePath, ref.filePath, ref.language, context);
     if (!resolvedPath || resolvedPath === ref.filePath) continue;
 
-    // The symbol `name` as the module at `filePath` binds it: a module-level
-    // def (never a method — `mod.foo` must not land on a same-named class
-    // method, and never a nested def), or a name the module re-exports from
-    // elsewhere (`pkg/__init__.py` doing `from .impl import foo`).
-    const bound = (filePath: string, name: string): Node | undefined => findExportedSymbol(
-      filePath,
-      { isDefault: false, isNamespace: false, exportedName: name, memberName: null },
-      'python',
-      context,
-      new Set()
-    );
-
-    // A CALL through a longer path — `utils.helpers.do_x()`, `mod.Klass.run()`
-    // — names submodules and then one symbol. Descend while the next segment
-    // is a module file; what is left must be a top-level callable, or a class
-    // and one of its methods. Anything else is not something this path can
-    // prove, so it is no edge — never the first segment's symbol, which for
-    // `mod.Klass.run()` would record a call to the class. Other reference
-    // kinds keep the single-member lookup below.
+    // Other reference kinds keep the single-member lookup below.
     if (ref.referenceKind === 'calls' && rest.length > 1) {
-      while (rest.length > 1) {
-        // `modulePath` is spelled from the importer (`.utils.helpers`), so it
-        // resolves from there, not from the module file just reached.
-        const sub = resolveImportPath(`${modulePath}.${rest[0]}`, ref.filePath, ref.language, context);
-        if (!sub) break;
-        modulePath = `${modulePath}.${rest.shift()}`;
-        resolvedPath = sub;
-      }
-      const head = bound(resolvedPath, rest[0]!);
-      let target: Node | undefined;
-      if (rest.length === 1) {
-        target = head && (head.kind === 'function' || head.kind === 'class') ? head : undefined;
-      } else if (rest.length === 2 && head?.kind === 'class') {
-        target = context.getNodesInFile(head.filePath).find((n) =>
-          n.kind === 'method' && n.name === rest[1] && n.qualifiedName === `${head.qualifiedName}::${rest[1]}`);
-      }
+      const target = pythonCalledThrough(modulePath, resolvedPath, rest, ref, context);
       if (target) {
         return { original: ref, targetNodeId: target.id, confidence: 0.85, resolvedBy: 'import' };
       }
       continue;
     }
 
-    const target = bound(resolvedPath, rest[0]!);
+    const target = pythonNameBoundIn(resolvedPath, rest[0]!, context);
     if (target) {
       return { original: ref, targetNodeId: target.id, confidence: 0.85, resolvedBy: 'import' };
     }
   }
   return null;
+}
+
+/**
+ * The symbol `name` as the module at `filePath` binds it: a module-level def
+ * (never a method — `mod.foo` must not land on a same-named class method, and
+ * never a nested def), or a name the module re-exports from elsewhere
+ * (`pkg/__init__.py` doing `from .impl import foo`).
+ */
+function pythonNameBoundIn(filePath: string, name: string, context: ResolutionContext): Node | undefined {
+  return findExportedSymbol(
+    filePath,
+    { isDefault: false, isNamespace: false, exportedName: name, memberName: null },
+    'python',
+    context,
+    new Set()
+  );
+}
+
+/**
+ * What a CALL through a module calls: `rest` is what follows the module
+ * `modulePath`, found at `resolvedPath`. A longer path —
+ * `utils.helpers.do_x()`, `mod.Klass.run()` — names submodules and then one
+ * symbol. Descend while the next segment is a module file; what is left must
+ * be a top-level callable, or a class and one of its methods. Anything else is
+ * not something this path can prove, so it is no edge — never the first
+ * segment's symbol, which for `mod.Klass.run()` would record a call to the
+ * class.
+ */
+function pythonCalledThrough(
+  modulePath: string,
+  resolvedPath: string,
+  rest: string[],
+  ref: UnresolvedRef,
+  context: ResolutionContext
+): Node | undefined {
+  while (rest.length > 1) {
+    // `modulePath` is spelled from the importer (`.utils.helpers`), so it
+    // resolves from there, not from the module file just reached.
+    const sub = resolveImportPath(`${modulePath}.${rest[0]}`, ref.filePath, ref.language, context);
+    if (!sub) break;
+    modulePath = `${modulePath}.${rest.shift()}`;
+    resolvedPath = sub;
+  }
+  const head = pythonNameBoundIn(resolvedPath, rest[0]!, context);
+  if (rest.length === 1) return head && (head.kind === 'function' || head.kind === 'class') ? head : undefined;
+  if (rest.length !== 2 || head?.kind !== 'class') return undefined;
+  return context.getNodesInFile(head.filePath).find((n) =>
+    n.kind === 'method' && n.name === rest[1] && n.qualifiedName === `${head.qualifiedName}::${rest[1]}`);
 }
 
 /**
