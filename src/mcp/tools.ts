@@ -54,7 +54,7 @@ import {
 import { clamp, validatePathWithinRoot, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
 import { guardLabel, guardsForFileSync, siteKey, supportsBranchGuards, warmBranchGuardGrammars } from '../graph/branch-guards';
 import { findDynamicBoundaries, type BoundarySite } from '../graph/dynamic-boundary-report';
-import { countImplementers } from '../graph/type-hierarchy';
+import { countImplementers, directTypeRelations, type HierarchyEntry, type HierarchyRelation } from '../graph/type-hierarchy';
 import { testCodeReading } from '../graph/test-code';
 import { describeSynthesizedHop } from '../graph/synthesized-hop';
 import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
@@ -9039,7 +9039,7 @@ export class ToolHandler {
         code = await cg.getCode(node.id);
       }
     }
-    return this.formatNodeDetails(node, code, outline) + this.formatTrail(cg, node);
+    return this.formatNodeDetails(node, code, outline, this.typeRelationLines(cg, node)) + this.formatTrail(cg, node);
   }
 
   // Whole-file fallback caps for a drifted file (#1474): small enough to fit
@@ -9099,7 +9099,45 @@ export class ToolHandler {
         `> ⚠ \`${node.filePath}\` changed on disk after it was last indexed — the indexed line range for this symbol no longer reliably matches, so its body is omitted rather than risk showing a different symbol's code. For current content, call codegraph_node with \`file: "${node.filePath}"\` (no symbol; \`offset\`/\`limit\` narrow it like Read), or Read the file. The change is picked up automatically on that project's next index sync.`,
       );
     }
+    // Below the source, so they can't push the end of it past the output cap,
+    // and dated, since the edit may have changed what the type extends.
+    const relations = this.typeRelationLines(cg, node);
+    if (relations.length > 0) lines.push('', '> As of the last index sync:', '', ...relations);
     return lines.join('\n') + this.formatTrail(cg, node);
+  }
+
+  /**
+   * What a type is declared on and what is declared on it, one step each way,
+   * as header lines (#1328). In the header rather than the trail, so the member
+   * list of a large class can't push them past the output cap. A supertype the
+   * index doesn't hold (a library's class) has no edge and isn't named.
+   */
+  private typeRelationLines(cg: CodeGraph, node: Node): string[] {
+    const RELATION_CAP = 12;
+    const { supertypes, subtypes } = directTypeRelations(cg, node);
+    const isAnonymous = (e: HierarchyEntry): boolean => e.node.name.startsWith('<');
+    const isTest = this.testCodeReading(cg);
+    const line = (label: string, all: HierarchyEntry[], relation: HierarchyRelation): string[] => {
+      // The types a reader can open by name come before the anonymous ones, and
+      // test doubles last, so neither fills the capped line on its own.
+      const named = all.filter((e) => e.relation === relation).sort((a, b) => Number(isAnonymous(a)) - Number(isAnonymous(b)));
+      const entries = nonTestFirst(named, (e) => isTest(e.node));
+      if (entries.length === 0) return [];
+      const shown = entries.slice(0, RELATION_CAP).map((e) => {
+        // Not the trail's `dynamic:` note: nothing is dispatched here, and the
+        // wiring site of an inferred subtype is the location already printed.
+        const inferred = describeSynthesizedHop(e.edge);
+        return `${e.node.name} (${e.node.filePath}:${e.node.startLine})${inferred ? ` [inferred: ${inferred.summary}]` : ''}`;
+      });
+      const more = entries.length - shown.length;
+      return [`**${label}:** ${shown.join(', ')}${more > 0 ? `, +${more} more` : ''}`];
+    };
+    return [
+      ...line('Extends', supertypes, 'extends'),
+      ...line('Implements', supertypes, 'implements'),
+      ...line('Extended by', subtypes, 'extends'),
+      ...line('Implemented by', subtypes, 'implements'),
+    ];
   }
 
   /**
@@ -9736,7 +9774,7 @@ export class ToolHandler {
     return lines.join('\n');
   }
 
-  private formatNodeDetails(node: Node, code: string | null, outline?: string | null): string {
+  private formatNodeDetails(node: Node, code: string | null, outline: string | null, relations: string[]): string {
     const location = node.startLine ? `:${node.startLine}` : '';
     const lines: string[] = [
       `**${node.name}** (${node.kind})`,
@@ -9747,6 +9785,7 @@ export class ToolHandler {
     if (node.signature) {
       lines.push(`**Signature:** \`${node.signature}\``);
     }
+    lines.push(...relations);
 
     // Only include docstring if it's short and useful
     if (node.docstring && node.docstring.length < 200) {

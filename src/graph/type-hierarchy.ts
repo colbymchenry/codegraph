@@ -33,6 +33,7 @@
 
 import type CodeGraph from '../index';
 import type { Edge, EdgeKind, Node, NodeKind } from '../types';
+import { SUPERTYPE_TARGET_KINDS } from '../resolution/types';
 
 /** The two edge kinds that make a type hierarchy. Nothing else is a subtype. */
 export const HIERARCHY_EDGE_KINDS: readonly EdgeKind[] = ['extends', 'implements'];
@@ -320,6 +321,49 @@ function walkDescendants(cg: CodeGraph, focus: Node): {
   }
 
   return { entries, directTotal, directImplementers, bounded };
+}
+
+/** A type's own supertypes and subtypes, one step each way, every one of them. */
+export interface DirectTypeRelations {
+  supertypes: HierarchyEntry[];
+  subtypes: HierarchyEntry[];
+}
+
+/**
+ * One step up and one step down, uncapped, so a caller that prints a count
+ * prints the true one: {@link buildTypeHierarchy} stops at
+ * {@link MAX_DESCENDANTS} and walks levels a one-step answer never shows.
+ *
+ * A type tied to the other by both edge kinds, or by several edges of one kind
+ * (a Rust trait implemented for two instances of a generic), is one entry, and
+ * `extends` wins. The kinds are the resolver's own list of what a supertype can
+ * be, which is wider than the tree's {@link HIERARCHY_KINDS}: a Ruby module is
+ * included, a Scala object extends, an Erlang module implements a behaviour,
+ * and a class can extend a single-file component.
+ */
+export function directTypeRelations(cg: CodeGraph, focus: Node): DirectTypeRelations {
+  const isType = (node: Node): boolean => SUPERTYPE_TARGET_KINDS.has(node.kind);
+  if (!isType(focus)) return { supertypes: [], subtypes: [] };
+  const step = (direction: 'up' | 'down'): HierarchyEntry[] => {
+    const byId = new Map<string, Edge>();
+    for (const edge of hierarchyEdges(cg, [focus.id], direction)) {
+      const id = direction === 'up' ? edge.target : edge.source;
+      if (id === focus.id) continue;
+      const known = byId.get(id);
+      if (!known || (known.kind === 'implements' && edge.kind === 'extends')) byId.set(id, edge);
+    }
+    const nodes = cg.getNodesByIds([...byId.keys()]);
+    const entries: HierarchyEntry[] = [];
+    for (const [id, edge] of byId) {
+      const node = nodes.get(id);
+      // A Ruby script that includes a module at the top level holds the edge on
+      // its file, which is no subtype.
+      if (node && isType(node)) entries.push(toEntry(node, 1, focus.id, edge));
+    }
+    sortLevel(entries);
+    return entries;
+  };
+  return { supertypes: step('up'), subtypes: step('down') };
 }
 
 /** One batched edge read per level, filtered to the two hierarchy kinds. */
