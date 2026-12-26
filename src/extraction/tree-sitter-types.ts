@@ -186,6 +186,8 @@ export interface LanguageExtractor {
 
   /** Extract signature from node */
   getSignature?: (node: SyntaxNode, source: string) => string | undefined;
+  /** The signature of any node created without one; getSignature is asked only for functions and methods. */
+  getDeclarationSignature?: (node: SyntaxNode, source: string) => string | undefined;
   /**
    * Extract a docstring that lives INSIDE the node's body rather than as a
    * preceding comment sibling — the shape `getPrecedingDocstring` cannot see.
