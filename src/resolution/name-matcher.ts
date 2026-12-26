@@ -4,7 +4,7 @@
  * Handles symbol name matching for reference resolution.
  */
 
-import { isModuleOnOwnPath } from './python-path';
+import { isModuleOnOwnPath, onlyOwnPathAnswers } from './python-path';
 import { importsBoundTo } from './import-lookup';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -6050,11 +6050,16 @@ function isPythonOutsideModuleName(name: string, filePath: string, context: Reso
 /**
  * Whether `a.b.c` is a project module from some import root: `a/b/c.py`, or —
  * with the package itself indexed as the root — `b/c.py` or `c.py`. Erring
- * toward "project" only leaves a call to the name strategies, as before.
+ * toward "project" only leaves a call to the name strategies, as before. A
+ * shorter form that only the file's own `sys.path` answers is another module:
+ * `from botocore.client import Config` beside a `client.py` on the path.
  */
 function isPythonProjectModuleAnyRoot(module: string, fromFile: string, context: ResolutionContext): boolean {
   const parts = module.split('.');
-  return parts.some((_, i) => isPythonProjectModule(parts.slice(i).join('.'), fromFile, context));
+  return parts.some((_, i) => {
+    const name = parts.slice(i).join('.');
+    return isPythonProjectModule(name, fromFile, context) && (i === 0 || !onlyOwnPathAnswers(name, fromFile, context));
+  });
 }
 
 const JAVA_TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'enum', 'struct', 'record', 'trait']);

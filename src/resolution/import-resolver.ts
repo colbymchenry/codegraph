@@ -50,7 +50,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
-import { clearPythonPathMemos, pythonOwnPath } from './python-path';
+import { clearPythonPathMemos, noteOwnPathAnswer, pythonOwnPath } from './python-path';
 import { dropKernelImportMemos, helperResolved, jsonAnswer, nodeOfAnswer, nodeOfHelperArg, registerHostHelper, routed, routedJson, routedStrings } from './kernel-route';
 
 /**
@@ -1278,7 +1278,9 @@ function pythonModuleOnOwnPath(
   }
   const [holder, other] = holders.concrete.length > 0 || concreteOnly ? holders.concrete : holders.namespace;
   if (holder === undefined || other !== undefined || !folders.includes(holder)) return null;
-  return pythonModuleUnder(holder, relPath, index);
+  const hit = pythonModuleUnder(holder, relPath, index);
+  if (hit) noteOwnPathAnswer(relPath.replace(/\//g, '.'), fromFile, context);
+  return hit;
 }
 
 /**
@@ -1354,10 +1356,9 @@ export function pythonRootFingerprintReference(context: ResolutionContext): stri
 export function pythonReopenScope(
   context: ResolutionContext,
   changedFiles: string[]
-): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[]; retryFiles: string[] } {
+): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[]; sourceFiles?: string[]; retryFiles?: string[] } {
   const scope = pythonReopenScopeRoute(undefined, context, undefined, changedFiles);
-  const own = pythonOwnPathScope(context, changedFiles);
-  return { ...scope, targetFiles: [...new Set([...scope.targetFiles, ...own.targetFiles])], retryFiles: own.importers };
+  return { ...scope, ...pythonOwnPathScope(context, changedFiles) };
 }
 
 /**
@@ -1367,12 +1368,14 @@ export function pythonReopenScope(
  * are asked, and by their text: an import in a function has no node. `S`
  * moves when a module along its path below one of the folders that may answer
  * it came or went, or when its first folder there did (`two/kit/` makes the
- * `kit` of `one/` ambiguous). Then every module at or below `S`, wherever it
- * is, re-opens, and so do the importer's parked failures: `rp.load` doesn't
- * say which module it waits for. Nothing else does: a file added to `app/`
+ * `kit` of `one/` ambiguous). Then all the importer links re-opens
+ * (`sourceFiles`): what a name of `S` lands on can lie anywhere, as `S` may
+ * take it from another module. So do its parked failures, as `rp.load` doesn't
+ * say which module it waits for. A module that came or went below `S` can only
+ * be what a parked call waits for (`retryFiles`), and a file added to `app/`
  * leaves `from app.models import User` where it is.
  */
-function pythonOwnPathScope(context: ResolutionContext, changedFiles: string[]): { targetFiles: string[]; importers: string[] } {
+function pythonOwnPathScope(context: ResolutionContext, changedFiles: string[]): { sourceFiles?: string[]; retryFiles?: string[] } {
   const moduleOf = (raw: string): string | null => {
     const file = raw.replace(/\\/g, '/');
     return PYTHON_MODULE_FILE.test(file) ? file.replace(/(?:^|\/)__init__\.py$/, '').replace(/\.py$/, '') : null;
@@ -1393,40 +1396,43 @@ function pythonOwnPathScope(context: ResolutionContext, changedFiles: string[]):
       held.add(parentDir(path));
     }
   }
-  if (holders.size === 0) return { targetFiles: [], importers: [] };
+  if (holders.size === 0) return {};
   const setters = new Set(context.getNodesByName('sys')
     .filter((n) => n.kind === 'import' && PYTHON_MODULE_FILE.test(n.filePath)).map((n) => n.filePath));
 
   const index = pythonModuleIndex(context);
-  const modules = context.getAllFiles().map((file) => ({ file, module: moduleOf(file) }));
   const above = new Set([...changed].flatMap(foldersOf));
   let standing: Set<string> | undefined;
   /** Whether `folder` holds Python only since the change, or no longer does. */
   const cameOrWent = (folder: string): boolean => {
-    standing ??= new Set(modules.flatMap(({ module }) => (module && !changed.has(module) ? foldersOf(module) : [])));
+    standing ??= new Set(context.getAllFiles().flatMap((file) => {
+      const module = moduleOf(file);
+      return module && !changed.has(module) ? foldersOf(module) : [];
+    }));
     return above.has(folder) && !standing.has(folder);
   };
 
-  const moved = new Set<string>();
-  const importers = new Set<string>();
+  const sourceFiles: string[] = [];
+  const retryFiles: string[] = [];
   for (const importer of setters) {
     const own = pythonOwnPath(importer, context);
     const importerDir = parentDir(importer.replace(/\\/g, '/'));
-    for (const specifier of own.imports) {
+    const mayAnswer = (base: string): boolean =>
+      own.folders.includes(base) || index.projectRoots.has(base) || index.localRoots.has(base) || isWithin(importerDir, base);
+    let waits = false;
+    const moves = own.imports.some((specifier) => {
       const parts = specifier.split('.');
-      for (const base of holders.get(parts[0]!) ?? []) {
-        if (!own.folders.includes(base) && !index.projectRoots.has(base) && !index.localRoots.has(base) && !isWithin(importerDir, base)) continue;
+      return [...(holders.get(parts[0]!) ?? [])].some((base) => {
+        if (!mayAnswer(base)) return false;
         const along = parts.map((_, i) => joinRel(base, parts.slice(0, i + 1).join('/')));
-        const moves = along.some((path) => changed.has(path)) || cameOrWent(along[0]!);
-        if (moves) moved.add(`/${parts.join('/')}/`);
-        // `import app`, then `app.new.f()`: only what is parked can wait for `app/new.py`.
-        if (moves || above.has(along[along.length - 1]!)) importers.add(importer);
-      }
-    }
+        waits ||= above.has(along[along.length - 1]!);
+        return along.some((path) => changed.has(path)) || cameOrWent(along[0]!);
+      });
+    });
+    if (moves) sourceFiles.push(importer);
+    else if (waits) retryFiles.push(importer);
   }
-  const paths = [...moved];
-  const targetFiles = modules.filter(({ module }) => module && paths.some((path) => `/${module}/`.includes(path))).map(({ file }) => file);
-  return { targetFiles: paths.length > 0 ? targetFiles : [], importers: [...importers] };
+  return { ...(sourceFiles.length > 0 && { sourceFiles }), ...(retryFiles.length > 0 && { retryFiles }) };
 }
 
 export function pythonReopenScopeReference(

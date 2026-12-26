@@ -143,6 +143,7 @@ describe('the folders a file puts on sys.path', () => {
     ['a continued import', 'from conf import a, \\\n    LIB\nsys.path.insert(0, str(LIB))'],
     ['an import after a header', 'try: from conf import LIB\nexcept ImportError: pass\nsys.path.insert(0, str(LIB))'],
     ['a star import', 'from conf import *\nsys.path.insert(0, str(LIB))'],
+    ['a star import before a call below a blank line runs', 'def add():\n    x = 1\n\n# note\n\n    sys.path.insert(0, str(LIB))\nfrom conf import *'],
     ['a star import before the call runs', 'def add():\n    sys.path.insert(0, str(LIB))\nfrom conf import *'],
     ['an import alias', 'import conf as LIB\nsys.path.insert(0, str(LIB))'],
     ['a loop over lines', 'for (\n    LIB, y\n) in z:\n    sys.path.insert(0, str(LIB))'],
@@ -264,6 +265,15 @@ describe('an import from a folder the file puts on sys.path (#3855)', () => {
     expect(called.map((n) => `${n.name}@${n.filePath}`).sort()).toEqual(['handler@pkg/mod.py', 'load@scripts/report.py']);
   });
 
+  it('keeps an outside package outside when a module on the path has the name of its last part', async () => {
+    const got = await index({
+      'app/client.py': 'X = 1\n',
+      'svc/settings.py': 'class Config:\n    @staticmethod\n    def load():\n        return 1\n',
+      'tools/run.py': `${PATH}sys.path.insert(0, str(Path(__file__).parent.parent / "app"))\nfrom botocore.client import Config\nimport google.auth.client as gc\n\n\ndef run():\n    return Config.load(gc.load())\n`,
+    });
+    expect(got).toEqual([]);
+  });
+
   it('links nothing for two folders with the module, or for a stdlib name', async () => {
     const got = await index({
       'one/report.py': LOAD,
@@ -362,16 +372,32 @@ describe('a sync', () => {
   it('re-opens only what the changed file can move', async () => {
     await index({
       'app/__init__.py': '', 'app/models.py': LOAD, 'app/other.py': LOAD, 'lib/kit/a.py': LOAD, 'lib/kit/b.py': LOAD,
-      'scripts/seed.py': `${PATH}ROOT = Path(__file__).parent.parent\nsys.path.insert(0, str(ROOT))\nsys.path.insert(0, str(ROOT / "lib"))\nfrom app.models import load\nfrom kit.a import load as other\n`,
+      'scripts/seed.py': `${PATH}ROOT = Path(__file__).parent.parent\nsys.path.insert(0, str(ROOT))\nsys.path.insert(0, str(ROOT / "lib"))\nimport app\nfrom app.models import load\nfrom kit.a import load as other\n`,
     });
-    const { resolver } = cg as unknown as { resolver: { getPythonReopenScope(files: string[]): { targetFiles: string[]; retryFiles: string[] } } };
+    const { resolver } = cg as unknown as { resolver: { getPythonReopenScope(files: string[]): { sourceFiles?: string[]; retryFiles?: string[] } } };
     write({ 'app/view.py': LOAD, 'lib/kit/c.py': LOAD });
     await cg!.sync();
     const scope = (file: string) => resolver.getPythonReopenScope([file]);
-    expect(scope('app/view.py')).toMatchObject({ targetFiles: ['app/view.py'], retryFiles: [] });
-    expect(scope('lib/kit/c.py').retryFiles).toEqual([]);
-    expect(scope('lib/kit/a.py')).toMatchObject({ targetFiles: ['lib/kit/a.py'], retryFiles: ['scripts/seed.py'] });
-    expect(scope('scripts/kit.py').targetFiles).toEqual(expect.arrayContaining(['lib/kit/a.py']));
+    // `app.view.f()` may be parked for the one; nothing asks for the other.
+    expect(scope('app/view.py').sourceFiles).toBeUndefined();
+    expect(scope('app/view.py').retryFiles).toEqual(['scripts/seed.py']);
+    expect(scope('lib/kit/c.py').sourceFiles).toBeUndefined();
+    expect(scope('lib/kit/c.py').retryFiles).toBeUndefined();
+    for (const file of ['app/__init__.py', 'lib/kit/a.py', 'scripts/kit.py']) expect(scope(file).sourceFiles).toEqual(['scripts/seed.py']);
+    expect(scope('other/view.py')).not.toHaveProperty('retryFiles');
+  });
+
+  it.each<[string, Record<string, string>, string]>([
+    ['another module', { 'one/kit/__init__.py': '', 'one/kit/store.py': 'from .impl import load\n', 'one/kit/impl.py': LOAD }, 'one/kit/impl.py'],
+    ['a module outside the package', { 'one/kit/store.py': 'from far import load\n', 'far.py': LOAD }, 'far.py'],
+  ])('lets go of a name the module takes from %s', async (_label, files, at) => {
+    expect(await index({ 'app.py': STORE, 'two/x.py': 'X = 1\n', ...files })).toEqual([`run@app.py -> load@${at}`]);
+    write({ 'two/kit.py': 'X = 1\n' });
+    await cg!.sync();
+    expect(calls(cg!)).toEqual([]);
+    fs.rmSync(path.join(dir!, 'two/kit.py'));
+    await cg!.sync();
+    expect(calls(cg!)).toEqual([`run@app.py -> load@${at}`]);
   });
 
   it('reads an edited line again', async () => {

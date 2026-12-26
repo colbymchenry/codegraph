@@ -38,10 +38,25 @@ interface OwnPath {
 
 const NO_PATH: OwnPath = { folders: [], imports: [] };
 const pathsByFile = new WeakMap<ResolutionContext, Map<string, OwnPath>>();
+/** The imports only the importer's own path answers: `file\0module`. */
+const ownAnswers = new WeakMap<ResolutionContext, Set<string>>();
 
 /** Drop the memo of a context (see `clearImportResolverMemos`). */
 export function clearPythonPathMemos(context: ResolutionContext): void {
   pathsByFile.delete(context);
+  ownAnswers.delete(context);
+}
+
+/** Say that no root answered `module` in `filePath`, and the file's own path did. */
+export function noteOwnPathAnswer(module: string, filePath: string, context: ResolutionContext): void {
+  let noted = ownAnswers.get(context);
+  if (!noted) ownAnswers.set(context, (noted = new Set()));
+  noted.add(`${filePath}\0${module}`);
+}
+
+/** Whether `import module` in `filePath` finds the module on the file's own path, and at no root. */
+export function onlyOwnPathAnswers(module: string, filePath: string, context: ResolutionContext): boolean {
+  return !!context.resolveModuleFile?.(module, filePath, 'python') && !!ownAnswers.get(context)?.has(`${filePath}\0${module}`);
 }
 
 /** What `filePath` adds to its own `sys.path`, and what it imports where it adds anything. */
@@ -94,7 +109,8 @@ interface Tokens {
 }
 
 const BLANK = /(?:[^\S\n]+|\\\r?\n|#[^\n]*)+/y;
-const NAME = /[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{Mn}\p{Mc}\p{Nd}\p{Pc}]*/uy;
+// Outside a string and a comment, what is not ASCII is part of a name.
+const NAME = /[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*/y;
 const NUMBER = /\d\w*/y;
 const QUOTE = /"""|'''|"|'/y;
 const OP = /\*\*=|\/\/=|>>=|<<=|:=|==|!=|<=|>=|->|[-+*/%@&|^]=|\*\*|\/\/|[^]/y;
@@ -258,7 +274,7 @@ class PathReader {
     let passed = 0;
     let inFunction = false;
     for (let i = 0; i < texts.length - 1; i++) {
-      if (this.tokens.atMargin[i]) inFunction = false;
+      if (this.tokens.atMargin[i] && kinds[i] !== Kind.End) inFunction = false;
       if (kinds[i] === Kind.Name && (texts[i] === 'def' || texts[i] === 'lambda')) inFunction = true;
       const insert = texts[i] === 'insert';
       if ((!insert && texts[i] !== 'append') || texts[i + 1] !== '(' || kinds[i] !== Kind.Name) continue;
@@ -539,8 +555,8 @@ function boundNames({ kinds, texts, atMargin }: Tokens): Names {
     const loops: Array<{ depth: number; at: number }> = [];
     let lastAssign = -1;
     let annotation = -1;
-    // Whether a bracket after an `as` never closes: then no later one is looked for.
-    let unclosed = false;
+    // Where the last group of `as` targets ends: one inside it is read with it.
+    let grouped = from;
     for (let i = from; i < to; i++) {
       const text = texts[i]!;
       if (kinds[i] === Kind.Op) {
@@ -565,20 +581,24 @@ function boundNames({ kinds, texts, atMargin }: Tokens): Names {
       } else if (kinds[i] === Kind.Name && !isOp(i - 1, '.')) {
         const loop = loops[loops.length - 1];
         if (text === 'lambda') lambdas.push(depth);
-        else if (text === 'for') loops.push({ depth, at: i + 1 });
+        else if (text === 'for') {
+          // One still open at this depth is no loop.
+          if (loop?.depth === depth) loops.pop();
+          loops.push({ depth, at: i + 1 });
+        }
         else if (text === 'in' && loop?.depth === depth) {
           loops.pop();
           bindTargets(loop.at, i);
         } else if (text === 'as') {
           let end = i + 2;
-          if (!unclosed && kinds[i + 1] === Kind.Op && OPENS.has(texts[i + 1]!)) {
+          if (i >= grouped && kinds[i + 1] === Kind.Op && OPENS.has(texts[i + 1]!)) {
             let open = 1;
             for (; end < to && open > 0; end++) {
               if (kinds[end] !== Kind.Op) continue;
               if (OPENS.has(texts[end]!)) open++;
               else if (CLOSES.has(texts[end]!)) open--;
             }
-            unclosed = open > 0;
+            grouped = end;
           }
           bindTargets(i + 1, end);
         } else {
