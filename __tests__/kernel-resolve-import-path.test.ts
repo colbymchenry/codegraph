@@ -435,6 +435,21 @@ run('resolveImportPath in the native kernel', () => {
       ]);
     });
 
+    it('Crystal requires: the file, else the file of the same name in the directory', () => {
+      const data = {
+        projectRoot: ROOT,
+        files: { 'src/config.cr': '', 'src/store/store.cr': '', 'src/both.cr': '', 'src/both/both.cr': '', 'src/lib/other.cr': '' },
+      };
+      same(data, [
+        ['./config', 'src/app.cr', 'crystal'],
+        ['./store', 'src/app.cr', 'crystal'],
+        ['./both', 'src/app.cr', 'crystal'],
+        ['../store', 'src/lib/x.cr', 'crystal'],
+        ['./lib', 'src/app.cr', 'crystal'],
+        ['./missing', 'src/app.cr', 'crystal'],
+      ]);
+    });
+
     it('identity decides between the nearest alias map and the root one, as the reference compares them', () => {
       const root = alias(ROOT, [['@/*', ['src/*', 'lib/*']]]);
       const data = {
