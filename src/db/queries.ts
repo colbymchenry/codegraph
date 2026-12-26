@@ -5970,20 +5970,22 @@ export class QueryBuilder {
   /**
    * Return a language's parked (status='failed') refs to the pending set —
    * all of them, or only those naming one of `segments` as a dotted part
-   * (`x`, `a.x`, `x.b`, `.x`).
+   * (`x`, `a.x`, `x.b`, `.x`) and those written in one of `inFiles`. The
+   * files of what goes back are added to `files`.
    */
-  requeueFailedReferencesByLanguage(language: Language, segments?: string[], files?: Set<string>): number {
+  requeueFailedReferencesByLanguage(language: Language, segments?: string[], files?: Set<string>, inFiles: string[] = []): number {
     const sql = "UPDATE unresolved_refs SET status = 'pending' WHERE status = 'failed' AND language = ?";
     if (!segments) return this.db.prepare(sql).run(language).changes;
-    if (segments.length === 0) return 0;
+    if (segments.length === 0 && inFiles.length === 0) return 0;
     // One read of the parked rows, matched here, then an update by id.
     const wanted = new Set(segments);
+    const wantedFiles = new Set(inFiles);
     const ids = (
       this.db
         .prepare("SELECT id, reference_name, file_path FROM unresolved_refs WHERE status = 'failed' AND language = ?")
         .all(language) as Array<{ id: number; reference_name: string; file_path: string }>
     )
-      .filter((r) => r.reference_name.split('.').some((seg) => wanted.has(seg)))
+      .filter((r) => wantedFiles.has(r.file_path) || r.reference_name.split('.').some((seg) => wanted.has(seg)))
       .map((r) => {
         files?.add(r.file_path);
         return r.id;

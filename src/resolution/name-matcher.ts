@@ -34475,7 +34475,7 @@ function pythonParenthesized(v: string): string | null {
  * `print("Foo = %s")` no assignment. A quote left open blanks the rest of the
  * line (a triple-quoted string continuing below).
  */
-export function pythonBlankStrings(line: string): string {
+function pythonBlankStrings(line: string): string {
   const out = line.split('');
   for (let i = 0; i < line.length; i++) {
     const c = line[i]!;

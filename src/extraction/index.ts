@@ -3931,18 +3931,18 @@ export class ExtractionOrchestrator {
    * The narrow form, for modules or packages that appeared or vanished below
    * an unchanged set of roots: re-open the edges whose target lies in
    * `targetFiles` or whose source lies under `sourceDirs`, and re-queue the
-   * parked failures naming one of `moduleLeaves`. Returns the files whose
-   * references were re-opened.
+   * parked failures naming one of `moduleLeaves` or written in one of
+   * `retryFiles`. Returns the files whose references were re-opened.
    */
   resurrectResolutionEdgesTouching(
     language: Language,
-    scope: { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] }
+    scope: { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[]; retryFiles?: string[] }
   ): string[] {
     const files = new Set<string>();
     const edges = this.queries.getResolutionEdgesTouchingFiles(language, scope.targetFiles, scope.sourceDirs, scope.moduleLeaves);
     for (const e of edges) files.add(e.sourceFilePath);
     this.reopenEdges(edges);
-    this.queries.requeueFailedReferencesByLanguage(language, scope.moduleLeaves, files);
+    this.queries.requeueFailedReferencesByLanguage(language, scope.moduleLeaves, files, scope.retryFiles);
     return [...files];
   }
 

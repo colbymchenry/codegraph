@@ -76,6 +76,8 @@ pub struct ImportMemos {
     pub cobol: RefCell<Option<Rc<CobolIndex>>>,
     /// `pythonModuleIndexes`.
     pub python: RefCell<Option<Rc<python_modules::PythonModuleIndex>>>,
+    /// Whether a file's text has `sys`, by path (`own_path_defers`): asked once per reference.
+    pub names_sys: RefCell<HashMap<String, bool>>,
     /// How many indexes were built (test support: an index is built once per memo).
     pub builds: std::cell::Cell<u32>,
     /// `resolveViaImport`'s memos of the same context object (via_import.rs):
@@ -130,6 +132,7 @@ impl ImportMemos {
         if let Some(p) = self.python.borrow().as_ref() {
             bytes += p.bytes();
         }
+        bytes += self.names_sys.borrow().keys().map(|k| ENTRY + k.len()).sum::<usize>();
         (keys, bytes)
     }
 }

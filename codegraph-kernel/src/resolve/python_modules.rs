@@ -874,11 +874,16 @@ fn own_path_defers(run: &Run, head: &str, from_file: &str, index: &PythonModuleI
     if PYTHON_STDLIB_MODULES.contains(&head) || !index.holds(head) {
         return Ok(());
     }
-    let sys: Vec<u16> = "sys".encode_utf16().collect();
-    match run.ctx.read_file(from_file) {
-        Some(text) if text.to_vec().windows(sys.len()).any(|w| w == sys) => Err("a file that may set its own sys.path".into()),
-        _ => Ok(()),
+    let known = run.memos.names_sys.borrow().get(from_file).copied();
+    let names_sys = known.unwrap_or_else(|| {
+        let found = run.ctx.read_file(from_file).is_some_and(|text| text.windows(3).any(|w| w == [0x73, 0x79, 0x73]));
+        run.memos.names_sys.borrow_mut().insert(from_file.to_string(), found);
+        found
+    });
+    if names_sys {
+        return Err("a file that may set its own sys.path".into());
     }
+    Ok(())
 }
 
 /// `isPythonModuleLevelDef(n)`.

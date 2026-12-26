@@ -84,6 +84,13 @@ describe('the folders a file puts on sys.path', () => {
     ['sys.path.insert(0, os.path.dirname(os.path.join(os.path.dirname(__file__), "..")))', ['a/b']],
     ['sys.path.insert(0, str((Path(__file__).parent / "..").parent))', ['a/b']],
     ['sys.path.insert(0, str((Path(__file__).parent / "..").resolve().parent))', ['']],
+    // A string ends where Python ends it, and a target is one wherever it stands.
+    ['import os.path as osp, sys as _sys\nROOT = osp.dirname(__file__)\n_sys.path.insert(0, osp.join(ROOT, "lib"))', ['a/b/lib']],
+    ['from pathlib import Path as P\nsys.path.insert(0, str(P(__file__).parent / "lib"))', ['a/b/lib']],
+    ['x = f"{a[\'k\']:\'>8}"; sys.path.insert(0, str(Path(__file__).parent / "lib"))', ['a/b/lib']],
+    ['HERE = Path(__file__).parent\ndef load(root=HERE, *, x: str = f(HERE=1)) -> tuple[str, HERE]:\n    d[HERE] = HERE.x = 1\nsys.path[0] = "x"\nsys.path.insert(0, str(HERE))', ['a/b']],
+    ['from conf import *\nLIB = Path(__file__).parent / "lib"\nsys.path.insert(0, str(LIB))\nfrom conf import *', ['a/b/lib']],
+    ['x = f"\\{a["k"]}"; sys.path.insert(0, str(Path(__file__).parent / "lib"))', ['a/b/lib']],
   ])('%s', (code, expected) => expect(folders(code)).toEqual(expected));
 
   it.each<[string, string]>([
@@ -102,6 +109,12 @@ describe('the folders a file puts on sys.path', () => {
     ['another object', 'mysys.path.insert(0, str(Path(__file__).parent))\nx.sys.path.insert(0, str(Path(__file__).parent))'],
     ['a dirname that is not of os.path', 'def dirname(p):\n    return "x"\n\nsys.path.insert(0, dirname(__file__))'],
     ['a name bound to itself', 'A = B\nB = A\nsys.path.insert(0, A)'],
+    ['a string continued by a backslash', 'child = "import sys; \\\nsys.path.insert(0, str(Path(__file__).parent)); \\\nimport worker"'],
+    ['a string in an f-string that has its quotes', 'x = f"{"sys.path.insert(0, str(Path(__file__).parent))"}"'],
+    ['a Path that is not of pathlib', 'from conf import Path\nsys.path.insert(0, str(Path(__file__).parent))'],
+    ['a join of the file', 'from os.path import join, dirname\ndef join(a, b):\n    return "/x"\nsys.path.insert(0, join(dirname(__file__), "lib"))'],
+    ['a str of the file', 'def str(x):\n    return "/x"\nsys.path.insert(0, str(Path(__file__).parent))'],
+    ['a __file__ of the file', '__file__ = "/x/y.py"\nsys.path.insert(0, str(Path(__file__).parent))'],
     ['a value that goes on', 'LIB = str(Path(__file__).parent) + "/lib"\nsys.path.insert(0, LIB)'],
   ])('reads none from %s', (_label, code) => expect(folders(code)).toEqual([]));
 
@@ -117,6 +130,26 @@ describe('the folders a file puts on sys.path', () => {
     ['an augmented one', 'LIB /= "x"\nsys.path.insert(0, str(LIB))'],
     ['a walrus', 'if (LIB := other()):\n    sys.path.insert(0, str(LIB))'],
     ['a tuple', 'LIB, x = two()\nsys.path.insert(0, str(LIB))'],
+    ['a tuple after a header', 'if x: LIB, y = two()\nsys.path.insert(0, str(LIB))'],
+    ['a tuple after a semicolon', 'q = 1; LIB, y = two()\nsys.path.insert(0, str(LIB))'],
+    ['a tuple over lines', '(\n    LIB,\n    y,\n) = two()\nsys.path.insert(0, str(LIB))'],
+    ['a chained tuple', 't = LIB, y = two()\nsys.path.insert(0, str(LIB))'],
+    ['a value in brackets', '(LIB) = two()\nsys.path.insert(0, str(LIB))'],
+    ['a continued assignment', 'LIB \\\n    = two()\nsys.path.insert(0, str(LIB))'],
+    ['a continued import', 'from conf import a, \\\n    LIB\nsys.path.insert(0, str(LIB))'],
+    ['an import after a header', 'try: from conf import LIB\nexcept ImportError: pass\nsys.path.insert(0, str(LIB))'],
+    ['a star import', 'from conf import *\nsys.path.insert(0, str(LIB))'],
+    ['a star import before the call runs', 'def add():\n    sys.path.insert(0, str(LIB))\nfrom conf import *'],
+    ['an import alias', 'import conf as LIB\nsys.path.insert(0, str(LIB))'],
+    ['a loop over lines', 'for (\n    LIB, y\n) in z:\n    sys.path.insert(0, str(LIB))'],
+    ['a comprehension', '[sys.path.insert(0, str(LIB))\n for LIB in z]'],
+    ['a lambda over lines', 'add = (lambda x,\n    LIB: sys.path.insert(0, str(LIB)))'],
+    ['a pattern', 'match z:\n    case [\n        LIB,\n    ]:\n        sys.path.insert(0, str(LIB))'],
+    ['a parameter of a generic function', 'def g[T](\n    x: T,\n    LIB,\n):\n    sys.path.insert(0, str(LIB))'],
+    ['a with target after a slice', 'with open(p) as a, f(xs[0:1]) as b, g() as LIB:\n    sys.path.insert(0, str(LIB))'],
+    ['a deletion', 'del LIB\nsys.path.insert(0, str(LIB))'],
+    ['a type', 'type LIB[T] = list[T]\nsys.path.insert(0, str(LIB))'],
+    ['a function', 'def LIB(): pass\nsys.path.insert(0, str(LIB))'],
     ['a global', 'def f():\n    global LIB\nsys.path.insert(0, str(LIB))'],
   ])('does not read a name that %s binds too', (_label, code) => {
     expect(folders(`LIB = Path(__file__).parent / "lib"\nsys.path.insert(0, str(LIB))`)).toEqual(['a/b/lib']);
@@ -128,6 +161,19 @@ describe('the folders a file puts on sys.path', () => {
     const start = Date.now();
     expect(folders(lines.join('\n'))).toHaveLength(40_000);
     expect(Date.now() - start).toBeLessThan(10_000);
+  });
+
+  it.each<[string, string]>([
+    ['numbers', `DATA = [\n${'1, '.repeat(400_000)}\n]`],
+    ['a dict', `DATA = {${Array.from({ length: 80_000 }, (_, i) => `K${i}: ${i}`).join(', ')}}`],
+    ['a call', `f(${Array.from({ length: 150_000 }, (_, i) => `a${i}`).join(', ')})`],
+    ['text', `DATA = """\n${'x'.repeat(600_000)}${' '.repeat(600_000)}\n"""`],
+    ['a nest', `DATA = ${'['.repeat(100_000)}${']'.repeat(100_000)}`],
+    ['open f-strings', 'f"{\'{'.repeat(150_000)],
+  ])('reads a long line of %s once', (_label, line) => {
+    const start = Date.now();
+    expect(folders(`LIB = Path(__file__).parent / "lib"\nsys.path.insert(0, str(LIB))\n${line}\n`)).toEqual(['a/b/lib']);
+    expect(Date.now() - start).toBeLessThan(5_000);
   });
 });
 
@@ -179,6 +225,26 @@ describe('an import from a folder the file puts on sys.path (#3855)', () => {
       'late.py': `${PATH}sys.path.insert(0, str(Path(__file__).parent / "tests"))\nimport app.models as m\n\n\ndef late():\n    return m.load(1)\n`,
     });
     expect(got).toEqual(['early@early.py -> load@config.py', 'late@late.py -> load@app/models.py']);
+  });
+
+  it('leaves a package that a root holds whole, and takes no folder for it', async () => {
+    const got = await index({
+      'pyproject.toml': '[project]\nname = "kit"\n',
+      'src/kit/__init__.py': '',
+      'tests/plugins/kit/extra.py': LOAD,
+      'tools/run.py': `${PATH}sys.path.append(str(Path(__file__).parent.parent / "tests" / "plugins"))\nfrom kit.extra import load\n\n\ndef run():\n    return load(1)\n`,
+    });
+    expect(got).toEqual([]);
+  });
+
+  it('links the method, not its class, through an import in a function', async () => {
+    const got = await index({
+      'scripts/report.py': 'class Store:\n    @staticmethod\n    def open():\n        return 1\n',
+      'app.py': `${SCRIPTS}\ndef run():\n    import report as rp\n    rp.Store.gone()\n    return rp.Store.open()\n`,
+    });
+    expect(got).toEqual(['run@app.py -> open@scripts/report.py']);
+    const run = cg!.getNodesByKind('function').find((n) => n.name === 'run')!;
+    expect(cg!.getOutgoingEdges(run.id).filter((e) => e.kind === 'calls')).toHaveLength(1);
   });
 
   it('links nothing for two folders with the module, or for a stdlib name', async () => {
@@ -236,6 +302,29 @@ describe('a sync', () => {
     await cg!.sync();
     expect(calls(cg!)).toEqual(await fresh());
     expect(calls(cg!)).toEqual([]);
+  });
+
+  const KIT = `${PATH}HERE = Path(__file__).parent\nsys.path.insert(0, str(HERE / "one"))\nsys.path.insert(0, str(HERE / "two"))\n`;
+  const STORE = `${KIT}from kit.store import load\n\n\ndef run():\n    return load(1)\n`;
+
+  it.each([['two/kit.py', 'X = 1\n'], ['two/kit/other.py', 'X = 1\n'], ['kit/__init__.py', '']])(
+    'follows the head of a dotted import when %s comes and goes', async (added, text) => {
+      expect(await index({ 'app.py': STORE, 'one/kit/store.py': LOAD, 'two/x.py': 'X = 1\n' })).toEqual(['run@app.py -> load@one/kit/store.py']);
+      write({ [added]: text });
+      await cg!.sync();
+      expect(calls(cg!)).toEqual([]);
+      expect(await fresh()).toEqual([]);
+      fs.rmSync(path.join(dir!, added));
+      await cg!.sync();
+      expect(calls(cg!)).toEqual(['run@app.py -> load@one/kit/store.py']);
+    });
+
+  it('links a call through an alias when the second module goes', async () => {
+    const app = `${KIT}import report as rp\n\n\ndef run():\n    return rp.load(1)\n`;
+    expect(await index({ 'app.py': app, 'one/report.py': LOAD, 'two/report.py': 'X = 1\n', 'two/x.py': 'X = 1\n' })).toEqual([]);
+    fs.rmSync(path.join(dir!, 'two/report.py'));
+    await cg!.sync();
+    expect(calls(cg!)).toEqual(['run@app.py -> load@one/report.py']);
   });
 
   it('reads an edited line again', async () => {

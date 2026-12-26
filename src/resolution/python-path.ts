@@ -7,12 +7,14 @@
  * resolvePythonModule}). Only a folder that follows from where the file is
  * counts, so the expression is evaluated from `__file__`, through the calls of
  * `pathlib` and `os.path` that people write there and the names the file binds
- * once at module level (`HERE`, `ROOT`). A path that rests on the working
+ * once, at module level (`HERE`, `ROOT`). A path that rests on the working
  * directory, an argument, a loop or an absolute literal names no folder.
+ *
+ * The file is read as tokens, once: which text is a string, where a statement
+ * ends and what it binds don't follow lines (a string continued by a
+ * backslash, a tuple target over three lines, `if x: LIB, y = two()`).
  */
 import type { ResolutionContext } from './types';
-import { stripCommentsForRegex } from './strip-comments';
-import { pythonBlankStrings } from './name-matcher';
 
 /**
  * A value of such an expression: a literal, or a path in the repo by its
@@ -25,7 +27,7 @@ type PathValue = { literal: string } | { segments: string[]; isPath: boolean };
 /** How deep an expression, with the names it reads, is followed. */
 const MAX_DEPTH = 24;
 
-const SYS_PATH_CALL = /(?<![\w.])sys\s*\.\s*path\s*\.\s*(insert|append)\s*\(/g;
+const SYS_PATH_CALL = /\.\s*path\s*\.\s*(?:insert|append)\b/;
 
 const foldersByFile = new WeakMap<ResolutionContext, Map<string, readonly string[]>>();
 
@@ -62,19 +64,133 @@ export function isModuleOnOwnPath(module: string, filePath: string, context: Res
 
 /** The folders the text of the file at `filePath` adds to `sys.path`. Exported for the tests. */
 export function sysPathFolders(text: string, filePath: string): string[] {
-  const code = stripCommentsForRegex(text, 'python');
-  // Strings are read from `code`; what is a call is decided where they are blank.
-  const blanked = code.split('\n').map(pythonBlankStrings).join('\n');
-  const calls = [...blanked.matchAll(SYS_PATH_CALL)];
-  if (calls.length === 0) return [];
-  const reader = new PathReader(code, blanked, filePath);
-  const out = new Set<string>();
-  for (const call of calls) {
-    const folder = reader.folderOf(call.index! + call[0].length, call[1] === 'insert');
-    if (folder !== null) out.add(folder);
-  }
-  return [...out];
+  if (!SYS_PATH_CALL.test(text)) return [];
+  const reader = new PathReader(pythonTokens(text), filePath);
+  return [...new Set(reader.folders())];
 }
+
+const enum Kind { Name, Number, Text, Op, End }
+
+/** A file's tokens. An `End` is the end of a line that ends a statement; comments and blanks are none. */
+interface Tokens {
+  kinds: Kind[];
+  texts: string[];
+  /** Whether the token is the first of its line, at the margin. */
+  atMargin: boolean[];
+}
+
+const BLANK = /(?:[^\S\n]+|\\\r?\n|#[^\n]*)+/y;
+const NAME = /[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{Mn}\p{Mc}\p{Nd}\p{Pc}]*/uy;
+const NUMBER = /\d\w*/y;
+const QUOTE = /"""|'''|"|'/y;
+const OP = /\*\*=|\/\/=|>>=|<<=|:=|==|!=|<=|>=|->|[-+*/%@&|^]=|\*\*|\/\/|[^]/y;
+const TEXT_PREFIX = /^(?:[rbuft]|[rbft][rbft])$/i;
+
+function matchAt(pattern: RegExp, text: string, at: number): string | null {
+  pattern.lastIndex = at;
+  return pattern.exec(text)?.[0] ?? null;
+}
+
+/**
+ * Past the string whose quotes start at `at`. One quote ends at its line's
+ * end, if nothing closed it. An f-string's `{…}` is code: a quote in it opens
+ * a string of its own, also the quote around it (Python 3.12), up to the `:`
+ * of its format (`{x:'>8}`).
+ */
+function endOfText(text: string, at: number, quote: string, formatted: boolean): number {
+  interface Open { quote: string; formatted: boolean; braces: number; brackets: number; format: boolean }
+  const opened = (q: string, f: boolean): Open => ({ quote: q, formatted: f, braces: 0, brackets: 0, format: false });
+  // Innermost last.
+  const open = [opened(quote, formatted)];
+  let i = at + quote.length;
+  while (i < text.length) {
+    const top = open[open.length - 1]!;
+    const c = text[i]!;
+    if (c === '\\') {
+      // Before a `{` it is only a backslash: `f"\{x}"` reads `x`.
+      i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 3 : top.formatted && text[i + 1] === '{' ? 1 : 2;
+    } else if (top.braces > 0) {
+      if ((c === '"' || c === "'") && !(top.format && top.braces === 1)) {
+        const inner = matchAt(QUOTE, text, i)!;
+        open.push(opened(inner, /[ft]/i.test(/[A-Za-z]{0,2}$/.exec(text.slice(Math.max(0, i - 2), i))![0])));
+        i += inner.length;
+        continue;
+      }
+      if (c === '{') top.braces++;
+      else if (c === '}') {
+        if (--top.braces === 0) top.format = false;
+      } else if (c === '(' || c === '[') top.brackets++;
+      else if (c === ')' || c === ']') top.brackets--;
+      else if (c === ':' && top.braces === 1 && top.brackets === 0) top.format = true;
+      i++;
+    } else if (text.startsWith(top.quote, i)) {
+      i += top.quote.length;
+      open.pop();
+      if (open.length === 0) return i;
+    } else if (c === '\n' && top.quote.length === 1) {
+      open.pop();
+      if (open.length === 0) return i;
+    } else {
+      if (top.formatted && c === '{') {
+        if (text[i + 1] === '{') i++;
+        else {
+          top.braces = 1;
+          top.brackets = 0;
+        }
+      }
+      i++;
+    }
+  }
+  return text.length;
+}
+
+function pythonTokens(text: string): Tokens {
+  const out: Tokens = { kinds: [], texts: [], atMargin: [] };
+  let margin = true;
+  const add = (kind: Kind, token: string): void => {
+    out.kinds.push(kind);
+    out.texts.push(token);
+    out.atMargin.push(margin);
+    margin = false;
+  };
+  let depth = 0;
+  for (let at = 0; at < text.length;) {
+    const blank = matchAt(BLANK, text, at);
+    if (blank !== null) {
+      at += blank.length;
+      margin = false;
+      continue;
+    }
+    if (text[at] === '\n') {
+      if (depth === 0) add(Kind.End, '\n');
+      at++;
+      margin = depth === 0;
+      continue;
+    }
+    const name = matchAt(NAME, text, at);
+    const prefix = name !== null && TEXT_PREFIX.test(name) ? name : '';
+    const quote = name === null || prefix ? matchAt(QUOTE, text, at + prefix.length) : null;
+    if (quote !== null) {
+      const end = endOfText(text, at + prefix.length, quote, /[ft]/i.test(prefix));
+      add(Kind.Text, text.slice(at, end));
+      at = end;
+      continue;
+    }
+    const number = name === null ? matchAt(NUMBER, text, at) : null;
+    const token = name ?? number ?? matchAt(OP, text, at)!;
+    if (name === null && number === null) {
+      if (OPENS.has(token)) depth++;
+      else if (CLOSES.has(token)) depth = Math.max(0, depth - 1);
+    }
+    add(name !== null ? Kind.Name : number !== null ? Kind.Number : Kind.Op, token);
+    at += token.length;
+  }
+  add(Kind.End, '\n');
+  return out;
+}
+
+const OPENS = new Set(['(', '[', '{']);
+const CLOSES = new Set([')', ']', '}']);
 
 /** `segments` with `.`, `..` and empty ones collapsed; null for a path that climbs out of the repo. */
 function collapse(segments: string[]): string[] | null {
@@ -110,34 +226,46 @@ function joined(value: PathValue | null, parts: Array<PathValue | null>, isPath:
 class PathReader {
   private at = 0;
   private depth = 0;
-  private names: { bound: Map<string, number>; assigned: Map<string, number> } | null = null;
+  /** The last `import *` that has run where the call being read stands; -1 for none. */
+  private star = -1;
+  private readonly names: Names;
   private readonly values = new Map<string, PathValue | null>();
-  /** What the file calls `os.path`, and the functions of it that it imports bare. */
-  private readonly osPath = new Set(['os.path']);
-  private readonly bare = new Set<string>();
 
   constructor(
-    private readonly code: string,
-    private readonly blanked: string,
+    private readonly tokens: Tokens,
     private readonly filePath: string
   ) {
-    for (const m of blanked.matchAll(/\bimport[ \t]+os\.path[ \t]+as[ \t]+(\w+)/g)) this.osPath.add(m[1]!);
-    for (const m of blanked.matchAll(/\bfrom[ \t]+os[ \t]+import[ \t]+path\b(?:[ \t]+as[ \t]+(\w+))?/g)) this.osPath.add(m[1] ?? 'path');
-    for (const m of blanked.matchAll(/\bfrom[ \t]+os\.path[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n;]*))/g)) {
-      for (const name of (m[1] ?? m[2]!).split(',')) if (/^\w+$/.test(name.trim())) this.bare.add(name.trim());
-    }
+    this.names = boundNames(tokens);
   }
 
-  /** The folder a `sys.path` call names, its arguments starting at `at`; null where it can't be told. */
-  folderOf(at: number, insert: boolean): string | null {
-    this.at = at;
-    if (insert) {
-      const index = /\s*\d+\s*,/y;
-      index.lastIndex = at;
-      const m = index.exec(this.code);
-      if (!m) return null;
-      this.at += m[0].length;
+  /** The folder of each `sys.path.insert(0, …)` and `sys.path.append(…)` that names one. */
+  folders(): string[] {
+    const { kinds, texts } = this.tokens;
+    const out: string[] = [];
+    const { stars } = this.names;
+    let passed = 0;
+    let atMargin = false;
+    for (let i = 0; i < texts.length - 1; i++) {
+      if (i === 0 || kinds[i - 1] === Kind.End) atMargin = this.tokens.atMargin[i]!;
+      const insert = texts[i] === 'insert';
+      if ((!insert && texts[i] !== 'append') || texts[i + 1] !== '(' || kinds[i] !== Kind.Name) continue;
+      let from = i;
+      while (from >= 2 && texts[from - 1] === '.' && kinds[from - 2] === Kind.Name) from -= 2;
+      if (texts[from - 1] === '.') continue;
+      if (this.meaning(texts.slice(from, i).join('')) !== 'sys.path.') continue;
+      while (passed < stars.length && stars[passed]! < i) passed++;
+      // What is indented may be a function's, and run after all of them.
+      this.star = (atMargin ? stars[passed - 1] : stars[stars.length - 1]) ?? -1;
+      const folder = this.folderOf(i + 2, insert);
+      if (folder !== null) out.push(folder);
     }
+    return out;
+  }
+
+  /** The folder a `sys.path` call names, its arguments starting at token `at`; null where it can't be told. */
+  private folderOf(at: number, insert: boolean): string | null {
+    this.at = at;
+    if (insert && (this.number() === null || !this.take(','))) return null;
     const value = this.expression();
     if (!value || 'literal' in value) return null;
     this.take(',');
@@ -145,30 +273,35 @@ class PathReader {
     return collapse(value.segments)?.join('/') ?? null;
   }
 
-  private skipSpace(): void {
-    while (this.at < this.code.length && /[\s\\]/.test(this.code[this.at]!)) this.at++;
+  /**
+   * What a dotted name is, by the import its first part comes from: `osp.join`
+   * is `os.path.join` under `import os.path as osp`. A name the file binds
+   * otherwise (`def join(…)`, `from conf import Path`) is none; one it never
+   * binds is itself.
+   */
+  private meaning(dotted: string): string | null {
+    const dot = dotted.indexOf('.');
+    const first = dot < 0 ? dotted : dotted.slice(0, dot);
+    const bound = this.names.bound.get(first);
+    if (bound === undefined) return dotted;
+    return bound.origin ? bound.origin + dotted.slice(first.length) : null;
   }
 
-  /** Past `token`, where it is next; left where it was, before any space, where it isn't. */
-  private take(token: string): boolean {
-    const from = this.at;
-    this.skipSpace();
-    if (this.code.startsWith(token, this.at)) {
-      this.at += token.length;
-      return true;
-    }
-    this.at = from;
-    return false;
+  private take(op: string): boolean {
+    if (this.tokens.kinds[this.at] !== Kind.Op || this.tokens.texts[this.at] !== op) return false;
+    this.at++;
+    return true;
   }
 
   private word(): string | null {
-    this.skipSpace();
-    const name = /[A-Za-z_]\w*/y;
-    name.lastIndex = this.at;
-    const m = name.exec(this.code);
-    if (!m) return null;
-    this.at += m[0].length;
-    return m[0];
+    return this.tokens.kinds[this.at] === Kind.Name ? this.tokens.texts[this.at++]! : null;
+  }
+
+  private number(): number | null {
+    const text = this.tokens.kinds[this.at] === Kind.Number ? this.tokens.texts[this.at]! : '';
+    if (!/^\d+$/.test(text)) return null;
+    this.at++;
+    return Number(text);
   }
 
   /** `operand ( "/" operand )*`: what `/` joins is a `Path` and literals. */
@@ -194,13 +327,8 @@ class PathReader {
       if (member === 'parent') {
         value = parentOf(value, true);
       } else if (member === 'parents') {
-        const index = /\s*\[\s*(\d+)\s*\]/y;
-        index.lastIndex = this.at;
-        const m = index.exec(this.code);
-        if (!m) return null;
-        this.at += m[0].length;
-        const up = Number(m[1]);
-        if (up >= value.segments.length) return null;
+        const up = this.take('[') ? this.number() : null;
+        if (up === null || !this.take(']') || up >= value.segments.length) return null;
         value = { segments: value.segments.slice(0, value.segments.length - up - 1), isPath: true };
       } else {
         const args = this.args();
@@ -237,28 +365,25 @@ class PathReader {
       const value = this.expression();
       return value && this.take(')') ? value : null;
     }
-    this.skipSpace();
-    const literal = /[rR]?(?:"([^"\\\n]*)"|'([^'\\\n]*)')/y;
-    literal.lastIndex = this.at;
-    const text = literal.exec(this.code);
-    if (text) {
-      this.at += text[0].length;
-      return { literal: text[1] ?? text[2]! };
+    if (this.tokens.kinds[this.at] === Kind.Text) {
+      const literal = /^[rRuU]?(["'])((?:(?!\1)[^\\\n])*)\1$/.exec(this.tokens.texts[this.at++]!);
+      return literal && { literal: literal[2]! };
     }
     const name = this.word();
     if (name === null) return null;
-    if (name === '__file__') return { segments: this.filePath.split('/'), isPath: false };
-    const dotted = /(?:\s*\.\s*(?:path|Path|fspath|pardir|abspath|realpath|normpath|dirname|join)\b)*/y;
-    dotted.lastIndex = this.at;
-    const rest = dotted.exec(this.code)![0];
-    const callee = (name + rest).replace(/\s+/g, '');
+    if (name === '__file__') {
+      return this.names.bound.has(name) ? null : { segments: this.filePath.split('/'), isPath: false };
+    }
     const start = this.at;
-    this.at += rest.length;
-    if (callee === 'os.pardir' || this.osPathName(callee) === 'pardir') return { literal: '..' };
-    this.skipSpace();
-    if (this.code[this.at] !== '(') {
+    let callee = this.meaning(name);
+    while (callee !== null && !CALLEES.has(callee) && this.take('.')) {
+      const member = this.word();
+      callee = member && `${callee}.${member}`;
+    }
+    if (callee === 'os.pardir' || callee === 'os.path.pardir') return { literal: '..' };
+    if (callee === null || !CALLEES.has(callee)) {
       this.at = start;
-      return rest ? null : this.named(name);
+      return this.named(name);
     }
     const args = this.args();
     if (!args || args.length === 0) return null;
@@ -267,90 +392,202 @@ class PathReader {
       const path = joined(first, more, true);
       return path && 'segments' in path ? { segments: path.segments.filter((s) => s !== '' && s !== '.'), isPath: true } : null;
     }
-    if (this.osPathName(callee) === 'join') return joined(first, more, false);
+    if (callee === 'os.path.join') return joined(first, more, false);
     if (more.length > 0 || !first || 'literal' in first) return null;
     if (callee === 'str' || callee === 'os.fspath') return { segments: first.segments, isPath: false };
-    switch (this.osPathName(callee)) {
-      case 'dirname':
-        return parentOf(first, false);
-      case 'abspath':
-      case 'realpath':
-      case 'normpath':
-        return this.collapsed(first, false);
-      default:
-        return null;
-    }
-  }
-
-  /** The function of `os.path` that `callee` names, or null. */
-  private osPathName(callee: string): string | null {
-    const dot = callee.lastIndexOf('.');
-    if (dot < 0) return this.bare.has(callee) ? callee : null;
-    return this.osPath.has(callee.slice(0, dot)) ? callee.slice(dot + 1) : null;
+    return callee === 'os.path.dirname' ? parentOf(first, false) : this.collapsed(first, false);
   }
 
   /** The value of a name the file binds once, in a statement at module level. */
   private named(name: string): PathValue | null {
+    const from = this.names.assigned.get(name);
+    if (from === undefined || this.names.bound.get(name)?.times !== 1 || from < this.star) return null;
     const held = this.values.get(name);
     if (held !== undefined) return held;
     // A name that reads itself has no value.
     this.values.set(name, null);
-    this.names ??= boundNames(this.blanked);
-    const from = this.names.assigned.get(name);
-    if (from === undefined || this.names.bound.get(name) !== 1) return null;
     const back = this.at;
     this.at = from;
     const value = this.expression();
     // The statement ends where the value does.
-    const whole = /[ \t]*(?:[;\r\n]|$)/y;
-    whole.lastIndex = this.at;
-    const answer = value && whole.test(this.code) ? value : null;
+    const answer = value && (this.tokens.kinds[this.at] === Kind.End || this.tokens.texts[this.at] === ';') ? value : null;
     this.at = back;
     this.values.set(name, answer);
     return answer;
   }
 }
 
-/**
- * How often each name of a file is bound, by any statement in any scope, and
- * where the value of its assignment at module level starts. One read of the
- * file. A keyword argument counts as a binding too: a name counted once too
- * often costs an answer, one missed would give a wrong one (`def add(ROOT)`
- * doesn't mean the module's `ROOT`).
- */
-function boundNames(blanked: string): { bound: Map<string, number>; assigned: Map<string, number> } {
-  const bound = new Map<string, number>();
-  const bind = (text: string): void => {
-    for (const m of text.matchAll(/(?<![\w.])[A-Za-z_]\w*/g)) bound.set(m[0], (bound.get(m[0]) ?? 0) + 1);
-  };
-  const assigned = new Map<string, number>();
-  for (const m of blanked.matchAll(/^([A-Za-z_]\w*)[ \t]*(?::[^=\n]*)?=(?!=)[ \t]*/gm)) assigned.set(m[1]!, m.index! + m[0].length);
-  // `x = 1`, `x: T = 1`, `x += 1`, `x := 1`, `f(x=1)`.
-  for (const m of blanked.matchAll(/(?<![\w.])([A-Za-z_]\w*)[ \t]*(?:(?:\*\*|\/\/|>>|<<|[-+*/%&|^@:])?=(?!=)|:[^=\n()]*=(?!=))/g)) bind(m[1]!);
-  for (const line of blanked.split('\n')) {
-    // `a, b = …` and `[a, b] = …`.
-    const targets = /^[ \t]*([\w\s.,*()[\]]*,[\w\s.,*()[\]]*)=(?!=)/.exec(line);
-    if (targets) bind(targets[1]!);
-    const words = /^[ \t]*(?:(?:global|nonlocal|del|case)\b|(?:from\b[^\n]*?\b)?import\b|class\b|(?:async[ \t]+)?def[ \t]+\w+)/.exec(line);
-    if (words) bind(line);
-    for (const m of line.matchAll(/\b(?:for|as|lambda)\b/g)) {
-      const end = m[0] === 'for' ? /\bin\b/g : m[0] === 'lambda' ? /:/g : /[:\n]|$/g;
-      end.lastIndex = m.index! + m[0].length;
-      const stop = end.exec(line);
-      bind(line.slice(m.index! + m[0].length, stop ? stop.index : line.length));
-      if (m[0] === 'as') break;
-    }
-  }
-  // The parameters of a `def` and the names of an `import (…)` that run over lines.
-  for (const m of blanked.matchAll(/\b(?:def[ \t]+\w+[ \t]*|import[ \t]*)\(/g)) {
-    let depth = 1;
-    let end = m.index! + m[0].length;
-    for (; end < blanked.length && depth > 0; end++) {
-      if (blanked[end] === '(') depth++;
-      else if (blanked[end] === ')') depth--;
-    }
-    const newline = blanked.indexOf('\n', m.index!);
-    if (newline >= 0 && newline < end) bind(blanked.slice(newline, end));
-  }
-  return { bound, assigned };
+/** The calls {@link PathReader} evaluates. `Path` unbound is a file that lacks its import. */
+const CALLEES = new Set([
+  'Path', 'pathlib.Path', 'str', 'os.fspath',
+  'os.path.join', 'os.path.dirname', 'os.path.abspath', 'os.path.realpath', 'os.path.normpath',
+]);
+
+interface Names {
+  /**
+   * How often each name is bound, by any statement in any scope, and what it
+   * is where every one is an import of the same thing (`''` where not).
+   */
+  bound: Map<string, { times: number; origin: string }>;
+  /** The token each name's value starts at, for `name = …` at the margin. */
+  assigned: Map<string, number>;
+  /** Each `from m import *`, by token: it may bind any name again. */
+  stars: number[];
 }
+
+/** Statements with a body, which can follow the `:` on the same line. */
+const HEADERS = new Set(['if', 'elif', 'else', 'while', 'for', 'try', 'except', 'finally', 'with', 'def', 'class', 'async', 'match', 'case']);
+const ASSIGNS = /^(?:=|\*\*=|\/\/=|>>=|<<=|[-+*/%@&|^]=)$/;
+
+/**
+ * What the file binds, in one read of its tokens. A name counted once too
+ * often costs an answer, and one missed would give a wrong one (`def
+ * add(ROOT)` doesn't mean the module's `ROOT`), so every scope counts, and
+ * whatever stands where a target does.
+ */
+function boundNames({ kinds, texts, atMargin }: Tokens): Names {
+  const names: Names = { bound: new Map(), assigned: new Map(), stars: [] };
+  const bind = (name: string, origin = ''): void => {
+    const held = names.bound.get(name);
+    if (!held) names.bound.set(name, { times: 1, origin });
+    else {
+      held.times++;
+      if (held.origin !== origin) held.origin = '';
+    }
+  };
+  const isName = (i: number): boolean => kinds[i] === Kind.Name;
+  const isOp = (i: number, op: string): boolean => kinds[i] === Kind.Op && texts[i] === op;
+
+  /** The names of a target or a pattern: not `a.b`, `a[i]`, nor what stands in the brackets of one. */
+  const bindTargets = (from: number, to: number): void => {
+    let inside = 0;
+    for (let i = from; i < to; i++) {
+      if (kinds[i] === Kind.Op) {
+        if (OPENS.has(texts[i]!) && (inside > 0 || (i > from && (isName(i - 1) || CLOSES.has(texts[i - 1]!))))) inside++;
+        else if (inside > 0 && CLOSES.has(texts[i]!)) inside--;
+      } else if (inside === 0 && isName(i) && !isOp(i - 1, '.') && !['.', '[', '('].includes(texts[i + 1]!)) bind(texts[i]!);
+    }
+  };
+  /** Every name in a stretch, whatever it is there. */
+  const bindAll = (from: number, to: number): void => {
+    for (let i = from; i < to; i++) if (isName(i)) bind(texts[i]!);
+  };
+
+  /** `import a.b as c, d` and `from m import (a as b, c)`. */
+  const bindImport = (from: number, to: number): void => {
+    let i = from + 1;
+    let module = '';
+    const dotted = (): string => {
+      let name = '';
+      while (i < to && (isOp(i, '.') || (isName(i) && texts[i] !== 'import' && texts[i] !== 'as'))) name += texts[i++];
+      return name;
+    };
+    if (texts[from] === 'from') {
+      module = dotted();
+      i++;
+    }
+    for (; i < to; i++) {
+      if (isOp(i, '*')) names.stars.push(i);
+      if (!isName(i)) continue;
+      const what = dotted();
+      const alias = texts[i] === 'as' ? texts[++i] : undefined;
+      if (!what) continue;
+      if (module) bind(alias ?? what, module.endsWith('.') ? module + what : `${module}.${what}`);
+      else if (alias) bind(alias, what);
+      else bind(what.split('.')[0]!, what.split('.')[0]!);
+      if (alias === undefined) i--;
+    }
+  };
+
+  /** One statement, or the header of one, its tokens `from` to `to`. */
+  const statement = (from: number, to: number, isHeader: boolean): void => {
+    const first = isName(from) ? texts[from]! : '';
+    if (first === 'import' || first === 'from') return bindImport(from, to);
+    if (first === 'global' || first === 'nonlocal') return bindAll(from + 1, to);
+    if (first === 'del') return bindTargets(from + 1, to);
+    if (first === 'case' && isHeader) return bindAll(from + 1, to);
+    const def = first === 'async' ? from + 1 : from;
+    const isDef = isName(def) && (texts[def] === 'def' || texts[def] === 'class') && isName(def + 1);
+    if (isDef) bind(texts[def + 1]!);
+    if (first === 'type' && isName(from + 1)) bind(texts[from + 1]!);
+    // Up to the `)` that closes them: `-> tuple[str, int]` binds nothing.
+    let params = isDef && texts[def] === 'def';
+    let depth = 0;
+    // The lambdas and `for`s whose `:` or `in` is still to come, by depth.
+    const lambdas: number[] = [];
+    const loops: Array<{ depth: number; at: number }> = [];
+    let lastAssign = -1;
+    let annotation = -1;
+    for (let i = from; i < to; i++) {
+      const text = texts[i]!;
+      if (kinds[i] === Kind.Op) {
+        const lambda = lambdas[lambdas.length - 1] === depth;
+        if (OPENS.has(text)) depth++;
+        else if (CLOSES.has(text)) {
+          depth--;
+          if (depth === 0 && text === ')') params = false;
+          while (lambdas.length > 0 && lambdas[lambdas.length - 1]! > depth) lambdas.pop();
+          while (loops.length > 0 && loops[loops.length - 1]!.depth > depth) loops.pop();
+        } else if (text === ':=' && isName(i - 1)) bind(texts[i - 1]!);
+        else if (text === ':' && lambda) lambdas.pop();
+        else if (depth === 0 && !lambda && !isHeader) {
+          if (text === ':' && lastAssign < 0 && annotation < 0) annotation = i;
+          else if (ASSIGNS.test(text)) {
+            if (lastAssign < 0 && atMargin[from] && text === '=' && (annotation < 0 ? i : annotation) === from + 1 && first && !names.assigned.has(first)) {
+              names.assigned.set(first, i + 1);
+            }
+            lastAssign = i;
+          }
+        }
+      } else if (kinds[i] === Kind.Name && !isOp(i - 1, '.')) {
+        const loop = loops[loops.length - 1];
+        if (text === 'lambda') lambdas.push(depth);
+        else if (text === 'for') loops.push({ depth, at: i + 1 });
+        else if (text === 'in' && loop?.depth === depth) {
+          loops.pop();
+          bindTargets(loop.at, i);
+        } else if (text === 'as') {
+          let end = i + 2;
+          if (kinds[i + 1] === Kind.Op && OPENS.has(texts[i + 1]!)) {
+            for (let open = 1; end < to && open > 0; end++) {
+              if (kinds[end] !== Kind.Op) continue;
+              if (OPENS.has(texts[end]!)) open++;
+              else if (CLOSES.has(texts[end]!)) open--;
+            }
+          }
+          bindTargets(i + 1, end);
+        } else {
+          const opens = kinds[i - 1] === Kind.Op && ['(', '[', ',', '*', '**'].includes(texts[i - 1]!);
+          if (params && depth === 1 && opens) bind(text);
+          if (lambdas[lambdas.length - 1] === depth && (texts[i - 1] === 'lambda' || (opens && texts[i - 1] !== '('))) bind(text);
+        }
+      }
+    }
+    if (lastAssign >= 0) bindTargets(from, annotation >= 0 ? annotation : lastAssign);
+  };
+
+  let from = 0;
+  let depth = 0;
+  let lambdas = 0;
+  for (let i = 0; i < texts.length; i++) {
+    let ends = kinds[i] === Kind.End;
+    let isHeader = false;
+    if (kinds[i] === Kind.Op) {
+      if (OPENS.has(texts[i]!)) depth++;
+      else if (CLOSES.has(texts[i]!)) depth = Math.max(0, depth - 1);
+      else if (depth === 0 && texts[i] === ';') ends = true;
+      else if (depth === 0 && texts[i] === ':' && isName(from) && HEADERS.has(texts[from]!) && i > from + (BARE.has(texts[from]!) ? 0 : 1)) {
+        if (lambdas > 0) lambdas--;
+        else ends = isHeader = true;
+      }
+    } else if (depth === 0 && isName(i) && texts[i] === 'lambda') lambdas++;
+    if (!ends) continue;
+    if (i > from) statement(from, i, isHeader);
+    from = i + 1;
+    depth = lambdas = 0;
+  }
+  return names;
+}
+
+/** The headers whose `:` follows at once. `match: str = …` is an annotation. */
+const BARE = new Set(['else', 'try', 'finally', 'except']);
