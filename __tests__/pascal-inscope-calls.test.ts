@@ -26,6 +26,45 @@ import * as path from 'path';
 import CodeGraph from '../src/index';
 
 const FILES: Record<string, string> = {
+  'App/Core/Db.pas': `unit Db;
+interface
+procedure OpenQuery(N: Integer);
+implementation
+procedure OpenQuery(N: Integer);
+begin
+end;
+end.
+`,
+  'App/Tests/fakes/deep/Db.pas': `unit Db;
+interface
+procedure FakeOnly(N: Integer);
+implementation
+procedure FakeOnly(N: Integer);
+begin
+end;
+end.
+`,
+  'App/Tests/suite/Case1.pas': `unit Case1;
+interface
+implementation
+uses Db;
+procedure RunCase1;
+begin
+  OpenQuery(1); // c-real-db
+end;
+end.
+`,
+  'App/Tests/fakes/suite/Case2.pas': `unit Case2;
+interface
+implementation
+uses Db;
+procedure RunCase2;
+begin
+  FakeOnly(1); // c-fake-db
+  OpenQuery(1); // c-out-of-scope
+end;
+end.
+`,
   'MathUnit.pas': `unit MathUnit;
 
 interface
@@ -362,7 +401,10 @@ describe('a bare Pascal call links what its scope declares first', () => {
 
   beforeAll(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-pascal-inscope-'));
-    for (const [rel, content] of Object.entries(FILES)) fs.writeFileSync(path.join(root, rel), content);
+    for (const [rel, content] of Object.entries(FILES)) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), content);
+    }
     cg = await CodeGraph.init(root, { index: true });
   }, 60_000);
 
@@ -385,6 +427,17 @@ describe('a bare Pascal call links what its scope declares first', () => {
     }
     return out.sort();
   }
+
+  it('prefers the shallower of two equally distant units with the same name (#3873)', () => {
+    // Two folders up and one down to Core, one up and two down to fakes/deep.
+    expect(reached('c-real-db', 'App/Tests/suite/Case1.pas')).toEqual(['function OpenQuery @App/Core/Db.pas']);
+  });
+
+  it('keeps a closer test double in scope without borrowing routines from the other unit', () => {
+    const file = 'App/Tests/fakes/suite/Case2.pas';
+    expect(reached('c-fake-db', file)).toEqual(['function FakeOnly @App/Tests/fakes/deep/Db.pas']);
+    expect(reached('c-out-of-scope', file)).toEqual([]);
+  });
 
   it("links the used unit's routine, not a namesake method in the calling file", () => {
     expect(reached('c-used-unit')).toEqual(['function Max @MathUnit.pas']);
