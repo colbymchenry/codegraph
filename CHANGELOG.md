@@ -111,6 +111,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Swift files with Windows (CRLF) line endings no longer lose the type around a regex literal written over several lines (`#/` … `/#`) and the members below it; re-index such projects to pick them up.
 - With the native engine turned off or not available, a COBOL file with a very long run of blanks before an `END-EXEC` no longer holds up indexing for seconds.
 - Luau function signatures no longer show a comment as the return type (re-index such projects to pick it up).
+- Indexing PHP no longer fails with “Maximum call stack size exceeded” when classes in one file use different capitalization for the same method name and a call targets a class without that method.
 
 ## [1.6.7] - 2026-11-30
 

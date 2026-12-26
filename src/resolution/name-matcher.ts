@@ -10681,7 +10681,7 @@ function rubyClassCallTarget(decls: Node[], name: string, ref: UnresolvedRef, co
   if (classes.length === 0) return null;
   let instance: Node | undefined;
   for (const decl of classes) {
-    const own = findOwnMethod(context.getNodesInFile(decl.filePath), decl, name, 'class');
+    const own = findOwnMethod(decl, name, context, 'class');
     if (own?.isStatic === true) return own;
     instance ??= own;
   }
@@ -11163,7 +11163,7 @@ function phpAncestorMethod(decl: Node, name: string, context: ResolutionContext,
     seen.add(qn);
     for (const up of context.getNodesByQualifiedName(qn)) {
       if (up.language !== 'php' || !PHP_TYPE_KINDS.has(up.kind)) continue;
-      const found = findOwnMethod(fileMethodsNamed(up.filePath, name, context), up, name) ?? phpAncestorMethod(up, name, context, seen);
+      const found = findOwnMethod(up, name, context) ?? phpAncestorMethod(up, name, context, seen);
       if (found) return found;
     }
   }
@@ -11253,7 +11253,7 @@ function phpFileNamesClass(candidate: Node, file: string, context: ResolutionCon
  * the one `Theme` extends, and BookStack's `$chapter->getShortName()` is `Entity`'s.
  */
 function phpUnnamedClassMethod(cls: Node, name: string, onlyOfName: boolean, context: ResolutionContext): Node | undefined {
-  const own = findOwnMethod(fileMethodsNamed(cls.filePath, name, context), cls, name);
+  const own = findOwnMethod(cls, name, context);
   return own ?? (onlyOfName ? phpAncestorMethod(cls, name, context) ?? undefined : undefined);
 }
 
@@ -11271,7 +11271,7 @@ function isPhpInheritedFromParent(method: Node, cls: Node, context: ResolutionCo
  */
 function phpFacadeMethod(facade: Node, name: string, context: ResolutionContext): Node | null {
   if (!phpSupertypeQns(facade, context).some((qn) => qn.endsWith('::Facade'))) return null;
-  const accessor = findOwnMethod(context.getNodesInFile(facade.filePath), facade, 'getFacadeAccessor');
+  const accessor = findOwnMethod(facade, 'getFacadeAccessor', context);
   if (!accessor) return null;
   const lines = context.getFileLines?.(facade.filePath) ?? context.readFile(facade.filePath)?.split(/\r?\n/) ?? [];
   const named = /\breturn\s+(\\?[A-Za-z_][\w\\]*)::class\s*;/.exec(lines.slice(accessor.startLine - 1, accessor.endLine).join('\n'))?.[1];
@@ -11287,7 +11287,7 @@ function phpTypeMethod(qn: string, name: string, context: ResolutionContext): { 
   const decls = context.getNodesByQualifiedName(qn).filter((n) => n.language === 'php' && PHP_TYPE_KINDS.has(n.kind));
   let found: { method: Node | null } | undefined = decls.length > 0 ? { method: null } : undefined;
   for (const decl of decls) {
-    const method = findOwnMethod(fileMethodsNamed(decl.filePath, name, context), decl, name) ?? phpAncestorMethod(decl, name, context);
+    const method = findOwnMethod(decl, name, context) ?? phpAncestorMethod(decl, name, context);
     if (method) {
       found = { method };
       break;
@@ -31123,7 +31123,7 @@ function matchMethodCallOn(
         let methodNode = ref.language === 'php' && !phpNamed.includes(classNode)
           ? phpUnnamedClassMethod(classNode, methodName!, fuzzyClassCandidates.filter((c) => c.language === 'php').length === 1, context)
           : ref.language === 'csharp' && isStdMethodName('csharp', methodName!)
-            ? findOwnMethod(context.getNodesInFile(classNode.filePath), classNode, methodName!)
+            ? findOwnMethod(classNode, methodName!, context)
             : classStrategyMethod(classNode, methodName!, context, undefined, ref.language === 'ruby' ? ref.filePath : undefined);
         // A TS/JS value named like a class is at best an instance of it, and
         // an instance reaches no static method (#3429): ky's `ky.create(…)`,
@@ -38040,23 +38040,26 @@ function tsFieldCall(
  * `kind` picks between a Ruby class's two methods of the name, `def self.m`
  * and `def m`, which share one qualified name (rubyMethodsOfKindFirst).
  */
-function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string, kind?: RubyMethodKind): Node | undefined {
-  const methods = rubyMethodsOfKindFirst(nodesInFile.filter((n) => n.kind === 'method' && n.name === methodName), kind);
-  const exact = `${classNode.qualifiedName}::${methodName}`;
-  const byName = `${classNode.name}::${methodName}`;
-  const found =
-    methods.find((n) => n.qualifiedName === exact) ??
-    methods.find((n) => n.qualifiedName === byName || n.qualifiedName.endsWith(`::${byName}`));
+function findOwnMethod(classNode: Node, methodName: string, context: ResolutionContext, kind?: RubyMethodKind): Node | undefined {
+  const bySpelling = fileMethodMap(classNode.filePath, context);
+  function own(spelling: string): Node | undefined {
+    const methods = rubyMethodsOfKindFirst(bySpelling.get(spelling) ?? [], kind);
+    const exact = `${classNode.qualifiedName}::${spelling}`;
+    const byName = `${classNode.name}::${spelling}`;
+    return methods.find((n) => n.qualifiedName === exact) ??
+      methods.find((n) => n.qualifiedName === byName || n.qualifiedName.endsWith(`::${byName}`));
+  }
+
+  const found = own(methodName);
   if (found || classNode.language !== 'php') return found;
   // PHP reads a method name without regard to case (#3297): `$c->GetRate()`
-  // calls `getRate()`. Try each spelling the file declares for it.
-  const lower = methodName.toLowerCase();
-  const spellings = new Set(nodesInFile
-    .filter((n) => n.kind === 'method' && n.language === 'php' && n.name !== methodName && n.name.toLowerCase() === lower)
-    .map((n) => n.name));
-  for (const declared of spellings) {
-    const own = findOwnMethod(nodesInFile, classNode, declared, kind);
-    if (own) return own;
+  // calls `getRate()`. Try each other spelling once, even if none belongs to this class.
+  const tried = new Set([methodName]);
+  for (const { name } of fileMethodsNamed(classNode.filePath, methodName, context)) {
+    if (tried.has(name)) continue;
+    tried.add(name);
+    const method = own(name);
+    if (method) return method;
   }
   return undefined;
 }
@@ -38070,7 +38073,7 @@ function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string,
  * class's ancestors are the declarations that file runs with.
  */
 function classStrategyMethod(classNode: Node, methodName: string, context: ResolutionContext, kind?: RubyMethodKind, from?: string): Node | undefined {
-  const own = findOwnMethod(context.getNodesInFile(classNode.filePath), classNode, methodName, kind);
+  const own = findOwnMethod(classNode, methodName, context, kind);
   if (own) return own;
   if (classNode.language === 'ruby') return rubyAncestorMethod(classNode.qualifiedName, methodName, context, kind, from) ?? undefined;
   if (classNode.language === 'php') return phpAncestorMethod(classNode, methodName, context) ?? undefined;
