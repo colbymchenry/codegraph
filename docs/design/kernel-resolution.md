@@ -334,15 +334,18 @@ column, takes a raw string's delimiter only within 16 units with no white space,
 a line only for a range wider than 0; `cppLiteralsBlanked` blanks a raw range whole, past the line's
 end too, and counts an entry with no ranges as an entry.
 
-**Where the reference reads more than the text.** Each of these is kept equal in output and made
-linear in the port; the reference is not fixed here (the growth table below measures them):
-`BlankedText.blank` looks for the next `\n` past each blanked range (a text of one line with many
-comments reads to its end for each); a `/` that may open a regex literal and does not close is read
-to the end of its line from each such `/` (blankStringContents, templateLiteralTextAt and jsxCode's
-`regexEnd`; the port's `SlashScan` keeps its answers by offset and class once it has read past twice
-the text); `cppNonCodeLines`'s `seek` and `mark` look past the range for a `\n` and count `\r`s from
-the line's start for each mark, and look for the `(` after each `R"` to the end of the file (only 17
-units can give a delimiter); `cppLiteralsBlanked` tests each quote against every range of its line.
+**Repeated scans.** Both readers now limit `BlankedText.blank` to the blanked range.
+In TypeScript, once failed regex searches have covered the length of the input,
+`blankStringContents` and `templateLiteralTextAt` record each unescaped offset they visit
+separately inside and outside a character class. Both skip past a match, so a repeated visit
+in the same state means the earlier search failed. The port's `SlashScan` keeps its answers
+by offset and class once it has read past twice the length of the text.
+
+In the TypeScript reference, `jsxCode`'s `regexEnd` still scans to the line end from each
+possible regex opener that does not close. In `cppNonCodeLines`, `seek` and `mark` look past the
+range for a `\n`, count `\r`s from the line's start for each mark, and look for the `(` after each
+`R"` to the end of the file (only 17 units can give a delimiter). `cppLiteralsBlanked` tests
+each quote against every range of its line.
 
 **Steps** (`debugResolveStep`): each function by its reference's name (`stripCommentsForRegex` with
 the language as `arg`, `blankStringContents`, `blankStringContentsRegexLiterals`,
@@ -384,7 +387,8 @@ milliseconds, median of three interleaved runs, the port's time taken inside the
 answer written as JSON; one Apple silicon machine under the heavy lock, with other jobs' single-core
 sweeps beside it). The port is linear on all 208: 3.9 MB costs 9 to 21 times 0.3 MB (13 for
 linear), the widest being `templateLiteralTextAt` on strings, whose step asks the answer at every
-offset (a binary search each). The reference is not linear on these shapes (a size is skipped when
+offset (a binary search each). The reference timings below predate the TypeScript comment and
+regex scan fixes. The reference showed nonlinear growth on these shapes (a size is skipped when
 the last time grown with the square of the size would pass 20 seconds):
 
 | Function | Shape | Reference | Port |

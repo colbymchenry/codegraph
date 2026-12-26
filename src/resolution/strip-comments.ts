@@ -31,6 +31,36 @@
 export const REGEX_START_BEFORE = /(?:^|[=(:,)!&|?;{}\[\]+*%~^<>-]|\b(?:return|throw|case|yield|await|else|do|typeof|void|delete|new|in|of|instanceof))\s*$/;
 
 /**
+ * Both callers try opening slashes in order and skip a whole regex on
+ * success. So any state reached twice must have failed the first time.
+ * Only keep states once failed searches have read a file's worth of text.
+ */
+function makeRegexCloser(src: string): (start: number) => number {
+  let missed = 0;
+  let seen: Uint8Array | undefined;
+  return start => {
+    let state = 1; // bit 1 outside a character class, bit 2 inside
+    let i = start + 1;
+    for (; i < src.length; i++) {
+      const c = src[i];
+      if (c === '\n') break;
+      if (seen) {
+        if (seen[i]! & state) return -1;
+        seen[i] = seen[i]! | state;
+      }
+      // Skip the escaped character (even a newline) without marking it.
+      if (c === '\\') i++;
+      else if (c === '[') state = 2;
+      else if (c === ']') state = 1;
+      else if (c === '/' && state === 1) return i;
+    }
+    missed += i - start;
+    if (!seen && missed > src.length) seen = new Uint8Array(src.length);
+    return -1;
+  };
+}
+
+/**
  * Blank string contents while preserving quotes and offsets. Template
  * interpolations are blanked too; callers checking executable expressions
  * must conservatively inspect those expressions in the original source.
@@ -38,6 +68,7 @@ export const REGEX_START_BEFORE = /(?:^|[=(:,)!&|?;{}\[\]+*%~^<>-]|\b(?:return|t
  * closing `/` of every span read as a regex literal (left as is).
  */
 export function blankStringContents(text: string, regexLiterals?: number[]): string {
+  const regexClose = makeRegexCloser(text);
   // Blanked runs are spaces, and the text between them is copied by the
   // slice, as BlankedText does for the strippers.
   const parts: string[] = [];
@@ -54,15 +85,8 @@ export function blankStringContents(text: string, regexLiterals?: number[]): str
     // A quote inside a JS regex is data, not the beginning of a string.
     // Expression-start punctuation and keywords distinguish these from division.
     if (c === '/' && REGEX_START_BEFORE.test(text.slice(Math.max(0, i - 32), i))) {
-      let end = i + 1;
-      let inClass = false;
-      for (; end < n && text[end] !== '\n'; end++) {
-        if (text[end] === '\\') { end++; continue; }
-        if (text[end] === '[') inClass = true;
-        if (text[end] === ']') inClass = false;
-        if (text[end] === '/' && !inClass) break;
-      }
-      if (end < n && text[end] === '/') {
+      const end = regexClose(i);
+      if (end >= 0) {
         regexLiterals?.push(i, end);
         i = end + 1;
         continue;
@@ -125,6 +149,7 @@ function slashOpensRegex(src: string, at: number): boolean {
  * regex literals, which may hold a backtick (`/[`]/`).
  */
 export function templateLiteralTextAt(src: string): ((at: number) => boolean) | null {
+  const regexClose = makeRegexCloser(src);
   /** Template text spans, `[start, end)` pairs in order. */
   const spans: number[] = [];
   /** Innermost last: an open template's current text start, or an open `${…}`'s unclosed braces. */
@@ -154,16 +179,8 @@ export function templateLiteralTextAt(src: string): ((at: number) => boolean) | 
       const close = src.indexOf('*/', i + 2);
       i = close < 0 ? n : close + 1;
     } else if (c === '/' && slashOpensRegex(src, i)) {
-      let inClass = false;
-      for (let j = i + 1; j < n && src[j] !== '\n'; j++) {
-        if (src[j] === '\\') j++;
-        else if (src[j] === '[') inClass = true;
-        else if (src[j] === ']') inClass = false;
-        else if (src[j] === '/' && !inClass) {
-          i = j;
-          break;
-        }
-      }
+      const end = regexClose(i);
+      if (end >= 0) i = end;
     } else if (top && c === '{') top.braces++;
     else if (top && c === '}' && top.braces-- === 0) {
       open.pop();
@@ -245,7 +262,8 @@ class BlankedText {
     const { src, parts } = this;
     parts.push(src.slice(this.copied, start));
     let at = start;
-    for (let nl = src.indexOf('\n', at); nl >= 0 && nl < end; nl = src.indexOf('\n', at)) {
+    for (let nl = start; nl < end; nl++) {
+      if (src[nl] !== '\n') continue;
       parts.push(' '.repeat(nl - at), '\n');
       at = nl + 1;
     }

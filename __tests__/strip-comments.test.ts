@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { stripCommentsForRegex, templateLiteralTextAt } from '../src/resolution/strip-comments';
+import { blankStringContents, stripCommentsForRegex, templateLiteralTextAt } from '../src/resolution/strip-comments';
 
 describe('stripCommentsForRegex', () => {
   it('python: strips line comments', () => {
@@ -184,5 +184,72 @@ describe('templateLiteralTextAt', () => {
 
   it('gives up when a template never closes', () => {
     expect(inText('if (ok) /`/.test(s)\nAFTER', 'AFTER')).toBeNull();
+  });
+});
+
+describe('long lines without a final newline', () => {
+  // Count character reads, including the distance searched by indexOf, so
+  // the bound does not depend on the speed or load of the machine.
+  function counted(src: string) {
+    let reads = 0;
+    const text = new Proxy(new String(src), {
+      get(target, key) {
+        if (key === 'indexOf') return (needle: string, start = 0) => {
+          const end = src.indexOf(needle, start);
+          reads += (end < 0 ? src.length : end + needle.length) - start;
+          return end;
+        };
+        if (key === 'slice') return (start: number, end?: number) => {
+          const part = src.slice(start, end);
+          reads += part.length;
+          return part;
+        };
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key);
+      },
+    }) as unknown as string;
+    return { text, reads: () => reads };
+  }
+
+  it('bounds newline searches across short block comments', () => {
+    const comments = '/*x*/'.repeat(256);
+    const live = 'live("/*keep*/")';
+    const src = comments + live;
+    const input = counted(src);
+    const out = stripCommentsForRegex(input.text, 'typescript');
+    expect(out).toBe(' '.repeat(comments.length) + live);
+    expect(input.reads()).toBeLessThan(16 * src.length);
+  });
+
+  const prefix = 'x=/[;'.repeat(256);
+  const line = prefix + '`text ${code}`; live()';
+
+  it('bounds failed regex scans while blanking strings', () => {
+    const input = counted(line);
+    const offsets: number[] = [];
+    const out = blankStringContents(input.text, offsets);
+    expect(out).toBe(prefix + '`            `; live()');
+    expect(offsets).toEqual([]);
+    expect(input.reads()).toBeLessThan(16 * line.length);
+  });
+
+  it('bounds failed regex scans while locating template text', () => {
+    const input = counted(line);
+    const at = templateLiteralTextAt(input.text)!;
+    expect(at(prefix.length)).toBe(false);
+    expect(at(prefix.length + 1)).toBe(true);
+    expect(at(line.indexOf('code'))).toBe(false);
+    expect(at(line.indexOf('live'))).toBe(false);
+    expect(input.reads()).toBeLessThan(16 * line.length);
+  });
+
+  it('still finds a regex outside the failed scan’s class and distinguishes division', () => {
+    const start = prefix + 'n / "div"; r=';
+    const regex = '/a\\/`"/';
+    const src = start + regex + '; `tail`';
+    const offsets: number[] = [];
+    expect(blankStringContents(src, offsets)).toBe(prefix + 'n / "   "; r=' + regex + '; `    `');
+    expect(offsets).toEqual([start.length, start.length + regex.length - 1]);
+    expect(templateLiteralTextAt(src)?.(src.indexOf('tail'))).toBe(true);
   });
 });
