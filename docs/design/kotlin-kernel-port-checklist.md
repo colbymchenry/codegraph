@@ -480,6 +480,10 @@ Hooks ABSENT (the walker must NOT do these): `preParse`, `resolveName`,
   additive.
 - **`expect fun` has no body** → resolveBody null → no body walk; node still
   minted with dec=["expect"]. Interface bodiless methods likewise.
+  Parameter defaults are walked all the same, with the function in scope and
+  before any body: `parameterDefaults` (kotlin.ts; kernel
+  `visit_parameter_defaults`), since a default runs when a call leaves the
+  argument out (#3776).
 - Nested named `fun` inside a body → visitFunctionBody:5245 →
   extractFunction → a `function` node contained by the enclosing
   function/method (QN `…::caller::localFn`), receiver check applies (a

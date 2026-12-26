@@ -192,6 +192,22 @@ function kotlinClassHeaderCode(node: SyntaxNode): SyntaxNode[] {
   return out;
 }
 
+/**
+ * The default values in a function's parameter list, in source order. The
+ * grammar puts each beside its parameter: `parameter`, `=`, the expression.
+ */
+function kotlinParameterDefaults(node: SyntaxNode): SyntaxNode[] {
+  const out: SyntaxNode[] = [];
+  const params = node.namedChildren.find((c) => c?.type === 'function_value_parameters');
+  let afterEquals = false;
+  for (const c of params ? childrenOf(params) : []) {
+    if (!c || c.type === 'line_comment' || c.type === 'multiline_comment') continue;
+    if (afterEquals && c.isNamed) out.push(c);
+    afterEquals = c.type === '=';
+  }
+  return out;
+}
+
 /** Check if a node matches the `fun interface` misparse pattern */
 function isFunInterfaceNode(node: SyntaxNode): boolean {
   let hasFun = false;
@@ -503,6 +519,7 @@ export const kotlinExtractor: LanguageExtractor = {
     return null;
   },
   classHeaderCode: kotlinClassHeaderCode,
+  parameterDefaults: kotlinParameterDefaults,
   classifyClassNode: (node) => {
     // Kotlin reuses class_declaration for classes, interfaces, and enums.
     // Detect by checking for keyword children:
