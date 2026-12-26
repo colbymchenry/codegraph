@@ -1800,6 +1800,9 @@ program
       const cg = await openIndexToRead(projectPath);
       const { ToolHandler } = await import('../mcp/tools');
       const handler = new ToolHandler(cg);
+      // The worktree-mismatch notice compares the index against the requested
+      // project, not the process cwd, when --path names another worktree.
+      if (options.path) handler.setDefaultProjectHint(projectPath);
 
       const args: Record<string, unknown> = { query: queryParts.join(' ') };
       if (options.maxFiles) args.maxFiles = parseInt(options.maxFiles, 10);
@@ -2103,6 +2106,8 @@ program
       const cg = await openIndexToRead(projectPath);
       const { ToolHandler } = await import('../mcp/tools');
       const handler = new ToolHandler(cg);
+      // Same as explore: judge the worktree mismatch from --path, not cwd.
+      if (options.path) handler.setDefaultProjectHint(projectPath);
 
       // A name with a path separator is a file read; otherwise a symbol
       // (use --file for basename-only file reads or to pin an overload).
