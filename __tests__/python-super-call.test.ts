@@ -465,4 +465,157 @@ describe.each(ARMS)('a Python call through super() ($arm)', ({ env }) => {
     });
     expect(callees('Mixin::run')).toEqual([]);
   });
+
+  it('stops at a base that binds the name without a def', async () => {
+    const files = (binding: string[]): Record<string, string[]> => ({
+      'bind.py': [
+        'def helper(self):',
+        '    return 0',
+        '',
+        'class P1:',
+        ...binding,
+        '',
+        'class P2:',
+        '    def run(self):',
+        '        return 2',
+        '',
+        'class C(P1, P2):',
+        '    def run(self):',
+        '        return super().run()',
+      ],
+    });
+    for (const binding of [
+      ['    run = helper'],
+      ['    run = None'],
+      ['    run = lambda self: 1'],
+      ['    run: object = helper'],
+      ['    other = run = helper'],
+      ['    from lib import run'],
+      ['    if helper:', '        run = helper'],
+      ['    class run:', '        pass'],
+    ]) {
+      await index(files(binding));
+      expect(callees('C::run'), binding.join('|')).toEqual([]);
+      cg.destroy();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+    // An annotation alone binds nothing, nor does a use of the name, an instance's attribute or a nested def's local.
+    await index(files([
+      '    run: object',
+      '    table = dict(run=1)',
+      '    def __init__(self):',
+      '        self.run = 1',
+      '        run = 2',
+    ]));
+    expect(callees('C::run')).toEqual(['P2::run']);
+  });
+
+  it('reads the arguments of super over the lines they are on', async () => {
+    await index({
+      'split.py': [
+        'class P1:',
+        '    def run(self):',
+        '        return 1',
+        '',
+        'class P2(P1):',
+        '    def run(self):',
+        '        return 2',
+        '',
+        'class M(P2):',
+        '    def other(self):',
+        '        return super(',
+        '            P2, self',
+        '        ).run()',
+        '',
+        '    def own(self):',
+        '        return super(  # the class, itself',
+        '            M,',
+        '            self,',
+        '        ).run()',
+        '',
+        '    def bare(self):',
+        '        return super(',
+        '        ).run()',
+        '',
+        '    def typed(self):',
+        '        return super(type(self), self).run()',
+        '',
+        '    def cell(self):',
+        '        return super(__class__, self).run()',
+      ],
+    });
+    expect(callees('M::other')).toEqual([]);
+    expect(callees('M::own')).toEqual(['P2::run']);
+    expect(callees('M::bare')).toEqual(['P2::run']);
+    expect(callees('M::typed')).toEqual([]);
+    expect(callees('M::cell')).toEqual(['P2::run']);
+  });
+
+  it('puts an outside class that two bases share after both', async () => {
+    await index({
+      'pkg/__init__.py': [''],
+      'pkg/a.py': [
+        'from django.db import models',
+        '',
+        'class A(models.Model):',
+        '    pass',
+        '',
+        'class Failed(Exception):',
+        '    pass',
+      ],
+      'pkg/b.py': [
+        'from django.db.models import Model as Row',
+        '',
+        'class B(Row):',
+        '    def save(self):',
+        '        return 1',
+        '',
+        'class Coded(Exception):',
+        '    def code(self):',
+        '        return 2',
+      ],
+      'pkg/c.py': [
+        'from pkg.a import A, Failed',
+        'from pkg.b import B, Coded',
+        '',
+        'class C(A, B):',
+        '    def save(self):',
+        '        return super().save()',
+        '',
+        'class E(Failed, Coded):',
+        '    def code(self):',
+        '        return super().code()',
+      ],
+    });
+    expect(callees('C::save')).toEqual(['B::save']);
+    expect(callees('E::code')).toEqual(['Coded::code']);
+  });
+
+  it('keeps outside classes apart when they only look alike', async () => {
+    const pair = (first: string[], a: string, second: string[], b: string): Record<string, string[]> => ({
+      'one.py': [...first, `class A(${a}):`, '    pass'],
+      'two.py': [...second, `class B(${b}):`, '    def save(self):', '        return 1'],
+      'three.py': ['from one import A', 'from two import B', '', 'class C(A, B):', '    def save(self):', '        return super().save()'],
+    });
+    for (const files of [
+      pair(['from django.db.models import Model'], 'Model', ['from peewee import Model'], 'Model'),
+      pair(['from collections import namedtuple'], "namedtuple('X', 'a')", ['from collections import namedtuple'], "namedtuple('Y', 'b')"),
+      pair(['from errors import *'], 'Failure', ['from faults import *'], 'Failure'),
+      pair(['import lib'], 'lib.Base', ['import lib'], 'lib.sub.Base'),
+    ]) {
+      await index(files);
+      expect(callees('C::save'), files['one.py']!.join('|')).toEqual([]);
+      cg.destroy();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+    await index({ 'last.py': ['class A:', '    def run(self): pass'] });
+  });
+
+  it('reads each class of stacked diamonds once', async () => {
+    const lines = ['class L0:', '    def run(self):', '        return 0'];
+    for (let i = 1; i <= 24; i++) lines.push(`class A${i}(L${i - 1}):`, '    pass', `class B${i}(L${i - 1}):`, '    pass', `class L${i}(A${i}, B${i}):`, '    pass');
+    lines.push('class Z(L24):', '    def run(self):', '        return super().run()');
+    await index({ 'stacked.py': lines });
+    expect(callees('Z::run')).toEqual(['L0::run']);
+  }, 30_000);
 });

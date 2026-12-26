@@ -16,12 +16,16 @@
  * on a `Both(Left, Right)`, it's `Right.run`. What a `Left` runs is still the
  * edge here, since the call really does that, and the sibling goes unlinked.
  */
+import * as path from 'path';
 import type { Node } from '../types';
+import { importsBoundTo } from './import-lookup';
+import { pythonClassAssigns, pythonStarImports } from './name-matcher';
+import { nodesAroundLine, nodesNamed } from './nodes-around';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 
 const SUPER_CALL = /^super\(\)\.([A-Za-z_]\w*)$/;
-/** The first `super(…)` of a text, with the class the two-argument form names. */
-const SUPER_FORM = /\bsuper\s*\(\s*(?:(?:\w+\.)*(\w+)\s*,)?/;
+/** How many lines the arguments of one `super(…)` are read over. */
+const MOST_ARGUMENT_LINES = 40;
 /** Bases with no method of their own for a project's `super()` to reach. */
 const EMPTY_BASES = new Set(['object', 'ABC', 'Generic', 'Protocol']);
 /** What `Generic` and `Protocol` do define: for these names each is a base like any from outside. */
@@ -33,12 +37,20 @@ interface Entry {
   cls: Node | null;
 }
 
-/** A base as the class header writes it: where it starts, and its dotted name (null for `*bases`). */
+/**
+ * A base as the class header writes it: where it starts, its dotted name (null
+ * for `*bases`), and whether that name is all of it, but for a subscript:
+ * `Row`, `Row[int]`, and not `namedtuple('Row', 'a')`.
+ */
 interface WrittenBase {
   line: number;
   column: number;
   name: string | null;
+  plain: boolean;
 }
+
+/** What each class of one walk came to: a hierarchy reaches the same class along many paths. */
+type Seen = Map<string, Entry[] | null>;
 
 /** Whether a base with no node can be stepped over when looking for `method`. */
 function definesNothing(base: string, method: string): boolean {
@@ -83,11 +95,35 @@ function writtenBases(cls: Node, context: ResolutionContext): WrittenBase[] | nu
       if (expecting && depth === 1 && !/\s/.test(ch)) {
         expecting = false;
         const rest = text.slice(c);
-        if (!/^\w+\s*=(?!=)/.test(rest)) bases.push({ line: row + 1, column: c, name: /^[\w.]+/.exec(rest)?.[0] ?? null });
+        const name = /^[\w.]+/.exec(rest)?.[0] ?? null;
+        const plain = name !== null && /^\s*(?:[,)[#]|$)/.test(rest.slice(name.length));
+        if (!/^\w+\s*=(?!=)/.test(rest)) bases.push({ line: row + 1, column: c, name, plain });
       }
     }
   }
   return null;
+}
+
+/**
+ * Which class from outside a base is, so that two classes naming the same one
+ * share it: Python puts it after both. That is the path it is imported by, or
+ * its name where the file binds that nowhere and it can only be a builtin.
+ * Null when that can't be told; the base is then like no other.
+ */
+function outsideClass(base: WrittenBase, cls: Node, context: ResolutionContext): string | null {
+  if (base.name === null || !base.plain) return null;
+  const dot = base.name.indexOf('.');
+  const first = dot < 0 ? base.name : base.name.slice(0, dot);
+  if (nodesNamed(context, cls.filePath, first).some((n) => n.name === first && n.kind !== 'import')) return null;
+  const imports = importsBoundTo(context.getImportMappings(cls.filePath, 'python'), first);
+  // `from a import X` in a `try` and `from b import X` in its `except`: either one.
+  const paths = new Set(imports.map((imp) => {
+    const from = imp.source.startsWith('.') ? `${path.posix.dirname(cls.filePath)}/${imp.source}` : imp.source;
+    return (imp.isNamespace ? from : `${from}.${imp.exportedName}`) + base.name!.slice(first.length);
+  }));
+  if (paths.size > 1) return null;
+  if (paths.size === 1) return [...paths][0]!;
+  return pythonStarImports(cls.filePath, context) ? null : base.name;
 }
 
 /**
@@ -104,20 +140,27 @@ function basesOf(cls: Node, method: string, context: ResolutionContext): Entry[]
     const target = edges.find((e) => e.line === base.line && e.column === base.column)?.target;
     if (target?.kind === 'class') bases.push({ id: target.id, cls: target });
     else if (!target && definesNothing(base.name?.split('.').pop() ?? '', method)) return;
-    else bases.push({ id: `${cls.id}?${i}`, cls: null });
+    else bases.push({ id: `?${(target ? null : outsideClass(base, cls, context)) ?? `${cls.id}?${i}`}`, cls: null });
   });
   return bases;
 }
 
 /** C3, Python's linearization. Null for a hierarchy Python would refuse, or one that loops. */
-function linearization(entry: Entry, method: string, context: ResolutionContext, active: Set<string>): Entry[] | null {
+function linearization(entry: Entry, method: string, context: ResolutionContext, seen: Seen): Entry[] | null {
   if (!entry.cls) return [entry];
-  if (active.has(entry.id)) return null;
-  const bases = basesOf(entry.cls, method, context);
+  const known = seen.get(entry.id);
+  if (known !== undefined) return known;
+  // What a class that comes back to itself finds.
+  seen.set(entry.id, null);
+  const order = linearized(entry, entry.cls, method, context, seen);
+  seen.set(entry.id, order);
+  return order;
+}
+
+function linearized(entry: Entry, cls: Node, method: string, context: ResolutionContext, seen: Seen): Entry[] | null {
+  const bases = basesOf(cls, method, context);
   if (!bases) return null;
-  active.add(entry.id);
-  const parents = bases.map((base) => linearization(base, method, context, active));
-  active.delete(entry.id);
+  const parents = bases.map((base) => linearization(base, method, context, seen));
   if (parents.some((p) => p === null)) return null;
 
   const order = [entry];
@@ -135,30 +178,71 @@ function linearization(entry: Entry, method: string, context: ResolutionContext,
 /** The innermost class around a line of a file. */
 function classAround(ref: UnresolvedRef, context: ResolutionContext): Node | null {
   let found: Node | null = null;
-  for (const n of context.getNodesInFile(ref.filePath)) {
+  for (const n of nodesAroundLine(context, ref.filePath, ref.line)) {
     if (n.kind === 'class' && n.startLine <= ref.line && n.endLine >= ref.line && (!found || n.startLine > found.startLine)) found = n;
   }
   return found;
+}
+
+/**
+ * What a `super(…)` starting at the ref is given, up to its closing bracket on
+ * whichever line that is, without comments. Null when it can't be read.
+ */
+function superArguments(ref: UnresolvedRef, context: ResolutionContext): string | null {
+  const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/) ?? [];
+  let text = '';
+  let depth = 0;
+  for (let row = ref.line - 1; row < Math.min(lines.length, ref.line - 1 + MOST_ARGUMENT_LINES); row++) {
+    const line = lines[row]!;
+    let from = 0;
+    if (row === ref.line - 1) {
+      // From the ref's own column: a line can hold another `super` in the other form.
+      const open = /\bsuper\s*\(/g;
+      open.lastIndex = Math.max(0, ref.column);
+      if (!open.exec(line)) return null;
+      from = open.lastIndex;
+      depth = 1;
+    }
+    for (let c = from; c < line.length; c++) {
+      const ch = line[c]!;
+      if (ch === '#') break;
+      if (ch === '"' || ch === "'") return null;
+      if (ch === '(' || ch === '[' || ch === '{') depth++;
+      else if ((ch === ')' || ch === ']' || ch === '}') && --depth === 0) return text.trim();
+      text += ch;
+    }
+    text += ' ';
+  }
+  return null;
+}
+
+/** Whether a call's `super(…)` starts from the class it is written in: `super()`, or that class named first. */
+function startsFrom(cls: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const given = superArguments(ref, context);
+  if (given === null) return false;
+  if (given === '') return true;
+  // `super(Other, self)` starts past a class that isn't the caller's, and
+  // `super(type(self), self)` past whichever one the instance is of.
+  const named = /^(?:\w+\s*\.\s*)*(\w+)\s*,/.exec(given)?.[1];
+  return named === cls.name || named === '__class__';
 }
 
 export function matchPythonSuperCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const name = SUPER_CALL.exec(ref.referenceName)?.[1];
   const cls = name ? classAround(ref, context) : null;
   if (!name || !cls) return null;
-  // `super(Other, self)` starts somewhere else in the order, past a class that isn't the caller's.
-  // Read from the ref's own column: a line can hold another `super` in the other form.
-  const line = (context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/))?.[ref.line - 1] ?? '';
-  const named = SUPER_FORM.exec(line.slice(Math.max(0, ref.column)))?.[1];
-  if (named !== undefined && named !== cls.name) return null;
+  if (!startsFrom(cls, ref, context)) return null;
 
-  for (const entry of (linearization({ id: cls.id, cls }, name, context, new Set()) ?? []).slice(1)) {
+  for (const entry of (linearization({ id: cls.id, cls }, name, context, new Map()) ?? []).slice(1)) {
     if (!entry.cls) return null;
     const base = entry.cls;
     // The last `def` of a name in a class body is the one the name holds, below any `@overload` stubs.
-    const defined = context.getNodesInFile(base.filePath)
+    const defined = nodesNamed(context, base.filePath, name)
       .filter((n) => n.kind === 'method' && n.name === name && n.qualifiedName === `${base.qualifiedName}::${name}`)
       .sort((a, b) => b.startLine - a.startLine)[0];
     if (defined) return { original: ref, targetNodeId: defined.id, confidence: 0.95, resolvedBy: 'instance-method' };
+    // `run = helper` in its body is what runs, and what that is can't be told.
+    if (pythonClassAssigns(base, name, context)) return null;
   }
   return null;
 }
