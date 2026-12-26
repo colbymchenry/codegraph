@@ -351,7 +351,7 @@ export function mutate(model, recorded, seed) {
 const HELPER_NAMES = [
   'goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias',
   'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember',
-  'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile',
+  'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile', 'javaNewQualified',
 ];
 
 /** A helper's argument as the kernel writes it (a node as its id), and its answer as the route writes it. */
@@ -363,6 +363,8 @@ function helperCall(name, args) {
     return rest;
   };
   switch (name) {
+    case 'javaNewQualified':
+      return { arg: 'null', encode: (v) => JSON.stringify(v) };
     case 'goRefQualifier':
     case 'rustPathTarget':
       return { arg: 'null', encode: (v) => (name === 'rustPathTarget' ? JSON.stringify(v?.id ?? null) : v === undefined ? undefined : JSON.stringify(v)) };

@@ -434,7 +434,7 @@ pub trait Context {
 /// `process.cwd()` and `process.env['=' + device]` for Node's `path` (jspath.rs).
 /// The rest are the name matcher's functions `resolveViaImport` calls (RES-5),
 /// until the name-matching packages port them.
-pub const HELPERS: [&str; 20] = [
+pub const HELPERS: [&str; 21] = [
     "resolveCppAliasedType",
     "processCwd",
     "driveCwd",
@@ -456,6 +456,8 @@ pub const HELPERS: [&str; 20] = [
     "isRustNameFromStd",
     "jsReceiverTypeFile",
     "inferLocalReceiverType",
+    // Java's branch of resolveViaImport (via_import_jvm.rs): whether a construction writes a qualifier (#3722).
+    "javaNewQualified",
 ];
 pub const HELPER_BASE: u32 = 64;
 
@@ -481,6 +483,7 @@ pub enum Helper {
     IsRustNameFromStd,
     JsReceiverTypeFile,
     InferLocalReceiverType,
+    JavaNewQualified,
 }
 
 impl Helper {
@@ -507,6 +510,7 @@ impl Helper {
             IsRustNameFromStd,
             JsReceiverTypeFile,
             InferLocalReceiverType,
+            JavaNewQualified,
         ]
         .into_iter()
         .find(|h| h.name() == name)
