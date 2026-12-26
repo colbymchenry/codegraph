@@ -247,14 +247,90 @@ export function hasMpegTsExtension(filePath: string): boolean {
  * JSON templates count only when it is given, since telling a theme apart takes
  * a look at the files beside them (see `isShopifyLiquidJson`).
  */
+function fileName(filePath: string): string {
+  const slash = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+  return slash >= 0 ? filePath.slice(slash + 1) : filePath;
+}
+
+/** Lowercase `.extension` of `filePath`'s basename, or '' when it has none. */
+function extensionOf(filePath: string): string {
+  const base = fileName(filePath);
+  const dot = base.lastIndexOf('.');
+  return dot >= 0 ? base.slice(dot).toLowerCase() : '';
+}
+
+const SHEBANG_LANGUAGES: Record<string, Language> = {
+  node: 'javascript',
+  nodejs: 'javascript',
+  bun: 'typescript',
+  deno: 'typescript',
+  'ts-node': 'typescript',
+  tsx: 'typescript',
+  ruby: 'ruby',
+  php: 'php',
+  lua: 'lua',
+  luajit: 'lua',
+  rscript: 'r',
+  swift: 'swift',
+  dart: 'dart',
+  kotlin: 'kotlin',
+  kotlinc: 'kotlin',
+  scala: 'scala',
+  escript: 'erlang',
+};
+
+/**
+ * Language named by a script's `#!` line, or 'unknown'. Handles both a direct
+ * interpreter (`#!/usr/bin/python3`) and `env` (`#!/usr/bin/env -S python3 -u`,
+ * `env VAR=1 node`). Interpreters without a CodeGraph grammar (shells, perl)
+ * stay 'unknown'.
+ */
+export function detectShebangLanguage(source: string | undefined): Language {
+  if (!source || !source.startsWith('#!')) return 'unknown';
+  const line = source.slice(2).split(/\r?\n/, 1)[0]?.trim() ?? '';
+  const tokens = line.split(/\s+/).filter(Boolean).map((t) => t.replace(/^['"]|['"]$/g, ''));
+  if (tokens.length === 0) return 'unknown';
+  let command = fileName(tokens[0]!).toLowerCase();
+  if (command === 'env') {
+    for (let i = 1; i < tokens.length; i++) {
+      const arg = tokens[i]!;
+      if (arg.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) continue;
+      command = fileName(arg).toLowerCase();
+      break;
+    }
+  }
+  if (command === 'python' || /^python\d+(?:\.\d+)*$/.test(command)) return 'python';
+  return SHEBANG_LANGUAGES[command] ?? 'unknown';
+}
+
+/** Read at most the first 256 bytes of a project file for its `#!` line. */
+function shebangLanguageOfFile(filePath: string, rootDir?: string): Language {
+  if (!rootDir) return 'unknown';
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(path.isAbsolute(filePath) ? filePath : path.join(rootDir, filePath), 'r');
+    const head = Buffer.alloc(256);
+    const n = fs.readSync(fd, head, 0, head.length, 0);
+    return detectShebangLanguage(head.toString('utf8', 0, n));
+  } catch {
+    return 'unknown';
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore close errors */ }
+    }
+  }
+}
+
 export function isSourceFile(filePath: string, overrides?: Record<string, Language>, rootDir?: string): boolean {
   if (isPlayRoutesFile(filePath)) return true; // Play `conf/routes` is extensionless
   if (isShopifyLiquidJson(filePath, rootDir)) return true; // Shopify OS 2.0 JSON templates / section groups
   if (isErlangAppFile(filePath)) return true; // OTP `.app`/`.app.src` resource files
-  const dot = filePath.lastIndexOf('.');
-  if (dot < 0) return false;
-  const ext = filePath.slice(dot).toLowerCase();
-  return ext in EXTENSION_MAP || (!!overrides && ext in overrides);
+  const ext = extensionOf(filePath);
+  if (ext in EXTENSION_MAP || (!!overrides && ext in overrides)) return true;
+  if (ext !== '') return false;
+  // Extensionless executable scripts (bin/land, hooks/post-checkout, ...):
+  // their shebang names the parser. Needs rootDir to read the first line.
+  return shebangLanguageOfFile(filePath, rootDir) !== 'unknown';
 }
 
 /**
@@ -608,14 +684,22 @@ export function detectLanguage(filePath: string, source?: string, overrides?: Re
   // Play `conf/routes` has no grammar — route through the no-symbol path; the
   // Play framework resolver extracts route nodes from it.
   if (isPlayRoutesFile(filePath)) return 'yaml';
-  const ext = filePath.substring(filePath.lastIndexOf('.')).toLowerCase();
+  const ext = extensionOf(filePath);
   // A Shopify theme's OS 2.0 JSON templates / section groups → the Liquid
   // extractor (it links each section `"type"` to its `sections/<type>.liquid`).
   if (isShopifyLiquidJson(filePath, rootDir)) return 'liquid';
   // OTP `.app`/`.app.src` resource files — Erlang terms the grammar parses as
   // top-level expressions (last-dot ext `.src` is too generic for the map).
   if (isErlangAppFile(filePath)) return 'erlang';
-  const lang = (overrides && overrides[ext]) || EXTENSION_MAP[ext] || 'unknown';
+  let lang: Language = 'unknown';
+  if (ext && overrides && overrides[ext]) lang = overrides[ext];
+  else if (ext && EXTENSION_MAP[ext]) lang = EXTENSION_MAP[ext];
+  else if (!ext) {
+    // Extensionless script: read its shebang, from `source` at parse time or
+    // from the file when only `rootDir` is known (preload / change detection).
+    const shebang = source !== undefined ? detectShebangLanguage(source) : shebangLanguageOfFile(filePath, rootDir);
+    if (shebang !== 'unknown') lang = shebang;
+  }
 
   // A Flow-typed `.js` (`// @flow` in its leading comments) parses as TSX:
   // the JavaScript grammar can't read its annotations — `render(): React.Node`
