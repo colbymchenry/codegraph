@@ -12,6 +12,7 @@ import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
+import { javaLambdaAt, javaLocalWrittenAt, scanJavaLambdas, type JavaLambda, type JavaLambdas } from './java-lambdas';
 import { isJsSuperCallSite } from './js-super-calls';
 import { routedGate } from './kernel-route';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
@@ -17397,7 +17398,7 @@ const JAVA_FUNCTIONAL_PARAMETERS: Readonly<Record<string, readonly number[]>> = 
  * tb.process(…); }, …)` hands `tb` to a `Consumer<HtmlTreeBuilder>`. Only for a
  * call with no receiver, to methods of the calling file, which must agree on a
  * JDK functional interface with a type argument of its own: the written type,
- * or null. (`list.forEach(x -> …)` says nothing of `x` until `list` is typed.)
+ * or null. (`list.forEach(x -> …)` is read by javaLambdaElementType.)
  */
 function javaLambdaParameterType(name: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
   if (!/^[A-Za-z_$][\w$]*$/.test(name)) return null;
@@ -17443,6 +17444,75 @@ function javaLambdaParameterType(name: string, ref: UnresolvedRef, context: Reso
   return null;
 }
 
+/** The `java.util` types whose one type argument is what their elements are, and `Stream`. */
+const JAVA_ELEMENT_TYPES: ReadonlySet<string> = new Set([
+  'Iterable', 'Collection', 'List', 'Set', 'Queue', 'Deque', 'SortedSet', 'NavigableSet', 'SequencedCollection', 'SequencedSet',
+  'ArrayList', 'LinkedList', 'CopyOnWriteArrayList', 'HashSet', 'LinkedHashSet', 'TreeSet', 'CopyOnWriteArraySet',
+  'ArrayDeque', 'PriorityQueue', 'Stream',
+]);
+
+/** Is one of the types that declare `methods` a supertype of all the others, or are they all of one type? */
+function javaOwnersRelated(methods: readonly Node[], context: ResolutionContext): boolean {
+  const owners = [...new Set(methods.map((m) => m.qualifiedName.slice(0, m.qualifiedName.lastIndexOf('::'))))];
+  return owners.length < 2 || owners.some((top) => {
+    const name = top.split('::').pop()!;
+    return owners.every((owner) => owner === top || javaAncestorNames(owner, context).has(name));
+  });
+}
+
+/** The lambdas of a Java file, read once for every call in it. */
+function javaLambdasOf(filePath: string, context: ResolutionContext): JavaLambdas {
+  return fileScan(context, `java-lambdas\0${filePath}`, () =>
+    scanJavaLambdas(context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []));
+}
+
+/** The lambda whose untyped parameter the Java receiver `name` is, where `ref` calls it. */
+function javaLambdaBinding(name: string, ref: UnresolvedRef, context: ResolutionContext): JavaLambda | undefined {
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return undefined;
+  const lambdas = javaLambdasOf(ref.filePath, context);
+  const lineStart = lambdas.lineStarts[ref.line - 1];
+  return lineStart === undefined ? undefined : javaLambdaAt(lambdas, name, lineStart + ref.column);
+}
+
+/**
+ * The type of a lambda's parameter that is an element of a collection:
+ * `UserValidator` for the `v` of `validators.forEach(v -> …)` where
+ * `validators` is a local, a parameter or a field declared
+ * `List<UserValidator>`. As written, with the file that writes it; null when
+ * the collection's declaration doesn't say.
+ */
+function javaLambdaElementType(lambda: JavaLambda, ref: UnresolvedRef, context: ResolutionContext, depth = 0): { written: string; filePath: string } | null {
+  if (lambda.root === null || depth > 3) return null;
+  const at: UnresolvedRef = { ...ref, line: lambda.line, column: 0 };
+  let declared: { written: string; filePath: string } | null = null;
+  if (!lambda.onThis) {
+    // The collection may be the parameter of a lambda around this one: `groups.forEach(group -> group.forEach(v -> …))`.
+    const lambdas = javaLambdasOf(ref.filePath, context);
+    const outer = javaLambdaAt(lambdas, lambda.root, lambda.start);
+    if (outer) {
+      declared = javaLambdaElementType(outer, ref, context, depth + 1);
+      if (!declared) return null;
+    } else {
+      // In a field's initializer no method is around the lambda, and so no local.
+      const scope = enclosingScopeStartLine(at, context);
+      const written = scope > 1 ? javaLocalWrittenAt(lambdas, lambda.root, scope, lambda.start) : undefined;
+      if (written) declared = { written, filePath: ref.filePath };
+    }
+  }
+  if (!declared) {
+    const field = javaFieldAround(lambda.root, at, context);
+    if (!field?.signature) return null;
+    declared = { written: field.signature.slice(0, field.signature.lastIndexOf(field.name)), filePath: field.filePath };
+  }
+  const written = declared.written.replace(/@[\w.]+(?:\([^()]*\))?/g, ' ').trim();
+  const holder = /^(?:[a-z_][\w$]*\s*\.\s*)*([A-Z][\w$]*)\s*<[\s\S]*>$/.exec(written)?.[1];
+  // (A project's own `List` is another type.)
+  if (!holder || !JAVA_ELEMENT_TYPES.has(holder) || javaTypeRef(holder, declared.filePath, context)) return null;
+  const args = angleArguments(written);
+  const element = args[0]?.replace(/^\?\s*extends\s+/, '');
+  return args.length === 1 && element && !element.startsWith('?') && !element.endsWith(']') ? { written: element, filePath: declared.filePath } : null;
+}
+
 /** The type a Java local or parameter is declared with, in the method around `ref`: the nearest declaration above it, `var` as written. */
 function javaLocalDeclaredType(name: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/) ?? [];
@@ -17470,12 +17540,18 @@ function javaFieldType(field: Node): string | null {
 
 /** The declared type of a field of a class around `ref`, its own or one it inherits, the tightest class first. */
 function javaFieldDeclaredType(name: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
+  const field = javaFieldAround(name, ref, context);
+  return field ? javaFieldType(field) : null;
+}
+
+/** That field itself. */
+function javaFieldAround(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
   const around = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => JAVA_TYPE_KINDS_VISIBLE.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line)
     .sort((a, b) => b.startLine - a.startLine);
   for (const cls of around) {
     const field = javaStaticField(cls, name, context);
-    if (field) return javaFieldType(field);
+    if (field) return field;
   }
   return null;
 }
@@ -30185,6 +30261,24 @@ function matchMethodCallOn(
     if (onField !== undefined) return onField;
   }
 
+  // A Java receiver that is a lambda's parameter is no field or local of that
+  // name: `validators.forEach(v -> v.validate(user))` calls a method of what
+  // `validators` is declared to hold, or none when that is a library's type.
+  const javaLambda = ref.language === 'java' && dotMatch ? javaLambdaBinding(objectOrClass!, ref, context) : undefined;
+  if (javaLambda) {
+    const element = nmTimedT('mc-javalambda', ref, () => javaLambdaElementType(javaLambda, ref, context));
+    if (element) {
+      // A type parameter is its bound; with none, only `Object`'s methods.
+      const bound = context.getNodesByName(element.written).some(isMethodOwnerKind) ? undefined : typeParameterBound(element.written, ref, context);
+      const written = bound === undefined ? javaTypeName(element.written) : bound;
+      const type = written ? javaTypeRef(written, element.filePath, context) : null;
+      if (!type) return null;
+      const typedMatch = resolveOnJavaType(type, methodName!, ref, context);
+      if (typedMatch) return typedMatch;
+      if (isUndeclaredTypeName(type.name.split('::').pop()!, ref, context)) return null;
+    }
+  }
+
   // Infer the receiver's type from its local declaration/initializer in the
   // enclosing scope, then resolve the method on that type (#1108). C++ keeps its
   // dedicated inferrer (header scan + `auto`); every other language uses the
@@ -31399,6 +31493,11 @@ function matchMethodCallOn(
       if (bestMatch?.isStatic === true && JS_FAMILY.has(ref.language) && jsNamesAtBestAnInstance(link, bestMatch)) {
         bestMatch = tied.find((m) => m.isStatic !== true);
       }
+      // Nor does the name of a Java lambda's parameter choose between classes
+      // it fits equally well: `validator` is as much a `UserValidator` as an
+      // `OrderValidator`, and the first indexed took the calls of both. An
+      // interface and what implements it are no such choice.
+      if (javaLambda && bestScore >= 2 && !javaOwnersRelated(tied, context)) return null;
       // A C# extension method's overloads tie on the receiver's words; the
       // arguments decide, before the caller is ruled out: jellyfin's
       // `path.NormalizePath(Path.DirectorySeparatorChar)` inside the overload

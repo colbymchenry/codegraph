@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- In Java, a call inside a lambda over a collection, like `validators.forEach(v -> v.validate(user))` or `validators.stream().filter(v -> v.accepts(user))`, now links to the type the collection is declared to hold, instead of being missed or linked to an unrelated class with a method of the same name.
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
