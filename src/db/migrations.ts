@@ -10,7 +10,7 @@ import { referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './referen
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 17;
+export const CURRENT_SCHEMA_VERSION = 18;
 
 /**
  * Migration definition
@@ -353,6 +353,48 @@ const migrations: Migration[] = [
         `);
       } catch {
         // No FTS5 in this build.
+      }
+    },
+  },
+  {
+    version: 18,
+    description: 'Cover the name scan with idx_nodes_kind; drop a recorded dominant file when the graph changes (#3837)',
+    up: (db) => {
+      // Keep in lockstep with schema.sql. The index keeps its name and its
+      // order (`id` is unique, so `name` after it moves no row): the name
+      // index in queries.ts recognizes both.
+      db.exec(`
+        DROP INDEX IF EXISTS idx_nodes_kind;
+        CREATE INDEX idx_nodes_kind ON nodes(kind, file_path, start_line, id, name);
+        CREATE TRIGGER IF NOT EXISTS dominant_file_edges_ai AFTER INSERT ON edges BEGIN
+          DELETE FROM project_metadata WHERE key = 'dominant_file';
+        END;
+        CREATE TRIGGER IF NOT EXISTS dominant_file_edges_ad AFTER DELETE ON edges BEGIN
+          DELETE FROM project_metadata WHERE key = 'dominant_file';
+        END;
+        CREATE TRIGGER IF NOT EXISTS dominant_file_edges_au AFTER UPDATE OF source, target ON edges BEGIN
+          DELETE FROM project_metadata WHERE key = 'dominant_file';
+        END;
+        CREATE TRIGGER IF NOT EXISTS dominant_file_nodes_ad AFTER DELETE ON nodes BEGIN
+          DELETE FROM project_metadata WHERE key = 'dominant_file';
+        END;
+        CREATE TRIGGER IF NOT EXISTS dominant_file_nodes_au AFTER UPDATE OF id, file_path ON nodes BEGIN
+          DELETE FROM project_metadata WHERE key = 'dominant_file';
+        END;
+        CREATE TRIGGER IF NOT EXISTS dominant_file_files_ai AFTER INSERT ON files BEGIN
+          DELETE FROM project_metadata WHERE key = 'dominant_file';
+        END;
+        CREATE TRIGGER IF NOT EXISTS dominant_file_files_ad AFTER DELETE ON files BEGIN
+          DELETE FROM project_metadata WHERE key = 'dominant_file';
+        END;
+        CREATE TRIGGER IF NOT EXISTS dominant_file_files_au AFTER UPDATE OF path, generated ON files BEGIN
+          DELETE FROM project_metadata WHERE key = 'dominant_file';
+        END;
+      `);
+      // Dropping the index dropped its statistics. Sample them again where the
+      // database has any; one never analyzed stays that way.
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1'").get()) {
+        db.exec('PRAGMA analysis_limit=1000; ANALYZE idx_nodes_kind; PRAGMA analysis_limit=0;');
       }
     },
   },

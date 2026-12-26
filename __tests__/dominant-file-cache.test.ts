@@ -53,6 +53,9 @@ describe('dominant file — computed once per index state (#1864)', () => {
     fs.writeFileSync(path.join(dir, 'ext', 'plugin.ts'), chain('pluginStep', 5));
     const cg = await CodeGraph.init(dir, { index: true });
     open.push(cg);
+    // These are about what a connection keeps itself, so drop what the index
+    // recorded in the database (#3837; dominant-file-record.test.ts).
+    (cg as any).db.getDb().exec("DELETE FROM project_metadata WHERE key = 'dominant_file'");
     return cg;
   }
 
@@ -97,7 +100,8 @@ describe('dominant file — computed once per index state (#1864)', () => {
 
     const compute = spyCompute(cg);
     expect(queriesOf(cg).getDominantFile()?.filePath).toBe('ext/plugin.ts');
-    expect(compute).toHaveBeenCalledTimes(1);
+    // The sync recorded it (#3837).
+    expect(compute).not.toHaveBeenCalled();
   });
 
   it('sees a sync made through another connection (another process)', async () => {

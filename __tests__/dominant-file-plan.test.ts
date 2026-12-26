@@ -68,6 +68,8 @@ describe('dominant file query plan (#2571)', () => {
       prepared.push(text);
       return prepare(text);
     };
+    // Drop what the index recorded (#3837), so the statement is prepared here.
+    db.exec("DELETE FROM project_metadata WHERE key = 'dominant_file'");
     let dominant;
     try {
       dominant = queries.getDominantFile();

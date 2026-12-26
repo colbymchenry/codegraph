@@ -19,6 +19,7 @@ import {
   NODE_KINDS,
 } from '../types';
 import { safeJsonParse } from '../utils';
+import { CodeGraphPackageVersion } from '../mcp/version';
 import { isTestFile, kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
 import { parseQuery, boundedEditDistance, type ParsedQuery } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
@@ -476,6 +477,15 @@ export const DOMINANT_FILE_SQL = `
  * made per batch rather than for every file with an in-file edge.
  */
 const DOMINANT_FILE_BATCH = 20;
+
+/**
+ * The project_metadata key a writer records `getDominantFile`'s answer under.
+ * The `dominant_file_*` triggers (schema.sql) delete it in the transaction of
+ * any write it is computed from, so a record that is there is current.
+ */
+const DOMINANT_FILE_KEY = 'dominant_file';
+
+type DominantFile = { filePath: string; edgeCount: number; nextEdgeCount: number } | null;
 
 /**
  * Query builder for the knowledge graph database
@@ -1506,9 +1516,11 @@ export class QueryBuilder {
    * The answer depends only on the graph, never on the query, and the
    * aggregation behind it scans every edge — seconds on a large index, paid
    * by every generic explore (#1864). So it is memoized per database change
-   * stamp: recomputed only after something wrote to the database.
+   * stamp: recomputed only after something wrote to the database. A writer
+   * also records it in the database (`refreshDominantFile`), where a new
+   * process finds it (#3837); this only reads.
    */
-  getDominantFile(): { filePath: string; edgeCount: number; nextEdgeCount: number } | null {
+  getDominantFile(): DominantFile {
     // total_changes() counts writes that are later rolled back, so a result
     // read inside a transaction could outlive a ROLLBACK under an unchanged
     // stamp. Never keep one; `undefined` (a runtime without the getter) is
@@ -1519,9 +1531,47 @@ export class QueryBuilder {
     }
     const stamp = this.getChangeStamp();
     if (this.dominantFileMemo?.stamp === stamp) return this.dominantFileMemo.value;
-    const value = this.computeDominantFile();
+    const recorded = this.getRecordedDominantFile();
+    const value = recorded !== undefined ? recorded : this.computeDominantFile();
     this.dominantFileMemo = { stamp, value };
     return value;
+  }
+
+  /**
+   * The recorded dominant file, or `undefined` when there is none to use. One
+   * another release recorded is not used: which files are passed over is code.
+   */
+  private getRecordedDominantFile(): DominantFile | undefined {
+    try {
+      const recorded = this.getMetadata(DOMINANT_FILE_KEY);
+      if (!recorded) return undefined;
+      const { engine, value } = JSON.parse(recorded) as { engine?: string; value?: DominantFile };
+      return engine === CodeGraphPackageVersion ? value : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Compute the dominant file and record it, unless a current record is there
+   * already. For a writer to call once it has changed the graph. `rank` runs
+   * DOMINANT_FILE_SQL and may do it off this thread; nothing is recorded if it
+   * gives no rows back, or if the database changed while it ran.
+   */
+  async refreshDominantFile(
+    rank: () => Promise<Array<{ file_path: string; edge_count: number }> | null>
+  ): Promise<void> {
+    if (this.getRecordedDominantFile() !== undefined) return;
+    const stamp = this.getChangeStamp();
+    const rows = await rank();
+    if (!rows) return;
+    const value = this.pickDominantFile(rows);
+    // The write lock first: no other process can commit between the comparison
+    // and the write, so what is recorded describes the graph it is stored with.
+    this.db.transaction(() => {
+      if (this.getChangeStamp() !== stamp) return;
+      this.setMetadata(DOMINANT_FILE_KEY, JSON.stringify({ engine: CodeGraphPackageVersion, value }));
+    }, { immediate: true })();
   }
 
   /**
@@ -1544,7 +1594,7 @@ export class QueryBuilder {
     return `${row.changes}:${row.version}`;
   }
 
-  private computeDominantFile(): { filePath: string; edgeCount: number; nextEdgeCount: number } | null {
+  private computeDominantFile(): DominantFile {
     if (!this.stmts.getDominantFile) {
       // Every file ranked; test/generated files are then filtered out in
       // code (regex-grade matching that SQL LIKE can't express). The
@@ -1556,7 +1606,10 @@ export class QueryBuilder {
       // Edges-first and tie-broken by path on purpose: see DOMINANT_FILE_SQL (#2571).
       this.stmts.getDominantFile = this.db.prepare(DOMINANT_FILE_SQL);
     }
-    const rows = this.stmts.getDominantFile.all() as Array<{ file_path: string; edge_count: number }>;
+    return this.pickDominantFile(this.stmts.getDominantFile.all() as Array<{ file_path: string; edge_count: number }>);
+  }
+
+  private pickDominantFile(rows: ReadonlyArray<{ file_path: string; edge_count: number }>): DominantFile {
     // The first two files the filter keeps, in rank order: the dominant file
     // and its runner-up. Filtering a 20-row window instead returned null once
     // 20 test files outranked the real code, and an understated runner-up

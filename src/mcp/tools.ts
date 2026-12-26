@@ -4736,7 +4736,13 @@ export class ToolHandler {
     }
   }
 
-  private async handleExplore(args: Record<string, unknown>, namedSizing = true): Promise<ToolResult> {
+  private async handleExplore(
+    args: Record<string, unknown>,
+    namedSizing = true,
+    // The counts an earlier pass of the same call read: they cost a scan of
+    // every node and edge, so one call reads them once (#3837).
+    knownStats?: { fileCount: number; nodeCount: number },
+  ): Promise<ToolResult> {
     const rawQuery = this.validateString(args.query, 'query');
     if (typeof rawQuery !== 'string') return rawQuery;
     // One normalization point so the flow-builder, relevance search, and
@@ -4752,8 +4758,9 @@ export class ToolHandler {
     let budget: ExploreOutputBudget;
     let indexedFileCount = -1;
     let indexedNodeCount = -1;
+    let stats = knownStats;
     try {
-      const stats = cg.getStats();
+      stats ??= cg.getStats();
       indexedFileCount = stats.fileCount;
       indexedNodeCount = stats.nodeCount;
       budget = getExploreOutputBudget(indexedFileCount);
@@ -8379,7 +8386,7 @@ export class ToolHandler {
     let budgetBlock: string[] = [];
     if (budget.includeBudgetNote) {
       try {
-        const stats = cg.getStats();
+        stats ??= cg.getStats();
         const callBudget = getExploreBudget(stats.fileCount);
         budgetBlock = ['', `> **Exploration guidance — advisory only, NOT a quota: this project (~${stats.fileCount.toLocaleString()} files indexed) is usually covered in ≈${callBudget} focused explore calls, and extra calls are never rejected or rate-limited.** If the response above does not fully cover your question, run another codegraph_explore on the uncovered symbols — it is cheaper and more complete than Read. Only stop exploring when the response actually covers the flow you asked about.`];
       } catch {
@@ -8535,7 +8542,7 @@ export class ToolHandler {
       const held = [...heldByFile].map(([path, ranges]) => ({ path, ranges }));
       const mine = namedSymbolsShown(shownDefs, [...emittedFiles, ...held]);
       if (mine.size < new Set(shownDefs.map((def) => def.name)).size) {
-        const general = await this.handleExplore(args, false);
+        const general = await this.handleExplore(args, false, stats);
         const theirs = namedSymbolsShown(shownDefs, [...(general[EXPLORE_EMISSION_KEY]?.files ?? []), ...held]);
         const generalShowsMore = [...theirs].some((name) => !mine.has(name));
         if (generalShowsMore) return general;

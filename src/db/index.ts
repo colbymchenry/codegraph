@@ -918,6 +918,44 @@ export class DatabaseConnection {
   }
 
   /**
+   * The rows of `sql`, read on a worker thread over its own read-only
+   * connection: for a scan too long for this one (the watchdog's thread).
+   * Null when the rows can't be had that way.
+   */
+  async readOffThread<T>(sql: string): Promise<T[] | null> {
+    if (!this.dbPath || this.dbPath === ':memory:') return null;
+    try {
+      const { Worker } = await import('node:worker_threads');
+      const workerSource = `
+        const { workerData, parentPort } = require('node:worker_threads');
+        let rows = null;
+        try {
+          const { DatabaseSync } = require('node:sqlite');
+          const db = new DatabaseSync(workerData.dbPath, { readOnly: true });
+          try {
+            for (const p of workerData.pragmas) db.exec(p);
+            rows = db.prepare(workerData.sql).all();
+          } finally { db.close(); }
+        } catch {}
+        parentPort.postMessage(rows);
+      `;
+      const pragmas = ['PRAGMA busy_timeout = 5000', 'PRAGMA cache_size = -64000', `PRAGMA mmap_size = ${MMAP_SIZE_BYTES}`, 'PRAGMA temp_store = MEMORY'];
+      return await new Promise<T[] | null>((resolve) => {
+        try {
+          const worker = new Worker(workerSource, { eval: true, workerData: { dbPath: this.dbPath, sql, pragmas } });
+          worker.once('message', (rows: T[] | null) => { void worker.terminate(); resolve(rows); });
+          worker.once('error', () => { void worker.terminate(); resolve(null); });
+          worker.once('exit', () => resolve(null));
+        } catch {
+          resolve(null);
+        }
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Run pragmas on a worker thread against its own connection to this DB
    * (shared machinery for {@link runMaintenance} and
    * {@link checkpointWalPassive}). Each pragma is individually best-effort;
