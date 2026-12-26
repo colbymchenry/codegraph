@@ -24,6 +24,7 @@ import { clearCppNamespaceMemos, cppMacroNamespaceFrames, cppMacroNamespaceHeads
 import { clearCppRawStringMemos, cppLiteralsBlanked, cppNonCodeLines } from './cpp-raw-strings';
 import { cppClassWritten, type CppNameSite } from './cpp-supertypes';
 import { cppIncludedFile, cppIncludedHeadersBeside, cppIncluders } from './cpp-includers';
+import { isMql5File, isMql5Program } from '../extraction/languages/mql5';
 import { isCFeatureVariant, isOffByDefault } from './c-feature-variants';
 import { isTestFile, isTestPath } from '../search/query-utils';
 import { ambientModuleDeclarations, declaringFileAnswers, inBlock, isDeclarationFile, isMergedAmbientDeclaration, scanGlobalScope, type GlobalScopeScan } from './ambient-modules';
@@ -2866,6 +2867,96 @@ function isCppNameAloneTarget(n: Node, ref: UnresolvedRef, context: ResolutionCo
   if (!fits) return false;
   const scope = cppParentScope(constructor ? cppParentScope(n.qualifiedName) : n.qualifiedName);
   return !cppTypeDecls(scope, context).some((d) => CPP_CLASS_KINDS.has(d.kind));
+}
+
+/**
+ * Is `ref` an MQL5 call written with no receiver? The language's own
+ * functions are global and share their names with the standard library's
+ * wrappers (`OrderSend` and `CTrade::OrderSend`, `Print`, `Symbol`), so such a
+ * call is one of the caller's own class's methods, which
+ * matchCppImplicitThisCall has already looked for, or a function: never
+ * another class's method, whatever the index holds of that name.
+ */
+function isBareMql5Call(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  return ref.language === 'cpp' && ref.referenceKind === 'calls' && isMql5File(ref.filePath) &&
+    cppImplicitReceiver(ref, context) === 'bare';
+}
+
+/**
+ * Whether `n` is something a bare MQL5 call can't mean (isBareMql5Call): a
+ * method (but a class's constructor is called by its name), or what another
+ * program declares. An `.mq5` file is a program of its own, and an Experts
+ * folder is dozens of them defining the same helper names.
+ */
+function isOutOfMql5CallReach(n: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (n.kind === 'method' && !isCppNameAloneTarget(n, ref, context)) return true;
+  return n.filePath !== ref.filePath && isMql5Program(n.filePath) && !cppIncluders(n.filePath, context).has(ref.filePath);
+}
+
+/** Do two MQL5 files compile together: one includes the other, or a program includes both? */
+function inOneMql5Program(a: string, b: string, context: ResolutionContext): boolean {
+  if (a === b) return true;
+  const withA = cppIncluders(a, context);
+  const withB = cppIncluders(b, context);
+  if (withA.has(b) || withB.has(a)) return true;
+  const [fewer, more] = withA.size <= withB.size ? [withA, withB] : [withB, withA];
+  for (const file of fewer) if (more.has(file)) return true;
+  return false;
+}
+
+/**
+ * The type of an MQL5 receiver that is a global another file of the program
+ * declares: `g_feed.Read()` under `CFeed g_feed;` in an included header.
+ * Null when no such file declares it, or two give it different types.
+ */
+function mql5GlobalReceiverType(name: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
+  let type: string | null = null;
+  for (const global of context.getNodesByName(name)) {
+    if ((global.kind !== 'variable' && global.kind !== 'constant') || !isMql5File(global.filePath) ||
+        !inOneMql5Program(global.filePath, ref.filePath, context)) continue;
+    const text = (context.getFileLines?.(global.filePath) ?? context.readFile(global.filePath)?.split(/\r?\n/))?.[global.startLine - 1];
+    const line = text === undefined ? '' : cppCodeOf(cppLiteralsBlanked(text, global.startLine, cppNonCodeLines(global.filePath, context)));
+    const declared = line ? (matchCppDeclarator(line, name) ?? matchCppListedDeclarator(line, name))?.[1] : undefined;
+    const written = declared === undefined ? null : normalizeCppTypeName(declared);
+    if (!written || (type !== null && type !== written)) return null;
+    type = written;
+  }
+  return type;
+}
+
+/** The array element an MQL5 member call is written on, `m_seats[k].` or `this.m_grid[i][j].`: the array's name and the text after the dot. */
+function mql5ElementReceiver(text: string): { array: string; rest: string } | null {
+  const head = /^(?:this\s*\.\s*)?([A-Za-z_]\w*)\s*(?=\[)/.exec(text);
+  if (!head) return null;
+  let depth = 0;
+  for (let i = head[0].length; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '[') depth++;
+    else if (c === ']') depth--;
+    else if (depth === 0 && !/\s/.test(c)) return c === '.' ? { array: head[1]!, rest: text.slice(i + 1).trimStart() } : null;
+  }
+  return null;
+}
+
+/**
+ * An MQL5 method call the extractor recorded by its bare name because it can't
+ * spell the receiver. On an array's element (`m_seats[k].Fit()`) it is a method
+ * of the element type the array is declared with; on anything else
+ * (`Panel(i).Show()`) nothing says which class is meant, so none is. Undefined
+ * when the source shows no such call at the reference.
+ */
+function matchMql5UnspelledReceiverCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.language !== 'cpp' || ref.referenceKind !== 'calls' || !isMql5File(ref.filePath) || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return undefined;
+  const line = (context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/))?.[ref.line - 1];
+  if (line === undefined || cppImplicitReceiver(ref, context) !== null) return undefined;
+  const text = line.slice(ref.column);
+  const element = mql5ElementReceiver(text);
+  const name = new RegExp(`^${ref.referenceName}\\s*\\(`);
+  if (element && name.test(element.rest)) {
+    const type = inferCppReceiverType(element.array, ref, context) ?? mql5GlobalReceiverType(element.array, ref, context);
+    return type ? resolveMethodOnType(type, ref.referenceName, ref, context, 0.9, 'instance-method') : null;
+  }
+  return new RegExp(`\\.\\s*${ref.referenceName}\\s*\\(`).test(text) ? null : undefined;
 }
 
 /**
@@ -17078,6 +17169,7 @@ export function matchByExactName(
   const swiftShape = ref.language === 'swift' && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*$/.test(ref.referenceName)
     ? swiftCallShape(ref, context) : null;
   const phpSelf = phpSelfReceiver(ref, context);
+  const mql5Bare = isBareMql5Call(ref, context);
   // A Ruby test suite's declarations exist only in that suite's runs, so one
   // the reference's run can't see is never what it links to. It is ruled out
   // as the one candidate picked, not from the candidates: rails' production
@@ -17120,6 +17212,7 @@ export function matchByExactName(
     !(pythonShape && !fitsPythonCallShape(n, pythonShape, ref, context)) &&
     !(rustBare && !isRustNameInScope(n, ref, context)) &&
     !(cMacroCall && n.kind !== 'function' && n.kind !== 'method') &&
+    !(mql5Bare && isOutOfMql5CallReach(n, ref, context)) &&
     !(typeRef && !canNameInTypePosition(n)) &&
     // A Scala type position (`Arbitrary[B]`) never names a method: an
     // `implicit def A: Order[A]` shares its name with half of cats' type
@@ -30198,6 +30291,9 @@ function matchMethodCallOn(
   // A Python receiver that names a `def` where the call reads it: the name is
   // the function's, and says nothing of a class (Strategy 2, Strategy 3's scoring).
   let pythonDefReceiver = false;
+  // An MQL5 call, and whether its receiver's declaration gave it a type: past guessing (before Strategy 2).
+  const mql5Call = ref.language === 'cpp' && ref.referenceKind === 'calls' && isMql5File(ref.filePath);
+  let mql5Typed = false;
   // The TS/JS type the receiver is declared with, when its member of the
   // method's name is a property (tsPropertyOwner): Strategy 3 guesses only
   // among the classes that extend or implement it.
@@ -30265,6 +30361,10 @@ function matchMethodCallOn(
         if (/^[A-Z]/.test(inferredType) && (cppDecl.pointer || cppMemberOperator(objectOrClass!, ref, context) !== '->')) return null;
         inferredType = null;
       }
+    }
+    if (mql5Call && dotMatch) {
+      inferredType ??= mql5GlobalReceiverType(objectOrClass!, ref, context);
+      mql5Typed = inferredType !== null;
     }
     // An Objective-C receiver the calling method doesn't declare may be an
     // instance variable or a property of its class (objcMemberReceiverType).
@@ -30966,6 +31066,12 @@ function matchMethodCallOn(
   if (ref.language === 'cpp' && match === colonMatch && cppQualifierArguments(ref, context) !== null &&
       context.getNodesByName(objectOrClass!).some((n) => n.language === 'cpp' && isMethodOwnerKind(n))) return null;
 
+  // MQL5 is typed throughout, and most programs index without the standard
+  // library their classes derive from. So a type that has no such method, or a
+  // class named with `::`, calls one the index doesn't hold: an EA's
+  // `m_opencl.Execute(…)` on a `COpenCL` is not its database's `Execute`.
+  if (mql5Call && (mql5Typed || match === colonMatch)) return null;
+
   // Built-in method names need a validated receiver (#1987). Typed, imported,
   // object-literal and direct class receivers have had their chance above;
   // capitalization, word overlap or a unique method name are not evidence
@@ -31299,6 +31405,9 @@ function matchMethodCallOn(
         // allauth's `resp.json()` on a Django test response is not the one
         // `json` of its `MockedResponse`.
         !isUnnamedTestDouble(targetMethods[0]!, objectOrClass!, ref, context) &&
+        // MQL5: an untyped receiver is mostly a member a standard library class
+        // declares (`m_symbol.Name()`), so the one method must be its namesake's.
+        !(mql5Call && !sharesReceiverWord(objectOrClass!, targetMethods[0]!)) &&
         !((ref.language === 'lua' || ref.language === 'luau') && isLuaLibraryCall(objectOrClass!, methodName!, ref, targetMethods[0]!)) &&
         // Rust / Go / Kotlin / C# / VB.NET / Python / Scala / Java: a
         // standard-library method name on an untyped receiver (`sym.map(…)`,
@@ -39859,9 +39968,16 @@ function matchReferenceInner(
   result = nmTimed('methodCall', ref, () => matchMethodCall(ref, context));
   if (result) return result;
 
+  const mql5Member = nmTimedT('mql5Unspelled', ref, () => matchMql5UnspelledReceiverCall(ref, context));
+  if (mql5Member !== undefined) return mql5Member;
+
   // 3. Exact name match
   result = nmTimed('exactName', ref, () => matchByExactName(ref, context));
   if (result) return result;
+
+  // What the exact name can't mean for a bare MQL5 call, the fuzzy one can't
+  // either: MQL5 names are case-sensitive.
+  if (isBareMql5Call(ref, context)) return null;
 
   // 4. Fuzzy match (lowest confidence)
   result = nmTimed('fuzzy', ref, () => matchFuzzy(ref, context));
