@@ -21,6 +21,44 @@ export function formatCallSiteLines(lines: readonly number[], max: number): stri
   return lines.length > max ? `${shown}, +${lines.length - max} more` : shown;
 }
 
+export interface UnresolvedCallerSummary {
+  /** Symbol name the unresolved references were matched against. */
+  name: string;
+  /** Number of unresolved references matching `name`. */
+  count: number;
+  /** Number of distinct files holding those unresolved references. */
+  files: number;
+}
+
+export interface UnresolvedCallerNoteOptions {
+  /** Whether at least one resolved caller was listed above the note. */
+  hasResolvedCallers: boolean;
+  /** Whether `file` narrowed an ambiguous symbol to a subset of definitions. */
+  narrowed?: boolean;
+}
+
+/**
+ * Format the hint shown below a callers list when `unresolved_refs` holds
+ * references whose name matches the symbol (#3867), so a partial list does
+ * not read as complete. Returns `undefined` when there are none.
+ */
+export function formatUnresolvedCallersNote(
+  summary: UnresolvedCallerSummary,
+  options: UnresolvedCallerNoteOptions,
+): string | undefined {
+  if (summary.count <= 0) return undefined;
+  const refWord = summary.count === 1 ? 'reference' : 'references';
+  const location = summary.files > 0
+    ? ` in ${summary.files} ${summary.files === 1 ? 'file' : 'files'}`
+    : '';
+  if (options.narrowed) {
+    return `${summary.count} ${refWord} named \`${summary.name}\`${location} could not be resolved to any definition.`;
+  }
+  const more = options.hasResolvedCallers ? ' more' : '';
+  const verb = summary.count === 1 ? 'was' : 'were';
+  return `${summary.count}${more} ${refWord} named \`${summary.name}\`${location} ${verb} not resolved to a definition.`;
+}
+
 /**
  * `rows` with the ones that aren't test code first, each half in its own
  * order. Callers come back in id order, so a symbol called mostly from tests

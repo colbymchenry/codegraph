@@ -3360,6 +3360,125 @@ export class QueryBuilder {
   }
 
   /**
+   * Count unresolved references that could be calls or value/type references
+   * to any of `names`, along with how many distinct files hold them (#3867).
+   *
+   * Mirrors {@link getUnresolvedNamesAmong}: matches exact `reference_name`,
+   * failed `name_tail` (`agent.plan` -> `plan`), and failed module-parked
+   * member tails (`store.plan` parked under `module:store`), deduplicated by
+   * row id. Excludes `imports`, `extends`, `implements`, and `decorates` so
+   * unresolved module paths and supertypes do not read as missing callers.
+   *
+   * When `targetNodeIds` are supplied, rows whose `(from_node_id, line)`
+   * already have a caller edge to one of those targets are excluded so
+   * post-resolution synthesis passes that leave failed rows behind (such as
+   * C++ template instantiation) are never counted twice.
+   *
+   * Matching is case-sensitive (exact B-tree lookup), and pending dotted
+   * references have an empty `name_tail` until resolution marks them failed.
+   */
+  countUnresolvedCallerRefs(
+    names: Iterable<string>,
+    targetNodeIds?: Iterable<string>,
+  ): { count: number; files: number } {
+    const unique = [...new Set(names)].filter((name) => name.length > 0);
+    if (unique.length === 0) return { count: 0, files: 0 };
+
+    const targets = targetNodeIds
+      ? [...new Set(targetNodeIds)].filter((id) => id.length > 0)
+      : [];
+    const refKinds = ['calls', 'references', 'instantiates', 'function_ref', 'navigates'] as const;
+    const edgeKinds = ['calls', 'references', 'imports', 'instantiates', 'navigates'] as const;
+    const refKindPlaceholders = refKinds.map(() => '?').join(',');
+    const parked = this.hasSchema('unresolved_refs', 'status');
+    const chunkSize = 100;
+
+    // Exclude rows already backed by a caller edge to any of `targets` at the same line.
+    const useSqlEdgeFilter = targets.length > 0 && targets.length <= 200;
+    const edgeFilterSql = useSqlEdgeFilter
+      ? ` AND NOT EXISTS (
+            SELECT 1 FROM edges e
+             WHERE e.source = u.from_node_id
+               AND e.target IN (${targets.map(() => '?').join(',')})
+               AND e.kind IN (${edgeKinds.map(() => '?').join(',')})
+               AND e.line = u.line
+          )`
+      : '';
+    const edgeFilterParams = useSqlEdgeFilter ? [...targets, ...edgeKinds] : [];
+
+    // Fallback for unusually large target sets (>200 definitions): collect resolved
+    // (source, line) pairs once via `idx_edges_target_kind` and filter in JS.
+    let resolvedSites: Set<string> | undefined;
+    if (targets.length > 200) {
+      resolvedSites = new Set<string>();
+      const ekPlaceholders = edgeKinds.map(() => '?').join(',');
+      for (let i = 0; i < targets.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+        const tChunk = targets.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+        const rows = this.db
+          .prepare(
+            `SELECT source, line FROM edges
+              WHERE target IN (${tChunk.map(() => '?').join(',')})
+                AND kind IN (${ekPlaceholders})
+                AND line IS NOT NULL`
+          )
+          .all(...tChunk, ...edgeKinds) as Array<{ source: string; line: number }>;
+        for (const r of rows) resolvedSites.add(`${r.source}|${r.line}`);
+      }
+    }
+
+    const buildUnion = (chunk: string[]) => {
+      const namePlaceholders = chunk.map(() => '?').join(',');
+      const byName = `SELECT u.id, u.from_node_id, u.line, u.file_path FROM unresolved_refs u
+        WHERE u.reference_name IN (${namePlaceholders})
+          AND u.reference_kind IN (${refKindPlaceholders})${edgeFilterSql}`;
+      const sql = parked
+        ? `${byName}
+          UNION
+          SELECT u.id, u.from_node_id, u.line, u.file_path FROM unresolved_refs u
+            WHERE u.status = 'failed'
+              AND u.name_tail IN (${namePlaceholders})
+              AND u.reference_kind IN (${refKindPlaceholders})${edgeFilterSql}
+          UNION
+          SELECT u.id, u.from_node_id, u.line, u.file_path FROM unresolved_refs u
+            WHERE ${MODULE_PARKED_SQL}
+              AND ${MEMBER_TAIL_SQL} IN (${namePlaceholders})
+              AND u.reference_kind IN (${refKindPlaceholders})${edgeFilterSql}`
+        : byName;
+      const branchParams = [...chunk, ...refKinds, ...edgeFilterParams];
+      const params = parked
+        ? [...branchParams, ...branchParams, ...branchParams]
+        : branchParams;
+      return { sql, params };
+    };
+
+    if (unique.length <= chunkSize && !resolvedSites) {
+      const { sql, params } = buildUnion(unique);
+      const row = this.db
+        .prepare(`SELECT COUNT(*) AS count, COUNT(DISTINCT NULLIF(file_path, '')) AS files FROM (${sql})`)
+        .get(...params) as { count: number; files: number } | undefined;
+      return { count: row?.count ?? 0, files: row?.files ?? 0 };
+    }
+
+    const matchedIds = new Set<number>();
+    const matchedFiles = new Set<string>();
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const { sql, params } = buildUnion(unique.slice(i, i + chunkSize));
+      const rows = this.db.prepare(sql).all(...params) as Array<{
+        id: number;
+        from_node_id: string;
+        line: number;
+        file_path: string;
+      }>;
+      for (const row of rows) {
+        if (resolvedSites?.has(`${row.from_node_id}|${row.line}`)) continue;
+        matchedIds.add(row.id);
+        if (row.file_path) matchedFiles.add(row.file_path);
+      }
+    }
+    return { count: matchedIds.size, files: matchedFiles.size };
+  }
+
+  /**
    * Which of `nodeIds` extend or implement a type the resolver could not follow.
    * An ancestor outside the index (`React.Component`, `stream.Transform`, a
    * framework interface) leaves no edge, only this `extends` / `implements`

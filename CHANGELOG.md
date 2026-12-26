@@ -63,6 +63,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- `codegraph callers` and `codegraph_callers` now note when unresolved references named like the symbol remain in the index, so a partial caller list no longer reads as complete (and `--json` includes `unresolvedReferences`).
 
 ### Fixes
 
