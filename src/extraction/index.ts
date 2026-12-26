@@ -322,15 +322,16 @@ const ANDROID_RES_TYPES: readonly string[] = [
 ];
 
 /**
- * `build` is also a legal JVM package segment: directories named `build` under
- * a conventional source root (any source set: main, test, androidTest, ...) are
- * packages, not module/build output (#1642).
+ * Below a conventional JVM source root (any source set: main, test,
+ * androidTest, ...) a directory is a package, so one of these names is not
+ * output or a dependency there (#1642): Spring has
+ * `org.springframework.orm.jpa.vendor` and `org.springframework.aop.target`.
  */
-const JVM_BUILD_PACKAGE_DIRS: readonly string[] = [
-  '**/src/*/java/**/build/',
-  '**/src/*/kotlin/**/build/',
-  '**/src/*/scala/**/build/',
-];
+const JVM_PACKAGE_DIRS: readonly string[] = ['java', 'kotlin', 'scala'].flatMap((language) =>
+  ['build', 'coverage', 'dist', 'obj', 'out', 'target', 'vendor'].map(
+    (name) => `**/src/*/${language}/**/${name}/`,
+  ),
+);
 
 /** Gitignore-style patterns for the `ignore` matcher: the dirs above plus a few globs. */
 const DEFAULT_IGNORE_PATTERNS: string[] = [
@@ -340,9 +341,9 @@ const DEFAULT_IGNORE_PATTERNS: string[] = [
   'bazel-*/',        // Bazel output symlink trees
   // Android resource dirs at any depth, with their qualifier variants (#1047).
   ...ANDROID_RES_TYPES.map((t) => `**/res/${t}*/`),
-  // Keep JVM packages named `build` (#1642). Unignore only the directory, not
-  // its subtree: other defaults still apply.
-  ...JVM_BUILD_PACKAGE_DIRS.map((d) => `!${d}`),
+  // Keep JVM packages with an output directory's name (#1642). Unignore only the
+  // directory, not its subtree: other defaults still apply.
+  ...JVM_PACKAGE_DIRS.map((d) => `!${d}`),
   // Walk a `build` folder below `src/` too: a project can keep a whole
   // feature or module there. Only its hand-written source files are indexed
   // — see buildOutputFolderUnderSrc. Other defaults still apply inside it.
@@ -361,8 +362,8 @@ const DEFAULT_IGNORE_PATTERNS: string[] = [
 const HAND_WRITTEN_SOURCE = /\.(?:[mc]?ts|tsx|ets|jsx|vue|svelte|astro|go|cs|rs)$/i;
 /** TypeScript declarations, which `tsc` writes beside its JavaScript. */
 const DECLARATION_FILE = /\.d\.(?:[mc]?ts|ets)$/i;
-/** Matches the JVM packages named `build`, whose whole subtree stays indexed. */
-const jvmBuildPackages = ignore().add(JVM_BUILD_PACKAGE_DIRS);
+/** Matches the JVM packages in JVM_PACKAGE_DIRS and everything below them. */
+const jvmPackages = ignore().add(JVM_PACKAGE_DIRS);
 
 /**
  * The `build` folder below a `src/` folder that file `rel` sits in, with a
@@ -379,7 +380,7 @@ function srcBuildFolderOf(rel: string): string | null {
       inSrc = true;
     } else if (part === 'build' && inSrc) {
       const folder = parts.slice(0, i + 1).join('/') + '/';
-      return jvmBuildPackages.ignores(folder) ? null : folder;
+      return jvmPackages.ignores(folder) ? null : folder;
     }
   }
   return null;
