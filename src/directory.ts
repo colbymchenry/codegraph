@@ -1152,9 +1152,10 @@ export function ensureSubdirectory(projectRoot: string, subdirName: string): str
 }
 
 /**
- * Check if the .codegraph directory has valid structure
+ * Check if the .codegraph directory has valid structure. A writer's check also
+ * repairs its `.gitignore`; with `readOnly` nothing is written (#3287).
  */
-export function validateDirectory(projectRoot: string): {
+export function validateDirectory(projectRoot: string, options: { readOnly?: boolean } = {}): {
   valid: boolean;
   errors: string[];
 } {
@@ -1174,6 +1175,7 @@ export function validateDirectory(projectRoot: string): {
   // Auto-repair / upgrade .gitignore (non-critical file). A missing one is
   // recreated; a stale pre-wildcard default that never ignored daemon.pid is
   // regenerated in place (issue #788); a user-authored file is left alone.
+  if (options.readOnly) return { valid: true, errors };
   const gitignorePath = path.join(codegraphDir, '.gitignore');
   const existedBefore = fs.existsSync(gitignorePath);
   if (!ensureGitignore(gitignorePath) && !existedBefore) {
