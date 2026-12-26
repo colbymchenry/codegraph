@@ -87,7 +87,7 @@ describe('standalone installer Windows shell guidance (#1294)', () => {
 // `$HOME` (POSIX) / `$USERPROFILE` (Windows) env vars that
 // `os.homedir()` reads first. Same trick the rest of the suite uses
 // when it needs a mock home.
-const AGENT_HOME_OVERRIDES = ['QWEN_HOME', 'DSH_HOME', 'GROK_HOME', 'KIMI_CODE_HOME', 'QODER_CONFIG_DIR', 'PI_CODING_AGENT_DIR'];
+const AGENT_HOME_OVERRIDES = ['QWEN_HOME', 'DSH_HOME', 'GROK_HOME', 'KIMI_CODE_HOME', 'QODER_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'ATOMCODE_HOME'];
 
 function setHome(dir: string): { restore: () => void } {
   const overrides = AGENT_HOME_OVERRIDES.map((name) => [name, process.env[name]] as const);
@@ -1405,7 +1405,7 @@ describe('Installer targets — registry', () => {
     expect(getTarget('copilot-vscode')?.id).toBe('copilot-vscode');
     expect(getTarget('copilot-cli')?.id).toBe('copilot-cli');
     expect(getTarget('copilot-jetbrains')?.id).toBe('copilot-jetbrains');
-    for (const id of ['bob', 'droid', 'windsurf', 'qwen', 'dsh', 'grok', 'kimi', 'qoder', 'pi']) {
+    for (const id of ['bob', 'droid', 'windsurf', 'qwen', 'dsh', 'grok', 'kimi', 'qoder', 'pi', 'atomcode']) {
       expect(getTarget(id)?.id).toBe(id);
     }
     expect(getTarget('not-a-real-target')).toBeUndefined();
@@ -2433,6 +2433,7 @@ describe('Installer — install --refresh keeps each agent\'s instructions file 
     ['grok', (home) => path.join(home, '.grok', 'rules', 'codegraph.md')],
     ['kimi', (home) => path.join(home, '.kimi-code', 'AGENTS.md')],
     ['pi', (home) => path.join(home, '.pi', 'agent', 'AGENTS.md')],
+    ['atomcode', (home) => path.join(home, '.atomcode', 'ATOMCODE.md')],
   ];
   const USER = `${CODEGRAPH_SECTION_START}\n## CodeGraph\n\n# My notes\n\nAlways run the tests first.\n\n`;
 
@@ -4085,6 +4086,7 @@ const JSON_TARGETS: JsonTargetCase[] = [
   { id: 'kimi', global: ['.kimi-code', 'mcp.json'], local: ['.kimi-code', 'mcp.json'], entry: STDIO_ENTRY, globalInstructions: ['.kimi-code', 'AGENTS.md'], localInstructions: ['AGENTS.md'] },
   { id: 'qoder', global: ['.qoder', 'settings.json'], local: ['.qoder', 'settings.local.json'], entry: STDIO_ENTRY, globalInstructions: null, localInstructions: null },
   { id: 'pi', global: ['.pi', 'agent', 'mcp.json'], local: ['.pi', 'mcp.json'], entry: { ...STDIO_ENTRY, exposure: 'direct' }, globalInstructions: ['.pi', 'agent', 'AGENTS.md'], localInstructions: ['AGENTS.md'] },
+  { id: 'atomcode', global: ['.atomcode', 'mcp.json'], local: null, entry: STDIO_ENTRY, globalInstructions: ['.atomcode', 'ATOMCODE.md'], localInstructions: null },
 ];
 
 /** Runs each test with a throwaway home and working directory. */
@@ -4327,6 +4329,24 @@ describe('Installer targets — agents with a JSON mcpServers file', () => {
     expect(windsurf.printConfig('local')).toMatch(/no project-local/);
   });
 
+  it('atomcode: global only, and a local call leaves the .mcp.json Claude Code shares alone', () => {
+    const shared = path.join(dirs.cwd(), '.mcp.json');
+    getTarget('claude')!.install('local', { autoAllow: false });
+    const before = fs.readFileSync(shared, 'utf-8');
+    const atomcode = getTarget('atomcode')!;
+
+    expect(atomcode.supportsLocation('local')).toBe(false);
+    expect(atomcode.detect('local')).toEqual({ installed: false, alreadyConfigured: false });
+    expect(atomcode.describePaths('local')).toEqual([]);
+    const result = atomcode.install('local', { autoAllow: false });
+    expect(result.files).toEqual([]);
+    expect(result.notes?.join(' ')).toMatch(/--location=global/);
+    expect(atomcode.uninstall('local').files).toEqual([]);
+    expect(atomcode.printConfig('local')).toMatch(/--location=global/);
+
+    expect(fs.readFileSync(shared, 'utf-8')).toBe(before);
+  });
+
   it('kimi, pi, qoder: a local install says the folder has to be trusted first', () => {
     for (const id of ['kimi', 'pi', 'qoder']) {
       expect(getTarget(id)!.install('local', { autoAllow: false }).notes?.join(' '), id).toMatch(/trust/i);
@@ -4351,6 +4371,7 @@ describe('Installer targets — agents with a JSON mcpServers file', () => {
     ['kimi', 'KIMI_CODE_HOME', ['mcp.json', 'AGENTS.md']],
     ['qoder', 'QODER_CONFIG_DIR', ['settings.json']],
     ['pi', 'PI_CODING_AGENT_DIR', ['mcp.json', 'AGENTS.md']],
+    ['atomcode', 'ATOMCODE_HOME', ['mcp.json', 'ATOMCODE.md']],
     ['dsh', 'DSH_HOME', ['cordis.patch.yml', 'AGENTS.md']],
     ['grok', 'GROK_HOME', ['config.toml', path.join('rules', 'codegraph.md')]],
   ] as const)('%s: a global install follows %s', (id, name, files) => {
