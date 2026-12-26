@@ -1036,3 +1036,13 @@ export interface WireTrails {
   /** The id just removed, on the answer to a delete. */
   deleted?: string;
 }
+
+export interface WireRepo {
+  name: string;
+}
+
+export interface WireRepos {
+  multiRepo: boolean;
+  active: string | null;
+  repos: WireRepo[];
+}

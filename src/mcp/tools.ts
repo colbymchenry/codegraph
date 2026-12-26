@@ -7,6 +7,12 @@
 import type CodeGraph from '../index';
 import type { QueryPool } from './query-pool';
 import { findNearestCodeGraphRoot, isSameIndexRoot } from '../directory';
+import {
+  getConfiguredReposDir,
+  discoverRepos,
+  resolveRepoByName,
+  mapPathToRepo,
+} from '../repos-dir';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
@@ -1816,6 +1822,11 @@ const projectPathProperty: PropertySchema = {
   description: 'Absolute path to the project to query (or any directory inside it) — codegraph uses the nearest .codegraph/ index at or above that path. Omit to use this session\'s default project. Pass it to query a second codebase, or when the server root has no index of its own (e.g. a monorepo where only sub-projects are indexed, so there is no default project).',
 };
 
+const repoProperty: PropertySchema = {
+  type: 'string',
+  description: 'Repository name on a multi-repo CodeGraph server (from codegraph_list_repos, e.g. "warpact"). Alternative to projectPath.',
+};
+
 /**
  * EVERY codegraph tool is query-only: it reads the pre-built index and never
  * mutates the workspace (indexing is the user's explicit CLI call, never the
@@ -1865,6 +1876,7 @@ export const tools: ToolDefinition[] = [
           default: 10,
         },
         projectPath: projectPathProperty,
+        repo: repoProperty,
       },
       required: ['query'],
     },
@@ -1895,6 +1907,7 @@ export const tools: ToolDefinition[] = [
           default: 0,
         },
         projectPath: projectPathProperty,
+        repo: repoProperty,
       },
       required: ['symbol'],
     },
@@ -1925,6 +1938,7 @@ export const tools: ToolDefinition[] = [
           default: 0,
         },
         projectPath: projectPathProperty,
+        repo: repoProperty,
       },
       required: ['symbol'],
     },
@@ -1950,6 +1964,7 @@ export const tools: ToolDefinition[] = [
           default: 2,
         },
         projectPath: projectPathProperty,
+        repo: repoProperty,
       },
       required: ['symbol'],
     },
@@ -1992,6 +2007,7 @@ export const tools: ToolDefinition[] = [
           description: 'Symbol mode only: disambiguate to the definition at/around this line (use with the file:line a trail showed you).',
         },
         projectPath: projectPathProperty,
+        repo: repoProperty,
       },
       required: [],
     },
@@ -2012,6 +2028,7 @@ export const tools: ToolDefinition[] = [
           description: 'Maximum number of files to return source from, 1–20. Omit it to use a default sized to the project (4 files below 150 indexed files, 5 below 500, 8 otherwise). Total output is also capped by characters (about 13K–24K by project size), so a higher maxFiles spreads that budget over more files rather than returning more text.',
         },
         projectPath: projectPathProperty,
+        repo: repoProperty,
       },
       required: ['query'],
     },
@@ -2021,12 +2038,23 @@ export const tools: ToolDefinition[] = [
     _meta: { 'anthropic/alwaysLoad': true },
   },
   {
+    name: 'codegraph_list_repos',
+    description: 'List all indexed repositories available on this multi-repo CodeGraph server (CODEGRAPH_REPOS_DIR). Returns repo names, paths, and index counts so you can pass repo: "<name>" (or projectPath) to codegraph_explore.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+    _meta: { 'anthropic/alwaysLoad': true },
+  },
+  {
     name: 'codegraph_status',
     description: 'Index health check: files, nodes, edges, last indexed time, and added/modified/removed counts. Skip unless debugging.',
     inputSchema: {
       type: 'object',
       properties: {
         projectPath: projectPathProperty,
+        repo: repoProperty,
       },
     },
     annotations: READ_ONLY_ANNOTATIONS,
@@ -2061,6 +2089,7 @@ export const tools: ToolDefinition[] = [
           description: 'Maximum directory depth to show (default: unlimited)',
         },
         projectPath: projectPathProperty,
+        repo: repoProperty,
       },
     },
     annotations: READ_ONLY_ANNOTATIONS,
@@ -2163,10 +2192,17 @@ function withRequiredProjectPath(defs: ToolDefinition[]): ToolDefinition[] {
  * `ToolHandler.getTools()` in the no-CodeGraph case (the dynamic per-repo budget
  * note in a description only adds once `cg` is loaded; the schemas are static).
  */
+function defaultServedTools(): Set<string> {
+  return getConfiguredReposDir()
+    ? new Set(['explore', 'list_repos'])
+    : DEFAULT_MCP_TOOLS;
+}
+
 export function getStaticTools(): ToolDefinition[] {
   const raw = process.env.CODEGRAPH_MCP_TOOLS;
   if (!raw || !raw.trim()) {
-    return tools.filter(t => DEFAULT_MCP_TOOLS.has(t.name.replace(/^codegraph_/, '')));
+    const defaults = defaultServedTools();
+    return tools.filter(t => defaults.has(t.name.replace(/^codegraph_/, '')));
   }
   const allow = new Set(raw.split(',').map(s => s.trim().replace(/^codegraph_/, '')).filter(Boolean));
   return allow.size ? tools.filter(t => allow.has(t.name.replace(/^codegraph_/, ''))) : tools;
@@ -2606,7 +2642,7 @@ export class ToolHandler {
   private isToolServed(name: string): boolean {
     const short = name.replace(/^codegraph_/, '');
     const allow = this.toolAllowlist();
-    return allow ? allow.has(short) : DEFAULT_MCP_TOOLS.has(short);
+    return allow ? allow.has(short) : defaultServedTools().has(short);
   }
 
   /**
@@ -2617,23 +2653,19 @@ export class ToolHandler {
    */
   getTools(): ToolDefinition[] {
     const allow = this.toolAllowlist();
-    // No explicit allowlist → the default 4-tool surface (see
+    const defaults = defaultServedTools();
+    // No explicit allowlist → the default surface (see
     // DEFAULT_MCP_TOOLS for the evidence). An allowlist replaces the
     // default entirely, so any defined tool can be re-enabled.
     let visible = allow
       ? tools.filter(t => allow.has(t.name.replace(/^codegraph_/, '')))
-      : tools.filter(t => DEFAULT_MCP_TOOLS.has(t.name.replace(/^codegraph_/, '')));
+      : tools.filter(t => defaults.has(t.name.replace(/^codegraph_/, '')));
     // No default project loaded → no-root-index case (#993): a gateway server
     // started outside any repo, or a monorepo root whose indexes live in
     // sub-projects. With nothing to fall back to, EVERY call needs an explicit
-    // projectPath, so mark it required in the schema — a high-salience nudge the
-    // agent acts on, where SERVER_INSTRUCTIONS_NO_ROOT_INDEX's prose alone
-    // wasn't enough (the reporter had to add an AGENTS.md note). `this.cg` is
-    // settled by `retryInitIfNeeded()` before `handleToolsList` calls us, so a
-    // null here means "genuinely no default", not a startup race. When a default
-    // IS open we leave projectPath optional (below): a bare call falls back to
-    // it, exactly as in the common single-project launch.
-    if (!this.cg) return withRequiredProjectPath(visible);
+    // projectPath, so mark it required in the schema — UNLESS CODEGRAPH_REPOS_DIR
+    // is configured, where callers can pass `repo` instead of `projectPath`.
+    if (!this.cg) return getConfiguredReposDir() ? visible : withRequiredProjectPath(visible);
 
     try {
       const stats = this.cg.getStats();
@@ -2710,6 +2742,12 @@ export class ToolHandler {
       if (!this.cg) {
         if (this.defaultOpenFailure) throw this.defaultOpenFailure;
         const searched = this.defaultProjectHint ?? process.cwd();
+        const reposDir = getConfiguredReposDir();
+        const availableRepos = reposDir ? discoverRepos(reposDir).map((r) => r.name) : [];
+        const reposNote = reposDir
+          ? `\nAvailable indexed repos in ${reposDir}: ${availableRepos.length > 0 ? availableRepos.join(', ') : '(none)'}.\n` +
+            'Pass `repo: "<name>"` (or call `codegraph_list_repos`), or pass your local checkout path as `projectPath`.\n'
+          : '';
         // A refused default is the same "pass projectPath" state, success-shaped
         // like the rest: the agent can still query every other project.
         const why = this.defaultRootRefusal
@@ -2725,6 +2763,7 @@ export class ToolHandler {
         throw new NotIndexedError(
           'No CodeGraph project is loaded for this session.\n' +
           why +
+          reposNote +
           '  • Pass projectPath to the tool call, e.g. projectPath: "/absolute/path/to/your/project" ' +
           '(any project that has a .codegraph/ — including a sub-project of a monorepo)\n' +
           '  • Or add --path to the server\'s MCP config args: ["serve", "--mcp", "--path", "/absolute/path/to/your/project"]\n' +
@@ -2758,15 +2797,27 @@ export class ToolHandler {
     // worktree kept being served the parent checkout's index until restart
     // (#926). The DB connection itself is still cached (by resolved root,
     // below), so re-resolving costs only the stat walk, never a reopen.
-    const resolvedRoot = findNearestCodeGraphRoot(projectPath);
+    let resolvedRoot = findNearestCodeGraphRoot(projectPath);
+    if (!resolvedRoot) {
+      const reposDir = getConfiguredReposDir();
+      if (reposDir) {
+        const mapped = mapPathToRepo(reposDir, projectPath);
+        if (mapped) resolvedRoot = mapped.root;
+      }
+    }
     // Two spellings of one root (a symlinked checkout, `/tmp` vs
     // `/private/tmp`) must share one connection and one watcher (#1835).
     const canonicalRoot = resolvedRoot ? canonicalPath(resolvedRoot) : null;
 
     if (!resolvedRoot || !canonicalRoot) {
+      const reposDir = getConfiguredReposDir();
+      const available = reposDir ? discoverRepos(reposDir).map((r) => r.name) : [];
+      const hubHint = reposDir
+        ? ` Available indexed repos in ${reposDir}: ${available.length > 0 ? available.join(', ') : '(none)'}. Pass repo: "<name>" or call codegraph_list_repos.`
+        : '';
       throw new NotIndexedError(
         `The project at ${projectPath} isn't indexed with codegraph (no .codegraph/ directory found ` +
-        'walking up from it), so codegraph cannot query it. Use your built-in tools (Read/Grep/Glob) ' +
+        `walking up from it), so codegraph cannot query it.${hubHint} Use your built-in tools (Read/Grep/Glob) ` +
         "for that codebase instead, and don't call codegraph for it again this session. " +
         "Indexing is the user's decision — they can run 'codegraph init' in that project to enable it."
       );
@@ -3371,6 +3422,10 @@ export class ToolHandler {
       if (!this.isToolAllowed(toolName)) {
         return this.errorResult(`Tool ${toolName} is disabled via CODEGRAPH_MCP_TOOLS`);
       }
+      if (toolName === 'codegraph_list_repos') {
+        return await this.handleListRepos();
+      }
+      args = this.resolveRepoArgs(args);
       // Cross-cutting input validation. All tools accept an optional
       // `projectPath` and most accept either `query`, `task`, or
       // `symbol` — bound their lengths centrally so individual handlers
@@ -3631,6 +3686,84 @@ export class ToolHandler {
     }
   }
 
+  private resolveRepoArgs(args: Record<string, unknown>): Record<string, unknown> {
+    const reposDir = getConfiguredReposDir();
+    if (args.repo !== undefined) {
+      const repoCheck = this.validateOptionalPath(args.repo, 'repo');
+      if (typeof repoCheck !== 'string') {
+        throw new NotIndexedError('The `repo` parameter must be a non-empty repository name.');
+      }
+      if (!reposDir) {
+        throw new NotIndexedError(
+          'The `repo` parameter requires a multi-repo server configured with CODEGRAPH_REPOS_DIR. Pass an absolute `projectPath` instead.'
+        );
+      }
+      const match = resolveRepoByName(reposDir, repoCheck);
+      if (!match) {
+        const available = discoverRepos(reposDir).map((r) => r.name);
+        throw new NotIndexedError(
+          `Repository "${repoCheck}" was not found in ${reposDir}. Available indexed repos: ${available.length > 0 ? available.join(', ') : '(none)'}. Call codegraph_list_repos to see details.`
+        );
+      }
+      return { ...args, projectPath: match.root };
+    }
+
+    if (typeof args.projectPath === 'string' && args.projectPath.trim() && reposDir) {
+      if (!findNearestCodeGraphRoot(args.projectPath)) {
+        const mapped = mapPathToRepo(reposDir, args.projectPath);
+        if (mapped) {
+          return { ...args, projectPath: mapped.root };
+        }
+      }
+    }
+
+    return args;
+  }
+
+  private async handleListRepos(): Promise<ToolResult> {
+    const reposDir = getConfiguredReposDir();
+    if (!reposDir) {
+      return this.textResult(
+        'No multi-repo directory is configured (CODEGRAPH_REPOS_DIR is unset). Pass an explicit projectPath to codegraph_explore.'
+      );
+    }
+
+    const repos = discoverRepos(reposDir);
+    if (repos.length === 0) {
+      return this.textResult(`No indexed repositories found in ${reposDir} yet.`);
+    }
+
+    const lines = [`Indexed repositories in ${reposDir} (${repos.length}):`, ''];
+    for (const repo of repos) {
+      const cached = this.projectCache.get(canonicalPath(repo.root));
+      let cg: CodeGraph | null = cached ?? null;
+      let openedLocally = false;
+      try {
+        if (!cg) {
+          cg = loadCodeGraph().openSync(repo.root, { readOnly: true });
+          openedLocally = true;
+        }
+        const stats = cg.getStats();
+        lines.push(
+          `- ${repo.name} (${repo.root}): ${stats.fileCount.toLocaleString()} files, ${stats.nodeCount.toLocaleString()} symbols, ${stats.edgeCount.toLocaleString()} edges`
+        );
+      } catch {
+        lines.push(`- ${repo.name} (${repo.root}): indexed (stats unavailable)`);
+      } finally {
+        if (openedLocally && cg) {
+          try {
+            cg.close();
+          } catch {
+            // Ignore close errors for read-only stats probe.
+          }
+        }
+      }
+    }
+    lines.push('');
+    lines.push('Pass repo: "<name>" (or your local checkout path as projectPath) to codegraph_explore.');
+    return this.textResult(lines.join('\n'));
+  }
+
   /**
    * Pure dispatch over the read tools — the switch, with no gate, no notices, no
    * allowlist/validation (the caller owns those). `codegraph_status` is handled
@@ -3638,6 +3771,10 @@ export class ToolHandler {
    * NotIndexed/PathRefusal, which {@link executeReadTool} classifies.
    */
   private async dispatchTool(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
+    if (toolName === 'codegraph_list_repos') {
+      return await this.handleListRepos();
+    }
+    args = this.resolveRepoArgs(args);
     switch (toolName) {
       case 'codegraph_search': return await this.handleSearch(args);
       case 'codegraph_callers': return await this.handleCallers(args);

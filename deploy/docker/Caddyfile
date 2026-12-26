@@ -1,0 +1,22 @@
+{
+  auto_https off
+}
+
+:8080 {
+  handle /mcp* {
+    @unauth not header Authorization "Bearer {$CODEGRAPH_MCP_TOKEN}"
+    respond @unauth "Unauthorized" 401
+    reverse_proxy 127.0.0.1:8000
+  }
+
+  handle {
+    basic_auth {
+      {$CODEGRAPH_UI_USER} {$CODEGRAPH_UI_PASS_HASH}
+    }
+    reverse_proxy 127.0.0.1:7318 {
+      header_up Host 127.0.0.1:7318
+      header_up -Origin
+      header_up -Referer
+    }
+  }
+}

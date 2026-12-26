@@ -11,9 +11,25 @@
     stats?: string | null;
     /** The project's graph holds screen navigation: show the Screens tab and land on it. */
     showScreens?: boolean;
+    /** Available repository names when serving a multi-repo directory. */
+    repos?: readonly string[];
+    /** True when the backend is serving multiple repositories. */
+    multiRepo?: boolean;
+    /** Active repository name in multi-repo mode. */
+    activeRepo?: string | null;
+    /** Called when the user picks a different repository from the selector. */
+    onSelectRepo?: (name: string) => void;
   }
 
-  let { project = null, stats = null, showScreens = false }: Props = $props();
+  let {
+    project = null,
+    stats = null,
+    showScreens = false,
+    repos = [],
+    multiRepo = false,
+    activeRepo = null,
+    onSelectRepo,
+  }: Props = $props();
 
   let search: SearchPalette | null = $state(null);
 
@@ -83,7 +99,20 @@
 
   <div class="project" title="Indexed project">
     {#if liveNote}<span class="offline" title={liveNote.title}>{liveNote.text}</span>{/if}
-    {#if project}<span class="mono">{project}</span>{/if}
+    {#if multiRepo && repos.length > 0}
+      <select
+        class="repo-select"
+        aria-label="Select repository"
+        value={activeRepo ?? ''}
+        onchange={(e) => onSelectRepo?.(e.currentTarget.value)}
+      >
+        {#each repos as name}
+          <option value={name}>{name}</option>
+        {/each}
+      </select>
+    {:else if project}
+      <span class="mono">{project}</span>
+    {/if}
     {#if stats}<span class="dim">{stats}</span>{/if}
   </div>
 </header>
@@ -148,9 +177,29 @@
   }
 
   .project {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     color: var(--ink-2);
     font-size: 12px;
     white-space: nowrap;
+  }
+
+  .repo-select {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: var(--paper-2);
+    color: var(--ink);
+    border: 1px solid var(--rule);
+    padding: 2px 6px;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+
+  .repo-select:hover,
+  .repo-select:focus-visible {
+    border-color: var(--ink-3);
+    outline: none;
   }
 
   .offline {

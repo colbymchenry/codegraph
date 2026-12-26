@@ -120,6 +120,13 @@ export const trail = {
     hops = [];
   },
 
+  /** Clear trail hops and cached symbol names when switching repositories. */
+  reset(): void {
+    hops = [];
+    known.clear();
+    nameless.clear();
+  },
+
   /** Adopt the hops encoded in a URL (cold load / back navigation). */
   hydrate(encoded: string | null): void {
     const decoded = decodeTrail(encoded);
