@@ -66,6 +66,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
+- If the session updating the index closes, another session on the same project can take over automatic updates.
+- Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
 - In a large Ruby project, `codegraph sync` and the file watcher no longer re-read every method in the project when an edit only adds, renames or removes a local variable in a script or config file.
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
@@ -85,7 +88,29 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
-
+- Fixed a rare crash on Windows where indexing could stop partway with exit code 0xC0000409 and a `UV_HANDLE_CLOSING` assertion.
+- A CodeGraph server without the shared daemon (`CODEGRAPH_NO_DAEMON=1`) that your agent starts while `codegraph index` is running no longer exits: it says the index is being built, and serves the project as soon as that is done.
+- Fixed `codegraph init` and `codegraph index` failing with "database is locked", and leaving an incomplete or empty index, when your agent started or made a CodeGraph call, or another CodeGraph command checked the project, while the index was being built.
+- Fixed a fault where `codegraph index` or `codegraph init` could fail with "database is locked", and leave an incomplete index, when `codegraph sync` ran at the same time, for example from the git hooks after a commit.
+- `codegraph install`, `install --refresh` and `uninstall` no longer write into a VS Code, JetBrains or opencode config file that has a syntax error, such as a missing brace, where CodeGraph's server could end up in the wrong place: they leave the file as it is and name it, and an install still sets up your other agents and exits with code 1.
+- A VS Code, JetBrains or opencode config that is not a JSON object, such as an empty list, no longer stops `codegraph install` for every agent after it: that agent is skipped and its file named.
+- `codegraph uninstall` could leave an agent's JSON config with a stray comma, so that it no longer parsed, when CodeGraph was the only thing in it and a trailing comma followed; the comma is now removed too.
+- `codegraph install` no longer breaks a VS Code, JetBrains or opencode config that holds a byte order mark and only a comment.
+- `codegraph uninstall` now ends by naming the agents whose config it had to leave as it was, where it said CodeGraph was removed or had not been configured.
+- C and C++ files with Windows (CRLF) line endings no longer lose code below a line that ends in a `//` comment: the `#else` branch of a conditional in C++, and a C function whose return type is written as a macro; re-index such projects to pick it up.
+- Fixed `codegraph init` and `codegraph sync` failing with "EACCES: permission denied" (on Windows, "EPERM: operation not permitted") in a C or C++ project that has a `build`, `out`, `cmake-build-debug` or `cmake-build-release` folder you don't have permission to open.
+- In projects with Windows (CRLF) line endings, a call on a Go or TypeScript field is no longer linked to the wrong class because a comment beside the field names another type, and calls on a parameter of a Ruby method whose parameter list runs over several lines with a bracket in a comment, and Python methods passed as values, are no longer left without a link; re-index such projects to pick it up.
+- Swift files with Windows (CRLF) line endings no longer lose types and functions around a multi-line string that continues a line with a backslash; re-index such projects to pick them up.
+- COBOL files with Windows (CRLF) line endings no longer lose the paragraphs and `PERFORM` calls below an `EXEC SQL INCLUDE … END-EXEC` written without a period; re-index such projects to pick them up.
+- `codegraph install` no longer fails with a JavaScript error, or reports "Updated" without writing anything, when the config file of Claude Code, Cursor, Gemini CLI, Kiro, Antigravity or GitHub Copilot CLI holds JSON that is not an object, such as `null` or a list: the file is copied to a `.backup` beside it and replaced with a working config, and `install --refresh` and `uninstall` now leave such a file alone instead of failing.
+- When the installer replaces a config file it cannot use, an earlier `.backup` of that file is no longer overwritten (the new copy is named `.backup.1`, `.backup.2` and so on), and if no backup can be made the file is left as it is and that agent is reported as not installed.
+- A malformed translation of a Shopify section name no longer stops indexing the entire project.
+- In C projects with numbered folders, calls to functions behind feature flags no longer link to different definitions depending on file order (re-index such projects to pick it up).
+- Declarations below multiline CUDA launch bounds or Metal attributes no longer disappear from the index when preprocessor directives follow (re-index such projects to pick it up).
+- Indexing spends far less time on long lines with many short comments, or with repeated slashes that look like the start of an unfinished regular expression.
+- Indexing a Ruby file no longer slows sharply as more classes in it use mixins.
+- Swift files with Windows (CRLF) line endings no longer lose the type around a regex literal written over several lines (`#/` … `/#`) and the members below it; re-index such projects to pick them up.
+- With the native engine turned off or not available, a COBOL file with a very long run of blanks before an `END-EXEC` no longer holds up indexing for seconds.
 
 ## [1.6.7] - 2026-11-30
 

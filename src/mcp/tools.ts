@@ -2303,8 +2303,8 @@ export class ToolHandler {
   // Why the default project failed to open, when that is worth telling the
   // agent instead of "no project loaded": the Windows/WSL shared-index error
   // (#995), or an index that exists but could not be opened (SQLite's own
-  // failure, or no node:sqlite). Engine-maintained; cleared by a successful open.
-  private defaultOpenFailure: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | null = null;
+  // failure, or no node:sqlite, or a rebuild running). Engine-maintained; cleared by a successful open.
+  private defaultOpenFailure: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null = null;
   // Why the default project was refused: the folder it resolved to, or was
   // searched for from, is a sensitive one (the guard a `projectPath` gets).
   // Engine-maintained; cleared by a successful open.
@@ -2390,7 +2390,7 @@ export class ToolHandler {
    * call that needs it answers with that fix rather than "no project loaded".
    * `null` clears it.
    */
-  setDefaultOpenFailure(err: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | null): void {
+  setDefaultOpenFailure(err: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null): void {
     this.defaultOpenFailure = err;
   }
 

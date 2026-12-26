@@ -94,7 +94,8 @@ function ancestors(file: string): string[] {
 export function isCFeatureVariant(fn: Node, ref: { filePath: string; line: number }, context: ResolutionContext): boolean {
   const memo = memoFor(context);
   const sameFile = fn.filePath === ref.filePath;
-  const key = `v\0${fn.id}\0${sameFile ? ref.line : dirOf(ref.filePath)}`;
+  const caller = sameFile ? `line:${ref.line}` : `dir:${dirOf(ref.filePath)}`;
+  const key = `v\0${fn.id}\0${caller}`;
   const hit = memo.answers.get(key);
   if (hit !== undefined) return hit;
   const file = directivesOf(fn.filePath, context, memo);

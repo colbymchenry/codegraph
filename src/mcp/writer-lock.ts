@@ -16,6 +16,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { getCodeGraphDir } from '../directory';
+import { FileLock, releaseOwnedFileSync } from '../utils';
+
 /** Signal-0 liveness (EPERM ⇒ alive). Local copy to avoid a daemon↔writer cycle. */
 function isProcessAlive(pid: number): boolean {
   try {
@@ -88,6 +90,14 @@ export function tryAcquireWriterLock(
     ready: false,
   };
 
+  const breaker = new FileLock(`${pidPath}.break`);
+  const taken = (): WriterAcquireResult => {
+    let existing: WriterLockInfo | null = null;
+    try {
+      existing = decodeWriterLockInfo(fs.readFileSync(pidPath, 'utf8'));
+    } catch { /* unreadable */ }
+    return { kind: 'taken', existing, pidPath };
+  };
   const attempt = (): WriterAcquireResult => {
     const tmp = `${pidPath}.${process.pid}.tmp`;
     let acquired = false;
@@ -97,10 +107,10 @@ export function tryAcquireWriterLock(
         fs.linkSync(tmp, pidPath);
         acquired = true;
       } catch (err: unknown) {
-        if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-          // taken
-        } else {
-          // No hard links — O_EXCL create.
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          // Without hard links, keep stale cleanup out between exclusive create
+          // and the PID write. A dead creator can be replaced immediately.
+          try { breaker.acquire(); } catch { return taken(); }
           try {
             const fd = fs.openSync(pidPath, 'wx', 0o600);
             try {
@@ -111,6 +121,8 @@ export function tryAcquireWriterLock(
             }
           } catch (e2: unknown) {
             if ((e2 as NodeJS.ErrnoException).code !== 'EEXIST') throw e2;
+          } finally {
+            breaker.release();
           }
         }
       }
@@ -118,37 +130,29 @@ export function tryAcquireWriterLock(
       try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     }
 
-    if (acquired) return { kind: 'acquired', pidPath, info };
-
-    let existing: WriterLockInfo | null = null;
-    try {
-      existing = decodeWriterLockInfo(fs.readFileSync(pidPath, 'utf8'));
-    } catch { /* unreadable */ }
-    return { kind: 'taken', existing, pidPath };
+    return acquired ? { kind: 'acquired', pidPath, info } : taken();
   };
 
-  let result = attempt();
-  if (result.kind === 'taken' && result.existing && result.existing.pid === process.pid) {
+  const result = attempt();
+  if (result.kind === 'acquired') return result;
+  const { existing } = result;
+  if (existing?.pid === process.pid) {
     // Same process already holds it (daemon acquired before engine watch).
-    return { kind: 'acquired', pidPath: result.pidPath, info: result.existing };
+    return { kind: 'acquired', pidPath, info: existing };
   }
-  if (result.kind === 'taken') {
-    const existing = result.existing;
-    if (!existing || existing.pid <= 0 || !isProcessAlive(existing.pid)) {
-      // Stale — clear (pid-verified) and retry once.
-      try {
-        const raw = fs.readFileSync(pidPath, 'utf8');
-        const cur = decodeWriterLockInfo(raw);
-        if (!cur || cur.pid === existing?.pid) {
-          if (!cur || cur.pid <= 0 || !isProcessAlive(cur.pid)) {
-            fs.unlinkSync(pidPath);
-          }
-        }
-      } catch { /* ENOENT ok */ }
-      result = attempt();
-    }
-  }
-  return result;
+  if (existing && existing.pid > 0 && isProcessAlive(existing.pid)) return result;
+
+  // Two readers can both see a dead writer. Serialize the recheck and unlink
+  // so a late reader cannot delete the winner's live record (#2979).
+  try {
+    breaker.withLock(() => {
+      const raw = fs.readFileSync(pidPath, 'utf8');
+      const current = decodeWriterLockInfo(raw);
+      if (current && (current.pid !== existing?.pid || (current.pid > 0 && isProcessAlive(current.pid)))) return;
+      fs.unlinkSync(pidPath);
+    });
+  } catch { /* another contender is clearing it, or it is already gone */ }
+  return attempt();
 }
 
 /**
@@ -239,13 +243,11 @@ export function swapWriterLock(projectRoot: string, fromPid: number, next: Write
 /** Release if we still own the lock (pid match). */
 export function releaseWriterLock(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): void {
   const pidPath = getWriterPidPath(projectRoot, lockName);
-  try {
-    if (!fs.existsSync(pidPath)) return;
+  releaseOwnedFileSync(pidPath, () => {
+    if (!fs.existsSync(pidPath)) return false;
     const info = decodeWriterLockInfo(fs.readFileSync(pidPath, 'utf8'));
-    if (info && info.pid === process.pid) {
-      fs.unlinkSync(pidPath);
-    }
-  } catch { /* best-effort */ }
+    return !!info && info.pid === process.pid;
+  });
 }
 
 /** Read current lock without acquiring. */
@@ -277,19 +279,28 @@ export function writerLockHeldMessage(
   );
 }
 
+/** Another live process holds the writer slot an engine was to claim. */
+export class WriterLockTakenError extends Error {
+  constructor(existing: WriterLockInfo | null, pidPath: string) {
+    super(writerLockHeldMessage(existing, pidPath));
+    this.name = 'WriterLockTakenError';
+  }
+}
+
 /** Rebuild intent is separate from writer ownership: acquire BEFORE stopping
  * the daemon, so its disconnected proxies cannot reopen SQLite in the gap. */
 /**
- * An index rebuild (`codegraph index`) owns the database. Expected and brief,
+ * An index rebuild (`codegraph index`, or the first index of `codegraph init`)
+ * owns the database. Expected and brief,
  * so the MCP layer answers it as guidance, never as a tool error (#1325): an
  * agent that has just run the rebuild often calls a tool right away.
  */
 export class RebuildInProgressError extends Error {
   constructor() {
     super(
-      "This project's CodeGraph index is being rebuilt (`codegraph index`); the rebuild is in progress, " +
-      'so this call was not answered. Ask again in a few seconds: once the rebuild finishes, answers come ' +
-      'from the rebuilt index.'
+      "This project's CodeGraph index is being built right now (`codegraph init` or `codegraph index`), " +
+      'so this call was not answered. That takes seconds on a small project and can take minutes on a large ' +
+      'one. Ask again a little later: once the index is finished, calls are answered from it.'
     );
     this.name = 'RebuildInProgressError';
   }
@@ -319,7 +330,7 @@ export function writerBlockingRebuild(root: string): WriterLockInfo | null {
   return lock.pid === process.pid || isProcessAlive(lock.pid) ? lock : null;
 }
 
-/** Whether another live process holds the project's rebuild lock (`codegraph index`). */
+/** Whether another live process holds the project's rebuild lock (`codegraph index`, or a first `codegraph init`). */
 export function isRebuildInProgress(root: string): boolean {
   const lock = readWriterLock(root, 'rebuild.pid');
   return !!lock && lock.pid !== process.pid && isProcessAlive(lock.pid);

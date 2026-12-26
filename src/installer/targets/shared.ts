@@ -73,8 +73,13 @@ export function getCodeGraphPermissions(): string[] {
   return ['mcp__codegraph__*'];
 }
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 /**
- * Read a JSON file, returning `{}` when missing or unparseable.
+ * Read a JSON object, returning `{}` for a missing file, invalid JSON
+ * or any other JSON value.
  *
  * Read-only, and deliberately silent: every target's `detect()` reads
  * its agent's config on every `codegraph install`, and most of those
@@ -84,7 +89,7 @@ export function getCodeGraphPermissions(): string[] {
  * untouched", and an empty `~/.gemini/config/mcp_config.json` was
  * getting backed up by the detection pass alone (issue #1870).
  *
- * Preserving an unparseable config is `writeJsonFile`'s job — it runs
+ * Preserving a config we can't use is `writeJsonFile`'s job — it runs
  * only where one is actually about to be overwritten.
  */
 export function readJsonFile(filePath: string): Record<string, any> {
@@ -92,7 +97,8 @@ export function readJsonFile(filePath: string): Record<string, any> {
     return {};
   }
   try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    const config = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    return isJsonObject(config) ? config : {};
   } catch {
     return {};
   }
@@ -218,25 +224,69 @@ export function removeFileUnlessLinked(filePath: string, emptied: string): void 
   try { fs.unlinkSync(filePath); } catch { /* ignore */ }
 }
 
+/** An agent's config can't be edited, so nothing was written for that agent. */
+export class ConfigNotEditableError extends Error {
+  constructor(fileOrMessage: string, problem?: string) {
+    super(problem === undefined ? fileOrMessage :
+      `${fileOrMessage} ${problem}. CodeGraph can't add or update its server there safely, ` +
+      'so the file was not changed: fix it, or move it aside, then run `codegraph install` again.',
+    );
+    this.name = 'ConfigNotEditableError';
+  }
+}
+
 /**
- * Copy a file we're about to overwrite to `<path>.backup` when it isn't
- * parseable JSON — `readJsonFile` handed the caller `{}` for it, so the
- * write is a replacement, not an edit, and without this the user's
- * config would be gone. No-op when the file is absent or parses fine.
+ * Back up invalid JSON or a non-object root before replacing it.
+ * Leave missing files and JSON objects alone.
  */
 export function backupUnparseableJson(filePath: string): void {
   if (!fs.existsSync(filePath)) return;
   try {
-    JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    return;
+    if (isJsonObject(JSON.parse(fs.readFileSync(filePath, 'utf-8')))) return;
+    console.warn(`  Warning: ${path.basename(filePath)} is not a JSON object.`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`  Warning: Could not parse ${path.basename(filePath)}: ${msg}`);
-    console.warn(`  A backup will be created before overwriting.`);
   }
-  try {
-    fs.copyFileSync(filePath, filePath + '.backup');
-  } catch { /* ignore backup failure */ }
+  backupJsonFile(filePath);
+}
+
+function backupJsonFile(filePath: string): void {
+  let reason = 'all 1000 backup names are taken';
+  for (let i = 0; i < 1000; i++) {
+    const dest = i === 0 ? filePath + '.backup' : `${filePath}.backup.${i}`;
+    try {
+      // Even a dangling link owns its name. Claim a free name exclusively
+      // in case another writer gets there between the check and the copy.
+      if (fs.lstatSync(dest, { throwIfNoEntry: false })) continue;
+      fs.copyFileSync(filePath, dest, fs.constants.COPYFILE_EXCL);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      reason = err instanceof Error ? err.message : String(err);
+      break;
+    }
+    console.warn('  A backup will be created before overwriting.');
+    if (i > 0) {
+      console.warn(`  An earlier backup was kept: this one is ${path.basename(dest)}.`);
+    }
+    return;
+  }
+  throw new ConfigNotEditableError(
+    `${path.resolve(filePath)} could not be backed up (${reason}), so it was left as it is.`,
+  );
+}
+
+/** Return the server map, backing up the file before replacing a malformed value. */
+export function mcpServersForWrite(config: Record<string, unknown>, filePath: string): Record<string, unknown> {
+  const servers = config.mcpServers;
+  if (isJsonObject(servers)) return servers;
+  if (servers != null) {
+    console.warn(`  Warning: "mcpServers" in ${path.basename(filePath)} is not a JSON object.`);
+    backupJsonFile(filePath);
+  }
+  const empty = {};
+  config.mcpServers = empty;
+  return empty;
 }
 
 /**
