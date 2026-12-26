@@ -33,6 +33,7 @@
 
 import type CodeGraph from '../index';
 import type { Edge, EdgeKind, Node, NodeKind } from '../types';
+import { SUPERTYPE_TARGET_KINDS } from '../resolution/types';
 
 /** The two edge kinds that make a type hierarchy. Nothing else is a subtype. */
 export const HIERARCHY_EDGE_KINDS: readonly EdgeKind[] = ['extends', 'implements'];
@@ -322,13 +323,6 @@ function walkDescendants(cg: CodeGraph, focus: Node): {
   return { entries, directTotal, directImplementers, bounded };
 }
 
-/**
- * Kinds outside {@link HIERARCHY_KINDS} that hold these edges all the same: a
- * Ruby module is included and a Scala object extends (`module`), and an Erlang
- * module implements a behaviour (`namespace`).
- */
-const MODULE_KINDS_WITH_RELATIONS: ReadonlySet<NodeKind> = new Set<NodeKind>(['module', 'namespace']);
-
 /** A type's own supertypes and subtypes, one step each way, every one of them. */
 export interface DirectTypeRelations {
   supertypes: HierarchyEntry[];
@@ -342,11 +336,13 @@ export interface DirectTypeRelations {
  *
  * A type tied to the other by both edge kinds, or by several edges of one kind
  * (a Rust trait implemented for two instances of a generic), is one entry, and
- * `extends` wins. {@link MODULE_KINDS_WITH_RELATIONS} are asked too, though the
- * tree is never drawn from one.
+ * `extends` wins. The kinds are the resolver's own list of what a supertype can
+ * be, which is wider than the tree's {@link HIERARCHY_KINDS}: a Ruby module is
+ * included, a Scala object extends, an Erlang module implements a behaviour,
+ * and a class can extend a single-file component.
  */
 export function directTypeRelations(cg: CodeGraph, focus: Node): DirectTypeRelations {
-  const isType = (node: Node): boolean => canHaveHierarchy(node) || MODULE_KINDS_WITH_RELATIONS.has(node.kind);
+  const isType = (node: Node): boolean => SUPERTYPE_TARGET_KINDS.has(node.kind);
   if (!isType(focus)) return { supertypes: [], subtypes: [] };
   const step = (direction: 'up' | 'down'): HierarchyEntry[] => {
     const byId = new Map<string, Edge>();

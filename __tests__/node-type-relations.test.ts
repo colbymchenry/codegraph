@@ -119,7 +119,7 @@ describe('codegraph_node names the types above and below a type', () => {
       const text = await node('CameraProcessor');
       expect(text).toContain('changed on disk');
       // Dated, and below the source they could otherwise push out.
-      expect(text).toContain('> As of the last index sync:\n**Extends:** BinaryProcessor (BinaryProcessor.java:2)');
+      expect(text).toContain('> As of the last index sync:\n\n**Extends:** BinaryProcessor (BinaryProcessor.java:2)');
       expect(text.indexOf('**Extends:**')).toBeGreaterThan(text.indexOf('// moved'));
     } finally {
       fs.writeFileSync(file, before);
@@ -172,6 +172,42 @@ describe('codegraph_node type relations in other shapes', () => {
       const line = (await node('Handler')).split('\n').find((l) => l.startsWith('**Implemented by:**') || l.startsWith('**Extended by:**'))!;
       expect(line).toMatch(/:\*\* HttpHandler \(HttpHandler\.java:1\), <Handler\$anon@/);
       expect(line).not.toContain('AFakeHandlerTest');
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('unit tests inside a Rust source file come last too', async () => {
+    const fakes = Array.from({ length: 13 }, (_, i) => `  struct Fake${i}Store;\n  impl Store for Fake${i}Store { fn get(&self) {} }`);
+    const { cg, node } = await index({
+      'lib.rs': `pub trait Store { fn get(&self); }\npub struct RedisStore;\nimpl Store for RedisStore { fn get(&self) {} }\n#[cfg(test)]\nmod tests {\n  use super::*;\n${fakes.join('\n')}\n}\n`,
+    });
+    try {
+      expect(await node('Store')).toMatch(/^\*\*Implemented by:\*\* RedisStore \(lib\.rs:2\), Fake/m);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('an unnamed C++ struct comes after the named ones', async () => {
+    const { cg, node } = await index({
+      'c.cpp': 'struct CBase { int x; };\nunion U { struct : CBase { int y; } s; };\nstruct Typed : CBase { int z; };\n',
+    });
+    try {
+      expect(await node('CBase')).toMatch(/^\*\*Extended by:\*\* Typed \(c\.cpp:3\), <anonymous> \(c\.cpp:2\)$/m);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('a class that extends a single-file component names it, and the component names the class', async () => {
+    const { cg, node } = await index({
+      'Card.vue': '<script lang="ts">\nexport default { name: "Card" };\n</script>\n',
+      'page.ts': "import Card from './Card.vue';\nexport class Page extends Card {\n  go() {}\n}\n",
+    });
+    try {
+      expect(await node('Page')).toMatch(/^\*\*Extends:\*\* Card \(Card\.vue:1\)$/m);
+      expect(await node('Card')).toMatch(/^\*\*Extended by:\*\* Page \(page\.ts:2\)$/m);
     } finally {
       cg.close();
     }

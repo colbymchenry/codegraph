@@ -9102,7 +9102,7 @@ export class ToolHandler {
     // Below the source, so they can't push the end of it past the output cap,
     // and dated, since the edit may have changed what the type extends.
     const relations = this.typeRelationLines(cg, node);
-    if (relations.length > 0) lines.push('', '> As of the last index sync:', ...relations);
+    if (relations.length > 0) lines.push('', '> As of the last index sync:', '', ...relations);
     return lines.join('\n') + this.formatTrail(cg, node);
   }
 
@@ -9115,12 +9115,13 @@ export class ToolHandler {
   private typeRelationLines(cg: CodeGraph, node: Node): string[] {
     const RELATION_CAP = 12;
     const { supertypes, subtypes } = directTypeRelations(cg, node);
-    const isAnonymous = (e: HierarchyEntry): boolean => e.node.name.includes('$anon@');
+    const isAnonymous = (e: HierarchyEntry): boolean => e.node.name.startsWith('<');
+    const isTest = this.testCodeReading(cg);
     const line = (label: string, all: HierarchyEntry[], relation: HierarchyRelation): string[] => {
       // The types a reader can open by name come before the anonymous ones, and
       // test doubles last, so neither fills the capped line on its own.
       const named = all.filter((e) => e.relation === relation).sort((a, b) => Number(isAnonymous(a)) - Number(isAnonymous(b)));
-      const entries = nonTestFirst(named, (e) => isTestFile(e.node.filePath));
+      const entries = nonTestFirst(named, (e) => isTest(e.node));
       if (entries.length === 0) return [];
       const shown = entries.slice(0, RELATION_CAP).map((e) => {
         // Not the trail's `dynamic:` note: nothing is dispatched here, and the
