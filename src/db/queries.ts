@@ -566,6 +566,7 @@ export class QueryBuilder {
     getUnresolvedDependentsAfter?: SqliteStatement;
     deleteRefsByRowIdsFull?: SqliteStatement;
     getAllFilePaths?: SqliteStatement;
+    getFilePathsOfLanguage?: SqliteStatement;
     getAllNodeNames?: SqliteStatement;
     getCppIncludeNodes?: SqliteStatement;
     getDominantFile?: SqliteStatement;
@@ -5030,6 +5031,14 @@ export class QueryBuilder {
     }));
   }
 
+  /** The paths of the files indexed as `language`. */
+  getFilePathsOfLanguage(language: Language): string[] {
+    if (!this.stmts.getFilePathsOfLanguage) {
+      this.stmts.getFilePathsOfLanguage = this.db.prepare('SELECT path FROM files WHERE language = ? ORDER BY path');
+    }
+    return (this.stmts.getFilePathsOfLanguage.all(language) as Array<{ path: string }>).map((r) => r.path);
+  }
+
   /**
    * Get all tracked file paths (lightweight — no full FileRecord objects)
    */
@@ -5965,6 +5974,36 @@ export class QueryBuilder {
       }
     })();
     return changed;
+  }
+
+  /**
+   * The resolution edges of `source` code into the members of types, whichever
+   * language declares them, with the name of each member the `declaring`
+   * languages have.
+   */
+  getMemberEdges(source: Language, declaring: readonly Language[]): {
+    names: string[];
+    edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>;
+  } {
+    const names = (
+      this.db
+        .prepare(`SELECT DISTINCT name FROM nodes WHERE kind IN ('method', 'property', 'field') AND language IN (${declaring.map(() => '?').join(',')})`)
+        .all(...declaring) as Array<{ name: string }>
+    ).map((r) => r.name);
+    const rows = this.db
+      .prepare(
+        `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
+           FROM nodes src
+           JOIN edges e ON e.source = src.id
+           JOIN nodes tgt ON tgt.id = e.target
+          WHERE src.language = ?
+            AND tgt.kind IN ('method', 'property', 'field')
+            AND e.kind != 'contains'
+            AND (e.provenance IS NULL OR e.provenance != 'heuristic')
+          ORDER BY e.id`
+      )
+      .all(source) as Array<EdgeRow & { source_file_path: string; source_language: Language }>;
+    return { names, edges: rows.map((row) => ({ ...rowToEdge(row), edgeId: row.id, sourceFilePath: row.source_file_path, sourceLanguage: row.source_language })) };
   }
 
   /**

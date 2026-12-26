@@ -1394,7 +1394,21 @@ export class CodeGraph {
           if (changed.length > 0) {
             this.resolver.resetModuleConfig();
             let reopened = 0;
-            for (const language of moduleConfigLanguages(changed)) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            // An F# signature decides which names of its own `.fs` are seen: re-open the edges into that file,
+            // the F# and C# edges that name what it declares, wherever they lead — a name it hides or shows means
+            // another declaration — and the parked references naming it. Not every reference.
+            const signatures = changed.filter((rel) => /\.fsi$/i.test(rel));
+            for (const language of moduleConfigLanguages(changed.filter((rel) => !/\.fsi$/i.test(rel)))) {
+              reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            }
+            if (signatures.length > 0) {
+              const implementations = signatures.map((signature) => signature.slice(0, -1));
+              const declared = [...new Set(implementations.flatMap((file) => this.queries.getNodesByFile(file).map((n) => n.name)))];
+              for (const language of ['fsharp', 'csharp'] as const) {
+                reopened += this.orchestrator.resurrectResolutionEdgesTouching(language, { targetFiles: implementations, sourceDirs: [], moduleLeaves: declared }).length;
+                reopened += this.orchestrator.resurrectResolutionEdgesNaming(language, declared);
+              }
+            }
             refreshSynthesis = true;
             this.queries.setMetadata('synthesis_pending', '1');
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
@@ -1440,6 +1454,7 @@ export class CodeGraph {
         // And the last edge before this sync resolved anything: an importer's
         // edge up to it was bound before a module this sync adds was there.
         const edgesBeforeResolution = this.queries.getMaxEdgeId();
+        await this.resolver.prepare();
         if (filesChanged) {
           if (result.changedFilePaths) {
             // Scope resolution to changed files (git fast path — bounded set)
@@ -1811,6 +1826,21 @@ export class CodeGraph {
             }
           }
           if (before !== now) this.stampPythonRootFingerprint(now);
+        }
+
+        // Which member an F# name on a value means rests on declarations
+        // anywhere: what the value and the arguments of a call are, what their
+        // types inherit, which type converts to which. An edit to any of them
+        // can move a reference in a file this sync never touched.
+        {
+          const changed = result.changedFilePaths ?? [];
+          if ((changed.some((f) => /\.(?:fs|fsi|fsx|cs)$/i.test(f)) || result.filesRemoved > 0) && this.queries.getFilePathsOfLanguage('fsharp').length > 0) {
+            const tMembers = Date.now();
+            this.resolver.clearCaches();
+            const files = this.orchestrator.resurrectFsharpMemberEdges(new Set(changed));
+            if (files.length > 0) this.resolver.resolveAndPersist(this.queries.getUnresolvedReferencesByFiles(files));
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-fsharp-members: ${Date.now() - tMembers}ms (${files.length} files)`);
+          }
         }
 
         // PHP's web root, which an include of `$_SERVER['DOCUMENT_ROOT'] .

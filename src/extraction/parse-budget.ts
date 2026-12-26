@@ -66,9 +66,23 @@ export function indexParseBudgetMs(contentLength: number): number {
 export const PARSE_CHUNK_UNITS = (10 * 1024 - 2) / 2;
 
 /**
- * `parser.parse(source)`, or null when it runs past the budget. A cancelled
- * parse is reset: the parser would otherwise resume it on its next parse,
- * of whatever file that is.
+ * Grammars handed their source in small chunks rather than the largest read.
+ * Their external scanner asks for the column of nearly every token (F#'s
+ * offside rule), and each ask makes the wasm parser walk the chunk it was
+ * handed from its start: over large chunks that is quadratic, and real F#
+ * parses about three times as fast in 128-character chunks.
+ */
+const CHUNKED_INPUT_LANGUAGES: ReadonlySet<string> = new Set(['fsharp']);
+
+/** The most UTF-16 units one parser read of a file in `language` returns. */
+export function parseChunkUnits(language: string): number {
+  return CHUNKED_INPUT_LANGUAGES.has(language) ? 128 : PARSE_CHUNK_UNITS;
+}
+
+/**
+ * `parser.parse(source)` for a file in `language`, or null when it runs past
+ * the budget. A cancelled parse is reset: the parser would otherwise resume it
+ * on its next parse, of whatever file that is.
  *
  * The source goes in through a callback, not as the string. Given a string,
  * the runtime copies the rest of the file from wherever the lexer asks and
@@ -81,14 +95,15 @@ export const PARSE_CHUNK_UNITS = (10 * 1024 - 2) / 2;
  * then returns the rest of the source, as the string form does, so a large
  * node's text is one slice and not many reads joined.
  */
-export function parseWithinBudget(parser: Parser, source: string, budgetMs = REQUEST_PARSE_BUDGET_MS): Tree | null {
+export function parseWithinBudget(parser: Parser, source: string, language: string, budgetMs = REQUEST_PARSE_BUDGET_MS): Tree | null {
   const deadline = Date.now() + budgetMs;
   // The runtime hands the callback's return value to the parser: `true` cancels.
   const cancel = (() => Date.now() > deadline) as unknown as () => void;
+  const chunkUnits = parseChunkUnits(language);
   let parsing = true;
   const read = (index: number): string => {
     if (!parsing) return source.slice(index);
-    let end = index + PARSE_CHUNK_UNITS;
+    let end = index + chunkUnits;
     if (end < source.length) {
       const last = source.charCodeAt(end - 1);
       if (last >= 0xd800 && last <= 0xdbff) end--;

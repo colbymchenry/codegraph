@@ -267,6 +267,36 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(cg!.getCallers(named('src/Big.cs', 'Helper').id)).toHaveLength(count);
   });
 
+  it('F# types whose methods share their names, calling overloads of theirs and of as many C# classes', async () => {
+    const fsharp = fill(0.6 * MB, (i) => [
+      `type T${i}() =`,
+      ...(i % 10 ? [`    inherit T${i - 1}()`] : []),
+      '    member _.Run(x: int) = x',
+      `    member _.Run(x: T${i}) = 2`,
+      `let use${i} (t: T${i}) (c: C${i}) = t.Run(1) + t.Run(t) + c.Go("a") + c.Go(c.Self)`,
+      '',
+      '',
+    ].join('\n'), 'module Big\nopen Lib\n\n');
+    const csharp = Array.from({ length: fsharp.count }, (_, i) =>
+      `public class C${i} {\n  public int Go(string a, int b = 0) { return b; }\n  public int Go(C${i} a) { return 1; }\n  public C${i} Self { get; set; }\n}\n`);
+    const took = await index({
+      'Lib/Lib.csproj': '<Project />',
+      'Lib/Lib.cs': `namespace Lib;\n${csharp.join('')}`,
+      'App/App.fsproj': '<Project><ItemGroup><Compile Include="Big.fs" /><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>',
+      'App/Big.fs': fsharp.text,
+    });
+    expect(took).toBeLessThan(ALLOWED_MS);
+    // Each reaches the one its argument fits, of the type it is written on.
+    for (const i of [0, 7, fsharp.count - 1]) {
+      const calls = cg!.getOutgoingEdges(named('App/Big.fs', `use${i}`).id).filter((e) => e.kind === 'calls');
+      const [type, cls] = [named('App/Big.fs', `T${i}`), named('Lib/Lib.cs', `C${i}`)];
+      const run = type.startLine + (i % 10 ? 2 : 1);
+      expect(calls.map((e) => cg!.getNode(e.target)!).map((n) => `${n.name}@${n.startLine}`).sort(), `use${i}`)
+        .toEqual([`Go@${cls.startLine + 1}`, `Go@${cls.startLine + 2}`, `Run@${run}`, `Run@${run + 1}`].sort());
+      expect(calls.some((e) => e.metadata?.oneOf !== undefined)).toBe(false);
+    }
+  });
+
   it('a Kotlin test class of many small tests', async () => {
     const { text, count } = fill(1.2 * MB, (i) => `    @Test\n    fun thing${i}() {\n        val value = helper(${i})\n        assertEquals(${i}, value)\n    }\n\n`,
       'import kotlin.test.Test\nimport kotlin.test.assertEquals\n\nfun helper(x: Int): Int { return x }\n\nclass BigTest {\n', '}\n');
