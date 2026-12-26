@@ -66,7 +66,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
-- After re-indexing Delphi projects, callers and impact now include reads of parameterless functions such as `dmMain` written without parentheses.
+- When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
+- If the session updating the index closes, another session on the same project can take over automatic updates.
+- Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
@@ -102,10 +104,13 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `codegraph install` no longer fails with a JavaScript error, or reports "Updated" without writing anything, when the config file of Claude Code, Cursor, Gemini CLI, Kiro, Antigravity or GitHub Copilot CLI holds JSON that is not an object, such as `null` or a list: the file is copied to a `.backup` beside it and replaced with a working config, and `install --refresh` and `uninstall` now leave such a file alone instead of failing.
 - When the installer replaces a config file it cannot use, an earlier `.backup` of that file is no longer overwritten (the new copy is named `.backup.1`, `.backup.2` and so on), and if no backup can be made the file is left as it is and that agent is reported as not installed.
 - A malformed translation of a Shopify section name no longer stops indexing the entire project.
+- After re-indexing Delphi projects, callers and impact now include reads of parameterless functions such as `dmMain` written without parentheses.
 - In C projects with numbered folders, calls to functions behind feature flags no longer link to different definitions depending on file order (re-index such projects to pick it up).
 - Declarations below multiline CUDA launch bounds or Metal attributes no longer disappear from the index when preprocessor directives follow (re-index such projects to pick it up).
 - Indexing spends far less time on long lines with many short comments, or with repeated slashes that look like the start of an unfinished regular expression.
 - Indexing a Ruby file no longer slows sharply as more classes in it use mixins.
+- Swift files with Windows (CRLF) line endings no longer lose the type around a regex literal written over several lines (`#/` … `/#`) and the members below it; re-index such projects to pick them up.
+- With the native engine turned off or not available, a COBOL file with a very long run of blanks before an `END-EXEC` no longer holds up indexing for seconds.
 
 ## [1.6.7] - 2026-11-30
 

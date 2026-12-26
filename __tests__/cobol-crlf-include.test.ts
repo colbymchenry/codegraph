@@ -14,7 +14,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { resetKernelForTests } from '../src/extraction/kernel';
+import { getKernel, resetKernelForTests } from '../src/extraction/kernel';
+import { cobolExtractor } from '../src/extraction/languages/cobol';
 
 const KERNEL_BUILT = fs.existsSync(
   path.join(__dirname, '..', 'codegraph-kernel', 'prebuilds', `${process.platform}-${process.arch}`, 'codegraph-kernel.node'),
@@ -69,6 +70,42 @@ function read(file: string, source: string): string[] {
 beforeAll(async () => {
   await initGrammars();
   await loadGrammarsForLanguages(['cobol']);
+});
+
+describe('COBOL SQL INCLUDE before parsing', () => {
+  const file = 'src/pay.cbl';
+  // Fix the format before the test line so its indentation reaches the rewrite unchanged.
+  const source = (line: string) => text('       IDENTIFICATION DIVISION.', '       PROGRAM-ID. PAYROLL.', line);
+
+  it.each([
+    ['indent before six digits', ' \t000100 EXEC SQL INCLUDE A END-EXEC', ' \t000100 EXEC SQL INCLUDE A END-EXEC.'],
+    ['no blank after six digits', '000100EXEC SQL INCLUDE A END-EXEC', '000100EXEC SQL INCLUDE A END-EXEC'],
+    ['five digits', '00010 EXEC SQL INCLUDE A END-EXEC', '00010 EXEC SQL INCLUDE A END-EXEC'],
+    ['seven digits', '0001000 EXEC SQL INCLUDE A END-EXEC', '0001000 EXEC SQL INCLUDE A END-EXEC'],
+    ['no leading blank', 'EXEC SQL INCLUDE A END-EXEC', 'EXEC SQL INCLUDE A END-EXEC'],
+    ['CRLF', ' EXEC SQL INCLUDE A END-EXEC\r', ' EXEC SQL INCLUDE A END-EXEC.\r'],
+    ['two blanks before text', ' EXEC SQL INCLUDE A END-EXEC  X', ' EXEC SQL INCLUDE A END-EXEC. X'],
+    ['mixed indentation', '\t \t EXEC SQL INCLUDE A END-EXEC', '\t \t EXEC SQL INCLUDE A END-EXEC.'],
+    ['tabs after the number and before text', '000100\tEXEC SQL INCLUDE A END-EXEC\t X', '000100\tEXEC SQL INCLUDE A END-EXEC. X'],
+    ['lower case', ' exec sql include a end-exec', ' exec sql include a end-exec.'],
+  ])('%s', (_name, line, expected) => {
+    const input = source(line);
+    expect(cobolExtractor.preParse!(input, file), 'TypeScript').toBe(source(expected));
+    if (KERNEL_BUILT) {
+      expect(getKernel()!.debugPreParse!('cobol', file, input) ?? input, 'kernel').toBe(source(expected));
+    }
+  });
+
+  it.each([
+    ['tabs', '\t'.repeat(50_000)],
+    ['alternating spaces and tabs', ' \t'.repeat(25_000)],
+  ])('leaves COMMIT after 50,000 %s unchanged in under a second', (_name, indent) => {
+    const input = source(indent + 'EXEC SQL COMMIT END-EXEC');
+    const started = performance.now();
+    const rewritten = cobolExtractor.preParse!(input, file);
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(rewritten).toBe(input);
+  });
 });
 
 describe.each([

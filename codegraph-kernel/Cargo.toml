@@ -53,7 +53,7 @@ tree-sitter-c-sharp = "=0.23.5"
 tree-sitter-php = "=0.24.2"
 # swift: NOT a crate dep — the kernel compiles tree-sitter-swift 0.7.4's
 # tarball src/ itself (grammars/swift, build.rs), with the patch to its scanner
-# and to one rule of its grammar that the vendored wasm has too
+# and to two rules of its grammar that the vendored wasm has too
 # (docs/grammars/tree-sitter-swift.md): both are built from the same patched
 # tarball.
 # r: the vendored wasm IS r-lib v1.2.0 and this crate's tarball ships both

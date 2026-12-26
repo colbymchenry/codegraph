@@ -239,18 +239,16 @@ fn is_member(u: u16) -> bool {
     u < 0x80 && (u8::try_from(u).is_ok_and(|c| c.is_ascii_alphanumeric()) || matches!(u, 0x24 | 0x23 | 0x40 | 0x2D))
 }
 
-/// `/^([ \t]*(?:[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|\r?$)/i.exec(line)`:
+/// `/^((?:[ \t]*[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|\r?$)/i.exec(line)`:
 /// the length of `m[1]`, or `None`. `m[2]` is the unit after it when that is
 /// a space or tab, and the line's end otherwise, with the `\r` before it.
 ///
-/// The head's first part backtracks. `[ \t]*` takes the indent's whole run,
-/// to `a`; the optional `[0-9]{6}` is tried first: six digits at `a`, then
+/// The first part: `[ \t]*` takes the indent's whole run, to `a` (a shorter
+/// one leaves a space or tab where a digit must be). Six digits at `a`: then
 /// `[ \t]+` (greedy, giving nothing back: `EXEC` follows) and the rest. That
-/// failing, or with no six digits, `[ \t]+` must start at `a`, which is no
-/// space or tab; so the indent gives one unit back, the digits cannot start
-/// at a space, and `[ \t]+` takes that unit: the rest is tried at `a`, which
-/// needs `a >= 1`. Giving back more ends at `a` again. The two ways need a
-/// digit and an `E` at `a`, so at most one matches. In the rest every `\s+`
+/// failing, or with no six digits, the group matches nothing and `[ \t]+`
+/// takes the indent: the rest is tried at `a`, which needs `a >= 1`. The two
+/// ways need a digit and an `E` at `a`, so at most one matches. In the rest every `\s+`
 /// is greedy and gives nothing back (a word follows), and the member
 /// `[A-Za-z0-9$#@-]+` too (a shorter one leaves a member unit where `\s+`
 /// must start): one way, no choice.

@@ -71,7 +71,9 @@ function currentScope(ctx: ExtractorContext): string | undefined {
  * other character of the line.
  */
 function terminateSqlIncludes(source: string): string {
-  const lineRe = /^([ \t]*(?:[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|\r?$)/i;
+  // The blanks before the sequence number go with the number: with two runs of
+  // blanks side by side, every way to split one was tried, the square of its length.
+  const lineRe = /^((?:[ \t]*[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|\r?$)/i;
   return source
     .split('\n')
     .map((l) => {

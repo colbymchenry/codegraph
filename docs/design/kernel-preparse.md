@@ -563,11 +563,11 @@ a final `\r`, which no match reaches and which `\b` reads as the line's end), on
 bytes alike (`Seq`). A free-format file's first line gets `CGWIDE ` in front and every other line
 that is not empty seven spaces (a line of only `\r` is not empty). Then each line (split by `\n`,
 so a `\r` stays) that holds `END-EXEC`, holds no `END-EXEC\s*\.`, and matches
-`^([ \t]*(?:[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|\r?$)`
+`^((?:[ \t]*[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|\r?$)`
 gets a period over the space or tab after `END-EXEC`, or at the line's end, before the `\r` a CRLF
-file has there (`$` without `m` is the end of the line's text). The head's indent backtracks: `[ \t]*` gives a unit
-back to `[ \t]+` when no six digits follow it, so an include with no sequence number needs at
-least one space or tab before `EXEC`. Every pattern has the `i` flag and no `u` flag: checked in
+file has there (`$` without `m` is the end of the line's text). With no six digits after the indent the first group matches
+nothing, and `[ \t]+` takes the indent, so an include with no sequence number needs at least one
+space or tab before `EXEC`. Every pattern has the `i` flag and no `u` flag: checked in
 Node over all 65,536 units, no unit from U+0080 up matches any letter, word or class of them
 (U+017F and U+212A match `s` and `k` only with `u`); none of the four hooks calls
 `toLowerCase` or `toUpperCase`. The cheap test is exact for the shift (the deciding line on the
