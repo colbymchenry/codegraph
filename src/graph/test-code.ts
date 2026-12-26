@@ -11,9 +11,9 @@
  * `#[cfg(test)] mod tests;` in `src/store.rs`, which only the parent shows.
  */
 
-import { readFileSync } from 'fs';
 import type { Node } from '../types';
 import { validatePathWithinRoot } from '../utils';
+import { loadFallbackEncoding, readAsSource } from '../source-encoding';
 import { blankRustCode } from '../resolution/rust-scopes';
 import { isTestFile } from '../search/query-utils';
 import { isTestScope } from './dead-code';
@@ -43,12 +43,13 @@ export function isTestCode(node: Node, readSource?: SourceReader): boolean {
  */
 export function testCodeReading(projectRoot: string): (node: Node) => boolean {
   const sources = new Map<string, string | undefined>();
+  const encoding = loadFallbackEncoding(projectRoot);
   const readSource: SourceReader = (filePath) => {
     if (!sources.has(filePath)) {
       let text: string | undefined;
       try {
         const abs = validatePathWithinRoot(projectRoot, filePath);
-        text = abs === null ? undefined : readFileSync(abs, 'utf-8');
+        text = abs === null ? undefined : readAsSource(abs, encoding);
       } catch { /* unreadable → not known to be test code */ }
       sources.set(filePath, text);
     }

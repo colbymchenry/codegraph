@@ -28,6 +28,7 @@
  */
 
 import * as fs from 'fs';
+import { readSourceFileSync } from '../../source-encoding';
 import type CodeGraph from '../../index';
 import type { Edge, Node } from '../../types';
 import { routeLayouts, routeRoots } from './route-roots';
@@ -598,7 +599,7 @@ function mentionsOf(cg: CodeGraph, projectRoot: string, value: Node): Edge[] {
     try {
       const abs = resolveProjectFile(projectRoot, found.storedPath);
       if (fs.statSync(abs).size > MAX_MENTION_FILE_BYTES) continue;
-      text = fs.readFileSync(abs, 'utf8');
+      text = readSourceFileSync(abs, projectRoot);
     } catch {
       continue;
     }

@@ -63,6 +63,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- Projects that mix UTF-8 files with files in an older encoding, as Pascal and Delphi ones often do, now keep the accented letters of both when you set `"fallbackEncoding"` in `codegraph.json` to that encoding, like `"windows-1250"`. (#3826)
 
 ### Fixes
 

@@ -3107,10 +3107,11 @@ program
           : undefined;
         // A Rust implementor is test code when it sits in a `#[cfg(test)]`
         // module, which only its file shows; read each file once.
+        const { readSourceFileSync } = await import('../source-encoding');
         const sources = new Map<string, string | undefined>();
         const sourceOf = (filePath: string): string | undefined => {
           if (!sources.has(filePath)) {
-            try { sources.set(filePath, fs.readFileSync(path.join(projectPath, filePath), 'utf-8')); } catch { sources.set(filePath, undefined); }
+            try { sources.set(filePath, readSourceFileSync(path.join(projectPath, filePath), projectPath)); } catch { sources.set(filePath, undefined); }
           }
           return sources.get(filePath);
         };

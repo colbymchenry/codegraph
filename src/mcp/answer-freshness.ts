@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { createReadStream } from 'fs';
 import { stat } from 'fs/promises';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp } from '../file-limits';
+import { decodeSource, loadFallbackEncoding } from '../source-encoding';
 import { validatePathWithinRoot } from '../utils';
 
 export interface AnswerFile {
@@ -23,6 +24,7 @@ export async function validateAnswerFiles(root: string, files: AnswerFile[]): Pr
   const unchecked: string[] = [];
   const signal = AbortSignal.timeout(MAX_MS);
   let bytes = 0;
+  const encoding = loadFallbackEncoding(root);
   for (let i = 0; i < files.length; i++) {
     const file = files[i]!;
     if (i >= MAX_FILES || bytes >= MAX_BYTES || signal.aborted) {
@@ -45,15 +47,20 @@ export async function validateAnswerFiles(root: string, files: AnswerFile[]): Pr
           createHash('sha256').update(oversizeStamp(size)).digest('hex') === file.contentHash) {
         continue;
       }
+      // With a fallback encoding the whole file decides how it is decoded, so
+      // its bytes are kept and decoded at the end instead of hashed as they come.
       const stream = createReadStream(absolute, {
-        encoding: 'utf8', highWaterMark: 64 * 1024, signal,
+        encoding: encoding === null ? 'utf8' : undefined, highWaterMark: 64 * 1024, signal,
       });
+      const chunks: Buffer[] = [];
       let complete = true;
       for await (const chunk of stream) {
         bytes += Buffer.byteLength(chunk);
         if (bytes > MAX_BYTES) { complete = false; break; }
-        hash.update(chunk);
+        if (encoding === null) hash.update(chunk);
+        else chunks.push(chunk);
       }
+      if (complete && encoding !== null) hash.update(decodeSource(Buffer.concat(chunks), encoding));
       if (!complete) unchecked.push(file.path);
       else if (hash.digest('hex') !== file.contentHash) stale.push(file.path);
     } catch {

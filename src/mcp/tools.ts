@@ -47,11 +47,11 @@ import {
 } from '../search/query-paths';
 import {
   existsSync,
-  readFileSync,
   realpathSync,
   statSync,
 } from 'fs';
 import { clamp, validatePathWithinRoot, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
+import { readSourceFileSync } from '../source-encoding';
 import { guardLabel, guardsForFileSync, siteKey, supportsBranchGuards, warmBranchGuardGrammars } from '../graph/branch-guards';
 import { findDynamicBoundaries, type BoundarySite } from '../graph/dynamic-boundary-report';
 import { countImplementers } from '../graph/type-hierarchy';
@@ -3982,7 +3982,7 @@ export class ToolHandler {
       // Drifted since the index: the recorded line may point elsewhere.
       if (st.size !== rec.size || Math.floor(st.mtimeMs) !== Math.floor(rec.modifiedAt)) return '';
       const site = { line: edge.line, column: typeof edge.column === 'number' ? edge.column : null };
-      const g = guardsForFileSync(abs, caller.language, [site]).get(siteKey(site));
+      const g = guardsForFileSync(abs, caller.language, [site], cg.getProjectRoot()).get(siteKey(site));
       return g ? guardLabel(g) : '';
     } catch {
       return '';
@@ -6453,7 +6453,7 @@ export class ToolHandler {
 
       let fileContent: string;
       try {
-        fileContent = readFileSync(absPath, 'utf-8');
+        fileContent = readSourceFileSync(absPath, projectRoot);
       } catch {
         diag?.recordSkip(filePath, 'unreadable');
         continue;
@@ -8596,7 +8596,7 @@ export class ToolHandler {
       try {
         const abs = validatePathWithinRoot(projectRoot, filePath);
         if (abs && existsSync(abs)) {
-          const content = readFileSync(abs, 'utf-8');
+          const content = readSourceFileSync(abs, projectRoot);
           if (!this.isFileStaleOnDisk(cg, filePath, content)) entry = { content, lines: content.split(/\r?\n/) };
         }
       } catch {
@@ -8962,7 +8962,7 @@ export class ToolHandler {
     const abs = validatePathWithinRoot(cg.getProjectRoot(), filePath);
     let content: string | null = null;
     if (abs) {
-      try { content = readFileSync(abs, 'utf-8'); } catch { content = null; }
+      try { content = readSourceFileSync(abs, cg.getProjectRoot()); } catch { content = null; }
     }
     if (content === null) {
       const out = [`**${filePath}**${testLabel} — could not read from disk (it may have moved since indexing). ${depSummary}`, ''];
@@ -9074,7 +9074,7 @@ export class ToolHandler {
       try {
         const absPath = validatePathWithinRoot(cg.getProjectRoot(), node.filePath);
         if (absPath && existsSync(absPath) && !isConfigLeafNode(node)) {
-          const content = readFileSync(absPath, 'utf-8');
+          const content = readSourceFileSync(absPath, cg.getProjectRoot());
           const body = content.replace(/\n+$/, '');
           if (
             body.length <= ToolHandler.STALE_WHOLE_FILE_MAX_CHARS &&

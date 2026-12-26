@@ -26,6 +26,7 @@ import { materializeKernelResult } from './kernel';
 import { detectGeneratedFile } from './generated-detection';
 import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure } from './grammars';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
+import { decodeSource, loadFallbackEncoding } from '../source-encoding';
 import { isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot } from '../utils';
@@ -213,11 +214,12 @@ export function hashContent(content: string): string {
  * TypeScript (#1910): decided from the bytes already read, so it costs no I/O
  * and runs only for a file that is new or changed — never once per `.ts` file
  * at discovery, which on a slow disk is a random read per file per scan.
+ * `encoding` is loadFallbackEncoding's answer for the project.
  */
-function readSourceOrStamp(fullPath: string): string | null {
+function readSourceOrStamp(fullPath: string, encoding: string | null): string | null {
   const { stats, bytes } = readBoundedSourceSync(fullPath);
   if (bytes === null) return oversizeStamp(stats.size);
-  return isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8');
+  return isMpegTsBytes(fullPath, bytes) ? null : decodeSource(bytes, encoding);
 }
 
 /**
@@ -1803,6 +1805,15 @@ export const INDEXED_AT_COMMIT_KEY = 'indexed_at_commit';
  */
 const INDEXED_SPARSE_CHECKOUT_KEY = 'indexed_sparse_checkout';
 
+/**
+ * Metadata key: the `fallbackEncoding` the indexed files were last read with,
+ * '' for none, written by a full index and a full sync. A new value changes the
+ * text of files whose size and mtime stayed, so while it differs from the
+ * config's, change detection reads every file. Absent means none. '?' means a
+ * run stored rows under a new value and no full run has ended since.
+ */
+const INDEXED_FALLBACK_ENCODING_KEY = 'indexed_fallback_encoding';
+
 /** HEAD's commit sha, or null in a non-git repo or one with no commits yet. */
 export function getGitHeadSha(rootDir: string): string | null {
   try {
@@ -2356,6 +2367,8 @@ export class ExtractionOrchestrator {
    * The contents are kept only while {@link keepDetectionContents} says so.
    */
   private detectionReads = new Map<string, { full: string; signature: string; content?: string | null }>();
+  /** The `fallbackEncoding` the contents in {@link detectionReads} were decoded with. */
+  private detectionEncoding: string | null = null;
   /**
    * Whether detection keeps what it read for the next detection: in a graph
    * that watches the project, which detects again as files change. A one-off
@@ -2434,6 +2447,11 @@ export class ExtractionOrchestrator {
     const rootDir = this.rootDir;
     const listed = inputs ? new Set(files) : null;
     const reads = inputs ? this.detectionReads : null;
+    const encoding = loadFallbackEncoding(rootDir);
+    if (reads && encoding !== this.detectionEncoding) {
+      for (const known of reads.values()) known.content = undefined;
+      this.detectionEncoding = encoding;
+    }
     // What is at a path, once per path until a sync says it changed.
     const probe = (relativePath: string): { full: string; signature: string; content?: string | null } | null => {
       const rel = normalizePath(relativePath);
@@ -2470,7 +2488,8 @@ export class ExtractionOrchestrator {
           try {
             // Framework detectors scan source by name; a file over the size
             // limit was never indexed and must not be decoded here either (#1910).
-            known.content = readBoundedSourceSync(known.full).bytes?.toString('utf8') ?? null;
+            const { bytes } = readBoundedSourceSync(known.full);
+            known.content = bytes === null ? null : decodeSource(bytes, encoding);
           } catch {
             known.content = null;
           }
@@ -2680,6 +2699,11 @@ export class ExtractionOrchestrator {
     // Threaded into language detection so custom-extension files load the right
     // grammar and store under the mapped language.
     const overrides = loadExtensionOverrides(this.rootDir);
+    // One answer for the whole run, and the one stamped when it completes.
+    const encoding = loadFallbackEncoding(this.rootDir);
+    this.markFallbackEncodingPending(encoding);
+    // Files this run stored no new row for.
+    const unread: string[] = [];
 
     const log = verbose
       ? (msg: string) => { console.log(`[worker] ${msg}`); }
@@ -3053,7 +3077,7 @@ export class ExtractionOrchestrator {
             if (isMpegTsBytes(fp, bytes)) {
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: null as Error | null, skipped: true };
             }
-            const content = bytes.toString('utf-8');
+            const content = decodeSource(bytes, encoding);
             return { filePath: fp, content, stats, error: null as Error | null };
           } catch (err) {
             // Nothing at the path is not a file that could not be read (#2904):
@@ -3073,6 +3097,8 @@ export class ExtractionOrchestrator {
       // stores results on the main thread as they arrive.
       for (const { filePath, content, stats, error, skipped, gone } of fileContents) {
         if (signal?.aborted) { aborted = true; break; }
+
+        if (gone) unread.push(filePath);
 
         if (skipped) {
           // Not a source file after all — counted as done, stored as nothing.
@@ -3223,7 +3249,7 @@ export class ExtractionOrchestrator {
           // Bounded like the first read: the file may have grown since (#1910).
           const bytes = (await readBoundedSource(fullPath)).bytes;
           if (bytes === null) continue;
-          content = bytes.toString('utf8');
+          content = decodeSource(bytes, encoding);
         } catch {
           continue;
         }
@@ -3277,7 +3303,7 @@ export class ExtractionOrchestrator {
             if (!fullPath) continue;
             const bytes = (await readBoundedSource(fullPath)).bytes;
             if (bytes === null) continue;
-            fullContent = bytes.toString('utf8');
+            fullContent = decodeSource(bytes, encoding);
           } catch {
             continue;
           }
@@ -3324,6 +3350,9 @@ export class ExtractionOrchestrator {
 
     // Shut down the parse worker pool.
     if (pool) await pool.destroy();
+
+    for (const e of errors) if (e.severity === 'error' && e.filePath) unread.push(e.filePath);
+    this.stampFallbackEncoding(encoding, unread);
 
     return {
       success: filesIndexed > 0 || errors.filter((e) => e.severity === 'error').length === 0,
@@ -3405,6 +3434,9 @@ export class ExtractionOrchestrator {
       };
     }
 
+    const encoding = loadFallbackEncoding(this.rootDir);
+    this.markFallbackEncodingPending(encoding);
+
     // Read file content and stats
     let content: string;
     let stats: fs.Stats;
@@ -3416,7 +3448,7 @@ export class ExtractionOrchestrator {
       if (read.bytes !== null && isMpegTsBytes(relativePath, read.bytes)) {
         return { nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: 0 };
       }
-      content = read.bytes === null ? oversizeStamp(stats.size) : read.bytes.toString('utf8');
+      content = read.bytes === null ? oversizeStamp(stats.size) : decodeSource(read.bytes, encoding);
     } catch (error) {
       // Nothing at the path: nothing to index, and not a read failure (#2904).
       if (isMissingPathError(error)) {
@@ -4058,6 +4090,12 @@ export class ExtractionOrchestrator {
 
     const filesToIndex: string[] = [];
     const failedFilePaths: string[] = [];
+    const encoding = loadFallbackEncoding(this.rootDir);
+    // After a changed `fallbackEncoding` size and mtime say nothing, so each
+    // file looked at is read. Only a full sync looks at every file, so only it
+    // records the new value.
+    const reread = this.fallbackEncodingChanged(encoding);
+    this.markFallbackEncodingPending(encoding);
     // === Filesystem reconcile (git-independent) ===
     // The source of truth for "what changed" is the filesystem vs the indexed
     // state — never git. We enumerate the current source files and reconcile
@@ -4203,7 +4241,7 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
-      if (tracked && !neverParsed) {
+      if (tracked && !neverParsed && !reread) {
         try {
           const stat = fs.statSync(fullPath);
           if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
@@ -4219,8 +4257,11 @@ export class ExtractionOrchestrator {
       // New, or size/mtime changed — read + hash to confirm a real content change.
       // (An oversize file hashes as its size stamp, unread — #1910.)
       let content: string | null;
+      let expired: fs.Stats | undefined;
       try {
-        content = readSourceOrStamp(fullPath);
+        // Stat before the read: a write in between must still show up later.
+        if (tracked && tracked.modifiedAt < 0) expired = fs.statSync(fullPath);
+        content = readSourceOrStamp(fullPath, encoding);
       } catch (error) {
         logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
         failedFilePaths.push(filePath);
@@ -4236,6 +4277,8 @@ export class ExtractionOrchestrator {
         continue;
       }
       const contentHash = hashContent(content);
+      // Read at last, and the same: the row is current again.
+      if (expired && tracked?.contentHash === contentHash) this.queries.setFileStat(filePath, expired.size, expired.mtimeMs);
 
       if (!tracked) {
         onFileChange?.(filePath, content);
@@ -4300,6 +4343,8 @@ export class ExtractionOrchestrator {
     for (const filePath of indexedFromSkip) {
       if ((this.queries.getFileByPath(filePath)?.nodeCount ?? 0) > 0) addedFilePaths.push(filePath);
     }
+
+    if (reread && !(scopedPaths && scopedPaths.length > 0)) this.stampFallbackEncoding(encoding, failedFilePaths);
 
     // Names whose definition set this sync changed: a `file\0name` pair present
     // before but not after (removed/renamed away) or after but not before
@@ -4457,6 +4502,34 @@ export class ExtractionOrchestrator {
     return [...[...scanned].filter((file) => !known.has(file)), ...indexed.filter((file) => !scanned.has(file))];
   }
 
+  private fallbackEncodingChanged(encoding: string | null): boolean {
+    return (this.queries.getMetadata(INDEXED_FALLBACK_ENCODING_KEY) ?? '') !== (encoding ?? '');
+  }
+
+  /**
+   * Call before storing a row read with `encoding`. Until a full run ends, the
+   * index holds files read two ways, so it records a value no config can have:
+   * a run that stops early, or covers only some files, then leaves every later
+   * one reading the files again, even once the key is back to what it was.
+   */
+  private markFallbackEncodingPending(encoding: string | null): void {
+    const recorded = this.queries.getMetadata(INDEXED_FALLBACK_ENCODING_KEY);
+    if (recorded !== '?' && (recorded ?? '') !== (encoding ?? '')) this.queries.setMetadata(INDEXED_FALLBACK_ENCODING_KEY, '?');
+  }
+
+  /**
+   * A full run is over: record what it read with. A file it could not read
+   * (gone, locked, no grammar) keeps its old row, so that row alone is made to
+   * fail the size/mtime check, and the next sync reads that file again. A
+   * project whose key didn't change gets no write. A key edited during the run
+   * leaves the record as it is: some files may have been read with the new one.
+   */
+  private stampFallbackEncoding(encoding: string | null, unread: string[]): void {
+    if (!this.fallbackEncodingChanged(encoding) || loadFallbackEncoding(this.rootDir) !== encoding) return;
+    this.queries.expireFileModifiedAt(unread);
+    this.queries.setMetadata(INDEXED_FALLBACK_ENCODING_KEY, encoding ?? '');
+  }
+
   /**
    * Get files that have changed since last index.
    * Uses git status as a fast path when available, falling back to full scan.
@@ -4469,6 +4542,7 @@ export class ExtractionOrchestrator {
     let sinceCommit: string | null = null;
     try { sinceCommit = this.queries.getMetadata(INDEXED_AT_COMMIT_KEY) ?? null; } catch { /* advisory */ }
     const dirtyPaths = this.indexedDirtyPaths(sinceCommit);
+    const encoding = loadFallbackEncoding(this.rootDir);
     const gitChanges = dirtyPaths !== null && canTrustGitFastPath(this.rootDir, sinceCommit)
       ? getGitChangedFiles(this.rootDir, sinceCommit)
       : null;
@@ -4482,7 +4556,9 @@ export class ExtractionOrchestrator {
       // Git supplies candidates, never the verdict. A committed deletion may
       // have been recreated locally; a previously indexed dirty path may have
       // vanished from git status after restore. Classify current disk vs DB once.
-      const candidates = new Set([...gitChanges.deleted, ...gitChanges.modified, ...gitChanges.added, ...dirtyPaths!, ...this.sparseCheckoutChanges(), ...this.includedFileChanges()]);
+      // A changed `fallbackEncoding` moves the text of files git says nothing about.
+      const reencoded = this.fallbackEncodingChanged(encoding) ? this.queries.getAllFilePaths() : [];
+      const candidates = new Set([...gitChanges.deleted, ...gitChanges.modified, ...gitChanges.added, ...dirtyPaths!, ...this.sparseCheckoutChanges(), ...this.includedFileChanges(), ...reencoded]);
       const scope = this.scopedSyncMatcher();
       const overrides = loadExtensionOverrides(this.rootDir);
       for (const filePath of candidates) {
@@ -4493,7 +4569,7 @@ export class ExtractionOrchestrator {
           continue;
         }
         let content: string | null;
-        try { content = readSourceOrStamp(fullPath); }
+        try { content = readSourceOrStamp(fullPath, encoding); }
         catch (error) {
           logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
           continue;
@@ -4537,7 +4613,7 @@ export class ExtractionOrchestrator {
       const fullPath = path.join(this.rootDir, filePath);
       let content: string | null;
       try {
-        content = readSourceOrStamp(fullPath);
+        content = readSourceOrStamp(fullPath, encoding);
       } catch (error) {
         logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
         continue;

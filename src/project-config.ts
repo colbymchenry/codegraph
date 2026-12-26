@@ -28,6 +28,7 @@ import { Language } from './types';
 import { isLanguageSupported } from './extraction/grammars';
 import { logWarn } from './errors';
 import { readRegularFileSync, writeRegularFileSync } from './file-limits';
+import { clearFallbackEncodingCache } from './source-encoding';
 
 /** Filename of the project-scoped config, resolved relative to the project root. */
 export const PROJECT_CONFIG_FILENAME = 'codegraph.json';
@@ -95,6 +96,15 @@ export interface ProjectConfig {
    * file wherever two folders hold one of the same name.
    */
   webRoot?: string;
+  /**
+   * The encoding of the source files that are not UTF-8, by its WHATWG label:
+   * `"windows-1250"`, `"iso-8859-2"`, `"shift_jis"`. Decided file by file, so
+   * a project may mix them: a file with a byte-order mark, or whose bytes are
+   * valid UTF-8, is read as UTF-8 whatever this says. Absent (the default),
+   * every file is read as UTF-8. The encoding is never guessed: nothing in a
+   * file's bytes tells windows-1250 from windows-1252 for certain.
+   */
+  fallbackEncoding?: string;
 }
 
 /** Parsed, validated view of a project's `codegraph.json`. */
@@ -450,9 +460,12 @@ export function loadWebRoot(rootDir: string): string | null {
   return loadParsedConfig(rootDir).webRoot;
 }
 
+export { loadFallbackEncoding } from './source-encoding';
+
 /** Test/maintenance hook: forget cached config (e.g. after rewriting it in a test). */
 export function clearProjectConfigCache(): void {
   cache.clear();
+  clearFallbackEncodingCache();
 }
 
 /**
