@@ -33,12 +33,23 @@ export interface ChunkResult {
   byMethod: Record<string, number>;
 }
 
+/** Minimal Worker surface ResolverPool drives; injectable for deterministic tests. */
+export interface ResolverPoolWorker {
+  on(event: string, listener: (...args: any[]) => void): this;
+  once(event: string, listener: (...args: any[]) => void): this;
+  postMessage(value: unknown): void;
+  terminate(): Promise<number>;
+}
+
 interface PoolWorker {
-  worker: Worker;
+  worker: ResolverPoolWorker;
   ready: Promise<void>;
   /** Settles on the worker's first message or its end — see worker-teardown.ts. */
   started: Promise<void>;
   busy: number;
+  isReady: boolean;
+  isReplacement: boolean;
+  dead: boolean;
 }
 
 /** How long destroy() waits for a worker to exit on 'close' before terminating it. */
@@ -166,12 +177,21 @@ export class ResolverPool {
   /** The worker that last resolved references of a file. */
   private fileWorkers = new Map<string | undefined, PoolWorker>();
   private nextId = 0;
-  private waiters = new Map<number, { resolve: (r: ChunkResult) => void; reject: (e: Error) => void }>();
-  private synthWaiters = new Map<number, { resolve: (r: SynthPassResult) => void; reject: (e: Error) => void }>();
-  private recycleWaiters = new Map<number, () => void>();
+  private waiters = new Map<number, { worker: PoolWorker; resolve: (r: ChunkResult) => void; reject: (e: Error) => void }>();
+  private synthWaiters = new Map<number, { worker: PoolWorker; resolve: (r: SynthPassResult) => void; reject: (e: Error) => void }>();
+  private recycleWaiters = new Map<number, { worker: PoolWorker; resolve: () => void; reject: (e: Error) => void }>();
   private failed: Error | null = null;
   /** Fail the workers still starting: a failure is a pool that will never be ready. */
   private failStarts: Array<(err: Error) => void> = [];
+  private readonly dbPath: string;
+  private readonly projectRoot: string;
+  private readonly frameworks?: readonly string[];
+  private readonly targetSize: number;
+  private readonly maxCrashes: number;
+  private readonly createWorker: () => ResolverPoolWorker;
+  private lastScans: ProjectScans | null = null;
+  private crashes = 0;
+  private destroyed = false;
 
   /**
    * Pool size from CPU headroom, memory headroom, and the explicit override.
@@ -264,71 +284,155 @@ export class ResolverPool {
     }
   }
 
-  private constructor(workerScript: string, dbPath: string, projectRoot: string, size: number, frameworks?: readonly string[]) {
+  /** Construct a pool with an injected worker factory for deterministic tests. */
+  static createForTest(opts: {
+    dbPath: string;
+    projectRoot: string;
+    size: number;
+    frameworks?: readonly string[];
+    maxCrashes?: number;
+    createWorker: () => ResolverPoolWorker;
+  }): ResolverPool {
+    return new ResolverPool('', opts.dbPath, opts.projectRoot, opts.size, opts.frameworks, opts.createWorker, opts.maxCrashes);
+  }
+
+  private constructor(
+    workerScript: string,
+    dbPath: string,
+    projectRoot: string,
+    size: number,
+    frameworks?: readonly string[],
+    createWorker?: () => ResolverPoolWorker,
+    maxCrashes?: number
+  ) {
+    this.dbPath = dbPath;
+    this.projectRoot = projectRoot;
+    this.frameworks = frameworks;
+    this.targetSize = size;
+    this.maxCrashes = maxCrashes ?? size;
+    this.createWorker = createWorker ?? (() => new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } }));
     for (let i = 0; i < size; i++) {
-      const worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
-      const started = workerStarted(worker);
-      let readyResolve!: () => void;
-      let readyReject!: (e: Error) => void;
-      const ready = new Promise<void>((resolve, reject) => {
-        readyResolve = resolve;
-        readyReject = reject;
-      });
-      // A failure reaches whoever calls ready(). A pool torn down first has no one
-      // to tell: terminating a worker that hasn't said ready exits it with code 1.
-      ready.catch(() => undefined);
-      this.failStarts.push(readyReject);
-      const pw: PoolWorker = { worker, ready, started, busy: 0 };
-      worker.on('message', (msg: { type: string; id?: number; message?: string; edges?: Edge[]; ms?: number } & Partial<ChunkResult>) => {
-        if (msg.type === 'ready') {
-          readyResolve();
-        } else if (msg.type === 'result' && msg.id !== undefined) {
-          pw.busy--;
-          const waiter = this.waiters.get(msg.id);
+      this.spawnWorker(false);
+    }
+  }
+
+  private spawnWorker(isReplacement: boolean): void {
+    const worker = this.createWorker();
+    const started = workerStarted(worker as Worker);
+    let readyResolve!: () => void;
+    let readyReject!: (e: Error) => void;
+    const ready = new Promise<void>((resolve, reject) => {
+      readyResolve = resolve;
+      readyReject = reject;
+    });
+    // A failure reaches whoever calls ready(). A pool torn down first has no one
+    // to tell: terminating a worker that hasn't said ready exits it with code 1.
+    ready.catch(() => undefined);
+    if (!isReplacement) this.failStarts.push(readyReject);
+    const pw: PoolWorker = { worker, ready, started, busy: 0, isReady: false, isReplacement, dead: false };
+    worker.on('message', (msg: { type: string; id?: number; message?: string; edges?: Edge[]; ms?: number } & Partial<ChunkResult>) => {
+      if (msg.type === 'ready') {
+        pw.isReady = true;
+        readyResolve();
+      } else if (msg.type === 'result' && msg.id !== undefined) {
+        pw.busy = Math.max(0, pw.busy - 1);
+        const waiter = this.waiters.get(msg.id);
+        this.waiters.delete(msg.id);
+        waiter?.resolve({
+          resolved: msg.resolved!,
+          unresolved: msg.unresolved!,
+          deferredChain: msg.deferredChain!,
+          deferredThisMember: msg.deferredThisMember!,
+          byMethod: msg.byMethod!,
+        });
+      } else if (msg.type === 'synth-result' && msg.id !== undefined) {
+        pw.busy = Math.max(0, pw.busy - 1);
+        const waiter = this.synthWaiters.get(msg.id);
+        this.synthWaiters.delete(msg.id);
+        waiter?.resolve({ edges: msg.edges ?? [], ms: msg.ms ?? 0 });
+      } else if (msg.type === 'recycled' && msg.id !== undefined) {
+        const waiter = this.recycleWaiters.get(msg.id);
+        this.recycleWaiters.delete(msg.id);
+        waiter?.resolve();
+      } else if (msg.type === 'error') {
+        const err = new Error(`resolver worker: ${msg.message}`);
+        if (msg.id !== undefined && this.waiters.has(msg.id)) {
+          pw.busy = Math.max(0, pw.busy - 1);
+          const waiter = this.waiters.get(msg.id)!;
           this.waiters.delete(msg.id);
-          waiter?.resolve({
-            resolved: msg.resolved!,
-            unresolved: msg.unresolved!,
-            deferredChain: msg.deferredChain!,
-            deferredThisMember: msg.deferredThisMember!,
-            byMethod: msg.byMethod!,
-          });
-        } else if (msg.type === 'synth-result' && msg.id !== undefined) {
-          pw.busy--;
-          const waiter = this.synthWaiters.get(msg.id);
+          waiter.reject(err);
+        } else if (msg.id !== undefined && this.synthWaiters.has(msg.id)) {
+          pw.busy = Math.max(0, pw.busy - 1);
+          const waiter = this.synthWaiters.get(msg.id)!;
           this.synthWaiters.delete(msg.id);
-          waiter?.resolve({ edges: msg.edges ?? [], ms: msg.ms ?? 0 });
-        } else if (msg.type === 'recycled' && msg.id !== undefined) {
-          const waiter = this.recycleWaiters.get(msg.id);
+          waiter.reject(err);
+        } else if (msg.id !== undefined && this.recycleWaiters.has(msg.id)) {
+          const waiter = this.recycleWaiters.get(msg.id)!;
           this.recycleWaiters.delete(msg.id);
-          waiter?.();
-        } else if (msg.type === 'error') {
-          pw.busy--;
-          const err = new Error(`resolver worker: ${msg.message}`);
-          if (msg.id !== undefined && this.waiters.has(msg.id)) {
-            const waiter = this.waiters.get(msg.id)!;
-            this.waiters.delete(msg.id);
-            waiter.reject(err);
-          } else if (msg.id !== undefined && this.synthWaiters.has(msg.id)) {
-            const waiter = this.synthWaiters.get(msg.id)!;
-            this.synthWaiters.delete(msg.id);
-            waiter.reject(err);
-          } else {
-            this.fail(err);
-          }
+          waiter.reject(err);
+        } else {
+          this.onWorkerGone(pw, err);
+          readyReject(err);
         }
-      });
-      worker.on('error', (err) => {
-        this.fail(err instanceof Error ? err : new Error(String(err)));
-        readyReject(this.failed!);
-      });
-      worker.on('exit', (code) => {
-        if (code !== 0) this.fail(new Error(`resolver worker exited with code ${code}`));
-        // (Gone before it said ready, it never will. Once it has, this does nothing.)
-        readyReject(this.failed ?? new Error('resolver worker exited before it was ready'));
-      });
-      worker.postMessage({ type: 'open', dbPath, projectRoot, frameworks });
-      this.workers.push(pw);
+      }
+    });
+    worker.on('error', (err) => {
+      const e = err instanceof Error ? err : new Error(String(err));
+      this.onWorkerGone(pw, e);
+      readyReject(e);
+    });
+    worker.on('exit', (code) => {
+      if (code !== 0) {
+        this.onWorkerGone(pw, new Error(`resolver worker exited with code ${code}`));
+      } else if (!pw.isReady && !this.destroyed) {
+        this.onWorkerGone(pw, new Error('resolver worker exited before it was ready'));
+      }
+      // (Gone before it said ready, it never will. Once it has, this does nothing.)
+      readyReject(this.failed ?? new Error('resolver worker exited before it was ready'));
+    });
+    worker.postMessage({ type: 'open', dbPath: this.dbPath, projectRoot: this.projectRoot, frameworks: this.frameworks });
+    if (isReplacement && this.lastScans) {
+      worker.postMessage({ type: 'scans', scans: this.lastScans });
+    }
+    this.workers.push(pw);
+  }
+
+  private onWorkerGone(pw: PoolWorker, err: Error): void {
+    if (this.destroyed || pw.dead) return;
+    pw.dead = true;
+    const idx = this.workers.indexOf(pw);
+    if (idx !== -1) this.workers.splice(idx, 1);
+    for (const [file, holder] of this.fileWorkers) {
+      if (holder === pw) this.fileWorkers.delete(file);
+    }
+    void terminateOnceStarted(pw.worker, pw.started);
+
+    // Startup failure, batch-resolution crash, or recycle crash fails the whole
+    // pool so callers fall back to sequential immediately without respawning.
+    if ((!pw.isReady && !pw.isReplacement) || this.waiters.size > 0 || this.recycleWaiters.size > 0) {
+      this.fail(err);
+      return;
+    }
+
+    // During synthesis (or while idle after ready), isolate the crash to this
+    // worker so healthy siblings keep running and finishing their passes.
+    for (const [id, waiter] of this.synthWaiters) {
+      if (waiter.worker !== pw) continue;
+      this.synthWaiters.delete(id);
+      waiter.reject(err);
+    }
+
+    this.crashes++;
+    if (pw.isReady && this.crashes <= this.maxCrashes && this.workers.length < this.targetSize) {
+      try {
+        this.spawnWorker(true);
+      } catch {
+        // Handled below if no live workers remain.
+      }
+    }
+
+    if (this.workers.length === 0) {
+      this.fail(err);
     }
   }
 
@@ -339,14 +443,13 @@ export class ResolverPool {
     this.waiters.clear();
     for (const [, waiter] of this.synthWaiters) waiter.reject(this.failed);
     this.synthWaiters.clear();
-    // Pending recycles resolve rather than reject: their per-call timeout
-    // owns rejection, and the recycle caller checks this.failed next round.
-    for (const [, done] of this.recycleWaiters) done();
+    for (const [, waiter] of this.recycleWaiters) waiter.reject(this.failed);
     this.recycleWaiters.clear();
   }
 
   /** Give every worker what the main thread read from the whole project, ahead of any reference it is sent. */
   shareScans(scans: ProjectScans): void {
+    this.lastScans = scans;
     for (const pw of this.workers) pw.worker.postMessage({ type: 'scans', scans });
   }
 
@@ -370,6 +473,7 @@ export class ResolverPool {
    */
   async resolveBatch(refs: UnresolvedReference[]): Promise<ChunkResult> {
     if (this.failed) throw this.failed;
+    if (this.workers.length === 0) throw new Error('resolver pool has no live workers');
     const chunkPromises: Promise<ChunkResult>[] = [];
     for (let i = 0; i < refs.length; i += CHUNK_SIZE) {
       const chunk = refs.slice(i, i + CHUNK_SIZE);
@@ -387,7 +491,7 @@ export class ResolverPool {
       pw.busy++;
       chunkPromises.push(
         new Promise<ChunkResult>((resolve, reject) => {
-          this.waiters.set(id, { resolve, reject });
+          this.waiters.set(id, { worker: pw, resolve, reject });
           pw.worker.postMessage({ type: 'resolve', id, refs: chunk });
         })
       );
@@ -408,15 +512,16 @@ export class ResolverPool {
    * Run one synthesis pass (by SYNTH_PASSES name) on the least-busy worker.
    * The worker reads the committed graph on its own connection and returns
    * the pass's edge list; the caller merges in canonical order. Rejects on
-   * worker failure — the caller retries the pass on the main thread.
+   * worker failure — the caller retries on a replacement worker or falls back.
    */
   async runSynthPass(passName: string): Promise<SynthPassResult> {
     if (this.failed) throw this.failed;
+    if (this.workers.length === 0) throw new Error('resolver pool has no live workers');
     const id = this.nextId++;
     const pw = this.workers.reduce((a, b) => (b.busy < a.busy ? b : a));
     pw.busy++;
     return new Promise<SynthPassResult>((resolve, reject) => {
-      this.synthWaiters.set(id, { resolve, reject });
+      this.synthWaiters.set(id, { worker: pw, resolve, reject });
       pw.worker.postMessage({ type: 'synth', id, pass: passName });
     });
   }
@@ -436,6 +541,7 @@ export class ResolverPool {
    */
   async recycleWorkers(): Promise<void> {
     if (this.failed) throw this.failed;
+    if (this.workers.length === 0) throw new Error('resolver pool has no live workers');
     await Promise.all(
       this.workers.map(
         (pw) =>
@@ -448,9 +554,16 @@ export class ResolverPool {
                 reject(err);
               }
             }, 10_000);
-            this.recycleWaiters.set(id, () => {
-              clearTimeout(t);
-              resolve();
+            this.recycleWaiters.set(id, {
+              worker: pw,
+              resolve: () => {
+                clearTimeout(t);
+                resolve();
+              },
+              reject: (err) => {
+                clearTimeout(t);
+                reject(err);
+              },
             });
             pw.worker.postMessage({ type: 'recycle', id });
           })
@@ -465,8 +578,12 @@ export class ResolverPool {
    * booted, on a busy machine, can have a worker still loading its modules.
    */
   async destroy(closeTimeoutMs = CLOSE_TIMEOUT_MS): Promise<void> {
+    this.destroyed = true;
+    const workers = [...this.workers];
+    this.workers = [];
+    this.fileWorkers.clear();
     await Promise.all(
-      this.workers.map(
+      workers.map(
         (pw) =>
           new Promise<void>((resolve) => {
             const t = setTimeout(() => {
@@ -476,7 +593,12 @@ export class ResolverPool {
               clearTimeout(t);
               resolve();
             });
-            pw.worker.postMessage({ type: 'close' });
+            try {
+              pw.worker.postMessage({ type: 'close' });
+            } catch {
+              clearTimeout(t);
+              void terminateOnceStarted(pw.worker, pw.started).then(() => resolve());
+            }
           })
       )
     );

@@ -5648,24 +5648,30 @@ export async function synthesizeCallbackEdges(
   if (pool && gatedIn.length > 1) {
     const runPooled = async (i: number): Promise<void> => {
       const pass = SYNTH_PASSES[i]!;
-      try {
-        const out = await pool.runSynthPass(pass.name);
-        passEdges[i] = out.edges;
-        markPass(pass.name, out.ms);
-      } catch (err) {
-        if (graphNodes > MAIN_RETRY_MAX_NODES) {
-          // Worker died at a scale where the main-thread retry is a process
-          // OOM risk: skip the pass, keep the index alive, and say so.
-          console.error(
-            `[synthesis] pass '${pass.name}' failed on a worker at ${graphNodes} nodes — skipped (edges from this pass are absent): ${err instanceof Error ? err.message : String(err)}`
-          );
-          markPass(`${pass.name} (skipped at scale)`, 0);
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const out = await pool.runSynthPass(pass.name);
+          passEdges[i] = out.edges;
+          markPass(pass.name, out.ms);
           return;
+        } catch (err) {
+          lastErr = err;
+          if (pool.size === 0) break;
         }
-        // Worker-side failure (crash, OOM, unknown pass after a version
-        // mismatch): retry this one pass on the main thread.
-        await runPassOnMain(i);
       }
+      if (graphNodes > MAIN_RETRY_MAX_NODES) {
+        // Worker died at a scale where the main-thread retry is a process
+        // OOM risk: skip the pass, keep the index alive, and say so.
+        console.error(
+          `[synthesis] pass '${pass.name}' failed on a worker at ${graphNodes} nodes — skipped (edges from this pass are absent): ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`
+        );
+        markPass(`${pass.name} (skipped at scale)`, 0);
+        return;
+      }
+      // Worker-side failure (crash, OOM, unknown pass after a version
+      // mismatch): retry this one pass on the main thread.
+      await runPassOnMain(i);
     };
     // One pass per worker at a time, heaviest first. Handing every pass out
     // at once split them by count, and a worker interleaves what it holds, so
@@ -5676,8 +5682,22 @@ export async function synthesizeCallbackEdges(
     const queue = [...gatedIn].sort(
       (a, b) => synthPassCostHint(SYNTH_PASSES[b]!.name) - synthPassCostHint(SYNTH_PASSES[a]!.name) || a - b
     );
+    let activeLanes = lanes;
     const lane = async (): Promise<void> => {
-      for (let i = queue.shift(); i !== undefined; i = queue.shift()) await runPooled(i);
+      while (true) {
+        // If capacity shrank after crash budget exhaustion, retire excess lanes
+        // so surviving workers still run at most one pass at a time.
+        if (pool.size !== undefined && pool.size > 0 && activeLanes > pool.size) {
+          activeLanes--;
+          return;
+        }
+        const i = queue.shift();
+        if (i === undefined) {
+          activeLanes--;
+          return;
+        }
+        await runPooled(i);
+      }
     };
     const fanOut = Promise.all(Array.from({ length: lanes }, lane));
     // Observed now, awaited below: a rejection while the scan runs must not

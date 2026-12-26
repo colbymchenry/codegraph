@@ -46,6 +46,8 @@ type InMessage =
   | { type: 'close' };
 
 let dbPath: string | null = null;
+let lastScans: ProjectScans | null = null;
+let clearedForSynth = false;
 
 port.on('message', (msg: InMessage) => {
   try {
@@ -53,6 +55,8 @@ port.on('message', (msg: InMessage) => {
       case 'open': {
         const tOpen = Date.now();
         dbPath = msg.dbPath;
+        lastScans = null;
+        clearedForSynth = false;
         const created = createDatabase(msg.dbPath, { readOnly: true });
         db = created.db;
         db.pragma('busy_timeout = 5000');
@@ -67,6 +71,7 @@ port.on('message', (msg: InMessage) => {
         break;
       }
       case 'scans': {
+        lastScans = msg.scans;
         resolver?.adoptProjectScans(msg.scans);
         break;
       }
@@ -91,6 +96,7 @@ port.on('message', (msg: InMessage) => {
       }
       case 'resolve': {
         if (!resolver) throw new Error('resolver-worker: resolve before open');
+        clearedForSynth = false;
         const tRes = Date.now();
         const out = resolver.resolveListForAdmission(msg.refs);
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] worker resolve: ${msg.refs.length} refs in ${Date.now() - tRes}ms`);
@@ -106,6 +112,14 @@ port.on('message', (msg: InMessage) => {
         if (!resolver || !queries) throw new Error('resolver-worker: synth before open');
         const pass = SYNTH_PASSES.find((p) => p.name === msg.pass);
         if (!pass) throw new Error(`resolver-worker: unknown synth pass '${msg.pass}'`);
+        // Shed resolution-phase caches once on entering synthesis so workers
+        // do not carry accumulated lookup tables into synthesis under the
+        // worker V8 heap limit.
+        if (!clearedForSynth) {
+          resolver.clearCaches();
+          if (lastScans) resolver.adoptProjectScans(lastScans);
+          clearedForSynth = true;
+        }
         const q = queries;
         const r = resolver;
         void (async () => {
