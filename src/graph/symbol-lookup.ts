@@ -26,6 +26,7 @@
 
 import type { Node } from '../types';
 import type { GoPackageOf } from './go-package';
+import { normalizePath } from '../utils';
 
 /** Rust path prefixes that name no directory (`crate::x`, `super::y`). */
 export const RUST_PATH_PREFIXES = new Set(['crate', 'super', 'self']);
@@ -210,6 +211,24 @@ export interface SymbolLookupResult {
 }
 
 /**
+ * The definitions in the file a `file` hint names. The hint is written the way
+ * an agent or a person has the path at hand: relative or absolute, with `./`,
+ * and with Windows back-slashes, while the index stores project-relative
+ * forward-slash paths. An absolute hint ends with the indexed path of the file
+ * it names, and only the longest such path is kept, so `<root>/a/svc.js` does
+ * not also pick `svc.js` at the project root.
+ */
+function narrowToFile(nodes: Node[], fileFilter: string): Node[] {
+  const wanted = normalizePath(fileFilter.trim()).replace(/^(\.\/)+/, '');
+  if (wanted.startsWith('/') || /^[A-Za-z]:\//.test(wanted)) {
+    const inside = nodes.filter((n) => wanted.endsWith(`/${n.filePath}`));
+    const longest = Math.max(0, ...inside.map((n) => n.filePath.length));
+    return inside.filter((n) => n.filePath.length === longest);
+  }
+  return nodes.filter((n) => n.filePath === wanted || n.filePath.endsWith(wanted));
+}
+
+/**
  * One group per (filePath, qualifiedName): same-file overloads stay together,
  * while unrelated definitions keep their own edges. Shared by CLI and MCP.
  * A non-matching file hint keeps all definitions and must be disclosed.
@@ -221,10 +240,7 @@ export function groupDefinitions(
   let pool = nodes;
   let filteredOut = false;
   if (fileFilter) {
-    const wanted = fileFilter.replace(/^\.\//, '');
-    const narrowed = pool.filter(
-      (n) => n.filePath === wanted || n.filePath.endsWith(wanted) || n.filePath.endsWith(`/${wanted}`)
-    );
+    const narrowed = narrowToFile(pool, fileFilter);
     if (narrowed.length > 0) pool = narrowed;
     else filteredOut = true;
   }
