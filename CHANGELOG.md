@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- The repository now ships an agent plugin with CodeGraph skills and the MCP server config, installable from any agent that reads `.agents` plugin marketplaces, including Codex and Claude Code.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.
