@@ -607,5 +607,28 @@
       "files": "~3390",
       "question": "How does programs.git.enable produce the final git config file in the user's home directory? Trace the flow from the git program module to the home-files machinery that links generated files into place."
     }
+  ],
+  "Tcl": [
+    {
+      "name": "piaware",
+      "repo": "https://github.com/flightaware/piaware",
+      "size": "Small",
+      "files": "~85",
+      "question": "How does piaware's main program start up and reach the ADS-B feed handlers? Trace from programs/piaware/main.tcl through the package procs it sources in package/ to the code that reads and decodes an incoming feed message."
+    },
+    {
+      "name": "hammerdb",
+      "repo": "https://github.com/TPC-Council/HammerDB",
+      "size": "Medium",
+      "files": "~180",
+      "question": "How does HammerDB drive a benchmark run for a specific database? Trace from the generic driver in src/generic/ to the per-database code in src/<db>/ and the generated script that is handed to the database's client."
+    },
+    {
+      "name": "tcllib",
+      "repo": "https://github.com/tcltk/tcllib",
+      "size": "Large",
+      "files": "~880",
+      "question": "How does a tcllib module reach the helpers another module defines? Trace one command from the package that registers it in pkgIndex.tcl down to the private procs it calls in other modules and namespaces."
+    }
   ]
 }

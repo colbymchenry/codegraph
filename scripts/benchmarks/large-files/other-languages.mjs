@@ -107,6 +107,7 @@ const CASES = {
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),
   }, main: 'src/main/resources/x/BigMapper.xml' }),
 
+  'tcl/mixed': () => one('src/big.tcl', fill((i) => `proc thing${i} {name} {\n  set value [helper $name]\n  return [thing${p(i)} $value]\n}\n\n`, 'proc helper {x} {\n  return $x\n}\n\n', 'puts [thing0 x]\n')),
   // --- long runs in the languages above ----------------------------------------------------------
   'objc/hex': () => one('src/Big.m', `#import <Foundation/Foundation.h>\nstatic NSString *const BLOB = @"${hex()}";\nint use(void) { return 1; }\n`),
   'pascal/hex': () => one('src/Big.pas', `unit Big;\ninterface\nconst\n  BLOB = '${hex()}';\nimplementation\nend.\n`),
