@@ -611,6 +611,17 @@ The other tools (`codegraph_node`, `codegraph_search`, `codegraph_callers`, `cod
 
 Even when the server's own root has no `.codegraph/` index, the tools stay available: pass `projectPath` to query any indexed project — a sub-service in a monorepo, or a second repo — in the same session. A path that has no index returns clean guidance to use built-in tools instead, so nothing fails loudly, and indexing stays your decision.
 
+An additional project opened through `projectPath` is normally released after
+10 minutes without use. Once it is idle and no call or catch-up is using it,
+CodeGraph releases its index, watcher, and writer lock; a later query opens it
+again and catches up. On Windows, the open index can prevent a short-lived
+worktree from being removed in the meantime. To shorten the wait, set
+`CODEGRAPH_PROJECT_IDLE_TIMEOUT_MS` in the environment of the MCP server (or
+the daemon that owns the index), for example to `1000` for one second, and
+restart that process to pick up the setting. Wait for the project to become
+idle before retrying removal. A value of `0` disables idle release. This setting
+applies to additional projects, not the server's own project.
+
 ---
 
 ## Library Usage
