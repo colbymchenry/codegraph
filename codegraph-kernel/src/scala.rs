@@ -39,6 +39,7 @@
 //! after it; JavaScript's `trim()`, `\s` and ASCII `\w` wherever the reference
 //! reads a text with them.
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_ASYNC, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE,
@@ -950,9 +951,9 @@ impl<'t> Walker<'t> {
                         // capitalized (companion-factory / apply) chains.
                         let inner_fn = receiver.child_by_field_name("function");
                         let inner_callee = inner_fn
-                            .map(|f| strip_js_space(&self.text(f).replace("->", ".")))
+                            .map(|f| strip_js_space(&chain_text(f, self.src).replace("->", ".")))
                             .unwrap_or_default();
-                        let reencode = starts_upper_re().is_match(&inner_callee);
+                        let reencode = inner_fn.is_some_and(|f| starts_upper_re().is_match(self.text(f)));
                         callee = Some(if reencode {
                             format!("{inner_callee}().{method_name}")
                         } else {
@@ -968,7 +969,7 @@ impl<'t> Walker<'t> {
         } else {
             // Else branch (:4518-4520): RAW func text (apply-sugar `WidgetS`,
             // `genericCall[Int]` type args kept, curried `curried(1)` inners).
-            callee = Some(self.text(func).to_string());
+            callee = Some(chain_text(func, self.src).into_owned());
         }
 
         let Some(mut callee) = callee else { return };

@@ -68,6 +68,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
+- A long chain of calls, such as a query builder's, no longer makes the index many times larger than the code, or stops indexing for lack of memory as it did on Drupal core; re-index an affected project to shrink its index. (#3797)
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
 - Indexing a large Go file whose functions reuse the same variable names, such as `err` or `t`, no longer slows down sharply as the file grows.

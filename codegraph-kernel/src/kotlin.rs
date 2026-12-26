@@ -34,6 +34,7 @@
 //! the parse warning reads the flag. A file with an error and a character
 //! outside ASCII still defers (the scanner asks the platform about characters).
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_ASYNC, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE,
@@ -1535,8 +1536,10 @@ impl<'t> Walker<'t> {
                     // (NOT a function field), ws-stripped, /^[A-Z]/ gate.
                     let inner = receiver.unwrap().named_child(0);
                     let inner_callee =
-                        inner.map(|n| strip_js_ws(self.text(n))).unwrap_or_default();
-                    let reencode = inner_callee
+                        inner.map(|n| strip_js_ws(&chain_text(n, self.src))).unwrap_or_default();
+                    let reencode = inner
+                        .map(|n| self.text(n))
+                        .unwrap_or_default()
                         .as_bytes()
                         .first()
                         .map(|b| b.is_ascii_uppercase())
@@ -1565,7 +1568,7 @@ impl<'t> Walker<'t> {
             // instantiates ever), backticked names verbatim, the
             // paren-then-lambda `trailing()` and glued-invoke chains
             // byte-for-byte.
-            callee_name = self.text(func).to_string();
+            callee_name = chain_text(func, self.src).into_owned();
         }
 
         if !callee_name.is_empty() {

@@ -339,6 +339,44 @@ function isRubyConstantPath(node: SyntaxNode): boolean {
 }
 
 /**
+ * When a chain's text is too much to keep in a call's name, and how much of
+ * its end is kept then. Each call of a chain has the whole chain before it as
+ * its receiver, so keeping the text stored a chain of n calls n times over,
+ * its arguments included: 99 MB of names for a 100 KB file (#3797). Only a
+ * text both long and many steps deep is shortened. A long one that is not
+ * deep (`"…".Dedent()`, `(new Foo(…)).bar()`, one long argument) is stored a
+ * few times at most, and the resolver reads a type from it. Of a deep one it
+ * reads the last steps (`….Mailer.Create().Send`), which are kept.
+ * Mirrored in the kernel (chain_text.rs).
+ */
+const CHAIN_TEXT_MAX = 1000;
+const CHAIN_STEPS_MAX = 32;
+const CHAIN_TAIL_MAX = 200;
+
+/** Whether `node` is a chain too long and too deep to keep: told in at most CHAIN_STEPS_MAX steps, its text unread. */
+function isDeepChain(node: SyntaxNode): boolean {
+  if (node.endIndex - node.startIndex <= CHAIN_TEXT_MAX) return false;
+  let cur: SyntaxNode | null = node;
+  for (let i = 0; i < CHAIN_STEPS_MAX; i++) {
+    cur = cur.namedChild(0);
+    if (!cur) return false;
+  }
+  return true;
+}
+
+/** The text of a call's receiver or callee as written, or `(...)` and its last steps when it is a deep chain. */
+function chainText(node: SyntaxNode, source: string): string {
+  if (!isDeepChain(node)) return getNodeText(node, source);
+  let kept = node.endIndex;
+  for (let cur = node.namedChild(0); cur; cur = cur.namedChild(0)) {
+    // In parentheses or behind an operator, a step's end is not the chain's.
+    if (cur.startIndex !== node.startIndex || node.endIndex - cur.endIndex > CHAIN_TAIL_MAX) break;
+    kept = cur.endIndex;
+  }
+  return `(...)${source.substring(kept, node.endIndex)}`;
+}
+
+/**
  * The class a Ruby call receiver constructs, as written: `Foo` for
  * `Foo.new(key)`, `Billing::Card` for `Billing::Card.new`, `::Foo` for
  * `::Foo.new`. Null for any other receiver, a `new` on a value (`klass.new`)
@@ -6264,7 +6302,7 @@ export class TreeSitterExtractor {
         this.unresolvedReferences.push({ fromNodeId: callerId, referenceName: methodName, referenceKind: 'calls', line, column });
         return;
       }
-      const receiverName = getNodeText(receiverNode, this.source);
+      const receiverName = chainText(receiverNode, this.source);
       // `Foo.new` / `Foo::Bar.new` is construction — emit an `instantiates` ref to
       // the class (last `::` segment), preserving the "what creates X" edge.
       if (methodName === 'new') {
@@ -6510,7 +6548,7 @@ export class TreeSitterExtractor {
         const innerScope = getChildByField(objectField, 'scope');
         const innerName = getChildByField(objectField, 'name');
         if (innerScope && innerName) {
-          calleeName = `${getNodeText(innerScope, this.source)}::${getNodeText(innerName, this.source)}().${methodName}`;
+          calleeName = `${chainText(innerScope, this.source)}::${getNodeText(innerName, this.source)}().${methodName}`;
         } else {
           calleeName = methodName;
         }
@@ -6541,7 +6579,7 @@ export class TreeSitterExtractor {
         const innerObj = getChildByField(objectField, 'object');
         const innerName = getChildByField(objectField, 'name');
         if (innerObj && innerName) {
-          calleeName = `${getNodeText(innerObj, this.source)}.${getNodeText(innerName, this.source)}().${methodName}`;
+          calleeName = `${chainText(innerObj, this.source)}.${getNodeText(innerName, this.source)}().${methodName}`;
           this.unresolvedReferences.push({
             fromNodeId: callerId,
             referenceName: calleeName,
@@ -6560,10 +6598,10 @@ export class TreeSitterExtractor {
         if (inner && fld && (inner.type === 'this' || inner.type === 'this_expression')) {
           receiverName = getNodeText(fld, this.source);
         } else {
-          receiverName = getNodeText(objectField, this.source);
+          receiverName = chainText(objectField, this.source);
         }
       } else {
-        receiverName = getNodeText(objectField, this.source);
+        receiverName = chainText(objectField, this.source);
       }
       // Strip PHP $ prefix from variable names
       receiverName = receiverName.replace(/^\$/, '');
@@ -6610,7 +6648,7 @@ export class TreeSitterExtractor {
         const receiverField = getChildByField(node, 'receiver');
         const SKIP_RECEIVERS = new Set(['self', 'super']);
         if (receiverField && receiverField.type !== 'message_expression') {
-          const receiverName = getNodeText(receiverField, this.source);
+          const receiverName = chainText(receiverField, this.source);
           if (receiverName && !SKIP_RECEIVERS.has(receiverName)) {
             calleeName = `${receiverName}.${methodName}`;
             // A CLASS-message receiver (`[SDImageCache alloc]`,
@@ -6883,9 +6921,10 @@ export class TreeSitterExtractor {
                 const innerNav = receiver.namedChild(0);
                 // Swift: without a `try`/`await`/prefix operator on its left
                 // edge (`try! Foo.make().bar().baz()`).
-                const innerText = !innerNav ? ''
+                const written = !innerNav ? ''
                   : this.language === 'swift' ? swiftUnwrappedText(innerNav, this.source)
                   : getNodeText(innerNav, this.source);
+                const innerText = innerNav && isDeepChain(innerNav) ? chainText(innerNav, this.source) : written;
                 innerCallee = innerText.replace(/\s+/g, '');
                 // Only re-encode a CLASS / companion-factory / constructor chain,
                 // whose receiver chain starts with a capitalized type
@@ -6894,7 +6933,7 @@ export class TreeSitterExtractor {
                 // can't recover here — re-encoding it would only drop the edge (no
                 // chain resolution, no bare-name fallback), regressing recall in
                 // fluent codebases. Leave those to the bare-name path.
-                reencode = /^[A-Z]/.test(innerCallee);
+                reencode = /^\s*[A-Z]/.test(written);
               } else {
                 let innerFn = getChildByField(receiver, 'function');
                 // Rust: the inner call's turbofish is no part of its name either
@@ -6902,8 +6941,10 @@ export class TreeSitterExtractor {
                 if (this.language === 'rust' && innerFn?.type === 'generic_function') {
                   innerFn = getChildByField(innerFn, 'function') ?? innerFn;
                 }
+                // A Rust path is no chain of calls: written once, it is kept whole.
+                const rustPath = this.language === 'rust' && innerFn?.type === 'scoped_identifier';
                 innerCallee = innerFn
-                  ? getNodeText(innerFn, this.source).replace(/->/g, '.').replace(/\s+/g, '')
+                  ? (rustPath ? getNodeText(innerFn, this.source) : chainText(innerFn, this.source)).replace(/->/g, '.').replace(/\s+/g, '')
                   : '';
                 if (this.language === 'rust') innerCallee = stripRustTurbofish(innerCallee);
                 // Rust: only re-encode an associated-function chain
@@ -6913,13 +6954,13 @@ export class TreeSitterExtractor {
                 // (`x.foo().bar()` Rust, `obj.Method().Other()` Go) keeps bare-name —
                 // the resolver can't recover a variable's type, so re-encoding would
                 // only drop the edge. C/C++ re-encode any inner.
-                if (this.language === 'rust') reencode = innerFn?.type === 'scoped_identifier';
+                if (this.language === 'rust') reencode = rustPath;
                 else if (this.language === 'go') reencode = innerFn?.type === 'identifier';
                 // Scala: only a companion-factory / case-class-apply chain whose
                 // receiver chain starts with a capitalized type (`Foo.create().bar()`,
                 // `Foo(args).bar()`). An instance chain (`list.map().filter()`) has a
                 // lowercase receiver whose type we can't recover — leave it bare.
-                else if (this.language === 'scala') reencode = /^[A-Z]/.test(innerCallee);
+                else if (this.language === 'scala') reencode = !!innerFn && /^\s*[A-Z]/.test(getNodeText(innerFn, this.source));
                 else reencode = !!innerCallee;
               }
               calleeName = reencode ? `${innerCallee}().${methodName}` : methodName;
@@ -7113,13 +7154,13 @@ export class TreeSitterExtractor {
               // source text as a qualifier so the ref can only resolve through
               // import/module-member resolution, never the bare-name fallback; an
               // unresolvable qualifier is a silent miss, never a wrong edge.
-              const receiverText = getNodeText(receiver, this.source).replace(/\s+/g, ' ').trim();
+              const receiverText = chainText(receiver, this.source).replace(/\s+/g, ' ').trim();
               calleeName = receiverText ? `${receiverText}.${methodName}` : methodName;
             } else {
               calleeName = methodName;
             }
           }
-        } else if (func.type === 'scoped_identifier' || func.type === 'scoped_call_expression') {
+        } else if (func.type === 'scoped_identifier') {
           // Scoped call: Module::function(); a Rust path's turbofish is no
           // part of the name (`Vec::<u8>::with_capacity` → `Vec::with_capacity`).
           calleeName = this.language === 'rust' ? stripRustTurbofish(getNodeText(func, this.source)) : getNodeText(func, this.source);
@@ -7134,10 +7175,10 @@ export class TreeSitterExtractor {
           const methodName = nameNode ? getNodeText(nameNode, this.source) : '';
           if (recv && recv.type === 'invocation_expression' && methodName) {
             const innerFunc = getChildByField(recv, 'function');
-            const innerCallee = innerFunc ? getNodeText(innerFunc, this.source).replace(/\s+/g, '') : '';
+            const innerCallee = innerFunc ? chainText(innerFunc, this.source).replace(/\s+/g, '') : '';
             calleeName = innerCallee ? `${innerCallee}().${methodName}` : methodName;
           } else {
-            calleeName = getNodeText(func, this.source);
+            calleeName = chainText(func, this.source);
           }
         } else if (TS_JS_CHAIN_LANGUAGES.has(this.language)) {
           // A callee that names nothing — a call, a function, a subscript —
@@ -7149,7 +7190,7 @@ export class TreeSitterExtractor {
           calleeName = named.name;
           refStart = named.at.startPosition;
         } else {
-          calleeName = getNodeText(func, this.source);
+          calleeName = chainText(func, this.source);
         }
       }
     }

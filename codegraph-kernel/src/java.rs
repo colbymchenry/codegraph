@@ -16,6 +16,7 @@
 //! `isExported: false` and no other declaration does; of several Lombok log
 //! annotations the first as written names the `log` field.
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE, NONE, NONE_STR,
@@ -917,7 +918,7 @@ impl<'t> Walker<'t> {
                 let inner_obj = object_field.child_by_field_name("object");
                 let inner_name = object_field.child_by_field_name("name");
                 if let (Some(io), Some(inm)) = (inner_obj, inner_name) {
-                    let callee = format!("{}.{}().{}", self.text(io), self.text(inm), method_name);
+                    let callee = format!("{}.{}().{}", chain_text(io, self.src), self.text(inm), method_name);
                     self.push_ref_at(caller, &callee, edge_kind_index("calls").unwrap(), node);
                     return;
                 }
@@ -933,10 +934,10 @@ impl<'t> Walker<'t> {
                     {
                         self.text(fld).to_string()
                     }
-                    _ => self.text(object_field).to_string(),
+                    _ => chain_text(object_field, self.src).into_owned(),
                 }
             } else {
-                self.text(object_field).to_string()
+                chain_text(object_field, self.src).into_owned()
             };
             let receiver_name = receiver_name.strip_prefix('$').unwrap_or(&receiver_name);
 
@@ -953,7 +954,7 @@ impl<'t> Walker<'t> {
                 .child_by_field_name("function")
                 .or_else(|| node.named_child(0));
             if let Some(func) = func {
-                callee_name = self.text(func).to_string();
+                callee_name = chain_text(func, self.src).into_owned();
             }
         }
 
