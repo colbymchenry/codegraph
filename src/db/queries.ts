@@ -556,6 +556,7 @@ export class QueryBuilder {
     getPhpDocumentRootIncludes?: SqliteStatement;
     getNodesByQualifiedNameExact?: NodeStatement;
     getNodesByLowerName?: NodeStatement;
+    getPascalNodesByName?: NodeStatement;
     hasFilesOfLanguage?: SqliteStatement;
     getCobolIncludesByMember?: SqliteStatement;
     getCobolFilesByStem?: SqliteStatement;
@@ -1934,6 +1935,21 @@ export class QueryBuilder {
       );
     }
     return this.stmts.getNodesByLowerName.all(name);
+  }
+
+  /**
+   * The Pascal nodes a name written in any letter case names, in
+   * getNodesByName's order. The unary `+` keeps the planner on
+   * idx_nodes_lower_name.
+   */
+  getPascalNodesByName(name: string): Node[] {
+    if (!this.stmts.getPascalNodesByName) {
+      this.stmts.getPascalNodesByName = prepareNodeStatement(
+        this.db,
+        "SELECT * FROM nodes WHERE lower(name) = lower(?) AND +language = 'pascal' ORDER BY file_path, start_line, id"
+      );
+    }
+    return this.stmts.getPascalNodesByName.all(name);
   }
 
   /** Does the index hold any file of this language? One seek on idx_files_language. */
