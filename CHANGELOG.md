@@ -98,6 +98,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In projects with Windows (CRLF) line endings, a call on a Go or TypeScript field is no longer linked to the wrong class because a comment beside the field names another type, and calls on a parameter of a Ruby method whose parameter list runs over several lines with a bracket in a comment, and Python methods passed as values, are no longer left without a link; re-index such projects to pick it up.
 - Swift files with Windows (CRLF) line endings no longer lose types and functions around a multi-line string that continues a line with a backslash; re-index such projects to pick them up.
 - COBOL files with Windows (CRLF) line endings no longer lose the paragraphs and `PERFORM` calls below an `EXEC SQL INCLUDE … END-EXEC` written without a period; re-index such projects to pick them up.
+- `codegraph install` no longer fails with a JavaScript error, or reports "Updated" without writing anything, when the config file of Claude Code, Cursor, Gemini CLI, Kiro, Antigravity or GitHub Copilot CLI holds JSON that is not an object, such as `null` or a list: the file is copied to a `.backup` beside it and replaced with a working config, and `install --refresh` and `uninstall` now leave such a file alone instead of failing.
+- When the installer replaces a config file it cannot use, an earlier `.backup` of that file is no longer overwritten (the new copy is named `.backup.1`, `.backup.2` and so on), and if no backup can be made the file is left as it is and that agent is reported as not installed.
 
 ## [1.6.7] - 2026-11-30
 

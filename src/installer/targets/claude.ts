@@ -35,6 +35,7 @@ import {
   getMcpServerConfig,
   isPromptHookCommand,
   jsonDeepEqual,
+  mcpServersForWrite,
   PROMPT_HOOK_FORMS,
   readJsonFile,
   removeFileUnlessLinked,
@@ -277,8 +278,7 @@ export function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   // idiom (empty-content => 'created') because its config.toml is
   // ours alone to manage.
   const action: 'created' | 'updated' = before ? 'updated' : (fs.existsSync(file) ? 'updated' : 'created');
-  if (!existing.mcpServers) existing.mcpServers = {};
-  existing.mcpServers.codegraph = after;
+  mcpServersForWrite(existing, file).codegraph = after;
   writeJsonFile(file, existing);
   return { path: file, action };
 }

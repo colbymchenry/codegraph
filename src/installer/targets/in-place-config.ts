@@ -10,20 +10,12 @@
  */
 
 import { applyEdits, createScanner, modify, parse, visit, type ParseError } from 'jsonc-parser';
+import { ConfigNotEditableError } from './shared';
+
+export { ConfigNotEditableError } from './shared';
 
 const FORMATTING = { tabSize: 2, insertSpaces: true, eol: '\n' };
 const BOM = '\uFEFF';
-
-/** An agent's config can't be edited, so nothing was written for that agent. */
-export class ConfigNotEditableError extends Error {
-  constructor(file: string, problem: string) {
-    super(
-      `${file} ${problem}. CodeGraph can't add or update its server there safely, ` +
-      'so the file was not changed: fix it, or move it aside, then run `codegraph install` again.',
-    );
-    this.name = 'ConfigNotEditableError';
-  }
-}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
