@@ -8210,7 +8210,7 @@ function kotlinHierarchyAt(ref: UnresolvedRef, context: ResolutionContext): Set<
     const name = queue.shift()!;
     if (names.has(name)) continue;
     names.add(name);
-    queue.push(...(KOTLIN_PLATFORM_SUPERS[name] ?? []));
+    if (Object.hasOwn(KOTLIN_PLATFORM_SUPERS, name)) queue.push(...KOTLIN_PLATFORM_SUPERS[name]!);
     for (const decl of context.getNodesByName(name)) {
       if (decl.language === 'kotlin' && MEMBER_CLASS_KINDS.has(decl.kind)) queue.push(...classHeadSupertypes(decl, context));
     }
