@@ -137,9 +137,9 @@ describe('initialize names our tools the way OpenCode lists them (#1267)', () =>
         expect(instructions).toContain('`codegraph_codegraph_explore`');
         // One sentence for a server registered under another key.
         expect(instructions).toContain('if the server is registered under another key, that key replaces the first `codegraph_`');
-        // The CLI and the environment variables read as they do for anyone else.
+        // The CLI commands read as they do for anyone else.
         expect(instructions).toContain('`codegraph init`');
-        if (base() === SERVER_INSTRUCTIONS) expect(instructions).toContain('`CODEGRAPH_EXPLORE_DEDUP=1`');
+        if (base() === SERVER_INSTRUCTIONS) expect(instructions).toContain('`codegraph index`');
         // Nothing else changes.
         expect(asForOtherClients(instructions)).toBe(initializeInstructions(base()));
       }
