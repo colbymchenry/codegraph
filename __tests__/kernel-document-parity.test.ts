@@ -42,7 +42,9 @@
 
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
+import CodeGraph from '../src/index';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
@@ -2221,6 +2223,47 @@ const LIQUID_JSON_INLINE: Array<[string, string]> = [
   ['a lone CR between tokens', '{\r"sections":\r{"a":\r{"type":\r"a"}}}'],
 ];
 
+const MALFORMED_SCHEMA = '{% schema %}{"name":{"en":{"bad":1}}}{% endschema %}';
+
+describe('Liquid schema names', () => {
+  it('indexes a malformed translation as schema and keeps the next section', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-liquid-schema-'));
+    const graph = CodeGraph.initSync(root);
+    try {
+      fs.mkdirSync(path.join(root, 'sections'));
+      fs.writeFileSync(path.join(root, 'sections/banner.liquid'), MALFORMED_SCHEMA);
+      fs.writeFileSync(path.join(root, 'sections/hero.liquid'), '{% schema %}{"name":"Hero"}{% endschema %}');
+      expect(await graph.indexAll()).toMatchObject({ success: true, filesIndexed: 2, filesErrored: 0 });
+      expect(graph.getNodesInFile('sections/banner.liquid')).toContainEqual(expect.objectContaining({
+        kind: 'constant', name: 'schema', qualifiedName: 'sections/banner.liquid::schema:schema',
+      }));
+      expect(graph.getNodesInFile('sections/hero.liquid')).toContainEqual(expect.objectContaining({
+        kind: 'constant', name: 'Hero',
+      }));
+    } finally {
+      graph.destroy();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['Hero', 'Hero'],
+    [{ fr: 'Bannière', en: 'Banner' }, 'Banner'],
+    [{ fr: 'Bannière', de: 'Banner' }, 'Bannière'],
+    [{ fr: 'Bannière', en: { bad: 1 } }, 'schema'],
+    [{ fr: ['Bannière'] }, 'schema'],
+    [{ en: '' }, 'schema'],
+  ] as const)('selects a string for %j without exposing settings', (name, expected) => {
+    const body = JSON.stringify({ name, settings: [{ default: 'private-setting' }] });
+    const source = `\n  {% schema %}\n${body}\n{% endschema %}`;
+    const result = new LiquidExtractor('sections/banner.liquid', source).extract();
+    expect(result.nodes.find(n => n.kind === 'constant')).toMatchObject({
+      name: expected, startLine: 2, startColumn: 2, endLine: 4, endColumn: 0,
+    });
+    expect(JSON.stringify(result.nodes)).not.toContain('private-setting');
+  });
+});
+
 describe.skipIf(!kernelBuilt)('kernel document parity: Liquid', () => {
   let kernel: KernelModule;
 
@@ -2413,6 +2456,13 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Liquid', () => {
       expect(deferral('templates/overflow.json', overflow)).toMatch(/^defer: json-depth:/);
       const reference = assertFallback('templates/overflow.json', overflow);
       expect(reference.errors.map((e) => e.message)).toEqual(['Liquid extraction error: Maximum call stack size exceeded']);
+    });
+
+    it('uses the schema fallback after the kernel defers a malformed translation', () => {
+      const file = 'sections/banner.liquid';
+      expect(deferral(file, MALFORMED_SCHEMA)).toMatch(/^defer: schema-name:/);
+      const result = assertFallback(file, MALFORMED_SCHEMA);
+      expect(result.nodes.find(n => n.kind === 'constant')?.name).toBe('schema');
     });
 
     it('schema-name: a name that is not a string, or read through a number', () => {
