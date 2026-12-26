@@ -39,8 +39,8 @@
  *      cannot hold, bytes against units, the mask memo, the parse budget.
  *   3d. C++: `preParseCppSource` and each of its functions alone (with the
  *      memo the composition gives a span pass, and the mask it keeps), the
- *      Metal and CUDA dialects by path and by content, the line shift that
- *      changes the length, the text the hook cannot hold, a CRLF file,
+ *      Metal and CUDA dialects by path and by content, multiline annotations,
+ *      directive and raw string restoration, a CRLF file,
  *      the scanners, the path's lowercasing, the parse budget.
  *   3e. Objective-C: `rewriteRctExternShims` and its functions alone (the
  *      reference's module-local ones too), the two rewrites it shares with C
@@ -83,7 +83,7 @@
  *      hook wrote.
  *
  * Every line-end variant is made in memory, so no checkout can normalize it
- * away. Skips when no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1
+ * away. Native checks skip when no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1
  * turns that into a failure (kernel-scaffold.test.ts).
  */
 
@@ -440,6 +440,27 @@ function jsxReferenceInternals(): JsxInternals {
   new Function('module', 'exports', 'require', `${outputText}\nmodule.exports.__internals = { reservedJsxNameSpans, readJsxName, endsOnValue, mayHoldJsx };`)(mod, mod.exports, noRequire);
   return mod.exports.__internals as JsxInternals;
 }
+
+// Run the reference even without a staged kernel. The exact text checks every
+// line ending and both declarations that a shifted directive would overwrite.
+const declarations = '#define AB 1\nint y;\n#define LONGER 2\nint z;\n';
+const splitAnnotations = [
+  ['src/a.cu', '__launch_bounds__\n(256) k();\n' + declarations,
+    ' '.repeat(17) + '\n      k();\n' + declarations],
+  ['src/a.metal', 'struct V { float4 p [[\nposition]];\n' + declarations + '};\n',
+    'struct V { float4 p   \n          ;\n' + declarations + '};\n'],
+  ['src/launch.cu', 'void f() { k<<<g,\nb>>>(x); }\n', 'void f() { k     \n    (x); }\n'],
+] as const;
+
+describe.each([['LF', '\n'], ['CRLF', '\r\n']])('multiline CUDA and Metal annotations with %s', (_, eol) => {
+  it.each(splitAnnotations)('keeps line endings and declarations in %s', (file, input, expected) => {
+    const text = input.replaceAll('\n', eol);
+    const want = expected.replaceAll('\n', eol);
+    const raw = 'auto r = R"(x)";' + eol;
+    expect.soft(hook('cpp', file, text)).toBe(want);
+    expect(hook('cpp', file, text + raw)).toBe(want + raw);
+  });
+});
 
 describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
   beforeAll(async () => {
@@ -1537,33 +1558,31 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       }
     });
 
-    it('a dialect\'s blank of a line feed shifts the lines restoreDirectiveLines pairs: the length changes, and with a raw string the text is as written', () => {
-      const cu = '__launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n';
-      expect(refHook(cu, 'src/a.cu').length).toBe(cu.length + 16);
-      expect(kernelHook('cpp', 'src/a.cu', cu)).toBe(refHook(cu, 'src/a.cu'));
-      const metal = 'struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\n';
-      expect(refHook(metal, 'src/a.metal').length).not.toBe(metal.length);
-      expect(kernelHook('cpp', 'src/a.metal', metal)).toBe(refHook(metal, 'src/a.metal'));
-      const raw = `${metal}auto r = R"(x)";\n`;
-      expect(refHook(raw, 'src/a.metal')).toBe(raw);
-      expect(getKernel()!.debugPreParse!('cpp', 'src/a.metal', raw)).toBeNull();
-      // Every other file keeps its length.
+    it('multiline annotations keep directives and raw strings aligned', () => {
+      for (const [file, input] of splitAnnotations) {
+        for (const eol of ['\n', '\r\n']) {
+          const text = input.replaceAll('\n', eol);
+          for (const t of [text, text + 'auto r = R"(x)";' + eol]) {
+            assertHookParity('cpp', file, t, file);
+            assertEachFunction(t, file, file);
+          }
+        }
+      }
       for (const [, p, text] of SHAPES) {
-        if (p.endsWith('.cu') || p.endsWith('.metal') || text.includes('__launch_bounds__')) continue;
         for (const [, make] of VARIANTS) expect(refHook(make(text), p).length, text).toBe(make(text).length);
       }
     });
 
-    it('a text whose hook output is not well-formed UTF-16 defers, and the reference reads it', () => {
-      // The launch bounds' line feed blanked, `#define X R"()"` (its raw literal masked as NUL) is written
-      // over the next line, and the raw strings' restore fills those NULs from that line's units.
+    it('a raw literal below a directive keeps both surrogate pairs after split launch bounds', () => {
       const text = `__launch_bounds__\n(1) void k();\n#define X R"()"\nR"(bbbb${PAIR}${PAIR})" +\nint z;\n`;
-      expect(refHook(text, 'src/ill.cu').isWellFormed(), 'the reference writes half of a pair').toBe(false);
-      expect(() => getKernel()!.debugPreParse!('cpp', 'src/ill.cu', text)).toThrow(/defer: preparse-ill-formed/);
+      const out = refHook(text, 'src/ill.cu');
+      expect(out).toBe(text.replace('__launch_bounds__', ' '.repeat(17)).replace('(1)', '   '));
+      expect(kernelHook('cpp', 'src/ill.cu', text)).toBe(out);
+      // This non-ASCII file still defers on its syntax error (the incomplete addition).
       const routed = kernelCalls(() => extractFromSource('src/ill.cu', text, 'cpp'));
       expect(routed.calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
       expect(kernelDeferred('src/ill.cu', text, 'cpp')).toBe(true);
-      expectSame('ill-formed', routed.value, reference('src/ill.cu', text, 'cpp'));
+      expectSame('raw literals', routed.value, reference('src/ill.cu', text, 'cpp'));
     });
 
     it('a comment that ends the line above an #if is no code, in a CRLF file as in an LF one', () => {
@@ -1629,23 +1648,26 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       }
     });
 
-    it('the parse budget is scaled by the text the hook wrote: a .cu file whose two lengths lie on both sides of 100,000 units', () => {
-      // The launch bounds near the end shift the last lines: a directive `#` written over a long line.
+    it('split launch bounds keep the parse budget on both sides of 100,000 units', () => {
       const body = 'int f0(int a) { return a + 1; }\n';
       let text = '';
       while (text.length < 99_900) text += body;
       text += `__launch_bounds__\n(1) void k();\n#\n${'x'.repeat(120)};\nint z;\n`;
-      const out = refHook(text, 'src/budget.cu');
+      const shorter = text.slice(4 * body.length);
       expect(text.length).toBeGreaterThanOrEqual(100_000);
-      expect(out.length).toBeLessThan(100_000);
-      expect(kernelHook('cpp', 'src/budget.cu', text)).toBe(out);
+      expect(shorter.length).toBeLessThan(100_000);
       process.env.CODEGRAPH_PARSE_TIMEOUT_MS = '1';
       try {
-        const expected = reference('src/budget.cu', text, 'cpp');
-        expect(expected.errors.map((e) => e.message)).toEqual(['Parse timed out after 1ms']);
-        const viaKernel = tryKernelExtract('src/budget.cu', text, 'cpp');
-        expect(viaKernel, 'a timeout is the file\'s result').not.toBeNull();
-        expect(JSON.stringify(viaKernel!.errors)).toBe(JSON.stringify(expected.errors));
+        for (const t of [text, shorter]) {
+          const out = refHook(t, 'src/budget.cu');
+          expect(out.length).toBe(t.length);
+          expect(kernelHook('cpp', 'src/budget.cu', t)).toBe(out);
+          const expected = reference('src/budget.cu', t, 'cpp');
+          expect(expected.errors.map((e) => e.message)).toEqual(t === text ? [] : ['Parse timed out after 1ms']);
+          const viaKernel = tryKernelExtract('src/budget.cu', t, 'cpp');
+          expect(viaKernel).not.toBeNull();
+          expect(JSON.stringify(viaKernel!.errors)).toBe(JSON.stringify(expected.errors));
+        }
       } finally {
         delete process.env.CODEGRAPH_PARSE_TIMEOUT_MS;
       }
@@ -2655,9 +2677,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         'src/descriptor.h',
         'namespace google {\nnamespace protobuf {\nclass FieldDescriptor {\n public:\n  int number() const;\n};\n#define PROTOBUF_DEFINE_ACCESSOR(CLASS, FIELD, TYPE) \\\n  inline TYPE CLASS::FIELD() const { return FIELD##_; }\nPROTOBUF_DEFINE_ACCESSOR(FieldDescriptor, number, int)\n#undef PROTOBUF_DEFINE_ACCESSOR\n}  // namespace protobuf\n}  // namespace google\n',
       ],
-      // CUDA's `__launch_bounds__` takes a line feed and the directive restore shifts a line: the
-      // text the hook writes is longer, and the positions are read on it at the offsets of the text as written.
-      ['the hook changes the length', 'kernels/shift.cu', '__launch_bounds__\n(256) k();\n#define M(C) int C::f() { return 1; }\nM(A)\n#define LONGER 2\nM(B)\nnamespace n {\nM(C)\n}\n'],
+      ['split CUDA launch bounds keep macro invocation positions', 'kernels/shift.cu', '__launch_bounds__\n(256) k();\n#define M(C) int C::f() { return 1; }\nM(A)\n#define LONGER 2\nM(B)\nnamespace n {\nM(C)\n}\n'],
       ['two macros of one name, an #undef between', 'src/redefine.cc', '#define M(C) int C::f() {}\nM(A)\n#undef M\nM(B)\n#define M(C) int C::g() {}\n#define M(C) int y;\nM(D)\n'],
       // Ids the walker took, and one invocation defining two methods of a name: `id:column`, then `id:column:k`.
       ['taken ids', 'src/taken.cc', 'class A { int f(); };\n#define M(C) int C::f() {} int C::f(int) {}\nint A::f() { return 1; } M(A) M(A)\n'],

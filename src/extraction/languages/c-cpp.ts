@@ -1286,6 +1286,11 @@ export function recoverMangledCppName(name: string): string {
   return candidate;
 }
 
+// restoreDirectiveLines pairs lines by index, so preserve line endings as well as length.
+function blankKeepingLineEndings(match: string): string {
+  return match.includes('\n') || match.includes('\r') ? match.replace(/[^\r\n]/g, ' ') : ' '.repeat(match.length);
+}
+
 /**
  * Blank Metal Shading Language `[[attribute]]` annotations before parsing.
  * MSL (≈ C++14) puts attributes AFTER the declarator — `float4 position
@@ -1311,7 +1316,7 @@ const METAL_ATTRIBUTE_RE =
   /\[\[\s*[A-Za-z_]\w*(?:\s*\([^()\n]*\))?(?:\s*,\s*[A-Za-z_]\w*(?:\s*\([^()\n]*\))?)*\s*\]\]/g;
 export function blankMetalAttributes(source: string): string {
   if (source.indexOf('[[') === -1) return source;
-  return source.replace(METAL_ATTRIBUTE_RE, (m) => ' '.repeat(m.length));
+  return source.replace(METAL_ATTRIBUTE_RE, blankKeepingLineEndings);
 }
 
 /**
@@ -1843,7 +1848,7 @@ export function blankCudaConstructs(source: string): string {
   let out = source;
   if (out.indexOf('__') !== -1) {
     out = out
-      .replace(CUDA_LAUNCH_BOUNDS_RE, (m) => ' '.repeat(m.length))
+      .replace(CUDA_LAUNCH_BOUNDS_RE, blankKeepingLineEndings)
       .replace(CUDA_SPECIFIER_RE, (m) => ' '.repeat(m.length));
   }
   if (out.indexOf('<<<') !== -1) {
@@ -1854,7 +1859,7 @@ export function blankCudaConstructs(source: string): string {
         if (ch === 0x7b /* { */) depth++;
         else if (ch === 0x7d /* } */ && --depth < 0) return m;
       }
-      return depth === 0 ? m.replace(/[^\n]/g, ' ') : m;
+      return depth === 0 ? blankKeepingLineEndings(m) : m;
     });
   }
   return out;

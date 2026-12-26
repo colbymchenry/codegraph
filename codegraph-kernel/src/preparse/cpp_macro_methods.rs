@@ -10,8 +10,7 @@
 //! its walker, on request (`extractFileAsWritten`'s seventh argument), where it
 //! holds both texts: the macros, the invocations and their expansions are read
 //! from the text as written, the scopes and the positions from the text the
-//! hook wrote, at the offsets of the text as written (a quirk of the
-//! reference where the hook changes the length: kept). The rows follow the
+//! hook wrote, at the offsets of the text as written. The rows follow the
 //! walker's, as the reference pushes its nodes and edges after the result's.
 //!
 //! Each function is a port of one TypeScript function with its name in snake

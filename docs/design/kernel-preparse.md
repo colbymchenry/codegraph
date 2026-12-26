@@ -35,7 +35,7 @@ A few hooks change the text's length (VB.NET appends a final newline; COBOL shif
 lines); nothing is read as written for them.
 C's hook changes it too, by two faults of the reference kept as they are (see "C" below); it
 reads nothing as written either.
-C++'s hook changes it only in its dialects, where a blank can take a line feed (see "C++" below).
+C++'s hook keeps the text's length, including in CUDA and Metal.
 
 ## The module, the text model, the cheap test
 
@@ -1003,16 +1003,11 @@ comment of a CRLF file was cut, `int a = 1; // done` above a `#ifdef` read as a 
 open, and the directives and every branch after the first were blanked where the LF file is left
 alone. The kernel's twin is `line_comment_cut`, shared with C's `opensCDeclaration`.
 
-**Lengths.** Every pass keeps the length. Metal's attribute pattern and CUDA's `__launch_bounds__`
-take a line feed with `\s*` and blank it; `restoreDirectiveLines` pairs the lines of `source` and the
-blanked text by their index, so after a lost line feed a directive line of `source` is written over
-the line below its own, and the text gets longer or shorter. With a raw string in the file, the
-raw strings' restore then gives back the text as written. Where the lengths stay equal, the restore
-fills a copied directive line's NUL units (its raw literal, masked) from the source's units at those
-places, which can leave half of a surrogate pair: `__launch_bounds__\n(1) void k();\n#define X R"()"\n`
-followed by a raw literal of two emoji, in a `.cu` file. The kernel defers such a text
-(`preparse-ill-formed`) and the reference reads it. The parse budget is scaled by the length of the
-text the hook wrote, as for C.
+**Lengths.** Metal attributes, CUDA launch bounds and launch configurations can span lines.
+Both readers keep every CR and LF at its original offset when blanking these spans.
+`restoreDirectiveLines` can then pair lines by index without overwriting later declarations,
+and raw literals return to their original positions. The parse budget uses the same length
+before and after the rewrite.
 
 **The path.** `filePath.toLowerCase()` writes an ASCII unit for a character outside ASCII only for
 U+0130 and U+212A (checked over every code point), neither of which ends in a letter of `.metal`,
@@ -1605,9 +1600,8 @@ then `:column`, then `:column:k`, against every id of the walker's and of the me
   which now also keeps every namespace's `{` (`namespaceBraces`) and the named ones' intervals; the
   pass moves their offsets to units (an increasing map that keeps every comparison the intervals
   make) and builds `atNamespaceScope`'s intervals from the closes, as the reference does lazily.
-  `positionOf` reads the line starts of the text the hook wrote at offsets of the text as written:
-  where a dialect's blank of a line feed changes the length (CUDA's `__launch_bounds__`, a Metal
-  attribute), the reference's positions are read on the shifted lines, and so are the port's.
+  `positionOf` reads the line starts of the text the hook wrote at offsets of the text as written.
+  Multiline CUDA and Metal annotations leave those positions unchanged.
 - **The patterns**: the `operator` pattern of `qualifiedCallableAt` is tried alternative by alternative
   at the unit after its spaces; the third, `[^\s\w(]+`, gives nothing back (a shorter run leaves a unit
   of its class next, which is neither a space nor `(`), and takes a `[` the second cannot (`[]=`).
@@ -1659,9 +1653,10 @@ Clang's AST headers, Boost.Optional, Boost.Variant2 and {fmt}.
 - **Random-token texts** from the pass's vocabulary (every shape the brief names and each pattern's
   whole shape: continuations with CR and a lone CR, U+2028 before a `#define`, the attribute macro
   whose group no space follows, `operator` in each of its forms, raw strings with delimiters of 16
-  and 17 units, a pair outside the BMP in an argument, a CUDA or Metal text whose hook changes the
-  length, redefinitions and `#undef`s, invocations in every scope; under C++, CUDA, Metal, header and
-  `.mm` paths): two seeds of 60,000, 71,399 of them all ASCII; 21,197 mint (41,146 methods); 0
+  and 17 units, a pair outside the BMP in an argument, a CUDA or Metal text whose hook changed the
+  length at the time of the measurement, redefinitions and `#undef`s, invocations in every scope;
+  under C++, CUDA, Metal, header and `.mm` paths): two seeds of 60,000, 71,399 of them all ASCII;
+  21,197 mint (41,146 methods); 0
   differences in every function alone (`qualifiedCallableAt` and `bodyOpenAfter` also at every offset of the bodies and expansions of one text in twenty); 30,000
   of them through `extractFromSource` against `CODEGRAPH_KERNEL=0`, 0 differences (17,991 minted by
   the kernel, the rest deferred or minting nothing).
@@ -1832,11 +1827,9 @@ Clang's AST headers, Boost.Optional, Boost.Variant2 and {fmt}.
    function alone with the state the composition hands it, and with a state that differs from a
    fresh one (the tests can set the reference's own through the appended line). A hit across two
    files is the reference's order dependence and is not reproduced.
-17. **"Every rewrite keeps the length" is a claim about the composition, not the passes**: C++'s
-   passes each keep it, and the composition does not (a dialect's blank of a line feed shifts the
-   lines a later pass pairs by index). Check the composition's output length on random texts per
-   path, and search for a text whose output is not well-formed UTF-16 by the route the length
-   change opens before deciding there is none.
+17. **Check the length of the complete rewrite.** Replacing a line feed with a space once shifted
+   the lines C++ paired by index when restoring directives, even though the replacement kept the
+   same length. Check line endings, output length and well-formed UTF-16 on random texts per path.
 18. **A path read by the hook** is the reference's string operation on it: compute in Node what
    `toLowerCase()` does to every code point before comparing as ASCII.
 19. **Tests that watch the kernel's entry points**: once a language is listed, its files reach
