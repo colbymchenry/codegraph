@@ -59,3 +59,71 @@ function parseRelease(version: string): [number, number, number] | null {
   const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
 }
+
+/**
+ * Why the install this process was started from no longer matches it, or null
+ * while it still does. An upgrade replaces or deletes the package directory
+ * under a running process (npm reinstalling the package, the launcher pruning
+ * an old bundle, Windows renaming files aside), and anything loaded lazily from
+ * there afterwards fails or mixes versions in `require.cache` (#2335, #3812).
+ * Any other read failure, or a package.json caught mid-write, answers null:
+ * the next check looks again. Exported for testing.
+ */
+export function installChangedReason(packageJsonPath: string, runningVersion: string): string | null {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(packageJsonPath, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? `Install removed (${packageJsonPath} is gone)` : null;
+  }
+  let version: unknown;
+  try {
+    version = (JSON.parse(raw) as { version?: unknown } | null)?.version;
+  } catch {
+    return null;
+  }
+  return typeof version === 'string' && version !== runningVersion
+    ? `Install replaced by v${version} (this daemon is v${runningVersion})`
+    : null;
+}
+
+/**
+ * Thrown before lazily loading `dist/index.js` into a process whose install on
+ * disk was upgraded or removed underneath it. Handled as success-shaped
+ * guidance (never `isError`) telling the caller to restart the MCP session,
+ * instead of mixing old cached modules with newly loaded files (#3812).
+ */
+export class InstallChangedError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(
+      `CodeGraph was upgraded or removed while this MCP session was running (${reason}). ` +
+      'Restart this MCP session to use the current version — until then, use your built-in ' +
+      'tools or the `codegraph` CLI, which runs the current version.'
+    );
+    this.name = 'InstallChangedError';
+    this.reason = reason;
+  }
+}
+
+/**
+ * Refuse to lazily load a module from disk for the first time after the
+ * install on disk has been replaced or removed. Modules already present in
+ * `cache` stay usable because they came from the running version; loading an
+ * uncached module after an in-place upgrade mixes two versions inside one
+ * `require.cache` (e.g. cached `query-utils.js` without a new export called by
+ * a freshly loaded `context/index.js`, #3812).
+ */
+export function assertInstallUnchangedBeforeLoad(
+  resolvedModulePath: string,
+  cache: Record<string, unknown> = require.cache,
+  packageJsonPath: string = CodeGraphPackageJsonPath,
+  runningVersion: string = CodeGraphPackageVersion,
+): void {
+  if (runningVersion === '0.0.0-unknown') return;
+  if (resolvedModulePath in cache) return;
+  const reason = installChangedReason(packageJsonPath, runningVersion);
+  if (reason !== null) throw new InstallChangedError(reason);
+}

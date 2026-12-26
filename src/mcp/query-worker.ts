@@ -24,6 +24,7 @@
 import { parentPort, workerData } from 'worker_threads';
 import type { ToolResult } from './tools';
 import { collectBeforeExit } from '../worker-teardown';
+import { assertInstallUnchangedBeforeLoad } from './version';
 
 interface WorkerInit {
   root: string | null;
@@ -59,8 +60,11 @@ interface ReleaseMessage {
 
 // Mirror the engine's lazy-require of the heavy CodeGraph + tools chain. This
 // module is only ever loaded as a Worker, so the require runs once on spawn.
-const loadCodeGraph = (): typeof import('../index').default =>
-  (require('../index') as typeof import('../index')).default;
+const loadCodeGraph = (): typeof import('../index').default => {
+  const resolved = require.resolve('../index');
+  assertInstallUnchangedBeforeLoad(resolved);
+  return (require(resolved) as typeof import('../index')).default;
+};
 const loadToolHandler = (): typeof import('./tools').ToolHandler =>
   (require('./tools') as typeof import('./tools')).ToolHandler;
 
