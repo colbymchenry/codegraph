@@ -77,6 +77,15 @@ class Lower { public function run() { return 1; } }
 class Upper { public function RUN() { return 2; } }
 function pair() { $l = new Lower(); $u = new Upper(); return $l->RUN() + $u->run(); }
 `,
+  // Two spellings of one method in a file, and a class there that declares
+  // neither: looking it up on `None` must stop, not try `run` and `RUN` in
+  // turn until the stack runs out (#3772). Generated SOAP clients have such files.
+  'neither.php': `<?php
+class Lower2 { public function run() { return 1; } }
+class Upper2 { public function RUN() { return 2; } }
+class None { }
+function neither() { $n = new None(); return $n->run() + $n->RUN() + None::Run(); }
+`,
   // A class reached through a use import and through its fully qualified name.
   'src/Money/Conv.php': `<?php
 namespace App\\Money;
@@ -134,6 +143,10 @@ describe('PHP method names are matched without regard to case (#3297)', () => {
     expect(callees('inherited_other_case')).toEqual(['PriceConverter::calcBasePrice', 'PriceConverter::getRate']);
     expect(callees('PriceConverter::viaThis')).toEqual(['PriceConverter::calcBasePrice', 'PriceConverter::calcBasePrice', 'PriceConverter::getRate']);
     expect(callees('pair')).toEqual(['Lower::run', 'Upper::RUN']);
+  });
+
+  it('a class that declares neither of two spellings in its file links nothing on it, and indexing finishes', () => {
+    expect(callees('neither')).toEqual([]);
   });
 
   it('a static call through a use import or a fully qualified class name, in another case', () => {
