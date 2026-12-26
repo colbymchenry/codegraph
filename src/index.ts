@@ -933,7 +933,10 @@ export class CodeGraph {
         if (result.success) this.stampModuleConfigSnapshot();
         if (result.success) this.stampIndexedFrameworks();
 
-        if (result.success && result.filesIndexed > 0) {
+        // An empty init needs a stamp before the first sync (#3887). An empty
+        // scan over an existing index can still leave older files on disk.
+        const emptyIndex = result.filesDiscovered === 0 && this.queries.getLastIndexedAt() == null;
+        if (result.success && (result.filesIndexed > 0 || emptyIndex)) {
           try {
             this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
             this.queries.setMetadata('indexed_with_extraction_version', String(EXTRACTION_VERSION));
