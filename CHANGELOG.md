@@ -103,6 +103,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A malformed translation of a Shopify section name no longer stops indexing the entire project.
 - In C projects with numbered folders, calls to functions behind feature flags no longer link to different definitions depending on file order (re-index such projects to pick it up).
 - Declarations below multiline CUDA launch bounds or Metal attributes no longer disappear from the index when preprocessor directives follow (re-index such projects to pick it up).
+- Indexing spends far less time on long lines with many short comments, or with repeated slashes that look like the start of an unfinished regular expression.
 
 ## [1.6.7] - 2026-11-30
 
