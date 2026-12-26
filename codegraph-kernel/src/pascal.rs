@@ -141,10 +141,9 @@ fn is_data_name(s: &str) -> bool {
     !b.is_empty() && b[0].is_ascii_uppercase() && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
 }
 
-/// `/^[a-z][A-Za-z]*$/`.
+/// `/^[a-z]+$/`. A mixed-case name like `dmMain` can be an accessor (#3874).
 fn is_lower_word(s: &str) -> bool {
-    let b = s.as_bytes();
-    !b.is_empty() && b[0].is_ascii_lowercase() && b[1..].iter().all(|c| c.is_ascii_alphabetic())
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_lowercase())
 }
 
 /// `/^P[A-Z]/`.
