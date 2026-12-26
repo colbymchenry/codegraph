@@ -6,6 +6,7 @@
  */
 
 import * as fs from 'fs';
+import { readSourceFileSync } from './source-encoding';
 import * as path from 'path';
 import {
   Node,
@@ -1663,7 +1664,7 @@ export class CodeGraph {
             const throughMembers = editedModules.length === 0 || process.env.CODEGRAPH_NO_REBIND === '1' ? 0
               : reopenReferencesThroughObjectMembers(this.queries, importReader, editedModules, (filePath) => {
                 try {
-                  return fs.readFileSync(path.join(this.projectRoot, filePath), 'utf-8').split('\n');
+                  return readSourceFileSync(path.join(this.projectRoot, filePath)).split('\n');
                 } catch {
                   return null;
                 }

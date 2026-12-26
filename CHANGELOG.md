@@ -14,6 +14,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- CodeGraph now indexes **MQL5** (`.mq5`, `.mqh`), the language of MetaTrader 5: experts, indicators, scripts and the standard library's headers land in the graph with their classes, functions, `input` parameters and globals, the calls between them, and the files each one includes.
+- Source files saved as UTF-16 with a byte-order mark, as MetaEditor and some other Windows editors do, are now read as text; they were indexed without their symbols.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.

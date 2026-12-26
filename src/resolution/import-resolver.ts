@@ -17,6 +17,7 @@ import { resolveWorkspaceImport, workspaceImportTargets, type WorkspaceImportTar
 import { blankStringContents, stripCommentsForRegex, templateLiteralTextAt } from './strip-comments';
 import { makeLineAt } from './synth-utils';
 import { dartDirectiveFile } from './dart-libraries';
+import { resolveMql5Include } from './mql5-includes';
 import { ambientModuleDeclares, declaringFileAnswers, findAmbientModuleExport, findAmbientModuleFile, inBlock, isDeclarationFile, isInModuleBlock, namespaceBlocks, type NamespaceBlock } from './ambient-modules';
 import { logDebug } from '../errors';
 import { isTestFile } from '../search/query-utils';
@@ -3629,12 +3630,17 @@ function namespaceExportModule(
  * shows (every branch asks the context), so the gate passes every reference,
  * and `null` is its answer when nothing resolves.
  */
-export const resolveViaImport: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null = routed(
+const resolveViaImportRouted: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null = routed(
   'resolveViaImport',
   () => true,
   (ref, context) => resolveViaImportReference(ref, context),
   null,
 );
+
+/** {@link resolveViaImportReference}, after MQL5's own rule for an `#include` (mql5-includes.ts), which the port has no part in. */
+export function resolveViaImport(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  return resolveMql5Include(ref, context) ?? resolveViaImportRouted(ref, context);
+}
 
 // The name matcher's functions the port of resolveViaImport calls back, until
 // the name-matching packages port them (codegraph-kernel/src/resolve/context.rs,

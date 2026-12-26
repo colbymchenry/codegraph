@@ -141,6 +141,11 @@ export const EXTENSION_MAP: Record<string, Language> = {
   // see c-cpp.ts) blanks the CUDA-only tokens. (#387)
   '.cu': 'cpp',
   '.cuh': 'cpp',
+  // MQL5 (MetaTrader 5) ≈ C++: programs (.mq5) and headers (.mqh). The C++
+  // grammar extracts them once normalizeMql5Source (pre-parse, gated by these
+  // extensions; see languages/mql5.ts) rewrites the few MQL5-only constructs.
+  '.mq5': 'cpp',
+  '.mqh': 'cpp',
   '.nix': 'nix',
   // XML: file-level tracking; the MyBatis extractor matches `<mapper namespace="...">`
   // shape and emits SQL-statement nodes (other XML returns empty).

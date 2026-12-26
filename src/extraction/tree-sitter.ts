@@ -21,7 +21,8 @@ import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSp
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
 import { EXTRACTORS } from './languages';
-import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDeclaratorIdentifier, cMemberTypeNames, isClassLikeDefinition, isUnnamedMemberType, type CTypeName } from './languages/c-cpp';
+import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDeclaratorIdentifier, cppParameterName, isConstDeclaration, cMemberTypeNames, isClassLikeDefinition, isUnnamedMemberType, type CTypeName } from './languages/c-cpp';
+import { isMql5File } from './languages/mql5';
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
@@ -412,6 +413,9 @@ const MEMBER_ACCESS_TYPES: ReadonlySet<string> = new Set([
 const STATIC_MEMBER_LANGS: ReadonlySet<string> = new Set([
   'java', 'csharp', 'kotlin', 'swift', 'scala', 'dart', 'php', 'cpp', 'vbnet', 'rust',
 ]);
+
+/** Kinds of type whose methods may be written outside them. */
+const METHOD_OWNER_KINDS: ReadonlySet<NodeKind> = new Set<NodeKind>(['struct', 'union', 'class', 'enum', 'trait']);
 
 /**
  * Parents of a Rust `scoped_identifier` that is not a member written as a
@@ -956,6 +960,12 @@ export class TreeSitterExtractor {
    * fourteen thousand small classes went through them for every member.
    */
   private nodesById = new Map<string, Node>();
+  /**
+   * The first type extracted of each name that can own a method written outside
+   * it (`int CTrade::Buy() {…}`, a Rust `impl`): looked for among all the nodes
+   * so far, it cost a walk of the file for every such method.
+   */
+  private methodOwners = new Map<string, Node>();
   private nodeIds = new NodeIdAllocator();
   private edges: Edge[] = [];
   private unresolvedReferences: UnresolvedReference[] = [];
@@ -1519,7 +1529,8 @@ export class TreeSitterExtractor {
     this.valueRefScopes = [];
     this.fileScopeValues = new Map();
     this.fileScopeValueCounts = new Map();
-    if (!this.valueRefsEnabled || !TreeSitterExtractor.VALUE_REF_LANGS.has(this.language)) return;
+    const mql5 = this.readsMql5();
+    if (!this.valueRefsEnabled || !(mql5 || TreeSitterExtractor.VALUE_REF_LANGS.has(this.language))) return;
     if (targets.size === 0 || scopes.length === 0 || isGeneratedFile(this.filePath)) return;
 
     // Prune SHADOWED targets. A target re-bound in an INNER scope (a
@@ -1572,6 +1583,13 @@ export class TreeSitterExtractor {
           }
           case 'init_declarator':       // C  `T X = …` (file-scope const AND the local that shadows it)
             bump(cDeclaratorIdentifier(n));
+            break;
+          case 'declaration':           // MQL5  `T X;`, `T X[];` (a program's global AND the local that shadows it)
+            if (mql5) for (const c of n.namedChildren) if (c.type !== 'init_declarator') bump(cDeclaratorIdentifier(c));
+            break;
+          case 'parameter_declaration': // MQL5  a parameter named after an input
+          case 'optional_parameter_declaration':
+            if (mql5) bump(cppParameterName(n));
             break;
           case 'val_definition':        // Scala  `val X = …` (object/top-level const AND a method-local that shadows it)
           case 'var_definition': {      // Scala  `var X = …`
@@ -1666,6 +1684,11 @@ export class TreeSitterExtractor {
         }
       }
     }
+  }
+
+  /** Whether the file is MQL5, which is read as C++ (languages/mql5.ts). */
+  private readsMql5(): boolean {
+    return this.language === 'cpp' && isMql5File(this.filePath);
   }
 
   /**
@@ -2290,6 +2313,7 @@ export class TreeSitterExtractor {
 
     this.nodes.push(newNode);
     if (!this.nodesById.has(newNode.id)) this.nodesById.set(newNode.id, newNode);
+    if (METHOD_OWNER_KINDS.has(kind) && !this.methodOwners.has(newNode.name)) this.methodOwners.set(newNode.name, newNode);
     if (this.language === 'pascal' && node.type === 'declProc' && (kind === 'method' || kind === 'function')) {
       this.indexPascalRoutine(newNode, node);
     }
@@ -3121,12 +3145,7 @@ export class TreeSitterExtractor {
     // For methods with a receiver type but no class-like parent on the stack
     // (e.g., Rust impl blocks), add a contains edge from the owning struct/trait
     if (receiverType && !this.isInsideClassLikeNode()) {
-      const ownerNode = this.nodes.find(
-        (n) =>
-          n.name === receiverType &&
-          n.filePath === this.filePath &&
-          (n.kind === 'struct' || n.kind === 'union' || n.kind === 'class' || n.kind === 'enum' || n.kind === 'trait')
-      );
+      const ownerNode = this.methodOwners.get(receiverType);
       if (ownerNode) {
         this.edges.push({
           source: ownerNode.id,
@@ -4964,6 +4983,21 @@ export class TreeSitterExtractor {
             child.type === 'init_declarator' ? getChildByField(child, 'value') : null;
           const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
           this.createNode(kind, name, child, { docstring, signature: initSignature, isExported });
+        }
+      }
+    } else if (this.readsMql5()) {
+      // A program's inputs and globals (`input double Lots = 0.1;`,
+      // `double Buffer[];`, `CTrade trade;`): what its handlers share, and
+      // what a user sets. The fallback below, C++'s, reads only a bare
+      // identifier and so misses every one that has a value.
+      if (!hasFunctionAncestor(node)) {
+        const mql5Kind: NodeKind = isConstDeclaration(node) ? 'constant' : 'variable';
+        for (const child of namedChildrenOf(node)) {
+          const nameNode = cDeclaratorIdentifier(child);
+          if (!nameNode) continue;
+          const valueNode = child.type === 'init_declarator' ? getChildByField(child, 'value') : null;
+          const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
+          this.createNode(mql5Kind, getNodeText(nameNode, this.source), child, { docstring, signature: initSignature, isExported });
         }
       }
     } else if (this.language === 'swift') {

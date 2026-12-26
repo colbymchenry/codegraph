@@ -186,6 +186,12 @@ describe('Language Detection', () => {
     expect(isSourceFile('include/block_reduce.cuh')).toBe(true);
   });
 
+  it('should detect MQL5 files as C++', () => {
+    expect(detectLanguage('MQL5/Experts/Robot.mq5')).toBe('cpp');
+    expect(detectLanguage('MQL5/Include/Trade/Trade.mqh')).toBe('cpp');
+    expect(isSourceFile('MQL5/Include/Trade/Trade.mqh')).toBe(true);
+  });
+
   it('should detect Erlang files', () => {
     expect(detectLanguage('src/my_server.erl')).toBe('erlang');
     expect(detectLanguage('include/records.hrl')).toBe('erlang');

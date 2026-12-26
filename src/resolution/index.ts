@@ -65,6 +65,8 @@ import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
+import { sourceIncludes } from '../source-encoding';
+import { isMql5IncludeRef } from './mql5-includes';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
@@ -994,7 +996,7 @@ export class ReferenceResolver {
   /**
    * `readFileCached(filePath)?.includes(needle)` for an ASCII needle, searched
    * in the raw bytes: an ASCII byte sequence survives UTF-8 decoding
-   * unchanged, and decoding is most of reading a file nobody keeps.
+   * unchanged (a UTF-16 file is decoded first), and decoding is most of reading a file nobody keeps.
    */
   private fileContains(filePath: string, needle: string): boolean {
     // Asked once for a file and a needle: a reference through a module's
@@ -1014,7 +1016,7 @@ export class ReferenceResolver {
     try {
       const stats = fs.statSync(fullPath);
       if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
-      return fs.readFileSync(fullPath).includes(needle);
+      return sourceIncludes(fs.readFileSync(fullPath), needle);
     } catch {
       return false;
     }
@@ -2096,6 +2098,7 @@ export class ReferenceResolver {
     const preFilterPass =
       isNixPathImportRef(ref) ||
       isJsPathImportRef(ref) ||
+      isMql5IncludeRef(ref) ||
       this.hasAnyPossibleMatch(existenceName) ||
       // PHP, Pascal, CFML, COBOL and VB.NET names ignore case: `formatprice()`
       // calls `FormatPrice`, which the exact-name set never lists.

@@ -11,6 +11,7 @@
  */
 
 import * as fs from 'fs';
+import { readSourceFileSync } from '../../source-encoding';
 import type CodeGraph from '../../index';
 import type { Language, Node } from '../../types';
 import {
@@ -173,7 +174,7 @@ export function createSiteReader(cg: CodeGraph, projectRoot: string, maxSites = 
     let text = texts.get(abs);
     if (text === undefined) {
       try {
-        text = fs.statSync(abs).size <= MAX_DIRECTIVE_FILE ? fs.readFileSync(abs, 'utf8') : null;
+        text = fs.statSync(abs).size <= MAX_DIRECTIVE_FILE ? readSourceFileSync(abs) : null;
       } catch {
         text = null;
       }
