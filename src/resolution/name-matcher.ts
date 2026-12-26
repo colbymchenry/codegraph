@@ -365,6 +365,9 @@ function matchMemberFunctionRef(ref: UnresolvedRef, context: ResolutionContext):
     }
     const imported = context.resolveImport?.(ref);
     const node = imported && context.getNodeById?.(imported.targetNodeId);
+    if (node && ref.language === 'go' && (node.kind === 'constant' || node.kind === 'variable') && node.id !== ref.fromNodeId) {
+      return { original: ref, targetNodeId: node.id, confidence: 0.9, resolvedBy: 'function-ref' };
+    }
     return node ? result(context.getNodesByQualifiedName(node.qualifiedName).filter(n => n.filePath === node.filePath)) : null;
   }
   // A C# method group through a receiver (`Task.Run(worker.Run)`, #2906) is a
