@@ -6242,6 +6242,11 @@ export class QueryBuilder {
   // Statistics
   // ===========================================================================
 
+  /** Reads no edge: on a SynthesisStage's connection, counting those tests the metadata of each. */
+  getNodeCount(): number {
+    return (this.db.prepare('SELECT COUNT(*) AS n FROM nodes').get() as { n: number }).n;
+  }
+
   /**
    * Lightweight (nodes, edges) count snapshot. Used around an index/sync
    * run to compute true additions across extraction + resolution +

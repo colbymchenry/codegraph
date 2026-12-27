@@ -44,6 +44,13 @@ interface PoolWorker {
 /** How long destroy() waits for a worker to exit on 'close' before terminating it. */
 const CLOSE_TIMEOUT_MS = 5000;
 
+/**
+ * Longest `destroy` waits for a worker it terminates, its start included. One
+ * stuck in native code (a SQLite query, a read from a dead disk) ends only when
+ * that call returns, and the pool's owner may hold the index lock.
+ */
+const TERMINATE_LIMIT_MS = 20_000;
+
 const MIN_PARALLEL_BATCH = 1000;
 const CHUNK_SIZE = 500;
 
@@ -142,6 +149,9 @@ export function resolveWorkersWorthStarting(projectedMs: number): number {
  */
 export const POOL_START_WAIT_MS = 30_000;
 
+/** Longest a sync waits for the next of its synthesis passes to finish on a worker before it runs the rest itself. */
+export const STAGED_PASSES_LIMIT_MS = 600_000;
+
 /** Waits for a pool's start to settle, however it goes, for at most POOL_START_WAIT_MS. */
 export async function poolStartSettled(start: Promise<void>): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -169,6 +179,9 @@ export class ResolverPool {
   private waiters = new Map<number, { resolve: (r: ChunkResult) => void; reject: (e: Error) => void }>();
   private synthWaiters = new Map<number, { resolve: (r: SynthPassResult) => void; reject: (e: Error) => void }>();
   private recycleWaiters = new Map<number, () => void>();
+  private stageWaiters = new Map<number, { resolve: () => void; reject: (e: Error) => void }>();
+  private destroying?: Promise<void>;
+  private stagedDeadline: ReturnType<typeof setTimeout> | undefined;
   private failed: Error | null = null;
   /** Fail the workers still starting: a failure is a pool that will never be ready. */
   private failStarts: Array<(err: Error) => void> = [];
@@ -266,7 +279,18 @@ export class ResolverPool {
 
   private constructor(workerScript: string, dbPath: string, projectRoot: string, size: number, frameworks?: readonly string[]) {
     for (let i = 0; i < size; i++) {
-      const worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
+      let worker: Worker;
+      try {
+        worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
+      } catch (err) {
+        // The system refuses another thread. With none started there is no
+        // pool; otherwise it is one that failed to start, which its owner
+        // destroys: thrown away here, the workers started so far would keep the
+        // database and the process open.
+        if (i === 0) throw err;
+        this.fail(err instanceof Error ? err : new Error(String(err)));
+        break;
+      }
       const started = workerStarted(worker);
       let readyResolve!: () => void;
       let readyReject!: (e: Error) => void;
@@ -297,11 +321,16 @@ export class ResolverPool {
           pw.busy--;
           const waiter = this.synthWaiters.get(msg.id);
           this.synthWaiters.delete(msg.id);
+          this.stagedDeadline?.refresh();
           waiter?.resolve({ edges: msg.edges ?? [], ms: msg.ms ?? 0 });
         } else if (msg.type === 'recycled' && msg.id !== undefined) {
           const waiter = this.recycleWaiters.get(msg.id);
           this.recycleWaiters.delete(msg.id);
           waiter?.();
+        } else if (msg.type === 'staged' && msg.id !== undefined) {
+          const waiter = this.stageWaiters.get(msg.id);
+          this.stageWaiters.delete(msg.id);
+          waiter?.resolve();
         } else if (msg.type === 'error') {
           pw.busy--;
           const err = new Error(`resolver worker: ${msg.message}`);
@@ -339,6 +368,8 @@ export class ResolverPool {
     this.waiters.clear();
     for (const [, waiter] of this.synthWaiters) waiter.reject(this.failed);
     this.synthWaiters.clear();
+    for (const [, waiter] of this.stageWaiters) waiter.reject(this.failed);
+    this.stageWaiters.clear();
     // Pending recycles resolve rather than reject: their per-call timeout
     // owns rejection, and the recycle caller checks this.failed next round.
     for (const [, done] of this.recycleWaiters) done();
@@ -422,6 +453,36 @@ export class ResolverPool {
   }
 
   /**
+   * Have every worker read the edges as a sync's SynthesisStage has them (see
+   * `createSynthesisOverlay`), `edges` being what the stage holds so far. Never
+   * rejects: a worker that can't, or doesn't answer, fails the pool, and each
+   * pass is then retried on the main thread. So are the passes left when none
+   * has finished for STAGED_PASSES_LIMIT_MS: one that hangs in a worker is out
+   * of the liveness watchdog's sight, and would hold the sync's locks for good.
+   */
+  async stage(edges: Edge[]): Promise<void> {
+    if (this.failed) return;
+    const limit = (ms: number, what: string): ReturnType<typeof setTimeout> => {
+      const timer = setTimeout(() => this.fail(new Error(`resolver workers ${what}`)), ms);
+      timer.unref?.();
+      return timer;
+    };
+    const answer = limit(POOL_START_WAIT_MS, 'did not stage the edges in time');
+    try {
+      await Promise.all(this.workers.map((pw) => new Promise<void>((resolve, reject) => {
+        const id = this.nextId++;
+        this.stageWaiters.set(id, { resolve, reject });
+        pw.worker.postMessage({ type: 'stage', id, edges });
+      })));
+      this.stagedDeadline = limit(STAGED_PASSES_LIMIT_MS, 'finished no synthesis pass in time');
+    } catch {
+      /* the pool has failed; runSynthPass says so */
+    } finally {
+      clearTimeout(answer);
+    }
+  }
+
+  /**
    * Ask every worker to close and reopen its read-only connection, and wait
    * for all acks. MUST be called only at the pool-idle boundary (all fanned
    * chunks settled, next batch not yet dispatched) — the workers close their
@@ -464,13 +525,25 @@ export class ResolverPool {
    * but never while it is still starting up: a pool torn down soon after it
    * booted, on a busy machine, can have a worker still loading its modules.
    */
-  async destroy(closeTimeoutMs = CLOSE_TIMEOUT_MS): Promise<void> {
+  destroy(closeTimeoutMs = CLOSE_TIMEOUT_MS): Promise<void> {
+    return (this.destroying ??= this.endWorkers(closeTimeoutMs));
+  }
+
+  private async endWorkers(closeTimeoutMs: number): Promise<void> {
+    clearTimeout(this.stagedDeadline);
+    this.stagedDeadline = undefined; // a late result would start it again
     await Promise.all(
       this.workers.map(
         (pw) =>
           new Promise<void>((resolve) => {
+            // Already gone (a worker that died has no thread): its exit was then.
+            if (pw.worker.threadId === -1) return resolve();
             const t = setTimeout(() => {
-              void terminateOnceStarted(pw.worker, pw.started).then(() => resolve());
+              const limit = setTimeout(resolve, TERMINATE_LIMIT_MS);
+              void terminateOnceStarted(pw.worker, pw.started).then(() => {
+                clearTimeout(limit);
+                resolve();
+              });
             }, closeTimeoutMs);
             pw.worker.once('exit', () => {
               clearTimeout(t);
