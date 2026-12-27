@@ -202,6 +202,15 @@ function hasCodeGraphSchema(dbPath: string, st: fs.Stats): boolean {
 }
 
 /**
+ * Inspect an index candidate for an operation that must distinguish an unreadable
+ * database from a missing schema and see replacements even when the size and
+ * mtime match. The caller supplies a fresh stat and handles failed stats.
+ */
+export function inspectCodeGraphSchema(dbPath: string, st: fs.BigIntStats): ReturnType<typeof probeSchema> {
+  return st.isFile() && st.size >= SQLITE_HEADER_SIZE ? probeSchema(dbPath) : 'no-schema';
+}
+
+/**
  * What `codegraph.db` holds, asked of SQLite itself through a read-only
  * connection: the codegraph schema, a database without it, not a database at
  * all (SQLITE_NOTADB), or `unknown` — locked, busy, a WAL db in a directory we

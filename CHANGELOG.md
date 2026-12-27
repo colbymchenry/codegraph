@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- `codegraph uninit` now refuses to remove a parent project's index when a nested index is being rebuilt or the selected index changes.
 - When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
 - Refreshing agent settings now continues with other agents when one configuration cannot be read.
 - The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
