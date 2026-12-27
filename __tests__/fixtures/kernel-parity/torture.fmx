@@ -1,0 +1,52 @@
+object frmMain: TfrmMain
+  Left = 0
+  Top = 0
+  Caption = 'Firemonkey'
+  ClientHeight = 480
+  ClientWidth = 640
+  FormFactor.Width = 320
+  FormFactor.Height = 480
+  FormFactor.Devices = [Desktop]
+  OnCreate = FormCreate
+  DesignerMasterStyle = 0
+  object StyleBook1: TStyleBook
+    Styles = <
+      item
+        Resource.PackedStyle = {
+          5450463007544C61796F757400000000}
+      end>
+    Left = 40
+    Top = 40
+  end
+  object Layout1: TLayout
+    Align = Client
+    Size.Width = 640.000000000000000000
+    Size.PlatformDefault = False
+    object Button1: TButton
+      Position.X = 8.000000000000000000
+      Text = 'Click'
+      TextSettings.Trimming = None
+      OnClick = Button1Click
+      OnMouseEnter = Button1MouseEnter
+    end
+    inline Frame11: TFrame1
+      Align = Top
+      inherited Rectangle1: TRectangle
+        Fill.Color = claWhite
+        OnPainting = Rectangle1Painting
+      end
+    end
+    object ListBox1: TListBox
+      Items.Strings = (
+        'Item 1'
+        'Item 2')
+      OnItemClick = ListBox1ItemClick
+      object ListBoxItem1: TListBoxItem
+        Text = 'end'
+      end
+    end
+  end
+  object Timer1: TTimer
+    OnTimer = Timer1Timer
+  end
+end

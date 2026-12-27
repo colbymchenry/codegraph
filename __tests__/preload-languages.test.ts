@@ -28,6 +28,15 @@ describe('grammar preload set (#1628)', () => {
     expect(langs).not.toContain('objc');
   });
 
+  it('adds C++ for an Objective-C++ file, whose C++ is read with that grammar (#3505)', () => {
+    const langs = preloadLanguagesForFiles(['View.mm']);
+    expect(langs).toContain('objc');
+    expect(langs).toContain('cpp');
+    // A plain Objective-C file needs only its own.
+    expect(preloadLanguagesForFiles(['View.m'])).not.toContain('cpp');
+    expect(preloadLanguagesForFiles(['View.mm', 'other.cpp']).filter((l) => l === 'cpp')).toHaveLength(1);
+  });
+
   it('does not duplicate a language the files already need', () => {
     const langs = preloadLanguagesForFiles(['repro.h', 'seed.m', 'other.cpp']);
     expect(langs.filter((l) => l === 'objc')).toHaveLength(1);

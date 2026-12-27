@@ -235,9 +235,4 @@ export function blankRazorComments(source: string): string {
   return out.join('');
 }
 
-/** Whether a `<script>` element's attributes leave it JavaScript: no `type`, or a JavaScript one. */
-export function isJavaScriptBlock(attrs: string): boolean {
-  const type = /\btype\s*=\s*["']([^"']*)["']/i.exec(attrs)?.[1]?.trim().toLowerCase();
-  if (type === undefined || type === '') return true;
-  return /^(?:module|(?:text|application)\/(?:javascript|ecmascript|typescript|babel|jsx)|text\/(?:x-)?(?:babel|jsx))$/.test(type);
-}
+export { isJavaScriptBlock } from './sfc-script';

@@ -18,21 +18,37 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { spawnSync } from 'child_process';
-import { parse as parseJsonc } from 'jsonc-parser';
+import { spawn, spawnSync } from 'child_process';
+import { parse as parseJsonc, type ParseError } from 'jsonc-parser';
+import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { ALL_TARGETS, getTarget, resolveTargetFlag } from '../src/installer/targets/registry';
-import { uninstallTargets, refreshTargets } from '../src/installer';
+import { uninstallTargets, uninstallSummary, refreshTargets, promptHookQuestion, type UninstallReport } from '../src/installer';
 import { upsertTomlTable, removeTomlTable, buildTomlTable, tomlDefinesTable } from '../src/installer/targets/toml';
 import { cleanupLegacyHooks, writePromptHookEntry, removePromptHookEntry } from '../src/installer/targets/claude';
-import { configDirFromEnv, replaceOrAppendMarkedSection, removeMarkedSection } from '../src/installer/targets/shared';
+import {
+  writePromptHookEntry as writeCodexPromptHook,
+  removePromptHookEntry as removeCodexPromptHook,
+} from '../src/installer/targets/codex';
+import { atomicWriteFileSync, configDirFromEnv, replaceOrAppendMarkedSection, removeMarkedSection } from '../src/installer/targets/shared';
 import {
   CODEGRAPH_INSTRUCTIONS_BLOCK,
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
+  OPENCODE_INSTRUCTIONS_BLOCK,
 } from '../src/installer/instructions-template';
 
+// Keep real file operations while allowing targeted read failures on every platform.
+vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
+
+/**
+ * A fresh temp folder, by its real path. On macOS `os.tmpdir()` is under
+ * `/var`, a link to `/private/var`, and a process that chdirs there reads its
+ * cwd back as `/private/var/…`. The installer's local paths come from
+ * `process.cwd()`, so a test that built expected paths from the unresolved
+ * folder compared `/var/…` with `/private/var/…` and failed on macOS alone.
+ */
 function mkTmpDir(label: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `cg-targets-${label}-`));
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `cg-targets-${label}-`)));
 }
 
 describe('standalone installer Windows shell guidance (#1294)', () => {
@@ -127,6 +143,11 @@ const LEGACY_BLOCK = [
   '<!-- CODEGRAPH_END -->',
 ].join('\n');
 
+/** The block target `id` writes: OpenCode's names the tool the way OpenCode lists it (#1267). */
+function blockFor(id: string): string {
+  return id === 'opencode' ? OPENCODE_INSTRUCTIONS_BLOCK : CODEGRAPH_INSTRUCTIONS_BLOCK;
+}
+
 describe('Installer targets — contract', () => {
   let tmpHome: string;
   let tmpCwd: string;
@@ -184,8 +205,9 @@ describe('Installer targets — contract', () => {
             // and any target with no JSON config — they get covered
             // by their own dedicated tests below.
             const paths = target.describePaths(location);
-            // Match .json or .jsonc — opencode prefers .jsonc.
-            const jsonPath = paths.find((p) => /\.jsonc?$/.test(p));
+            // Match .json or .jsonc — opencode prefers .jsonc. Codex's
+            // hooks.json holds hooks, not MCP servers (#3335).
+            const jsonPath = paths.find((p) => /\.jsonc?$/.test(p) && path.basename(p) !== 'hooks.json');
             if (!jsonPath) return;
 
             // Seed pre-existing config.
@@ -2428,13 +2450,109 @@ describe('Installer — install --refresh keeps each agent\'s instructions file 
       const report = refreshTargets(ALL_TARGETS, 'global').find((r) => r.id === id)!;
       expect(report.status).toBe('refreshed');
       expect(report.changedPaths).toContain(file);
-      expect(fs.readFileSync(file, 'utf-8')).toBe(`${USER}${CODEGRAPH_INSTRUCTIONS_BLOCK}\n`);
+      expect(fs.readFileSync(file, 'utf-8')).toBe(`${USER}${blockFor(id)}\n`);
       expect(refreshTargets(ALL_TARGETS, 'global').find((r) => r.id === id)!.status).toBe('unchanged');
 
       target.uninstall('global');
       expect(fs.readFileSync(file, 'utf-8')).toBe(USER.trimEnd() + '\n');
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// OpenCode's block names the tool the way OpenCode lists it (#1267)
+//
+// OpenCode registers a direct MCP tool as `<server key>_<tool name>`, so under
+// the key the installer writes, `codegraph_explore` is
+// `codegraph_codegraph_explore` there, and the block's `codegraph_explore` sent
+// OpenCode's agents after a tool that doesn't exist. Every other agent keeps
+// its block; a file OpenCode shares with one settles on OpenCode's, which names
+// the tool both ways.
+// ---------------------------------------------------------------------------
+describe('Installer — OpenCode\'s instructions block names the tool as OpenCode lists it (#1267)', () => {
+  const dirs = useTmpDirs('oc1267');
+  const read = (file: string) => fs.readFileSync(file, 'utf-8');
+  const globalAgentsMd = () => path.join(dirs.home(), '.config', 'opencode', 'AGENTS.md');
+  const projectAgentsMd = () => path.join(dirs.cwd(), 'AGENTS.md');
+  const line = (block: string, prefix: string) => block.split('\n').find((l) => l.startsWith(prefix));
+  const BARE_EXPLORE = /(?<![A-Za-z0-9_])codegraph_explore(?![A-Za-z0-9_])/;
+  const actionOn = (result: { files: Array<{ path: string; action: string }> }, file: string) =>
+    result.files.find((f) => f.path === file)?.action;
+
+  it('names the MCP tool `codegraph_codegraph_explore`, keeps the shell line, and maps the name for other agents', () => {
+    const mcpLine = line(OPENCODE_INSTRUCTIONS_BLOCK, '- **MCP tool**');
+    expect(mcpLine).toContain('`codegraph_codegraph_explore` answers most code questions');
+    expect(mcpLine).not.toMatch(BARE_EXPLORE);
+    expect(line(OPENCODE_INSTRUCTIONS_BLOCK, '- **Shell**')).toBe(line(CODEGRAPH_INSTRUCTIONS_BLOCK, '- **Shell**'));
+    expect(line(OPENCODE_INSTRUCTIONS_BLOCK, '- **Shell**')).toContain('`codegraph explore "<symbol names or question>"`');
+    expect(OPENCODE_INSTRUCTIONS_BLOCK).toContain(
+      'lists this tool as `codegraph_codegraph_explore` where other agents list `codegraph_explore`; ' +
+      'if the server is registered under another key, that key replaces the first `codegraph_`.',
+    );
+    expect(OPENCODE_INSTRUCTIONS_BLOCK.startsWith(`${CODEGRAPH_SECTION_START}\n`)).toBe(true);
+    expect(OPENCODE_INSTRUCTIONS_BLOCK.endsWith(`\n${CODEGRAPH_SECTION_END}`)).toBe(true);
+    // The block every other agent writes is the one it always wrote.
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('codegraph_codegraph_');
+  });
+
+  for (const [location, agentsMd] of [['global', globalAgentsMd], ['local', projectAgentsMd]] as const) {
+    it(`${location}: install writes OpenCode's block, and installing again changes nothing`, () => {
+      const opencode = getTarget('opencode')!;
+      expect(actionOn(opencode.install(location, { autoAllow: true }), agentsMd())).toBe('created');
+      expect(read(agentsMd())).toBe(`${OPENCODE_INSTRUCTIONS_BLOCK}\n`);
+      for (const f of opencode.install(location, { autoAllow: true }).files) expect(f.action, f.path).toBe('unchanged');
+    });
+
+    it(`${location}: the block an earlier version wrote is replaced, the user's text kept, and the next install is a no-op`, () => {
+      fs.mkdirSync(path.dirname(agentsMd()), { recursive: true });
+      const notes = '# My opencode rules\n\nAlways run the tests.\n\n';
+      fs.writeFileSync(agentsMd(), `${notes}${CODEGRAPH_INSTRUCTIONS_BLOCK}\n\n## More\n`);
+      const opencode = getTarget('opencode')!;
+
+      expect(actionOn(opencode.install(location, { autoAllow: true }), agentsMd())).toBe('updated');
+      expect(read(agentsMd())).toBe(`${notes}${OPENCODE_INSTRUCTIONS_BLOCK}\n\n## More\n`);
+      expect(actionOn(opencode.install(location, { autoAllow: true }), agentsMd())).toBe('unchanged');
+    });
+  }
+
+  it('the refresh `codegraph upgrade` runs moves an existing install onto the new block, once', () => {
+    getTarget('opencode')!.install('global', { autoAllow: true });
+    fs.writeFileSync(globalAgentsMd(), `${CODEGRAPH_INSTRUCTIONS_BLOCK}\n`);
+
+    const report = refreshTargets(ALL_TARGETS, 'global').find((r) => r.id === 'opencode')!;
+    expect(report.status).toBe('refreshed');
+    expect(report.changedPaths).toEqual([globalAgentsMd()]);
+    expect(read(globalAgentsMd())).toBe(`${OPENCODE_INSTRUCTIONS_BLOCK}\n`);
+    expect(refreshTargets(ALL_TARGETS, 'global').find((r) => r.id === 'opencode')!.status).toBe('unchanged');
+  });
+
+  // Codex, Droid, Kimi and Pi read the project's AGENTS.md too.
+  for (const other of ['codex', 'droid', 'kimi', 'pi'] as const) {
+    it(`a project AGENTS.md shared with ${other} settles on OpenCode's block in either install order, and re-installs change nothing`, () => {
+      for (const order of [[other, 'opencode'], ['opencode', other]]) {
+        fs.rmSync(projectAgentsMd(), { force: true });
+        for (const id of order) getTarget(id)!.install('local', { autoAllow: true });
+        expect(read(projectAgentsMd()), order.join(' then ')).toBe(`${OPENCODE_INSTRUCTIONS_BLOCK}\n`);
+        for (const id of order) {
+          expect(actionOn(getTarget(id)!.install('local', { autoAllow: true }), projectAgentsMd()), `${id}, after ${order.join(' then ')}`)
+            .toBe('unchanged');
+        }
+      }
+    });
+  }
+
+  it('another agent leaves OpenCode\'s block in a CRLF file byte for byte', () => {
+    const content = `# Team rules\r\n\r\n${OPENCODE_INSTRUCTIONS_BLOCK.replace(/\n/g, '\r\n')}\r\n`;
+    fs.writeFileSync(projectAgentsMd(), content);
+    expect(actionOn(getTarget('codex')!.install('local', { autoAllow: true }), projectAgentsMd())).toBe('unchanged');
+    expect(read(projectAgentsMd())).toBe(content);
+  });
+
+  it('another agent still replaces any other block with its own', () => {
+    fs.writeFileSync(projectAgentsMd(), `${LEGACY_BLOCK}\n`);
+    expect(actionOn(getTarget('codex')!.install('local', { autoAllow: true }), projectAgentsMd())).toBe('updated');
+    expect(read(projectAgentsMd())).toBe(`${CODEGRAPH_INSTRUCTIONS_BLOCK}\n`);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2467,6 +2585,84 @@ function canCreateFileSymlink(): boolean {
 }
 const FILE_SYMLINKS = canCreateFileSymlink();
 const NO_FILE_SYMLINKS = ' — skipped: creating a file symlink needs Developer Mode or admin rights on Windows';
+
+describe('Installer atomic config writes', () => {
+  let dir: string;
+  let config: string;
+
+  beforeEach(() => {
+    dir = mkTmpDir('atomic-config');
+    config = path.join(dir, 'config.json');
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('updates a config without consuming an existing sibling file', () => {
+    const sibling = config + '.tmp.' + process.pid;
+    fs.writeFileSync(sibling, 'existing sibling contents');
+    fs.writeFileSync(config, 'old config');
+
+    atomicWriteFileSync(config, 'updated config');
+
+    expect(fs.readFileSync(config, 'utf8')).toBe('updated config');
+    expect(fs.existsSync(sibling)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf8')).toBe('existing sibling contents');
+    expect(fs.readdirSync(dir).sort()).toEqual([path.basename(config), path.basename(sibling)].sort());
+  });
+
+  it.runIf(FILE_SYMLINKS)(`leaves a neighboring backup intact${FILE_SYMLINKS ? '' : NO_FILE_SYMLINKS}`, () => {
+    const backup = config + '.backup';
+    const sibling = config + '.tmp.' + process.pid;
+    fs.writeFileSync(backup, 'saved config');
+    fs.symlinkSync(backup, sibling, 'file');
+
+    atomicWriteFileSync(config, 'new config');
+
+    expect(fs.readFileSync(backup, 'utf8')).toBe('saved config');
+    expect(fs.lstatSync(sibling).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(config).isFile()).toBe(true);
+    expect(fs.readFileSync(config, 'utf8')).toBe('new config');
+  });
+
+  it('cleans up after a rename failure and keeps existing files', () => {
+    const sibling = config + '.tmp.' + process.pid;
+    fs.mkdirSync(config);
+    fs.writeFileSync(path.join(config, 'keep.txt'), 'existing directory contents');
+    fs.writeFileSync(sibling, 'existing sibling contents');
+
+    expect(() => atomicWriteFileSync(config, 'updated config')).toThrow();
+
+    expect(fs.readFileSync(path.join(config, 'keep.txt'), 'utf8')).toBe('existing directory contents');
+    expect(fs.existsSync(sibling)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf8')).toBe('existing sibling contents');
+    expect(fs.readdirSync(dir).sort()).toEqual([path.basename(config), path.basename(sibling)].sort());
+  });
+
+  it('supports a config filename near the filesystem component limit', () => {
+    const longConfig = path.join(dir, 'a'.repeat(250) + '.json');
+
+    atomicWriteFileSync(longConfig, 'new config');
+
+    expect(fs.readFileSync(longConfig, 'utf8')).toBe('new config');
+    expect(fs.readdirSync(dir)).toEqual([path.basename(longConfig)]);
+  });
+
+  it('creates and updates a regular config with standard file creation permissions', () => {
+    const reference = path.join(dir, 'reference.json');
+    fs.writeFileSync(reference, '');
+
+    atomicWriteFileSync(config, 'new config');
+    expect(fs.readFileSync(config, 'utf8')).toBe('new config');
+    expect(fs.statSync(config).mode).toBe(fs.statSync(reference).mode);
+
+    atomicWriteFileSync(config, 'updated config');
+    expect(fs.readFileSync(config, 'utf8')).toBe('updated config');
+    expect(fs.statSync(config).mode).toBe(fs.statSync(reference).mode);
+    expect(fs.readdirSync(dir).sort()).toEqual(['config.json', 'reference.json']);
+  });
+});
 
 describe.skipIf(!FILE_SYMLINKS)(`Installer — a symbolic link is written through, never replaced (#2721)${FILE_SYMLINKS ? '' : NO_FILE_SYMLINKS}`, () => {
   let tmpHome: string;
@@ -2566,7 +2762,9 @@ describe.skipIf(!FILE_SYMLINKS)(`Installer — a symbolic link is written throug
     const read = (f: string) => fs.readFileSync(f, 'utf-8');
     expect(JSON.parse(read(files.claudeJson))).toMatchObject({ numStartups: 3, mcpServers: { codegraph: {} } });
     expect(read(files.claudeMd)).toBe(`# my claude notes\n\n${CODEGRAPH_INSTRUCTIONS_BLOCK}\n`);
-    expect(read(files.agentsMd)).toBe(`# shared rules\n\nBe terse.\n\n${CODEGRAPH_INSTRUCTIONS_BLOCK}\n`);
+    // Codex and OpenCode share it: it settles on OpenCode's block, which names
+    // the tool both ways (#1267).
+    expect(read(files.agentsMd)).toBe(`# shared rules\n\nBe terse.\n\n${OPENCODE_INSTRUCTIONS_BLOCK}\n`);
     expect(read(files.codexToml)).toContain('model = "o3"');
     expect(read(files.codexToml)).toContain('[mcp_servers.codegraph]');
     expect(read(files.opencode)).toContain('// my theme');
@@ -2639,7 +2837,7 @@ describe.skipIf(!FILE_SYMLINKS)(`Installer — a symbolic link is written throug
     expect(() => getTarget('codex')!.install('global', { autoAllow: false })).toThrow(/AGENTS\.md is a symbolic link to .*it is read-only/);
     expect(isLink(agentsMd)).toBe(true);
     expect(fs.readFileSync(shared, 'utf-8')).toBe('# managed by home-manager\n');
-    expect(fs.readdirSync(path.dirname(shared)).filter((n) => n.includes('.tmp.'))).toEqual([]);
+    expect(fs.readdirSync(path.dirname(shared))).toEqual([path.basename(shared)]);
   });
 
   it('uninstall empties a linked file that held only CodeGraph\'s part, instead of deleting the link', () => {
@@ -4084,6 +4282,34 @@ describe('Installer targets — agents with a JSON mcpServers file', () => {
           expect(target.uninstall(location).files.find((f) => f.path === file())?.action).toBe('not-found');
         });
 
+        it.each([
+          ['a comma after the servers', '{\n  "mcpServers": {},\n}\n', null],
+          ['a comma and a comment after the servers', '{\n  "mcpServers": {}, // mine\n}\n', '// mine'],
+          ['a comma after another key', '{\n  "mcpServers": {},\n  "theme": "dark",\n}\n', '"theme": "dark"'],
+        ])('install, uninstall and install again leave no stray comma, with %s', (_what, content, kept) => {
+          fs.mkdirSync(path.dirname(file()), { recursive: true });
+          fs.writeFileSync(file(), content);
+          const target = getTarget(c.id)!;
+          const read = () => fs.readFileSync(file(), 'utf-8');
+
+          target.install(location, { autoAllow: true });
+          const first = parsesAs(read());
+          expect(first.mcpServers.codegraph).toEqual(c.entry);
+
+          target.uninstall(location);
+          // With nothing of the user's left in it, the file goes, as after any uninstall.
+          expect(fs.existsSync(file())).toBe(kept !== null);
+          if (kept !== null) {
+            expect(read()).toContain(kept);
+            expect(read()).not.toContain('codegraph');
+            parsesAs(read());
+          }
+
+          target.install(location, { autoAllow: true });
+          expect(parsesAs(read())).toEqual(first);
+          expect(fs.existsSync(`${file()}.backup`)).toBe(false);
+        });
+
         it('a config that does not parse is backed up before it is replaced', () => {
           fs.mkdirSync(path.dirname(file()), { recursive: true });
           fs.writeFileSync(file(), '{ half a config');
@@ -4245,6 +4471,551 @@ describe('Installer targets — agents with a JSON mcpServers file', () => {
     } finally {
       delete process.env.CODEGRAPH_TEST_HOME_DIR;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A config file that is edited in place has to parse. In one that doesn't, the
+// place of an edit is a guess: with a missing brace, CodeGraph's server went in
+// beside the list of servers instead of inside it.
+// ---------------------------------------------------------------------------
+
+interface InPlaceCase {
+  id: 'copilot-vscode' | 'copilot-jetbrains' | 'opencode';
+  location: 'global' | 'local';
+  /** The object that lists the servers, given its members' text; every line break is the caller's. */
+  wrap: (servers: string) => string;
+}
+
+const vscodeShape = (servers: string) => `{\n  // mine\n  "servers": {\n${servers}\n  }\n}\n`;
+const opencodeShape = (servers: string) => `{\n  // mine\n  "mcp": {\n    "servers": {\n${servers}\n    }\n  }\n}\n`;
+
+const IN_PLACE_TARGETS: InPlaceCase[] = [
+  { id: 'copilot-vscode', location: 'global', wrap: vscodeShape },
+  { id: 'copilot-vscode', location: 'local', wrap: vscodeShape },
+  { id: 'copilot-jetbrains', location: 'global', wrap: vscodeShape },
+  { id: 'opencode', location: 'global', wrap: opencodeShape },
+  { id: 'opencode', location: 'local', wrap: opencodeShape },
+];
+
+/** What a config holds, for a test that needs it to parse: a mark, comments and trailing commas are fine. */
+function parsesAs(text: string): any {
+  const errors: ParseError[] = [];
+  const value = parseJsonc(text.replace(/^\uFEFF/, ''), errors, { allowTrailingComma: true, allowEmptyContent: true });
+  expect(errors, text).toEqual([]);
+  return value;
+}
+
+describe('Installer targets — a config edited in place is never written while it has a syntax error', () => {
+  const dirs = useTmpDirs('syntaxerr');
+
+  for (const c of IN_PLACE_TARGETS) {
+    describe(`${c.id} (${c.location})`, () => {
+      const target = getTarget(c.id)!;
+      const file = () => target.describePaths(c.location)[0]!;
+      const plant = (content: string) => {
+        fs.mkdirSync(path.dirname(file()), { recursive: true });
+        fs.writeFileSync(file(), content);
+      };
+      const everyFile = () => listAllFiles(dirs.home()).concat(listAllFiles(dirs.cwd())).sort();
+      const install = () => target.install(c.location, { autoAllow: false });
+      /** The entry this target writes, as text, taken from a real install. */
+      const entryText = () => {
+        const parsed = JSON.parse(target.printConfig(c.location).replace(/^#.*$/gm, ''));
+        return JSON.stringify((parsed.mcp ?? parsed).servers.codegraph);
+      };
+
+      it.each<[string, (whole: string) => string, RegExp]>([
+        ['a missing closing brace', (whole) => whole.replace('"x" }', '"x"'), /ends before/],
+        ['a missing comma', (whole) => whole.replace('},', '}'), /line \d+/],
+        ['a string that is never closed', (whole) => whole.replace('"x"', '"x'), /line \d+/],
+        ['text after the end', (whole) => `${whole}oops\n`, /line \d+/],
+      ])('%s: install changes no file and says which one to fix', (_what, damage, where) => {
+        const whole = c.wrap('      "other": { "command": "x" },\n      "third": { "command": "y" }');
+        const broken = damage(whole);
+        expect(broken).not.toBe(whole);
+        plant(broken);
+        const filesBefore = everyFile();
+
+        let message = '';
+        try {
+          install();
+        } catch (err) {
+          message = (err as Error).message;
+        }
+
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+        expect(everyFile()).toEqual(filesBefore);
+        expect(message).toContain(file());
+        expect(message).toContain('syntax error');
+        expect(message).toMatch(where);
+        expect(message).toContain('codegraph install');
+
+        // Once repaired, the same install puts the server among the user's own.
+        fs.writeFileSync(file(), whole);
+        install();
+        const repaired = parseJsonc(fs.readFileSync(file(), 'utf-8'));
+        expect(Object.keys((repaired.mcp ?? repaired).servers)).toEqual(['other', 'third', 'codegraph']);
+      });
+
+      it('a refresh leaves an out-of-date entry in such a file alone, and reports it', () => {
+        const broken = c.wrap('      "codegraph": { "command": "old" }\n      "other": { "command": "x" }');
+        plant(broken);
+
+        const [report] = refreshTargets([target], c.location);
+
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+        expect(report!.status).toBe('failed');
+        expect(report!.error).toContain(file());
+      });
+
+      it('an entry that is already current needs no write, so such a file is no obstacle', () => {
+        const broken = c.wrap(`      "codegraph": ${entryText()}\n      "other": { "command": "x" }`);
+        plant(broken);
+
+        expect(install().files[0]!.action).toBe('unchanged');
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+      });
+
+      it('uninstall changes nothing in such a file, and says what is left in it', () => {
+        const broken = c.wrap(`      "codegraph": ${entryText()}\n      "other": { "command": "x" }`);
+        plant(broken);
+
+        const [report] = uninstallTargets([target], c.location);
+
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+        expect(report!.removedPaths).toEqual([]);
+        expect(report!.notes.join('\n')).toContain(file());
+        expect(report!.notes.join('\n')).toContain('syntax error');
+      });
+
+      it('uninstall has nothing to say about such a file when CodeGraph is not in it', () => {
+        const broken = c.wrap('      "other": { "command": "x"');
+        plant(broken);
+
+        const [report] = uninstallTargets([target], c.location);
+
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+        expect(report).toMatchObject({ status: 'not-configured', notes: [] });
+      });
+
+      it('uninstall names our server only when it is there, not the word in a comment or another key', () => {
+        const other = '"other": { "command": "x" }';
+        const notes = (text: string) => {
+          plant(text);
+          const [report] = uninstallTargets([target], c.location);
+          expect(fs.readFileSync(file(), 'utf-8')).toBe(text);
+          return report!.notes.length;
+        };
+        const broken = (first: string, servers: string) => c.wrap(servers).replace('// mine', `${first} "theme": "dark"`);
+
+        expect(notes(broken('// "codegraph": {}\n ', other))).toBe(0);
+        expect(notes(broken('"inputs": { "codegraph": {} },', other))).toBe(0);
+        expect(notes(broken('"tools": { "codegraph": false },', other))).toBe(0);
+        expect(notes(broken('', `"codegraph" /* ours */ : ${entryText()}, ${other}`))).toBe(1);
+        expect(notes(broken('', `'codegraph': ${entryText()}, ${other}`))).toBe(1);
+        // A brace is missing in the server before it, so the parser reads ours inside that one.
+        expect(notes(c.wrap(`"other": { "command": "x", "codegraph": ${entryText()}`))).toBe(1);
+      });
+
+      it.each([
+        ['a trailing comma after the list', (list: string) => `{\n  ${list},\n}\n`],
+        ['a trailing comma and a comment after the list', (list: string) => `{\n  ${list}, // mine\n}\n`],
+        ['everything on one line', (list: string) => `{${list},}`],
+        ['a byte order mark and CRLF', (list: string) => `\uFEFF{\r\n  ${list},\r\n}\r\n`],
+      ])('install, uninstall and install again: the file parses after each, with %s', (_what, around) => {
+        const list = c.id === 'opencode' ? '"mcp": {"servers": {},}' : '"servers": {}';
+        plant(around(list));
+        const read = () => fs.readFileSync(file(), 'utf-8');
+
+        install();
+        const first = parsesAs(read());
+        expect((first.mcp ?? first).servers.codegraph).toBeDefined();
+        target.uninstall(c.location);
+        const removed = read();
+        expect(removed).not.toContain('codegraph');
+        parsesAs(removed);
+        install();
+
+        expect(parsesAs(read())).toEqual(first);
+        expect(read().startsWith('\uFEFF')).toBe(around(list).startsWith('\uFEFF'));
+        if (around(list).includes('// mine')) expect(read()).toContain('// mine');
+      });
+
+      it.each([
+        ['an entry with a trailing comma of its own', '"codegraph": { "command": "old" },'],
+        ['a comment beside the only entry', '"codegraph": { "command": "old" } /* a */ , /* b */'],
+      ])('uninstall leaves a file that parses, with %s', (_what, servers) => {
+        plant(c.wrap(servers));
+
+        target.uninstall(c.location);
+
+        const text = fs.readFileSync(file(), 'utf-8');
+        parsesAs(text);
+        expect(text).not.toContain('"codegraph"');
+      });
+
+      it.each([
+        ['only a comment', '\uFEFF// mine\n'],
+        ['an object', '\uFEFF{\n  "theme": "dark" // mine\n}\n'],
+      ])('a byte order mark stays the first thing in the file, before %s', (_what, content) => {
+        plant(content);
+        const read = () => fs.readFileSync(file(), 'utf-8');
+
+        for (const step of [install, () => target.uninstall(c.location), install]) {
+          step();
+          expect(read().lastIndexOf('\uFEFF')).toBe(0);
+          expect(read()).toContain('// mine');
+          parsesAs(read());
+        }
+        const config = parsesAs(read());
+        expect((config.mcp ?? config).servers.codegraph).toBeDefined();
+      });
+
+      it.each(['[]', 'null', '"text"', '3', '[{ "servers": {} }]'])('a file that holds %s is refused by name, and is no syntax error', (content) => {
+        plant(content);
+
+        expect(install).toThrow(/is not a JSON object/);
+        expect(install).toThrow(file());
+        expect(install).not.toThrow(/syntax error/);
+        expect(uninstallTargets([target], c.location)[0]).toMatchObject({ status: 'not-configured', notes: [] });
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(content);
+      });
+
+      it.each(['[]', 'null', '"text"'])('a list of servers that is %s is refused by name', (value) => {
+        const content = c.id === 'opencode' ? `{ "mcp": { "servers": ${value} } }\n` : `{ "servers": ${value} }\n`;
+        plant(content);
+
+        expect(install).toThrow(c.id === 'opencode' ? /sets "mcp\.servers" to something that is not an object/ : /sets "servers" to something that is not an object/);
+        expect(install).toThrow(file());
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(content);
+      });
+
+      it.each([
+        ['comments and a trailing comma', '{\n  // mine\n  "theme": "dark", /* why */\n}\n'],
+        ['a byte order mark', '\uFEFF{\n  "theme": "dark"\n}\n'],
+        ['only a comment', '// nothing here yet\n'],
+        ['nothing', ''],
+      ])('a file with %s is no syntax error: it is edited as before', (_what, content) => {
+        plant(content);
+
+        install();
+
+        const text = fs.readFileSync(file(), 'utf-8');
+        const parsed = parseJsonc(text);
+        expect((parsed.mcp ?? parsed).servers.codegraph).toBeDefined();
+        if (content.includes('theme')) expect(parsed.theme).toBe('dark');
+        for (const comment of content.match(/\/\/.*|\/\*.*\*\//g) ?? []) expect(text).toContain(comment);
+        expect(text.startsWith('\uFEFF')).toBe(content.startsWith('\uFEFF'));
+      });
+    });
+  }
+});
+
+describe('Installer — uninstallSummary, the closing line of an uninstall', () => {
+  const report = (displayName: string, status: UninstallReport['status'], ...notes: string[]): UninstallReport =>
+    ({ id: 'claude', displayName, status, removedPaths: [], notes });
+  const none = report('A', 'not-configured');
+  const skipped = report('B', 'unsupported', 'no local config');
+
+  it.each<[string, UninstallReport[], boolean, string]>([
+    ['nothing anywhere', [none, skipped], false, 'CodeGraph was not configured in any global agent — nothing to remove.'],
+    ['only the CLI', [none, skipped], true, 'No global agent had CodeGraph configured. The CLI is removed too — this was its last run.'],
+    ['one removed', [none, report('C', 'removed')], false, 'Removed CodeGraph from 1 agent: C. Restart it to apply.'],
+    ['two removed, and the CLI', [report('C', 'removed'), report('D', 'removed')], true,
+      'Removed CodeGraph from 2 agents: C, D. Restart them to apply. The CLI is removed too — this was its last run.'],
+    ['one removed, one left', [report('C', 'removed'), report('E', 'not-configured', 'why')], false,
+      'Removed CodeGraph from 1 agent: C. Restart it to apply. CodeGraph is still in the config of E, see above.'],
+    ['one removed in part', [report('F', 'removed', 'why'), none], false, 'CodeGraph is still in the config of F, see above.'],
+    ['two left, and the CLI', [report('E', 'not-configured', 'why'), report('F', 'removed', 'why')], true,
+      'CodeGraph is still in the config of E, F, see above. The CLI is removed too — this was its last run.'],
+  ])('%s', (_what, reports, cliRemoved, line) => {
+    expect(uninstallSummary(reports, 'global', cliRemoved)).toBe(line);
+  });
+});
+
+describe('codegraph install — one agent\'s config has a syntax error', () => {
+  const dirs = useTmpDirs('syntaxerr-cli');
+  const BROKEN = '{\n  "servers": {\n    "other": {"command": "x"\n  }\n}\n';
+
+  /** The built CLI, in the test's throwaway home and project (`useTmpDirs` points both variables and cwd there). */
+  function runWithNodeArgs(nodeArgs: string[], args: string[]) {
+    const bin = path.resolve(__dirname, '../dist/bin/codegraph.js');
+    return spawnSync(process.execPath, [...nodeArgs, bin, ...args], {
+      cwd: dirs.cwd(),
+      encoding: 'utf-8',
+      env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', CODEGRAPH_NO_UPDATE_CHECK: '1', NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120_000,
+    });
+  }
+
+  function run(...args: string[]) {
+    return runWithNodeArgs([], args);
+  }
+
+  function plantBroken(): string {
+    const file = path.join(dirs.cwd(), '.vscode', 'mcp.json');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, BROKEN);
+    return file;
+  }
+
+  it('the others are installed, that one is named, and the exit code is 1', () => {
+    const file = plantBroken();
+
+    const r = run('install', '--yes', '--location', 'local', '--target', 'cursor,copilot-vscode,pi');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(BROKEN);
+    for (const other of [['.cursor', 'mcp.json'], ['.pi', 'mcp.json']]) {
+      const config = JSON.parse(fs.readFileSync(path.join(dirs.cwd(), ...other), 'utf-8'));
+      expect(config.mcpServers.codegraph).toBeDefined();
+    }
+    expect(r.stdout).toContain('VS Code (Copilot Chat): not installed');
+    expect(r.stdout).toContain('Left alone: VS Code (Copilot Chat)');
+    expect(r.stdout).not.toContain('Done!');
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+  });
+
+  it('an uninstall that left such a file alone does not end by saying CodeGraph was not configured', () => {
+    const file = plantBroken();
+    const withServer = BROKEN.replace('"other"', '"codegraph"');
+    fs.writeFileSync(file, withServer);
+
+    const r = run('uninstall', '--yes', '--location', 'local');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(withServer);
+    expect(r.stdout).toContain('CodeGraph is still in the config of VS Code (Copilot Chat), see above.');
+    expect(r.stdout).not.toContain('CodeGraph was not configured in any');
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+
+    // With nothing of CodeGraph's anywhere, that is still what it says.
+    fs.writeFileSync(file, BROKEN);
+    expect(run('uninstall', '--yes', '--location', 'local').stdout).toContain('CodeGraph was not configured in any local agent');
+  });
+
+  it('a config that is not an object is skipped the same way, and does not end the install', () => {
+    const file = plantBroken();
+    fs.writeFileSync(file, '[]');
+
+    const r = run('install', '--yes', '--location', 'local', '--target', 'cursor,copilot-vscode,pi');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe('[]');
+    expect(fs.existsSync(path.join(dirs.cwd(), '.cursor', 'mcp.json'))).toBe(true);
+    expect(fs.existsSync(path.join(dirs.cwd(), '.pi', 'mcp.json'))).toBe(true);
+    expect(r.stdout).toContain('is not a JSON object');
+    expect(r.stdout).toContain('Left alone: VS Code (Copilot Chat)');
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+  });
+
+  it('with every chosen agent refused, it says no agent was set up', () => {
+    const file = plantBroken();
+    const opencode = path.join(dirs.cwd(), 'opencode.json');
+    fs.writeFileSync(opencode, '{ "mcp": {');
+
+    const r = run('install', '--yes', '--location', 'local', '--target', 'copilot-vscode,opencode');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(BROKEN);
+    expect(fs.readFileSync(opencode, 'utf-8')).toBe('{ "mcp": {');
+    expect(r.stdout).toContain('No agent was set up. Left alone: VS Code (Copilot Chat), opencode.');
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+  });
+
+  describe('Installer partial setup', () => {
+    const brokenSettings = '{ "permissions": {';
+    const backupText = 'previous backup';
+
+    function blockSettingsBackup(): string {
+      const settings = path.join(dirs.cwd(), '.claude', 'settings.json');
+      fs.mkdirSync(path.dirname(settings), { recursive: true });
+      fs.writeFileSync(settings, brokenSettings);
+      // Exhaust the backup names with ordinary files so the refusal works
+      // regardless of platform or the permissions of the test process.
+      for (let i = 0; i < 1000; i++) {
+        const suffix = i === 0 ? '.backup' : `.backup.${i}`;
+        fs.writeFileSync(settings + suffix, backupText);
+      }
+      return settings;
+    }
+
+    it('reports partial setup when the MCP entry was written before settings were refused', () => {
+      const settings = blockSettingsBackup();
+
+      const r = run('install', '--yes', '--location', 'local', '--target', 'claude');
+
+      const mcp = JSON.parse(fs.readFileSync(path.join(dirs.cwd(), '.mcp.json'), 'utf-8'));
+      expect(mcp.mcpServers.codegraph).toBeDefined();
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(fs.readFileSync(settings + '.backup', 'utf-8')).toBe(backupText);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('settings.json could not be backed up');
+      expect(r.stdout).toContain(`Claude Code: Created ${path.join(dirs.cwd(), '.mcp.json')}`);
+      expect(r.stdout).toContain('Claude Code: partially set up');
+      expect(r.stdout).toContain('Partially set up: Claude Code.');
+      expect(r.stdout).not.toContain('Left alone: Claude Code.');
+      expect(r.stdout).not.toContain('No agent was set up.');
+    });
+
+    it('reports partial setup alongside a success and an untouched agent', () => {
+      const settings = blockSettingsBackup();
+      const vscode = plantBroken();
+
+      const r = run('install', '--yes', '--location', 'local', '--target', 'claude,cursor,copilot-vscode');
+
+      const cursor = JSON.parse(fs.readFileSync(path.join(dirs.cwd(), '.cursor', 'mcp.json'), 'utf-8'));
+      expect(cursor.mcpServers.codegraph).toBeDefined();
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(fs.readFileSync(vscode, 'utf-8')).toBe(BROKEN);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('Installed for Cursor.');
+      expect(r.stdout).toContain('Partially set up: Claude Code.');
+      expect(r.stdout).toContain('Left alone: VS Code (Copilot Chat).');
+    });
+
+    it('reports Claude Code as left alone when its MCP entry was already current', () => {
+      const args = ['install', '--yes', '--location', 'local', '--target', 'claude'];
+      const initial = run(...args);
+      expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+      const mcp = path.join(dirs.cwd(), '.mcp.json');
+      const originalMcp = fs.readFileSync(mcp, 'utf-8');
+      const settings = blockSettingsBackup();
+
+      const r = run(...args);
+
+      expect(fs.readFileSync(mcp, 'utf-8')).toBe(originalMcp);
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('settings.json could not be backed up');
+      expect(r.stdout).toContain('No agent was set up. Left alone: Claude Code.');
+      expect(r.stdout).not.toContain('Partially set up: Claude Code.');
+    });
+
+    it.each([
+      ['is denied', true],
+      ['succeeds', false],
+    ] as const)('reports actual changes when legacy config removal %s', (_result, denyUnlink) => {
+      const args = ['install', '--yes', '--location', 'local', '--target', 'claude'];
+      const initial = run(...args);
+      expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+      const mcp = path.join(dirs.cwd(), '.mcp.json');
+      const originalMcp = fs.readFileSync(mcp, 'utf-8');
+      const legacy = path.join(dirs.cwd(), '.claude.json');
+      fs.writeFileSync(legacy, originalMcp);
+      const settings = blockSettingsBackup();
+
+      let nodeArgs: string[] = [];
+      if (denyUnlink) {
+        const preload = path.join(dirs.home(), 'deny-legacy-unlink.cjs');
+        fs.writeFileSync(preload, `
+          const fs = require('node:fs');
+          const unlink = fs.unlinkSync;
+          fs.unlinkSync = file => {
+            if (file === ${JSON.stringify(legacy)}) {
+              console.error('Fixture denied legacy config removal');
+              throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+            }
+            return unlink(file);
+          };
+        `);
+        nodeArgs = [...WASM_RUNTIME_FLAGS, '--require', preload];
+      }
+
+      const r = runWithNodeArgs(nodeArgs, args);
+
+      expect(fs.readFileSync(mcp, 'utf-8')).toBe(originalMcp);
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('settings.json could not be backed up');
+      if (denyUnlink) {
+        expect(r.stderr).toContain('Fixture denied legacy config removal');
+        expect(fs.readFileSync(legacy, 'utf-8')).toBe(originalMcp);
+        expect(r.stdout).toContain('No agent was set up. Left alone: Claude Code.');
+        expect(r.stdout).not.toContain('Claude Code: Removed ');
+        expect(r.stdout).not.toContain('Partially set up: Claude Code.');
+      } else {
+        expect(fs.existsSync(legacy)).toBe(false);
+        expect(r.stdout).toContain(`Claude Code: Removed ${legacy}`);
+        expect(r.stdout).toContain('Partially set up: Claude Code.');
+      }
+    });
+  });
+
+  it('install --refresh exits 1 on an out-of-date entry it left alone, and refreshes the others', () => {
+    expect(run('install', '--yes', '--location', 'local', '--target', 'pi').status).toBe(0);
+    const instructions = path.join(dirs.cwd(), 'AGENTS.md');
+    fs.writeFileSync(instructions, `${LEGACY_BLOCK}\n`);
+    const file = plantBroken();
+    const stale = '{\n  "servers": {\n    "codegraph": {"command": "old"}\n    "other": {"command": "x"}\n  }\n}\n';
+    fs.writeFileSync(file, stale);
+
+    const r = run('install', '--refresh', '--location', 'local');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(stale);
+    expect(fs.readFileSync(instructions, 'utf-8')).toContain(CODEGRAPH_INSTRUCTIONS_BLOCK);
+    expect(r.stdout + r.stderr).toContain('VS Code (Copilot Chat): could not refresh');
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+  });
+
+  it('`codegraph` with no arguments exits 1 too', async () => {
+    const file = getTarget('copilot-vscode')!.describePaths('global')[0]!;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, BROKEN);
+    // An empty PATH: whatever is answered, no npm can be found and run.
+    const empty = path.join(dirs.home(), 'no-programs');
+    fs.mkdirSync(empty);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== 'PATH'));
+    const child = spawn(process.execPath, [path.resolve(__dirname, '../dist/bin/codegraph.js')], {
+      cwd: dirs.cwd(),
+      env: { ...env, PATH: empty, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', CODEGRAPH_NO_UPDATE_CHECK: '1', NO_COLOR: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    // VS Code is the one agent found here, so it is the one already ticked.
+    const answers: Array<[string, string]> = [
+      ['Which agents should CodeGraph configure?', '\r'],
+      ['Install the codegraph CLI on your PATH?', 'n'],
+      ['Apply agent configs to all your projects', '\r'],
+    ];
+    let out = '';
+    const status = await new Promise<number | null>((resolve) => {
+      const timer = setTimeout(() => child.kill(), 60_000);
+      const read = (chunk: Buffer) => {
+        out += chunk.toString();
+        while (answers.length > 0 && out.includes(answers[0]![0])) child.stdin.write(answers.shift()![1]);
+        // An open pipe keeps the process alive, as a terminal would not.
+        if (out.includes('Left alone: ')) child.stdin.end();
+      };
+      child.stdout.on('data', read);
+      child.stderr.on('data', read);
+      child.on('close', (code) => { clearTimeout(timer); resolve(code); });
+    });
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(BROKEN);
+    expect(out).toContain('No agent was set up. Left alone: VS Code (Copilot Chat).');
+    expect(status, out).toBe(1);
+  }, 90_000);
+
+  it('an uninstall that took out only opencode\'s instructions does not say opencode was removed', () => {
+    expect(run('install', '--yes', '--location', 'local', '--target', 'cursor,opencode').status).toBe(0);
+    const file = path.join(dirs.cwd(), 'opencode.jsonc');
+    const broken = fs.readFileSync(file, 'utf-8').replace(/\}\s*$/, '');
+    fs.writeFileSync(file, broken);
+
+    const r = run('uninstall', '--yes', '--location', 'local', '--target', 'cursor,opencode');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(broken);
+    expect(fs.existsSync(path.join(dirs.cwd(), 'AGENTS.md'))).toBe(false);
+    expect(r.stdout).toContain('Removed CodeGraph from 1 agent: Cursor. Restart it to apply. CodeGraph is still in the config of opencode, see above.');
+  });
+
+  it('with --init the index is still built, and the exit code is still 1', () => {
+    const file = plantBroken();
+    fs.writeFileSync(path.join(dirs.cwd(), 'a.ts'), 'export function a() { return 1; }\n');
+
+    const r = run('install', '--yes', '--location', 'local', '--target', 'copilot-vscode', '--init');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(BROKEN);
+    expect(fs.existsSync(path.join(dirs.cwd(), '.codegraph', 'codegraph.db'))).toBe(true);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
   });
 });
 
@@ -4819,5 +5590,565 @@ describe('Antigravity macOS command persistence (#1443)', () => {
   it.runIf(process.platform === 'darwin')('falls back to the bare command when lookup fails', () => {
     vi.stubEnv('PATH', tmpHome);
     expect(installCommand()).toBe('codegraph');
+  });
+});
+
+describe('Installer targets — Codex prompt hook (#3335)', () => {
+  let tmpHome: string;
+  let tmpCwd: string;
+  let origCwd: string;
+  let homeRestore: { restore: () => void };
+
+  beforeEach(() => {
+    tmpHome = mkTmpDir('home');
+    tmpCwd = mkTmpDir('cwd');
+    origCwd = process.cwd();
+    process.chdir(tmpCwd);
+    homeRestore = setHome(tmpHome);
+  });
+
+  afterEach(() => {
+    homeRestore.restore();
+    process.chdir(origCwd);
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  });
+
+  const codex = () => getTarget('codex')!;
+  const globalHooks = () => path.join(tmpHome, '.codex', 'hooks.json');
+  const localHooks = () => path.join(process.cwd(), '.codex', 'hooks.json');
+  const read = (file: string): any => JSON.parse(fs.readFileSync(file, 'utf-8'));
+  const promptHandlers = (json: any): any[] =>
+    (json.hooks?.UserPromptSubmit ?? []).flatMap((group: any) => group.hooks ?? []);
+  const seed = (file: string, content: unknown): string => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const text = typeof content === 'string' ? content : JSON.stringify(content, null, 2) + '\n';
+    fs.writeFileSync(file, text);
+    return text;
+  };
+  // The entry as Codex 0.157 lists it back from a hooks.json holding it.
+  const ENTRY = {
+    type: 'command',
+    command: 'codegraph prompt-hook',
+    commandWindows: 'codegraph.cmd prompt-hook',
+    timeout: 60,
+    statusMessage: 'Checking CodeGraph',
+    additionalContextLimit: 10000,
+  };
+
+  it('install with promptHook:true writes one UserPromptSubmit entry to hooks.json and says to review it', () => {
+    const result = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'created' });
+    // Nothing but what Codex reads: it refuses a hooks.json with a key it does not know.
+    expect(read(globalHooks())).toEqual({ hooks: { UserPromptSubmit: [{ hooks: [ENTRY] }] } });
+    expect(result.notes?.join('\n')).toMatch(/\/hooks/);
+    expect(result.notes?.join('\n')).toMatch(/skips it/);
+  });
+
+  it('the same entry serves every system: one command for Windows, one for the rest', () => {
+    codex().install('global', { autoAllow: false, promptHook: true });
+    const [handler] = promptHandlers(read(globalHooks()));
+    expect(handler.command).toBe('codegraph prompt-hook');
+    expect(handler.commandWindows).toBe('codegraph.cmd prompt-hook');
+  });
+
+  it('install without promptHook writes no hooks.json', () => {
+    codex().install('global', { autoAllow: false });
+    expect(fs.existsSync(globalHooks())).toBe(false);
+  });
+
+  it('a second install leaves the file byte for byte and adds no second entry', () => {
+    codex().install('global', { autoAllow: false, promptHook: true });
+    const first = fs.readFileSync(globalHooks(), 'utf-8');
+    const again = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(first);
+    expect(again.files).toContainEqual({ path: globalHooks(), action: 'unchanged' });
+    // The hook is already there, reviewed or not: no second reminder.
+    expect(again.notes ?? []).toEqual([]);
+    expect(promptHandlers(read(globalHooks()))).toHaveLength(1);
+  });
+
+  it('keeps the hooks that were there: the same event, other events, and the description', () => {
+    seed(globalHooks(), {
+      description: 'my hooks',
+      hooks: {
+        PreToolUse: [{ matcher: '^Bash$', hooks: [{ type: 'command', command: 'audit-tool' }] }],
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'my-own-hook', timeout: 5 }] }],
+      },
+    });
+    const result = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'updated' });
+    expect(read(globalHooks())).toEqual({
+      description: 'my hooks',
+      hooks: {
+        PreToolUse: [{ matcher: '^Bash$', hooks: [{ type: 'command', command: 'audit-tool' }] }],
+        UserPromptSubmit: [
+          { hooks: [{ type: 'command', command: 'my-own-hook', timeout: 5 }] },
+          { hooks: [ENTRY] },
+        ],
+      },
+    });
+  });
+
+  it('never rewrites an entry that is already there, whatever its spelling: Codex would stop trusting it', () => {
+    // Codex trusts a hook by a hash of the whole entry, so one the user has
+    // reviewed is switched off by any change to it.
+    for (const theirs of [
+      { type: 'command', command: 'codegraph prompt-hook' },
+      { type: 'command', command: 'codegraph prompt-hook', commandWindows: 'codegraph.cmd prompt-hook', timeout: 5 },
+      { type: 'command', command: 'npx @colbymchenry/codegraph prompt-hook', statusMessage: 'mine' },
+      { type: 'command', command: 'true', commandWindows: 'codegraph.cmd prompt-hook' },
+    ]) {
+      const before = seed(globalHooks(), { hooks: { UserPromptSubmit: [{ hooks: [theirs] }] } });
+      expect(writeCodexPromptHook('global')).toEqual({ file: { path: globalHooks(), action: 'unchanged' } });
+      expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(before);
+    }
+  });
+
+  it('install with promptHook:false takes out the hook an earlier install wrote, and the file with it', () => {
+    codex().install('global', { autoAllow: false, promptHook: true });
+    const result = codex().install('global', { autoAllow: false, promptHook: false });
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'removed' });
+    // Nothing of the user's was in it.
+    expect(fs.existsSync(globalHooks())).toBe(false);
+  });
+
+  it('uninstall removes only the CodeGraph handler, from a group it shares too', () => {
+    seed(globalHooks(), {
+      description: 'my hooks',
+      hooks: {
+        Stop: [{ hooks: [{ type: 'command', command: 'notify-done' }] }],
+        UserPromptSubmit: [
+          { hooks: [{ type: 'command', command: 'my-own-hook' }, ENTRY] },
+          { hooks: [{ type: 'command', command: 'codegraph.cmd prompt-hook' }] },
+        ],
+      },
+    });
+    codex().install('global', { autoAllow: false });
+    const result = codex().uninstall('global');
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'removed' });
+    expect(read(globalHooks())).toEqual({
+      description: 'my hooks',
+      hooks: {
+        Stop: [{ hooks: [{ type: 'command', command: 'notify-done' }] }],
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'my-own-hook' }] }],
+      },
+    });
+  });
+
+  it('uninstall leaves a hooks.json with no CodeGraph hook exactly as it was', () => {
+    // Odd spacing on purpose: a rewrite would normalize it.
+    const before = seed(globalHooks(), '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"my-own-hook"}]},{"hooks":[]}]}}');
+    codex().install('global', { autoAllow: false });
+    const result = codex().uninstall('global');
+    expect(result.files.some((f) => f.path === globalHooks())).toBe(false);
+    expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(before);
+    expect(removeCodexPromptHook('global')).toEqual({ path: globalHooks(), action: 'unchanged' });
+  });
+
+  it('removePromptHookEntry reports not-found when there is no hooks.json', () => {
+    expect(removeCodexPromptHook('global')).toEqual({ path: globalHooks(), action: 'not-found' });
+    expect(fs.existsSync(globalHooks())).toBe(false);
+  });
+
+  it('a hooks.json it cannot read is left alone, with no backup and a note saying so', () => {
+    for (const unreadable of ['{ "hooks": { // mine\n } }', '[]', '{"hooks": []}', '{"hooks": {"UserPromptSubmit": {}}}']) {
+      seed(globalHooks(), unreadable);
+      const result = codex().install('global', { autoAllow: false, promptHook: true });
+      expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(unreadable);
+      expect(fs.existsSync(globalHooks() + '.backup')).toBe(false);
+      expect(result.files.some((f) => f.path === globalHooks())).toBe(false);
+      expect(result.notes?.join('\n')).toMatch(/was not added/);
+      // And uninstall does not rewrite it either.
+      codex().uninstall('global');
+      expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(unreadable);
+    }
+  });
+
+  it('an empty hooks.json is filled in', () => {
+    seed(globalHooks(), '\n');
+    expect(writeCodexPromptHook('global').file).toEqual({ path: globalHooks(), action: 'updated' });
+    expect(promptHandlers(read(globalHooks()))).toEqual([ENTRY]);
+  });
+
+  it('local install writes ./.codex/hooks.json and says the project has to be trusted', () => {
+    const result = codex().install('local', { autoAllow: false, promptHook: true });
+    expect(result.files).toContainEqual({ path: localHooks(), action: 'created' });
+    expect(promptHandlers(read(localHooks()))).toEqual([ENTRY]);
+    expect(fs.existsSync(globalHooks())).toBe(false);
+    expect(result.notes?.join('\n')).toMatch(/hooks\.json/);
+    expect(result.notes?.join('\n')).toMatch(/marked trusted/);
+    codex().uninstall('local');
+    expect(fs.existsSync(localHooks())).toBe(false);
+  });
+
+  it('global install follows $CODEX_HOME', () => {
+    const custom = path.join(tmpHome, 'codex-profile');
+    process.env.CODEX_HOME = custom;
+    codex().install('global', { autoAllow: false, promptHook: true });
+    expect(promptHandlers(read(path.join(custom, 'hooks.json')))).toEqual([ENTRY]);
+    expect(fs.existsSync(globalHooks())).toBe(false);
+  });
+
+  it('adds no hooks.json beside hooks declared in config.toml, which Codex would warn about', () => {
+    const toml = path.join(tmpHome, '.codex', 'config.toml');
+    for (const declared of [
+      '[[hooks.PreToolUse]]\nmatcher = "^Bash$"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "audit-tool"\n',
+      '[hooks]\nStop = [{ hooks = [{ type = "command", command = "notify-done" }] }]\n',
+      'hooks.Stop = [{ hooks = [{ type = "command", command = "notify-done" }] }]\n',
+    ]) {
+      seed(toml, declared);
+      const result = codex().install('global', { autoAllow: false, promptHook: true });
+      expect(fs.existsSync(globalHooks())).toBe(false);
+      expect(result.notes?.join('\n')).toMatch(/was not added: .*config\.toml declares this layer's hooks/);
+      fs.rmSync(toml);
+    }
+  });
+
+  it('says nothing when the hook is already declared in config.toml', () => {
+    seed(
+      path.join(tmpHome, '.codex', 'config.toml'),
+      '[[hooks.UserPromptSubmit]]\n\n[[hooks.UserPromptSubmit.hooks]]\ntype = "command"\ncommand = "codegraph prompt-hook"\n',
+    );
+    const result = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(fs.existsSync(globalHooks())).toBe(false);
+    expect(result.notes ?? []).toEqual([]);
+  });
+
+  it('what Codex keeps in config.toml about reviewed hooks is not a declaration', () => {
+    // After /hooks, Codex records the trust there, under [hooks.state].
+    seed(
+      path.join(tmpHome, '.codex', 'config.toml'),
+      'model = "gpt-5"\n\n[hooks.state."/home/me/.codex/hooks.json:user_prompt_submit:0:0"]\ntrusted_hash = "sha256:abc"\n\n[projects."/home/me/hooks.d"]\ntrust_level = "trusted"\n',
+    );
+    const result = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'created' });
+    expect(promptHandlers(read(globalHooks()))).toEqual([ENTRY]);
+  });
+
+  it('a refresh, as `codegraph upgrade` runs it, neither adds the hook nor takes it away', () => {
+    codex().install('global', { autoAllow: false });
+    expect(refreshTargets([codex()], 'global')[0]!.status).toBe('unchanged');
+    expect(fs.existsSync(globalHooks())).toBe(false);
+
+    codex().install('global', { autoAllow: false, promptHook: true });
+    const before = fs.readFileSync(globalHooks(), 'utf-8');
+    expect(refreshTargets([codex()], 'global')[0]!.status).toBe('unchanged');
+    expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(before);
+  });
+
+  it('printConfig shows the hook to paste, and describePaths names hooks.json', () => {
+    const out = codex().printConfig('global');
+    const json = JSON.parse(out.slice(out.indexOf('{\n')));
+    expect(promptHandlers(json)).toEqual([ENTRY]);
+    expect(out).toContain(globalHooks());
+    expect(codex().describePaths('global')).toContain(globalHooks());
+    expect(codex().describePaths('local')).toContain(localHooks());
+  });
+
+  it('the installer asks its front-load question for the agents that have a prompt hook, and names them', () => {
+    const pick = (...ids: string[]) => ids.map((id) => getTarget(id)!);
+    expect(promptHookQuestion(pick('cursor', 'gemini'))).toBeNull();
+    expect(promptHookQuestion(pick('claude', 'cursor'))).toMatch(/\(adds a moment to those prompts; Claude Code only\)\.$/);
+    expect(promptHookQuestion(pick('codex'))).toMatch(/; Codex CLI only\)\.$/);
+    expect(promptHookQuestion(pick('claude', 'cursor', 'codex'))).toMatch(/; Claude Code and Codex CLI\)\.$/);
+    // Every target that says it has the hook does something with the option.
+    expect(ALL_TARGETS.filter((t) => t.supportsPromptHook).map((t) => t.id).sort()).toEqual(['claude', 'codex']);
+  });
+});
+
+describe('Installer config read failures', () => {
+  const dirs = useTmpDirs('config-read');
+  const cursor = getTarget('cursor')!;
+  const cursorConfig = () => path.join(dirs.home(), '.cursor', 'mcp.json');
+  const backupBytes = 'An earlier backup\r\n';
+
+  afterEach(() => vi.restoreAllMocks());
+
+  function seedConfig(file: string, config: object): string {
+    const bytes = JSON.stringify(config, null, 4) + '\r\n';
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    fs.writeFileSync(file + '.backup', backupBytes);
+    return bytes;
+  }
+
+  function failFirstRead(file: string, code: string) {
+    const readFile = fs.readFileSync;
+    let failed = false;
+    return vi.spyOn(fs, 'readFileSync').mockImplementation(((
+      readPath: fs.PathOrFileDescriptor,
+      options?: Parameters<typeof fs.readFileSync>[1],
+    ) => {
+      if (readPath === file && !failed) {
+        failed = true;
+        throw Object.assign(new Error('Simulated config read failure'), { code });
+      }
+      return readFile(readPath, options);
+    }) as typeof fs.readFileSync);
+  }
+
+  function expectInstallToStop(file: string, bytes: string, code: string, install: () => void): void {
+    const reads = failFirstRead(file, code);
+    // Report both failures if an install silently replaces the config.
+    expect.soft(install).toThrow(file);
+    expect(reads.mock.calls.some(([readPath]) => readPath === file)).toBe(true);
+    reads.mockRestore();
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+    expect(fs.existsSync(file + '.backup.1')).toBe(false);
+  }
+
+  it.each(['EACCES', 'ENOENT'])('preserves Cursor config and backup when the first read fails with %s, then retries', (code) => {
+    const file = cursorConfig();
+    const original = { theme: 'dark', mcpServers: { other: { command: 'other-server' } } };
+    const bytes = seedConfig(file, original);
+    const install = () => cursor.install('global', { autoAllow: false });
+
+    expectInstallToStop(file, bytes, code, install);
+
+    expect(install().files).toContainEqual({ path: file, action: 'updated' });
+    const config = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    expect(config).toMatchObject(original);
+    expect(config.mcpServers.codegraph).toBeDefined();
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+  });
+
+  it('preserves Claude settings and backup when the first read fails with EIO, then retries', () => {
+    const file = path.join(dirs.home(), '.claude', 'settings.json');
+    const bytes = seedConfig(file, { theme: 'dark', permissions: { allow: ['Read'] } });
+    const claude = getTarget('claude')!;
+    const install = () => claude.install('global', { autoAllow: true });
+
+    expectInstallToStop(file, bytes, 'EIO', install);
+
+    expect(install().files).toContainEqual({ path: file, action: 'updated' });
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+      theme: 'dark', permissions: { allow: ['Read', 'mcp__codegraph__*'] },
+    });
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+  });
+
+  it('detects an unreadable config silently without touching it', () => {
+    const file = cursorConfig();
+    const bytes = seedConfig(file, { mcpServers: { codegraph: { command: 'codegraph' } } });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const reads = failFirstRead(file, 'EACCES');
+
+    expect(cursor.detect('global')).toMatchObject({ configPath: file, alreadyConfigured: false });
+    expect(warn).not.toHaveBeenCalled();
+    expect(reads.mock.calls.some(([readPath]) => readPath === file)).toBe(true);
+    reads.mockRestore();
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+    expect(fs.existsSync(file + '.backup.1')).toBe(false);
+    expect(cursor.detect('global').alreadyConfigured).toBe(true);
+  });
+
+  it('creates a missing config without a backup', () => {
+    const file = cursorConfig();
+
+    expect(cursor.install('global', { autoAllow: false }).files).toContainEqual({ path: file, action: 'created' });
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.codegraph).toBeDefined();
+    expect(fs.existsSync(file + '.backup')).toBe(false);
+  });
+
+  it.runIf(FILE_SYMLINKS)('creates the target of a dangling config link only when its folder exists', () => {
+    const file = cursorConfig();
+    const linkedFile = path.join(dirs.home(), 'dotfiles', 'cursor.json');
+    fs.mkdirSync(path.dirname(file));
+    fs.symlinkSync(linkedFile, file, 'file');
+    const install = () => cursor.install('global', { autoAllow: false });
+
+    expect(install).toThrow(/mcp\.json is a symbolic link to .*its folder does not exist/);
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(path.dirname(linkedFile))).toBe(false);
+
+    fs.mkdirSync(path.dirname(linkedFile));
+    expect(install().files).toContainEqual({ path: file, action: 'created' });
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(linkedFile, 'utf-8')).mcpServers.codegraph).toBeDefined();
+    expect(fs.existsSync(file + '.backup')).toBe(false);
+  });
+});
+
+describe('Installer — a config that is JSON but not an object', () => {
+  let tmpHome: string;
+  let homeRestore: { restore: () => void };
+
+  beforeEach(() => {
+    tmpHome = mkTmpDir('json-home');
+    homeRestore = setHome(tmpHome);
+  });
+
+  afterEach(() => {
+    homeRestore.restore();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  });
+
+  const shapes = [
+    { bytes: 'null', backup: true },
+    { bytes: '[]', backup: true },
+    { bytes: '[{ "mcpServers": {} }]', backup: true },
+    { bytes: '"text"', backup: true },
+    { bytes: '3', backup: true },
+    { bytes: 'true', backup: true },
+    { bytes: '{ "mcpServers": [] }\n', backup: true },
+    { bytes: '{ "mcpServers": "text" }\n', backup: true },
+    { bytes: '{ "mcpServers": 3 }\n', backup: true },
+    { bytes: '{ "mcpServers": false }\n', backup: true },
+    { bytes: '{ "mcpServers": 0 }\n', backup: true },
+    { bytes: '{ "mcpServers": "" }\n', backup: true },
+    { bytes: '{ "other": 1, "mcpServers": [] }\n', backup: true, other: 1 },
+    { bytes: '{ "mcpServers": null }\n', backup: false },
+    { bytes: '{ "other": 1 }\n', backup: false, other: 1 },
+  ];
+
+  for (const id of ['copilot-cli', 'claude', 'cursor', 'gemini', 'kiro', 'antigravity']) {
+    const target = getTarget(id)!;
+    let expectedEntry: unknown;
+
+    function freshEntry() {
+      if (expectedEntry !== undefined) return expectedEntry;
+      const home = mkTmpDir('fresh');
+      const previous = setHome(home);
+      try {
+        const file = target.detect('global').configPath!;
+        target.install('global', { autoAllow: true });
+        expectedEntry = JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.codegraph;
+        expect(expectedEntry).toMatchObject({ command: expect.any(String), args: expect.any(Array) });
+        return expectedEntry;
+      } finally {
+        previous.restore();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    }
+
+    function seedConfig(bytes: string): string {
+      const file = target.detect('global').configPath!;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, bytes);
+      return file;
+    }
+
+    function expectWorkingConfig(file: string) {
+      const config = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      expect(config.mcpServers.codegraph).toEqual(freshEntry());
+      expect(target.detect('global').alreadyConfigured).toBe(true);
+      return config;
+    }
+
+    for (const { bytes, backup, other } of shapes) {
+      it(`${id} handles ${bytes.trim()}`, () => {
+        const file = seedConfig(bytes);
+
+        expect(target.detect('global').alreadyConfigured).toBe(false);
+        expect(target.uninstall('global').files).toContainEqual({ path: file, action: 'not-found' });
+        expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+        expect(fs.existsSync(file + '.backup')).toBe(false);
+
+        target.install('global', { autoAllow: true });
+        const config = expectWorkingConfig(file);
+        expect(config).toBeInstanceOf(Object);
+        expect(Array.isArray(config)).toBe(false);
+        if (backup) {
+          expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(bytes);
+        } else {
+          expect(fs.existsSync(file + '.backup')).toBe(false);
+        }
+        if (other !== undefined) expect(config.other).toBe(other);
+
+        const second = target.install('global', { autoAllow: true });
+        expect(second.files).toContainEqual({ path: file, action: 'unchanged' });
+        target.uninstall('global');
+        if (fs.existsSync(file)) {
+          expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers?.codegraph).toBeUndefined();
+        }
+      });
+    }
+
+    if (id !== 'cursor' && id !== 'copilot-cli') continue;
+
+    it(`${id} keeps an earlier backup`, () => {
+      const file = seedConfig('["mine"]');
+      fs.writeFileSync(file + '.backup', 'OLDER');
+      target.install('global', { autoAllow: true });
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe('OLDER');
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe('["mine"]');
+      expectWorkingConfig(file);
+    });
+
+    it(`${id} keeps both originals after two repairs`, () => {
+      const file = seedConfig('{ half');
+      target.install('global', { autoAllow: true });
+      fs.writeFileSync(file, '["mine"]');
+      target.install('global', { autoAllow: true });
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe('{ half');
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe('["mine"]');
+      expectWorkingConfig(file);
+    });
+
+    it.runIf(process.platform !== 'win32')(`${id} never writes through a backup symlink`, () => {
+      const file = seedConfig('null');
+      const other = path.join(tmpHome, 'other');
+      fs.writeFileSync(other, 'MY TEXT');
+      fs.symlinkSync(other, file + '.backup');
+      target.install('global', { autoAllow: true });
+      expect(fs.readFileSync(other, 'utf-8')).toBe('MY TEXT');
+      expect(fs.lstatSync(file + '.backup').isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe('null');
+      expectWorkingConfig(file);
+    });
+
+    it(`${id} skips a directory at the backup path`, () => {
+      const file = seedConfig('["mine"]');
+      fs.mkdirSync(file + '.backup');
+      target.install('global', { autoAllow: true });
+      expect(fs.statSync(file + '.backup').isDirectory()).toBe(true);
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe('["mine"]');
+      expectWorkingConfig(file);
+    });
+
+    it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)(
+      `${id} leaves the config alone when a backup cannot be made`, async () => {
+        const { ConfigNotEditableError } = await import('../src/installer/targets/in-place-config');
+        const file = seedConfig('["mine"]');
+        const dir = path.dirname(file);
+        let error: unknown;
+        fs.chmodSync(dir, 0o555);
+        try {
+          target.install('global', { autoAllow: true });
+        } catch (err) {
+          error = err;
+        } finally {
+          fs.chmodSync(dir, 0o755);
+        }
+        expect(error).toBeInstanceOf(ConfigNotEditableError);
+        expect(error).toMatchObject({ message: expect.stringContaining(file) });
+        expect(fs.readFileSync(file, 'utf-8')).toBe('["mine"]');
+        expect(fs.readdirSync(dir).filter(name => name.startsWith(path.basename(file) + '.backup'))).toEqual([]);
+      },
+    );
+  }
+
+  it('refresh skips copilot-cli with null and still refreshes claude', () => {
+    const copilot = getTarget('copilot-cli')!;
+    const file = copilot.detect('global').configPath!;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'null');
+
+    const claude = getTarget('claude')!;
+    claude.install('global', { autoAllow: true });
+    const claudeMd = path.join(tmpHome, '.claude', 'CLAUDE.md');
+    fs.writeFileSync(claudeMd, LEGACY_BLOCK + '\n');
+
+    const reports = refreshTargets([copilot, claude], 'global');
+    expect(reports[0].status).toBe('not-configured');
+    expect(fs.readFileSync(file, 'utf-8')).toBe('null');
+    expect(fs.existsSync(file + '.backup')).toBe(false);
+    expect(reports[1].status).toBe('refreshed');
+    expect(reports[1].changedPaths).toContain(claudeMd);
+    expect(fs.readFileSync(claudeMd, 'utf-8')).toContain('codegraph_explore');
   });
 });

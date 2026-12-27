@@ -26,7 +26,7 @@ import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { stripCommentsForRegex } from './strip-comments';
-import { escapeRegExp } from '../utils';
+import { escapeRegExp, maxOf } from '../utils';
 import { cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
 import { cppTemplateArgumentEdges } from './cpp-template-instantiations';
 import { goframeRouteEdges } from './goframe-synthesizer';
@@ -44,7 +44,7 @@ import { svelteKitLinkEdges, svelteKitPageComponentEdges } from './sveltekit-syn
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges } from './tier-synthesizer';
 import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
-import { enclosingFn, makeLineAt } from './synth-utils';
+import { enclosingFn, makeLineAt, releaseLineAtTexts } from './synth-utils';
 import { eventEmitterEdges } from './event-emitter-synthesizer';
 import { resolveImportPath } from './import-resolver';
 import { cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
@@ -53,6 +53,8 @@ import { overrideFilter } from './override-parameters';
 import { declaredComponent, exportedComponent, lazyValueModules, wrappedComponentName } from './frameworks/react';
 import { jsxCode } from './jsx-code';
 import { isTestPath } from '../search/query-utils';
+import { withoutLongRuns } from '../file-limits';
+import { nodesNamed } from './nodes-around';
 
 const REGISTRAR_NAME = /^(on[A-Z]\w*|subscribe|addListener|addEventListener|register|watch|listen|addCallback)$/;
 const DISPATCHER_NAME = /(emit|trigger|notify|dispatch|fire|publish|flush)/i;
@@ -168,6 +170,7 @@ function releaseLineCaches(): void {
   sliceLinesSplit = [];
   lineOfSource = null;
   lineOfIndex = () => 1;
+  releaseLineAtTexts();
 }
 
 function registrarField(src: string): string | null {
@@ -2017,7 +2020,8 @@ function importedFrom(ctx: ResolutionContext, file: string, language: Language):
 /**
  * Does `file` import `name` from a package outside the repository (`import {
  * Button } from 'antd'`)? A package means one the file's package.json, or an
- * enclosing one, declares, under a specifier no project file answers. That is
+ * enclosing one, declares, or one installed in a `node_modules` folder the
+ * import would search, under a specifier no project file answers. That is
  * the test the name matcher applies to calls and values. What such a name
  * renders is the package's, never a project symbol that shares the name.
  */
@@ -2176,7 +2180,7 @@ function wrappedChild(
   exportOf: (module: string, exported: string) => Node | null
 ): Node | undefined {
   const declared = ownValueOf(name) !== undefined ||
-    (ctx.getNodesInFileNamed?.(file, name) ?? ctx.getNodesInFile(file).filter((n) => n.name === name))
+    (ctx.getNodesInFileNamed?.(file, name) ?? nodesNamed(ctx, file, name).filter((n) => n.name === name))
       .some((n) => JSX_CHILD_KINDS.has(n.kind));
   if (!declared && !projectImport(ctx, name, file)) return undefined;
   return jsxChild(ctx, name, file, importsOf, ownValueOf, exportOf);
@@ -2254,9 +2258,27 @@ function spanTags(src: string, startLine: number): SpanTags {
       counted = m.index;
       if (!names.tags.get(m[1]!)) names.tags.set(m[1]!, opensTag(src, m.index, m[1]!) ? line : 0);
     }
-    for (const [name, first] of names.tags) if (first && writtenBare(src, name)) names.bare.add(name);
+    // Every word the code writes outside a tag, read once when the tags are
+    // many: searched for name by name, a file of eight thousand components
+    // read itself that many times.
+    const bare = names.tags.size > 16 ? wordsWrittenBare(src) : null;
+    for (const [name, first] of names.tags) {
+      if (first && (bare && /^[\w$]+$/.test(name) ? bare.has(name) : writtenBare(src, name))) names.bare.add(name);
+    }
   }
   return names;
+}
+
+/** Every word (a run of `[\w$]`) `src` writes other than in a tag: what writtenBare answers for each of them. */
+function wordsWrittenBare(src: string): Set<string> {
+  const words = new Set<string>();
+  const word = /[\w$]+/g;
+  for (let m = word.exec(src); m; m = word.exec(src)) {
+    const at = m.index;
+    if (src[at - 1] === '<' || (src[at - 1] === '/' && src[at - 2] === '<')) continue;
+    words.add(m[0]);
+  }
+  return words;
 }
 
 /**
@@ -2947,7 +2969,7 @@ function constantEventName(expr: string, file: string, ctx: ResolutionContext, m
       const m = /^\s*(?::[^=;]*)?[=:]\s*@?(["'`])([^"'`]+)\1/.exec(rest) ?? /^\s+@?(")([^"]+)"/.exec(rest);
       return m ? m[2]! : null;
     };
-    const declaredIn = (f: string) => ctx.getNodesInFile(f).filter((n) => n.name === name && CONSTANT_KINDS.has(n.kind));
+    const declaredIn = (f: string) => nodesNamed(ctx, f, name).filter((n) => n.name === name && CONSTANT_KINDS.has(n.kind));
     const js = /\.(?:[cm]?[jt]sx?)$/.test(file);
     const language: Language = /\.tsx$/.test(file) ? 'tsx' : /\.[cm]?ts$/.test(file) ? 'typescript' : file.endsWith('.jsx') ? 'jsx' : 'javascript';
     const importedFile = (local: string): string | null => {
@@ -3148,7 +3170,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
         const bare = /^[A-Za-z_$][\w$.]*$/.test(arg) ? arg.slice(arg.lastIndexOf('.') + 1) : null;
         const line = lineOf(m.index);
         // The handler this file names — never a same-named function elsewhere.
-        const named = bare ? nodesInFile.find((n) => (n.kind === 'function' || n.kind === 'method') && n.name === bare) : undefined;
+        const named = bare ? nodesNamed(ctx, file, bare).find((n) => (n.kind === 'function' || n.kind === 'method') && n.name === bare) : undefined;
         const target = named ?? enclosingFn(nodesInFile, line);
         if (!target) continue;
         const map = jsHandlersByEvent.get(event) ?? new Map<string, string>();
@@ -4088,9 +4110,19 @@ async function piniaStoreEdges(ctx: ResolutionContext, onYield: MaybeYield): Pro
 // (the store-file gate excludes a same-named `api/` helper — `getInfo`/`login`
 // commonly collide), disambiguated by the namespace appearing in the path (or, for
 // a root key, the same file — Vuex's local-module `commit('M')` inside an action).
-const VUEX_DISPATCH_RE = /\b(?:dispatch|commit)\s*\(\s*['"]([A-Za-z][\w/]*)['"]/g;
+// `dispatch` runs an action and `commit` a mutation, so a function known to be in
+// another collection — `const mutations = { … }`'s, a getter — is never the
+// target: an action and the mutation it commits often share a name.
+const VUEX_DISPATCH_RE = /\b(dispatch|commit)\s*\(\s*['"]([A-Za-z][\w/]*)['"]/g;
 const VUEX_STORE_SIGNAL = /\bdefineStore\b|\bcreateStore\b|\bVuex\b|\bmutations\b|\bactions\b|\bgetters\b|\bnamespaced\b/g;
 const VUEX_FANOUT_CAP = 120;
+// A store split into files (#3393) names its collections only in the store file
+// that assembles it — `import actions from './actions'` — while `actions.js`
+// itself, `export default { FETCH_LIST_DATA() {…} }`, says nothing of Vuex. A
+// file a store file default-imports as its actions, mutations or getters is a
+// store file too, holding that collection.
+const VUEX_COLLECTION_IMPORT = /\bimport\s+(?:actions|mutations|getters)\s+from\b/;
+const VUEX_COLLECTION_NAMES: ReadonlySet<string> = new Set(['actions', 'mutations', 'getters']);
 
 /** A path segment (dir or filename stem) equals `seg` — `…/modules/user.js` has
  *  the segment `user` for namespace `user`. */
@@ -4101,7 +4133,7 @@ function pathHasSegment(filePath: string, seg: string): boolean {
 async function vuexDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
   const storeFileCache = new Map<string, boolean>();
-  const isStoreFile = (file: string): boolean => {
+  const hasStoreSignals = (file: string): boolean => {
     let v = storeFileCache.get(file);
     if (v === undefined) {
       const c = ctx.readFile(file);
@@ -4116,11 +4148,44 @@ async function vuexDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): P
     }
     return v;
   };
+  // The files store files default-import as collections, and which collection
+  // each is, found once: the first time a candidate's file is asked about.
+  let collectionFiles: Map<string, string> | null = null;
+  const collectionOf = (file: string): string | undefined => {
+    if (collectionFiles === null) {
+      collectionFiles = new Map();
+      for (const store of ctx.getAllFiles()) {
+        if (!PINIA_CONSUMER_EXT.test(store)) continue;
+        const c = ctx.readFile(store);
+        if (!c || !VUEX_COLLECTION_IMPORT.test(c) || !hasStoreSignals(store)) continue;
+        const language = languageForJsxFile(store);
+        for (const im of ctx.getImportMappings(store, language)) {
+          if (!im.isDefault || !VUEX_COLLECTION_NAMES.has(im.localName)) continue;
+          const target = im.resolvedPath ?? resolveImportPath(im.source, store, language, ctx);
+          if (target && !collectionFiles.has(target)) collectionFiles.set(target, im.localName);
+        }
+      }
+    }
+    return collectionFiles.get(file);
+  };
+  const isStoreFile = (file: string): boolean => hasStoreSignals(file) || collectionOf(file) !== undefined;
+  // The collection a function is known to be in: its owner's name (`const
+  // mutations = { … }` holds `mutations::SET_TOKEN`), else its file's.
+  const collectionHolding = (n: Node): string | undefined => {
+    const cut = n.qualifiedName.lastIndexOf('::');
+    const owner = cut < 0 ? '' : n.qualifiedName.slice(0, cut);
+    return VUEX_COLLECTION_NAMES.has(owner) ? owner : collectionOf(n.filePath);
+  };
 
-  const resolve = (key: string, dispatchFile: string): Node | null => {
+  const resolve = (verb: string, key: string, dispatchFile: string): Node | null => {
     const segs = key.split('/');
     const action = segs[segs.length - 1]!;
-    const cands = ctx.getNodesByName(action).filter((n) => n.kind === 'function' && isStoreFile(n.filePath));
+    const runs = verb === 'commit' ? 'mutations' : 'actions';
+    const cands = ctx.getNodesByName(action).filter((n) => {
+      if (n.kind !== 'function' || !isStoreFile(n.filePath)) return false;
+      const holder = collectionHolding(n);
+      return holder === undefined || holder === runs;
+    });
     if (!cands.length) return null;
     if (segs.length > 1) {
       const mod = segs[segs.length - 2]!; // immediate namespace ≈ the module file
@@ -4145,11 +4210,11 @@ async function vuexDispatchEdges(ctx: ResolutionContext, onYield: MaybeYield): P
     let m: RegExpExecArray | null;
     let added = 0;
     while ((m = VUEX_DISPATCH_RE.exec(safe)) && added < VUEX_FANOUT_CAP) {
-      const key = m[1]!;
+      const key = m[2]!;
       const line = lineOf(safe, m.index);
       const disp = enclosingFn(nodesInFile, line) ?? fallback;
       if (!disp) continue;
-      const target = resolve(key, file);
+      const target = resolve(m[1]!, key, file);
       if (!target || target.id === disp.id) continue;
       const edgeKey = `${disp.id}>${target.id}`;
       if (seen.has(edgeKey)) continue;
@@ -4438,7 +4503,7 @@ function sharedFolders(a: string, b: string): number {
 function reachableHandlers(targets: Node[], file: string, verb: string): Node[] {
   if (targets.length < 2) return targets;
   const shared = targets.map((t) => sharedFolders(file, t.filePath));
-  const best = Math.max(...shared);
+  const best = maxOf(shared);
   if (verb === 'Send') return targets.filter((_, i) => shared[i] === best);
   return best > 0 ? targets.filter((_, i) => shared[i]! > 0) : targets;
 }
@@ -5243,7 +5308,9 @@ export interface SynthPassDef {
 const ALWAYS = (): boolean => true;
 
 /** Conservative input gates for SYNTH_PASSES; keep these in sync when adding a pass. */
-export function hasSynthesisPattern(filePath: string, content: string): boolean {
+export function hasSynthesisPattern(filePath: string, source: string): boolean {
+  // As the passes read it: a run no name is as long as holds no pattern.
+  const content = withoutLongRuns(source);
   // These passes consume declarations/layouts as well as dispatch sites. A
   // header or markup edit can change a channel whose endpoints live elsewhere.
   if (/\.(?:vue|svelte|dfm|fmx|nix|xml)$/.test(filePath)) return true;

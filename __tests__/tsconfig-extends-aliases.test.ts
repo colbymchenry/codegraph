@@ -25,6 +25,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { CodeGraph } from '../src';
 import { loadProjectAliases, applyAliases, aliasAndBaseUrlCandidates } from '../src/resolution/path-aliases';
 
 function write(file: string, content: unknown): void {
@@ -114,6 +115,35 @@ describe('tsconfig `extends` chains (#1534)', () => {
 
     const aliases = loadProjectAliases(root);
     expect(applyAliases('@x/y', aliases!, root)).toEqual(['own-dir/from-child/y']);
+  });
+
+  it.each([
+    { parents: 1, target: 'lib.ts' },
+    { parents: true, target: 'lib.ts' },
+    { parents: {}, target: 'lib.ts' },
+    { parents: [1, true, {}, './parent.json', null], target: 'src/lib.ts' },
+  ])('indexes a local alias with invalid entries in extends ($parents)', async ({ parents, target }) => {
+    write(path.join(root, 'parent.json'), { compilerOptions: { baseUrl: 'src' } });
+    write(path.join(root, 'tsconfig.json'), {
+      extends: parents,
+      compilerOptions: { paths: { '@local/*': ['*.ts'] } },
+    });
+    write(path.join(root, target), 'export const value = 1;');
+    write(path.join(root, 'main.ts'), "import { value } from '@local/lib'; export const result = value;");
+
+    const aliases = loadProjectAliases(root);
+    expect(applyAliases('@local/lib', aliases!, root)).toEqual([target]);
+
+    const graph = await CodeGraph.init(root, { index: true });
+    try {
+      const ids = graph.getNodesInFile('main.ts').map((node) => node.id);
+      const imports = graph.getOutgoingEdgesFrom(ids)
+        .filter((edge) => edge.kind === 'imports')
+        .map((edge) => graph.getNode(edge.target));
+      expect(imports).toContainEqual(expect.objectContaining({ kind: 'file', filePath: target }));
+    } finally {
+      graph.close();
+    }
   });
 
   it('terminates on a cyclic extends chain and still uses what it reached', () => {

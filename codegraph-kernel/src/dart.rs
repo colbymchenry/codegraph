@@ -28,8 +28,11 @@
 //! bug, preserved); enum `with` mixins emit nothing while enum `implements`
 //! works; deferred imports are invisible; named-argument callbacks are NOT
 //! fn-ref-captured; `async*`/`sync*` are NOT async. Positions in UTF-16
-//! code units. Files with parse errors defer to wasm (3.4–20.7% both-arm
-//! incidence — empty object patterns and unnamed `library;` dominate).
+//! code units. An all-ASCII file whose tree has an error is read from its
+//! UTF-16 tree (tree.rs, policy `Ascii`); the reference reads such a tree
+//! as it stands, and only its parse warning (`tree::no_symbols_warning`)
+//! reads the error flag. A file with an error and a character outside ASCII
+//! still defers.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -42,7 +45,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -82,10 +85,11 @@ fn is_builtin_type(name: &str) -> bool {
     )
 }
 
-/// extractDartReturnType's simple-name gate + the static-member receiver gate.
+/// extractDartReturnType's simple-name gate (`/^[A-Za-z_]\w*$/`: JavaScript's
+/// `\w` is ASCII, so `Café f()` has no return type).
 fn simple_type_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap())
 }
 fn cap_ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -129,6 +133,53 @@ fn is_lowercase_type(name: &str) -> bool {
 /// generic call: `await`, `-`, `!`.
 fn is_prefixed(kind: &str) -> bool {
     matches!(kind, "unary_expression" | "await_expression")
+}
+
+/// DART_OPERATOR_EXPRESSIONS (dart.ts) — the expressions an arrow function's
+/// body can end in with the operand on the right last.
+fn is_operator_expression(kind: &str) -> bool {
+    matches!(
+        kind,
+        "equality_expression"
+            | "relational_expression"
+            | "logical_and_expression"
+            | "logical_or_expression"
+            | "if_null_expression"
+            | "additive_expression"
+            | "multiplicative_expression"
+            | "bitwise_and_expression"
+            | "bitwise_or_expression"
+            | "bitwise_xor_expression"
+            | "shift_expression"
+            | "unary_expression"
+            | "await_expression"
+    )
+}
+
+/// DART_LISTS (dart.ts) — the nodes that list the expressions a generic
+/// constructor call can be split across.
+fn is_dart_list(kind: &str) -> bool {
+    matches!(kind, "arguments" | "list_literal" | "set_or_map_literal" | "record_literal")
+}
+
+/// A generic constructor call tree-sitter-dart parsed as comparisons and a
+/// dot shorthand (dartMisparsedCtor in dart.ts).
+#[derive(Clone, Copy)]
+struct MisparsedCtor<'t> {
+    /// Where the call starts, as a parsed one does: the type's name, or its
+    /// import prefix.
+    head: Node<'t>,
+    /// The identifier naming the type (`Future` in `Future<void>.delayed(d)`).
+    type_name: Node<'t>,
+    /// The constructor's name (`delayed`).
+    name: Node<'t>,
+    /// The identifiers naming a type argument the grammar read as an
+    /// expression: one, or two when the call is split at their comma.
+    type_args: [Option<Node<'t>>; 2],
+    /// The `>` closing the type arguments.
+    gt: Node<'t>,
+    /// The relational expression where the type arguments start (`X<A`).
+    start: Node<'t>,
 }
 
 /// DART_COMMENTS (dart.ts) — line and block comments, and dartdoc.
@@ -209,7 +260,7 @@ struct Extra {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -230,12 +281,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(dart) failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "parser returned null tree".to_string())?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "dart")?;
 
     let mut w = Walker {
         src: source,
@@ -288,8 +334,15 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // `extract`'s warning: a tree with an error from which no symbol but the
+    // file survived (Dart has no re-export imports to discount).
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -318,7 +371,12 @@ impl<'t> Walker<'t> {
     fn inside_class_like(&self) -> bool {
         self.stack
             .last()
-            .map(|s| matches!(s.kind, "class" | "struct" | "interface" | "trait" | "enum" | "module"))
+            .map(|s| {
+                matches!(
+                    s.kind,
+                    "class" | "struct" | "union" | "interface" | "trait" | "enum" | "module" | "enum_member"
+                )
+            })
             .unwrap_or(false)
     }
 
@@ -508,7 +566,28 @@ impl<'t> Walker<'t> {
             .take_while(|c| c.kind() != "formal_parameter_list")
             .filter(|c| c.kind() == "identifier")
             .collect();
-        let class_name = self.enclosing_type_name(node)?;
+        // `if (!className)`: no enclosing type, a type with no `name` field, or
+        // one whose name is a zero-width MISSING node (`class { Foo.a(); }`).
+        let class_name = self.enclosing_type_name(node).filter(|n| !n.is_empty())?;
+        // Dart 3.13's concise constructors leave the class out: `new()`,
+        // `new named()`, `const new()`, `factory()` and `factory make()`
+        // declare what `Foo()`, `Foo.named()`, `const Foo()`, `factory Foo()`
+        // and `factory Foo.make()` do (#3270).
+        let factory = matches!(
+            ctor.kind(),
+            "factory_constructor_signature" | "redirecting_factory_constructor_signature"
+        );
+        let concise = if factory {
+            ids.first().map(|n| self.text(*n)) != Some(class_name)
+        } else {
+            let mut nc = ctor.walk();
+            let has_new = ctor.children(&mut nc).any(|c| c.kind() == "new");
+            has_new
+        };
+        if concise {
+            let ctor_name = ids.first().map(|n| self.text(*n)).unwrap_or(class_name);
+            return Some((class_name.to_string(), ctor_name.to_string()));
+        }
         let first = ids.first()?;
         if self.text(*first) != class_name {
             return None; // misparsed method, not a ctor
@@ -528,7 +607,7 @@ impl<'t> Walker<'t> {
             .named_children(&mut cursor)
             .find(|c| c.kind() == "type_identifier")?;
         let text = angle_args_re().replace_all(self.text(ret), "");
-        let text = text.trim();
+        let text = util::js_trim(&text);
         let last = text.split('.').next_back()?;
         if last.is_empty() || !simple_type_name_re().is_match(last) {
             return None;
@@ -540,6 +619,13 @@ impl<'t> Walker<'t> {
     /// and a `const` ctor / redirecting factory that names no enclosing type
     /// (error recovery's).
     fn is_misparsed_function(&self, node: Node<'t>) -> bool {
+        // The part of a Dart 3.13 primary constructor written in the class
+        // body, `this : y = x + 1 { … }`, belongs to the constructor the
+        // header declares: its body runs as the unnamed constructor's does.
+        let mut cursor = node.walk();
+        if node.named_children(&mut cursor).any(|c| c.kind() == "primary_constructor_body_signature") {
+            return true;
+        }
         match self.ctor_info(node) {
             Some((class_name, ctor_name)) => ctor_name == class_name,
             None => is_bodiless_ctor(node.kind()),
@@ -573,7 +659,7 @@ impl<'t> Walker<'t> {
         if let Some(p) = params {
             result.push_str(self.text(p));
         }
-        let trimmed = result.trim();
+        let trimmed = util::js_trim(&result);
         if trimmed.is_empty() {
             None
         } else {
@@ -585,6 +671,12 @@ impl<'t> Walker<'t> {
     /// constructor is public (the unwrap misses ctor signatures / the name
     /// FIELD is the class identifier).
     fn visibility_of(&self, node: Node<'t>) -> u8 {
+        // A `const` constructor is public, as d4d8f3e's grammar gave it no
+        // `name` field: 0038280 names its class there (`_Impl` in `const
+        // _Impl.named()`), which says nothing of the constructor's own.
+        if node.kind() == "constant_constructor_signature" {
+            return 1;
+        }
         let name_node = if node.kind() == "method_signature" {
             let mut cursor = node.walk();
             let inner = node.named_children(&mut cursor).find(|c| {
@@ -609,11 +701,9 @@ impl<'t> Walker<'t> {
     fn is_async_of(&self, node: Node<'t>) -> bool {
         if let Some(next) = node.next_named_sibling() {
             if next.kind() == "function_body" {
-                for i in 0..next.child_count() {
-                    if let Some(c) = next.child(i) {
-                        if c.kind() == "async" {
-                            return true;
-                        }
+                for c in next.children(&mut next.walk()) {
+                    if c.kind() == "async" {
+                        return true;
                     }
                 }
             }
@@ -624,11 +714,9 @@ impl<'t> Walker<'t> {
     /// isStatic (dart.ts:234-243).
     fn is_static_of(&self, node: Node<'t>) -> bool {
         if node.kind() == "method_signature" {
-            for i in 0..node.child_count() {
-                if let Some(c) = node.child(i) {
-                    if c.kind() == "static" {
-                        return true;
-                    }
+            for c in node.children(&mut node.walk()) {
+                if c.kind() == "static" {
+                    return true;
                 }
             }
         }
@@ -681,25 +769,15 @@ impl<'t> Walker<'t> {
         found
     }
 
-    /// extractName (tree-sitter.ts:90-192) — resolveName (ctor names) →
-    /// name field → the method_signature inner unwrap → identifier-ish
-    /// child → `<anonymous>` (operators land here).
-    fn extract_name(&self, node: Node<'t>) -> String {
-        // resolveName hook (dart.ts): a typedef has no `name` field, and a
-        // legacy one writes its return type before its name (`typedef Report
-        // LegacyMaker(int n);`).
+    /// resolveName (dart.ts), in its order: a typedef's name (it has no
+    /// `name` field, and a legacy one writes its return type first:
+    /// `typedef Report LegacyMaker(int n);`); a mixin application's own
+    /// identifier (`class A = B with C;`); a named constructor's name. The
+    /// text may be empty (a zero-width MISSING node): the caller decides.
+    fn resolve_name(&self, node: Node<'t>) -> Option<String> {
         if node.kind() == "type_alias" {
-            if let Some(name) = type_alias_name(node) {
-                return self.text(name).to_string();
-            }
+            return type_alias_name(node).map(|n| self.text(n).to_string());
         }
-        // resolveName hook (dart.ts:244-260): named ctor/factory → ctor name.
-        if let Some((class_name, ctor_name)) = self.ctor_info(node) {
-            if ctor_name != class_name {
-                return ctor_name;
-            }
-        }
-        // `class A = B with C;` — the mixin application's own identifier.
         if node.kind() == "class_definition" {
             let mut cursor = node.walk();
             let application = node.named_children(&mut cursor).find(|c| c.kind() == "mixin_application_class");
@@ -707,23 +785,44 @@ impl<'t> Walker<'t> {
                 let mut ac = application.walk();
                 let id = application.named_children(&mut ac).find(|c| c.kind() == "identifier");
                 if let Some(id) = id {
-                    return self.text(id).to_string();
+                    return Some(self.text(id).to_string());
                 }
             }
+        }
+        match self.ctor_info(node) {
+            Some((class_name, ctor_name)) if ctor_name != class_name => Some(ctor_name),
+            _ => None,
+        }
+    }
+
+    /// extractName (tree-sitter.ts:90-192) — resolveName (ctor names) →
+    /// name field → the method_signature inner unwrap → identifier-ish
+    /// child → `<anonymous>` (operators land here).
+    fn extract_name(&self, node: Node<'t>) -> String {
+        // extractNameRaw takes the hook's answer only when it is a non-empty
+        // text (`if (hookName)`): a name that is a zero-width MISSING node
+        // falls through to the name field and the identifier fallback.
+        if let Some(name) = self.resolve_name(node).filter(|n| !n.is_empty()) {
+            return name;
         }
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
         }
+        // Every inner signature in turn, as the reference's loop goes on past
+        // one with no identifier.
         if node.kind() == "method_signature" {
             let mut cursor = node.walk();
-            let inner = node.named_children(&mut cursor).find(|c| {
-                matches!(
-                    c.kind(),
-                    "function_signature" | "getter_signature" | "setter_signature"
-                        | "constructor_signature" | "factory_constructor_signature"
-                )
-            });
-            if let Some(inner) = inner {
+            let inners: Vec<Node<'t>> = node
+                .named_children(&mut cursor)
+                .filter(|c| {
+                    matches!(
+                        c.kind(),
+                        "function_signature" | "getter_signature" | "setter_signature"
+                            | "constructor_signature" | "factory_constructor_signature"
+                    )
+                })
+                .collect();
+            for inner in inners {
                 let mut ic = inner.walk();
                 let id = inner.named_children(&mut ic).find(|c| c.kind() == "identifier");
                 if let Some(id) = id {
@@ -751,14 +850,7 @@ impl<'t> Walker<'t> {
             if let Some(name_node) = name_node {
                 // signature = first value sibling's text, sliced to 100
                 // UTF-16 units (a flattened chain captures just its head).
-                let signature = name_node.next_named_sibling().map(|v| {
-                    let (sliced, _) = util::slice_utf16(self.text(v), 100);
-                    if util::utf16_len(&sliced) >= 100 {
-                        format!("= {sliced}...")
-                    } else {
-                        format!("= {sliced}")
-                    }
-                });
+                let signature = name_node.next_named_sibling().and_then(|v| util::init_signature(self.text(v)));
                 let name = self.text(name_node).to_string();
                 let constant = self.create_node("constant", &name, node, Extra { signature, ..Default::default() });
                 // The initializer is code the constant runs — its calls,
@@ -996,8 +1088,10 @@ impl<'t> Walker<'t> {
         let Some(row) = row else { return };
         self.extract_inheritance(node, row);
         // extractCsharpPrimaryCtorParamRefs — csharp-gated no-op.
+        self.primary_ctor_type_refs(node, row);
         self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "class", name });
+        self.named_primary_ctor(node);
         let body = resolved_body.unwrap_or(node);
         let mut cursor = body.walk();
         let children: Vec<Node<'t>> = body.named_children(&mut cursor).collect();
@@ -1028,13 +1122,31 @@ impl<'t> Walker<'t> {
         // Enum `with` mixins are a DIRECT child (no superclass wrapper) →
         // no clause matches; `interfaces` DOES → implements only.
         self.extract_inheritance(node, row);
+        self.primary_ctor_type_refs(node, row);
         // No extractDecoratorsFor on the enum path.
         self.stack.push(Scope { row, kind: "enum", name });
+        self.named_primary_ctor(node);
         let mut cursor = body.walk();
         let children: Vec<Node<'t>> = body.named_children(&mut cursor).collect();
         for child in children {
             if child.kind() == "enum_constant" {
-                self.extract_enum_members(child);
+                let member = self.extract_enum_members(child);
+                // A constant's own `class_body` declares members of its own
+                // (Java's shape; extractEnum's text, which a Dart
+                // `enum_constant` never holds).
+                if let Some((member, name)) = member {
+                    let mut ec = child.walk();
+                    let entry_body = child.named_children(&mut ec).find(|c| c.kind() == "class_body");
+                    if let Some(entry_body) = entry_body {
+                        self.stack.push(Scope { row: member, kind: "enum_member", name });
+                        let mut ic = entry_body.walk();
+                        let inner: Vec<Node<'t>> = entry_body.named_children(&mut ic).collect();
+                        for n in inner {
+                            self.visit(n);
+                        }
+                        self.stack.pop();
+                    }
+                }
             } else {
                 self.visit(child);
             }
@@ -1042,13 +1154,80 @@ impl<'t> Walker<'t> {
         self.stack.pop();
     }
 
+    /// extractDartPrimaryCtorRefs (tree-sitter.ts) — a Dart 3.13 primary
+    /// constructor in a class or enum header, `class Point(final Offset
+    /// origin, {Size? size})`: the types its parameters name are the type's,
+    /// as a field's declared type is (#3270).
+    fn primary_ctor_type_refs(&mut self, node: Node<'t>, row: u32) {
+        let params = node
+            .child_by_field_name("primary_constructor")
+            .and_then(|c| c.child_by_field_name("parameters"));
+        if let Some(params) = params {
+            self.type_refs_dart(params, row);
+        }
+    }
+
+    /// extractDartNamedPrimaryCtor (tree-sitter.ts) — a named Dart 3.13
+    /// primary constructor, `class Point.origin(final int x)`, is the type's
+    /// named constructor: a method named `origin` returning the type (on top
+    /// of the stack), which a call `Point.origin(…)` links (#3270).
+    fn named_primary_ctor(&mut self, node: Node<'t>) {
+        let Some(ctor) = node.child_by_field_name("primary_constructor") else { return };
+        let Some(name) = ctor.child_by_field_name("name").filter(|n| n.kind() == "identifier") else {
+            return;
+        };
+        let type_name = self.stack.last().map(|s| s.name.clone());
+        let signature = ctor
+            .child_by_field_name("parameters")
+            .map(|p| util::js_trim(self.text(p)).to_string())
+            .filter(|s| !s.is_empty());
+        let name = self.text(name).to_string();
+        self.create_node(
+            "method",
+            &name,
+            ctor,
+            Extra {
+                docstring: None,
+                signature,
+                visibility: 1,
+                is_async: Some(false),
+                is_static: Some(false),
+                return_type: type_name,
+                end_line_override: None,
+            },
+        );
+    }
+
     /// extractEnumMembers (:1958) — one enum_member per constant, positioned
-    /// at the enum_constant node; ctor arguments never walked.
-    fn extract_enum_members(&mut self, node: Node<'t>) {
+    /// at the enum_constant node; ctor arguments never walked. Returns the
+    /// member made (the first, for the fallback that makes one per
+    /// identifier child) with its name. The fallbacks are the reference's
+    /// text: every production of `enum_constant` names it through the `name`
+    /// field, a MISSING identifier included.
+    fn extract_enum_members(&mut self, node: Node<'t>) -> Option<(u32, String)> {
         if let Some(name_node) = node.child_by_field_name("name") {
             let name = self.text(name_node).to_string();
-            self.create_node("enum_member", &name, node, Extra::default());
+            return self.create_node("enum_member", &name, node, Extra::default()).map(|r| (r, name));
         }
+        let mut first: Option<(u32, String)> = None;
+        let mut found = false;
+        let mut cursor = node.walk();
+        let kids: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
+        for child in kids {
+            if matches!(child.kind(), "simple_identifier" | "identifier" | "property_identifier") {
+                let name = self.text(child).to_string();
+                let created = self.create_node("enum_member", &name, child, Extra::default());
+                if first.is_none() {
+                    first = created.map(|r| (r, name));
+                }
+                found = true;
+            }
+        }
+        if !found && node.named_child_count() == 0 {
+            let name = self.text(node).to_string();
+            return self.create_node("enum_member", &name, node, Extra::default()).map(|r| (r, name));
+        }
+        first
     }
 
     // --- extractTypeAlias (:2890, plain path) -----------------------------
@@ -1156,7 +1335,8 @@ impl<'t> Walker<'t> {
                 }
             }
         }
-        if module.is_none() {
+        // `if (!moduleName)`: an empty URI is none either.
+        if module.as_deref().is_none_or(str::is_empty) {
             if let Some(le) = find_child(node, "library_export") {
                 if let Some(sl) = uri_of(le) {
                     module = Some(self.text(sl).replace(['\'', '"'], ""));
@@ -1166,7 +1346,7 @@ impl<'t> Walker<'t> {
         // Deferred imports (bare `uri`, no configurable_uri) → hook null →
         // nothing at all (invisible).
         let Some(module) = module.filter(|m| !m.is_empty()) else { return };
-        let signature = self.text(node).trim().to_string();
+        let signature = util::js_trim(self.text(node)).to_string();
         let created = self.create_node(
             "import",
             &module,
@@ -1205,7 +1385,7 @@ impl<'t> Walker<'t> {
             class_name = class_name[(last as usize + 1)..].to_string();
             class_name = class_name.trim_start_matches([':', '.']).to_string();
         }
-        let class_name = class_name.trim().to_string();
+        let class_name = util::js_trim(&class_name).to_string();
         if class_name.is_empty() {
             return;
         }
@@ -1287,7 +1467,14 @@ impl<'t> Walker<'t> {
             .and_then(|p| p.named_child(p.named_child_count().checked_sub(1)?));
         match body {
             Some(body) if body.kind() == "function_expression_body" => {
-                body.named_child(body.named_child_count().checked_sub(1)?)
+                // The arrow can end on an operator's operand, which is the
+                // receiver: `(s) => s.id == context.read<Cubit>().id` comes
+                // out as `((s) => s.id == context).read<Cubit>()…`.
+                let mut end = body.named_child(body.named_child_count().checked_sub(1)?);
+                while let Some(e) = end.filter(|e| is_operator_expression(e.kind())) {
+                    end = e.named_child(e.named_child_count().checked_sub(1)?);
+                }
+                end
             }
             _ => prev,
         }
@@ -1318,7 +1505,7 @@ impl<'t> Walker<'t> {
                         }
                         // A constructor called with type arguments names
                         // its type all the same (`BlocProvider<T>.value`).
-                        if let Some(type_name) = self.type_arguments_receiver(ap) {
+                        if let Some(type_name) = self.type_arguments_receiver(ap).filter(|t| !t.is_empty()) {
                             return Some(format!("{}.{}", type_name, self.text(method_id)));
                         }
                         // Chained static-factory: the receiver is itself
@@ -1447,18 +1634,27 @@ impl<'t> Walker<'t> {
             after = u.next_named_sibling();
             up = if after.is_some() { None } else { u.parent() };
         }
-        if let Some(a) = after {
-            if a.kind() == "relational_operator" && self.misparsed_generic_call(a).is_some() {
+        if let Some(a) = after.filter(|a| a.kind() == "relational_operator") {
+            if self.misparsed_generic_call(a).is_some() {
                 return true;
             }
+            // `p.Box<int>.named(…)`, under an `await` too: the `<` after the prefix.
+            if let Some(rel) = a.parent() {
+                if self.misparsed_ctor_in(rel, receiver) {
+                    return true;
+                }
+            }
         }
-        if parent.map(|p| p.kind()) != Some("relational_expression") {
+        let Some(parent) = parent.filter(|p| p.kind() == "relational_expression") else {
             return false;
-        }
-        receiver
+        };
+        let in_generic_call = receiver
             .prev_named_sibling()
             .map(|b| b.kind() == "relational_operator" && self.misparsed_generic_call(b).is_some())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        // So do the import prefix and a prefixed type argument of a misparsed
+        // generic constructor call.
+        in_generic_call || self.misparsed_ctor_in(parent, receiver)
     }
 
     /// dartCalleeOfArgPart (dart.ts:100-116).
@@ -1486,7 +1682,7 @@ impl<'t> Walker<'t> {
                     if ap.kind() == "identifier" {
                         return Some(format!("{}.{}", self.text(ap), self.text(method_id)));
                     }
-                    if let Some(type_name) = self.type_arguments_receiver(ap) {
+                    if let Some(type_name) = self.type_arguments_receiver(ap).filter(|t| !t.is_empty()) {
                         return Some(format!("{}.{}", type_name, self.text(method_id)));
                     }
                 }
@@ -1499,7 +1695,17 @@ impl<'t> Walker<'t> {
     /// dartTypeArgumentsReceiver (dart.ts) — `BlocProvider` in
     /// `BlocProvider<CounterCubit>.value(…)`, when `selector` is the `<…>`
     /// between the type and `.value`. Only a constructor is called that way.
+    /// Its callers test the text (`if (typeName)`): an empty one, a zero-width
+    /// MISSING identifier, is none to them.
     fn type_arguments_receiver(&self, selector: Node<'t>) -> Option<&'t str> {
+        self.type_arguments_type(selector).map(|t| self.text(t))
+    }
+
+    /// dartTypeArgumentsType (dart.ts) — the identifier naming the type that
+    /// the type-arguments-only `selector` follows: `BlocProvider` in
+    /// `BlocProvider<CounterCubit>.value(…)`, and `Box` in
+    /// `p.Box<int>.named(…)`, whose import prefix reads as a receiver.
+    fn type_arguments_type(&self, selector: Node<'t>) -> Option<Node<'t>> {
         if selector.kind() != "selector" || selector.named_child_count() != 1 {
             return None;
         }
@@ -1507,15 +1713,251 @@ impl<'t> Walker<'t> {
             return None;
         }
         let type_node = prev_named(selector)?;
-        if type_node.kind() != "identifier" {
+        if type_node.kind() == "identifier" {
+            return Some(type_node);
+        }
+        self.prefixed_type_name(type_node)
+    }
+
+    /// dartPrefixedTypeName (dart.ts) — the type `X` that the selector `.X`
+    /// names after an import prefix, when a type's `<…>` follows it: a member
+    /// access to an UpperCamelCase name, on a plain name.
+    fn prefixed_type_name(&self, selector: Node<'t>) -> Option<Node<'t>> {
+        if selector.kind() != "selector" || selector.named_child_count() != 1 {
             return None;
         }
-        Some(self.text(type_node))
+        let accessor = selector.named_child(0)?;
+        if accessor.kind() != "unconditional_assignable_selector" {
+            return None;
+        }
+        let mut ac = accessor.walk();
+        let name = accessor.named_children(&mut ac).find(|c| c.kind() == "identifier")?;
+        if !is_upper_camel(self.text(name)) {
+            return None;
+        }
+        (prev_named(selector)?.kind() == "identifier").then_some(name)
+    }
+
+    /// dartTypeArgPart (dart.ts) — a type argument the grammar read as an
+    /// expression, starting at `node`: `T`, `p.T`, `T<…>` or `p.T<…>`. The
+    /// identifier naming the type, and the node after the argument (None at
+    /// the end of its parent). A type is UpperCamelCase, or one of Dart's
+    /// lowercase built-ins (`int`, `void`).
+    fn type_arg_part(&self, node: Option<Node<'t>>) -> Option<(Node<'t>, Option<Node<'t>>)> {
+        let node = node.filter(|n| n.kind() == "identifier")?;
+        let mut name = node;
+        let mut rest = node.next_named_sibling();
+        if let Some(sel) = rest {
+            let accessor = sel.named_child(0).filter(|a| a.kind() == "unconditional_assignable_selector");
+            if sel.kind() == "selector" && sel.named_child_count() == 1 {
+                if let Some(accessor) = accessor {
+                    let mut ac = accessor.walk();
+                    let id = accessor.named_children(&mut ac).find(|c| c.kind() == "identifier");
+                    name = id?;
+                    rest = sel.next_named_sibling();
+                }
+            }
+        }
+        if let Some(sel) = rest {
+            let only_type_args = sel.named_child_count() == 1
+                && sel.named_child(0).map(|t| t.kind() == "type_arguments").unwrap_or(false);
+            if sel.kind() == "selector" && only_type_args {
+                rest = sel.next_named_sibling();
+            }
+        }
+        let text = self.text(name);
+        if !is_upper_camel(text) && !is_lowercase_type(text) {
+            return None;
+        }
+        Some((name, rest))
+    }
+
+    /// dartCtorCallee (dart.ts) — the type a misparsed generic constructor
+    /// call names, from the `<` that opens its type arguments inside `rel`:
+    /// `X` in `X<T>`, or `p.X` with its import prefix. The callee is all of
+    /// `rel` before the `<`, under an `await` or a prefix operator too, and
+    /// the `<` is written against it.
+    fn ctor_callee(&self, rel: Node<'t>, lt: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+        let before = lt.prev_named_sibling()?;
+        if before.end_byte() != lt.start_byte() {
+            return None;
+        }
+        // `await Future<void>.delayed(d)` and `await p.Box<int>.named(…)` put
+        // the callee under the `await`.
+        let mut last = before;
+        if is_prefixed(before.kind()) {
+            if rel.named_child(0)? != before {
+                return None;
+            }
+            while is_prefixed(last.kind()) {
+                last = last.named_child(last.named_child_count().checked_sub(1)?)?;
+            }
+        }
+        let (head, type_name) = if last.kind() == "selector" {
+            // `p.X<T>.named(…)`: the import prefix, then the type.
+            let accessor = last.named_child(0)?;
+            if last.named_child_count() != 1 || accessor.kind() != "unconditional_assignable_selector" {
+                return None;
+            }
+            let mut ac = accessor.walk();
+            let type_name = accessor.named_children(&mut ac).find(|c| c.kind() == "identifier")?;
+            (last.prev_named_sibling()?, type_name)
+        } else {
+            (last, last)
+        };
+        if head.kind() != "identifier" {
+            return None;
+        }
+        // Written as it is, the callee is all of `rel` before the `<`.
+        if last == before && rel.named_child(0)? != head {
+            return None;
+        }
+        if !is_upper_camel(self.text(type_name)) {
+            return None;
+        }
+        Some((head, type_name))
+    }
+
+    /// dartCtorTypeArgsStart (dart.ts) — the `<` of a relational expression
+    /// that opens a misparsed call's type arguments: its only operator.
+    fn ctor_type_args_start(&self, rel: Node<'t>) -> Option<Node<'t>> {
+        if rel.kind() != "relational_expression" {
+            return None;
+        }
+        let mut cursor = rel.walk();
+        let mut ops = rel.named_children(&mut cursor).filter(|c| c.kind() == "relational_operator");
+        let op = ops.next()?;
+        if ops.next().is_some() || op.child(0)?.kind() != "<" {
+            return None;
+        }
+        Some(op)
+    }
+
+    /// dartPrevListedExpression (dart.ts) — the expression before the one
+    /// `expr` stands for in a list of arguments, list or map elements, or
+    /// record fields, where tree-sitter-dart splits a generic constructor
+    /// call at the comma between its type arguments.
+    fn prev_listed_expression(&self, expr: Node<'t>) -> Option<Node<'t>> {
+        let parent = expr.parent();
+        let item = match parent {
+            Some(p) if matches!(p.kind(), "argument" | "record_field") => p,
+            _ => expr,
+        };
+        if !is_dart_list(item.parent()?.kind()) {
+            return None;
+        }
+        let prev = prev_named(item)?;
+        match prev.kind() {
+            "pair" => prev.child_by_field_name("value"),
+            "argument" | "record_field" | "named_argument" => {
+                prev.named_child(prev.named_child_count().checked_sub(1)?)
+            }
+            _ => Some(prev),
+        }
+    }
+
+    /// dartMisparsedCtor (dart.ts) — a generic constructor call
+    /// tree-sitter-dart parsed as comparisons and a dot shorthand, found from
+    /// the relational expression `tail` that holds its `>`: `(Future < void) >
+    /// .delayed(d)`, or, with two type arguments in a list, `Map < String`
+    /// then `int > .of(m)` in the next item. Recovered when laid out as a call:
+    /// `<` against the type, a type in each argument, `>` against the `.name`.
+    fn misparsed_ctor(&self, tail: Node<'t>) -> Option<MisparsedCtor<'t>> {
+        if tail.kind() != "relational_expression" {
+            return None;
+        }
+        let mut cursor = tail.walk();
+        let kids: Vec<Node<'t>> = tail.named_children(&mut cursor).collect();
+        let dot_at = kids.iter().position(|c| c.kind() == "dot_shorthand")?;
+        if dot_at < 2 {
+            return None;
+        }
+        let dot = kids[dot_at];
+        let gt = kids[dot_at - 1];
+        if gt.kind() != "relational_operator" || gt.child(0)?.kind() != ">" || gt.end_byte() != dot.start_byte() {
+            return None;
+        }
+        let call = kids.get(dot_at + 1)?;
+        let mut cc = call.walk();
+        if call.kind() != "selector" || !call.named_children(&mut cc).any(|c| c.kind() == "argument_part") {
+            return None;
+        }
+        let name = dot.named_child(0).filter(|n| n.kind() == "identifier" && dot.named_child_count() == 1)?;
+        let first = kids[0];
+        // One type argument: `(X < T) > .name(…)`.
+        if dot_at == 2 && first.kind() == "relational_expression" {
+            let lt = self.ctor_type_args_start(first)?;
+            let (head, type_name) = self.ctor_callee(first, lt)?;
+            let (arg, next) = self.type_arg_part(lt.next_named_sibling())?;
+            if next.is_some() {
+                return None;
+            }
+            return Some(MisparsedCtor { head, type_name, name, type_args: [Some(arg), None], gt, start: first });
+        }
+        // Two, split at their comma: `X < A`, then `B > .name(…)` in the next item.
+        let (last, last_next) = self.type_arg_part(Some(first))?;
+        if last_next != Some(gt) {
+            return None;
+        }
+        let start = self.prev_listed_expression(tail)?;
+        let lt = self.ctor_type_args_start(start)?;
+        let (head, type_name) = self.ctor_callee(start, lt)?;
+        let (arg, next) = self.type_arg_part(lt.next_named_sibling())?;
+        if next.is_some() {
+            return None;
+        }
+        Some(MisparsedCtor { head, type_name, name, type_args: [Some(arg), Some(last)], gt, start })
+    }
+
+    /// dartMisparsedCtorIn (dart.ts) — whether the relational expression `rel`
+    /// holds part of a misparsed generic constructor call before its `>`,
+    /// where `node` is: its import prefix and a prefixed type argument read no
+    /// member, and the call's types are referenced by the body walker.
+    fn misparsed_ctor_in(&self, rel: Node<'t>, node: Node<'t>) -> bool {
+        if let Some(own) = self.misparsed_ctor(rel) {
+            return node.end_byte() <= own.gt.start_byte();
+        }
+        // The `X < T` of `(X < T) > .name(…)`, or the `X < A` a split call
+        // starts with: laid out as one before looking up from it
+        // (`a.length < b.length` is not).
+        let Some(lt) = self.ctor_type_args_start(rel) else { return false };
+        if self.ctor_callee(rel, lt).is_none() {
+            return false;
+        }
+        match self.type_arg_part(lt.next_named_sibling()) {
+            Some((_, None)) => {}
+            _ => return false,
+        }
+        if let Some(outer) = rel.parent().filter(|o| o.kind() == "relational_expression") {
+            if outer.named_child(0) == Some(rel) {
+                return self.misparsed_ctor(outer).map(|c| c.start == rel).unwrap_or(false);
+            }
+        }
+        self.next_listed_ctor(rel).is_some()
+    }
+
+    /// dartNextListedCtor (dart.ts) — the split constructor call that `start`
+    /// begins (`X < A`), from the next item of its list.
+    fn next_listed_ctor(&self, start: Node<'t>) -> Option<MisparsedCtor<'t>> {
+        self.ctor_type_args_start(start)?;
+        let item = match start.parent() {
+            Some(p) if matches!(p.kind(), "pair" | "argument" | "record_field" | "named_argument") => p,
+            _ => start,
+        };
+        let next = next_named(item)?;
+        let tail = if matches!(next.kind(), "argument" | "record_field") { next.named_child(0)? } else { next };
+        if tail.kind() != "relational_expression" {
+            return None;
+        }
+        self.misparsed_ctor(tail).filter(|c| c.start == start)
     }
 
     // --- extractStaticMemberRef — the dart branch (:4759-4767) ------------
 
-    fn extract_static_member_ref(&mut self, node: Node<'t>) {
+    /// `known_parent` is the parent the body walk hands down (`knownParent`):
+    /// None at a body's root, where the reference makes neither test below
+    /// that reads it.
+    fn extract_static_member_ref(&mut self, node: Node<'t>, known_parent: Option<Node<'t>>) {
         if self.stack.is_empty() {
             return;
         }
@@ -1527,11 +1969,20 @@ impl<'t> Walker<'t> {
         if node.named_children(&mut cursor).any(|c| c.kind() == "argument_part") {
             return;
         }
-        let Some(prev) = self.receiver_of(node) else { return };
-        if prev.kind() == "identifier" && cap_ident_re().is_match(self.text(prev)) {
+        let in_relational = known_parent.filter(|p| p.kind() == "relational_expression");
+        // So is `Map` in `List<Map<K, V>>.from(m)` when the grammar split the
+        // call into comparisons: the body walker references the call's types.
+        if let Some(parent) = in_relational {
+            if self.misparsed_ctor_in(parent, node) {
+                return;
+            }
+        }
+        let prev = self.receiver_of(node);
+        if let Some(prev) = prev.filter(|p| p.kind() == "identifier" && cap_ident_re().is_match(self.text(*p))) {
             // `Map` in `x.read<Map<K, V>>(y)` parsed as comparisons is a type
             // argument, which the body walker references as a type.
-            if let Some(before) = prev.prev_named_sibling() {
+            let before = if in_relational.is_some() { prev.prev_named_sibling() } else { None };
+            if let Some(before) = before {
                 if before.kind() == "relational_operator" && self.misparsed_generic_call(before).is_some() {
                     return;
                 }
@@ -1540,6 +1991,14 @@ impl<'t> Walker<'t> {
             // NO callee-of-call skip — `ConfigT.load()` double-emits
             // (references + calls). Position = the IDENTIFIER (receiver).
             self.push_ref_at(owner_row, &name, "references", prev);
+            return;
+        }
+        // The type a `<…>` follows is referenced as a type, `_Box` and `$Box`
+        // in `_Box<T>.named(…)` too, and `Box` after an import prefix in
+        // `p.Box<T>.named(…)`.
+        if let Some(type_node) = self.type_arguments_type(node).filter(|t| self.is_type_name_dart(*t)) {
+            let name = self.text(type_node).to_string();
+            self.push_ref_at(owner_row, &name, "references", type_node);
         }
     }
 
@@ -1565,29 +2024,19 @@ impl<'t> Walker<'t> {
         // A `declaration`-wrapped member's annotations precede the wrapper,
         // and the comments between annotations and declaration are stepped over.
         let anchor = self.declaration_wrapper(decl).unwrap_or(decl);
-        if let Some(parent) = anchor.parent() {
-            let decl_start = anchor.start_byte();
-            let mut decl_idx: Option<usize> = None;
-            for i in 0..parent.named_child_count() {
-                if let Some(sib) = parent.named_child(i) {
-                    if sib.start_byte() == decl_start {
-                        decl_idx = Some(i);
-                        break;
-                    }
-                }
+        // Walked back from the declaration itself. Finding its place first, by counting the
+        // parent's children from the start, cost each declaration as much as it has
+        // siblings before it: a file of twenty thousand took minutes.
+        let mut sibling = anchor.prev_named_sibling();
+        while let Some(sib) = sibling {
+            sibling = sib.prev_named_sibling();
+            if DECORATOR_STEP_OVER.contains(&sib.kind()) {
+                continue;
             }
-            if let Some(di) = decl_idx {
-                for j in (0..di).rev() {
-                    let Some(sib) = parent.named_child(j) else { continue };
-                    if DECORATOR_STEP_OVER.contains(&sib.kind()) {
-                        continue;
-                    }
-                    if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
-                        break;
-                    }
-                    self.consider_decorator(sib, decorated_row);
-                }
+            if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
+                break;
             }
+            self.consider_decorator(sib, decorated_row);
         }
     }
 
@@ -1631,7 +2080,7 @@ impl<'t> Walker<'t> {
             name = name[(last as usize + 1)..].to_string();
             name = name.trim_start_matches([':', '.']).to_string();
         }
-        let name = name.trim().to_string();
+        let name = util::js_trim(&name).to_string();
         if name.is_empty() {
             return;
         }
@@ -1819,7 +2268,10 @@ impl<'t> Walker<'t> {
     /// dartMemberRead (dart.ts) — `x.area` / `x?.area` not followed by a call's
     /// argument part, receiver a plain name: a `references` ref `x.area` on
     /// `area`, which the resolver links to a getter only (#2338).
-    fn extract_member_read(&mut self, node: Node<'t>) {
+    /// `parent` is the node's parent as the body walk hands it down
+    /// (`dartMemberRead(node, parent)`); at a body's root the reference's
+    /// default, `node.parent`, asks tree-sitter.
+    fn extract_member_read(&mut self, node: Node<'t>, parent: Option<Node<'t>>) {
         if node.kind() != "selector" {
             return;
         }
@@ -1845,10 +2297,18 @@ impl<'t> Walker<'t> {
                     return;
                 }
             }
+            // `p.Box` in `p.Box<int>.named(…)` is a type, after its import prefix.
+            if self.type_arguments_type(next) == Some(member) {
+                return;
+            }
         }
         // The callee of a generic call the grammar read as comparisons
         // (`ref.read<Repo>(p)`) is called; a prefixed type argument names a type.
-        if self.in_misparsed_generic_call(receiver, next, node.parent()) {
+        let parent = match parent {
+            Some(p) => Some(p),
+            None => node.parent(),
+        };
+        if self.in_misparsed_generic_call(receiver, next, parent) {
             return;
         }
         let name = format!("{}.{}", self.text(receiver), self.text(member));
@@ -1858,7 +2318,14 @@ impl<'t> Walker<'t> {
 
     // --- visitFunctionBody (:5129-5286) — dart rows -----------------------
 
+    /// visitFunctionBody from `node`, a body's root (`parent` None) or a
+    /// node the walk reached (`parent` the node whose children it walks, as
+    /// `visitForCallsAndStructure(child, node)` hands it down).
     fn visit_body(&mut self, node: Node<'t>) {
+        self.visit_body_in(node, None);
+    }
+
+    fn visit_body_in(&mut self, node: Node<'t>, parent: Option<Node<'t>>) {
         stack_guard!();
         self.maybe_capture_fn_refs(node);
 
@@ -1868,18 +2335,20 @@ impl<'t> Walker<'t> {
             // new_expression arm is dead. Children still recursed.
             self.extract_instantiation(node);
         } else if let Some(callee) = self.bare_call_name(node) {
-            // extractBareCall (:5159-5173) — ref at the MATCHED node.
-            if !self.stack.is_empty() {
+            // extractBareCall (:5159-5173) — ref at the MATCHED node, only
+            // for a non-empty name (`if (calleeName && …)`: a callee that is a
+            // zero-width MISSING identifier names nothing).
+            if !callee.is_empty() && !self.stack.is_empty() {
                 let caller_row = self.top_row();
                 self.push_ref_at(caller_row, &callee, "calls", node);
             }
         }
 
-        self.extract_static_member_ref(node);
+        self.extract_static_member_ref(node, parent);
 
         // A getter read `x.area` (#2338); a type the body names (#2327) — the
         // type argument of a generic call parsed as comparisons included.
-        self.extract_member_read(node);
+        self.extract_member_read(node, parent);
         let type_node = match kind {
             "type_identifier" => Some(node),
             "relational_operator" => self.misparsed_generic_call(node).map(|(_, type_name)| type_name),
@@ -1890,19 +2359,55 @@ impl<'t> Walker<'t> {
             let owner = self.top_row();
             self.push_ref_at(owner, &name, "references", type_node);
         }
+        // A generic constructor call the grammar read as comparisons and a
+        // dot shorthand, `(Future < void) > .delayed(d)`: the call, from where
+        // a parsed one starts, and the types it names (dartMisparsedCtor).
+        if kind == "relational_expression" && !self.stack.is_empty() {
+            if let Some(ctor) = self.misparsed_ctor(node) {
+                let owner = self.top_row();
+                let callee = format!("{}.{}", self.text(ctor.type_name), self.text(ctor.name));
+                self.push_ref_at(owner, &callee, "calls", ctor.head);
+                let [first, second] = ctor.type_args;
+                for type_node in [Some(ctor.type_name), first, second].into_iter().flatten() {
+                    if self.is_type_name_dart(type_node) {
+                        let name = self.text(type_node).to_string();
+                        self.push_ref_at(owner, &name, "references", type_node);
+                    }
+                }
+            }
+        }
 
         if kind == "function_signature" {
             // Nested named functions (:5245) — extractFunction walks the
             // nested body itself; the enclosing walker ALSO revisits the
-            // sibling function_body (double-walk pass 2b) via recursion.
-            self.extract_function(node);
+            // sibling function_body (double-walk pass 2b) via recursion. One
+            // whose name is empty (a zero-width MISSING identifier) or
+            // `<anonymous>` is no nested function (`nestedName && nestedName
+            // !== '<anonymous>'`; the binding paths after that test are
+            // JavaScript's): it is walked as code of the enclosing scope.
+            let nested = self.extract_name(node);
+            if !nested.is_empty() && nested != "<anonymous>" {
+                self.extract_function(node);
+                return;
+            }
+        }
+        // A class or an enum written in a body (error recovery can put one
+        // there) is extracted as one, its members with it (`classTypes` and
+        // `enumTypes`; a mixin, an extension or an extension type is walked as
+        // code, as the reference's body walker names only those two lists).
+        if kind == "class_definition" {
+            self.extract_class(node);
+            return;
+        }
+        if kind == "enum_declaration" {
+            self.extract_enum(node);
             return;
         }
 
         let mut cursor = node.walk();
         let children: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
         for child in children {
-            self.visit_body(child);
+            self.visit_body_in(child, Some(node));
         }
     }
 
@@ -1948,7 +2453,7 @@ impl<'t> Walker<'t> {
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    if !(lhs_last.is_some() && lhs_last == Some(self.text(rhs).trim())) {
+                    if !(lhs_last.is_some() && lhs_last == Some(util::js_trim(self.text(rhs)))) {
                         values.push(rhs);
                     }
                 }
@@ -2106,10 +2611,8 @@ impl<'t> Walker<'t> {
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -2166,10 +2669,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }

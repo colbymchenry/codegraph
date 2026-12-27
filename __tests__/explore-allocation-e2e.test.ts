@@ -87,12 +87,19 @@ async function explore(project: Project, query: string) {
   const sidecar = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-alloc-diag-')), 'report.jsonl');
   const previous = process.env[DEBUG_ENV];
   process.env[DEBUG_ENV] = sidecar;
+  // This file is about how the tier's budget is split and spent. A query
+  // anchored on named symbols is now sized to them instead
+  // (explore-named-sizing.test.ts), so the tier's budget is kept in force here.
+  const sizing = process.env.CODEGRAPH_EXPLORE_NAMED_SIZING;
+  process.env.CODEGRAPH_EXPLORE_NAMED_SIZING = '0';
   let result;
   try {
     result = await project.handler.execute('codegraph_explore', { query });
   } finally {
     if (previous === undefined) delete process.env[DEBUG_ENV];
     else process.env[DEBUG_ENV] = previous;
+    if (sizing === undefined) delete process.env.CODEGRAPH_EXPLORE_NAMED_SIZING;
+    else process.env.CODEGRAPH_EXPLORE_NAMED_SIZING = sizing;
   }
   const text = result.content?.[0]?.text ?? '';
   const bytes = attributeSourceBytes(text);

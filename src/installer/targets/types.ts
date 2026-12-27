@@ -69,10 +69,11 @@ export interface InstallOptions {
    */
   autoAllow: boolean;
   /**
-   * Front-load prompt hook (Claude `UserPromptSubmit`) that injects
-   * codegraph_explore context for structural prompts. `true` installs it,
-   * `false` removes any prior install (so opt-out round-trips), `undefined`
-   * leaves it untouched. Targets without a prompt-hook concept ignore it.
+   * Front-load prompt hook (`UserPromptSubmit`, in the agents that have it:
+   * see `AgentTarget.supportsPromptHook`) that injects codegraph_explore
+   * context for structural prompts. `true` installs it, `false` removes any
+   * prior install (so opt-out round-trips), `undefined` leaves it untouched.
+   * Targets without a prompt-hook concept ignore it.
    */
   promptHook?: boolean;
 }
@@ -84,6 +85,13 @@ export interface AgentTarget {
   readonly displayName: string;
   /** Optional URL for "where do I learn more about this agent." */
   readonly docsUrl?: string;
+  /**
+   * True when the agent runs a command on every prompt and adds what it
+   * prints to the model's context, so `InstallOptions.promptHook` has
+   * something to write. The installer asks its front-load question only
+   * when one of the chosen targets says so.
+   */
+  readonly supportsPromptHook?: boolean;
   /**
    * Whether this target supports the given install location.
    *

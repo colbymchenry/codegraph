@@ -20,6 +20,12 @@
   // dashboard — and its data — to anyone who guesses a filename. With it, every
   // request goes through src/index.ts and only an authenticated one is proxied
   // on to ASSETS.
+  // The day the records now held begin (the ingest worker's USER_RECORDS_FROM, and
+  // the same value). For its first 30 days a machine that was already a user
+  // cannot be told from a new one, so new users, retention and the first-use
+  // funnel are counted from the 31st day on (src/api.ts, newUsersFrom).
+  "vars": { "USER_RECORDS_FROM": "2026-10-01" },
+
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

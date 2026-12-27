@@ -5,6 +5,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawn, type ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -266,6 +267,95 @@ describe('CodeGraph Foundation', () => {
       expect(fs.existsSync(dbPath)).toBe(false);
       expect(() => removeDatabaseFiles(dbPath)).not.toThrow();
     });
+
+    /**
+     * Another process with the database open through SQLite, as a server that
+     * holds the project has it. On Windows SQLite shares no delete access, so
+     * the file cannot be removed until that process closes it. Resolves once
+     * the process has the database open; it closes it `holdMs` later and exits.
+     */
+    async function holder(dbPath: string, holdMs: number): Promise<{ child: ChildProcess; gone: Promise<void> }> {
+      const script = [
+        "const { DatabaseSync } = require('node:sqlite');",
+        'const db = new DatabaseSync(process.argv[1]);',
+        "db.exec('SELECT count(*) FROM sqlite_master');",
+        "process.stdout.write('holding\\n');",
+        'setTimeout(() => db.close(), Number(process.argv[2]));',
+      ].join('\n');
+      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', script, dbPath, String(holdMs)], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const gone = new Promise<void>((resolve) => child.on('exit', () => resolve()));
+      await new Promise<void>((resolve, reject) => {
+        let said = '';
+        let errors = '';
+        child.stdout!.on('data', (chunk) => {
+          said += chunk;
+          if (said.includes('holding')) resolve();
+        });
+        child.stderr!.on('data', (chunk) => { errors += chunk; });
+        child.on('exit', (code) => reject(new Error(`the holder exited (${code}) before it held the database: ${errors}`)));
+      });
+      return { child, gone };
+    }
+
+    it.runIf(process.platform === 'win32')(
+      'on Windows, fails at once while another process holds the database, and with heldRetryMs waits for it to let go',
+      async () => {
+        CodeGraph.initSync(tempDir).close();
+        const dbPath = getDatabasePath(tempDir);
+        const { child, gone } = await holder(dbPath, 1500);
+        try {
+          // As before the option existed: no waiting, and the delete is refused.
+          expect(() => removeDatabaseFiles(dbPath)).toThrow(/EBUSY|EPERM|EACCES/);
+          expect(fs.existsSync(dbPath)).toBe(true);
+          // Told to wait, it keeps trying until the holder has closed the file.
+          removeDatabaseFiles(dbPath, { heldRetryMs: 30_000 });
+          expect(fs.existsSync(dbPath)).toBe(false);
+        } finally {
+          child.kill();
+          await gone;
+        }
+      },
+      60_000,
+    );
+
+    it.runIf(process.platform === 'win32')(
+      'on Windows, still fails when the holder outlasts heldRetryMs',
+      async () => {
+        CodeGraph.initSync(tempDir).close();
+        const dbPath = getDatabasePath(tempDir);
+        const { child, gone } = await holder(dbPath, 60_000);
+        try {
+          const started = Date.now();
+          expect(() => removeDatabaseFiles(dbPath, { heldRetryMs: 500 })).toThrow(/EBUSY|EPERM|EACCES/);
+          // It did wait first (a lower bound only: a timer cannot fire early).
+          expect(Date.now() - started).toBeGreaterThanOrEqual(400);
+          expect(fs.existsSync(dbPath)).toBe(true);
+        } finally {
+          child.kill();
+          await gone;
+        }
+      },
+      60_000,
+    );
+
+    it.runIf(process.platform !== 'win32')(
+      'off Windows heldRetryMs changes nothing: a database another process has open is unlinked at once',
+      async () => {
+        CodeGraph.initSync(tempDir).close();
+        const dbPath = getDatabasePath(tempDir);
+        const { child, gone } = await holder(dbPath, 60_000);
+        try {
+          removeDatabaseFiles(dbPath, { heldRetryMs: 30_000 });
+          expect(fs.existsSync(dbPath)).toBe(false);
+        } finally {
+          child.kill();
+          await gone;
+        }
+      },
+      60_000,
+    );
   });
 
   describe('Directory Management', () => {

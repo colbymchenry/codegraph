@@ -27,7 +27,9 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
-import { escapeRegExp } from '../utils';
+import { escapeRegExp, maxOf } from '../utils';
+import { nodesAroundLine, nodesNamed } from './nodes-around';
+import { dropKernelSeamMemos, routed, routedGate } from './kernel-route';
 
 const TYPE_KINDS: ReadonlySet<Node['kind']> = new Set<Node['kind']>(['class', 'struct', 'enum', 'interface', 'protocol', 'type_alias']);
 
@@ -56,6 +58,7 @@ function memoFor(context: ResolutionContext): Memo {
 /** Drop the memos (see ReferenceResolver.clearCaches). */
 export function clearSwiftTypeVisibility(context: ResolutionContext): void {
   memos.delete(context);
+  dropKernelSeamMemos(context, 4);
 }
 
 /** Is this Swift node an `extension` of a type rather than its declaration? */
@@ -323,7 +326,7 @@ function fitsPath(node: Node, path: string, context: ResolutionContext): boolean
   // level — the grammar ends `enum NIOBSDSocket {` at an `#if` right inside
   // it, so `typealias Handle` loses its parent. It still shares a file with a
   // declaration or extension of the parent the site names.
-  if (context.getNodesInFile(node.filePath).some((p) => p.name === parentName && TYPE_KINDS.has(p.kind) && p.id !== node.id)) return true;
+  if (nodesNamed(context, node.filePath, parentName).some((p) => p.name === parentName && TYPE_KINDS.has(p.kind) && p.id !== node.id)) return true;
   // `App.Build`: a top-level type under a qualifier that names no type — a module.
   return !head.includes('::') && !context.getNodesByName(head).some((n) => n.language === 'swift' && TYPE_KINDS.has(n.kind));
 }
@@ -374,7 +377,7 @@ function declarationFor(name: string, written: string, ref: UnresolvedRef, from:
     // over another package's. A tie is left unresolved.
     found = declarations.find((n) => n.filePath === ref.filePath) ?? null;
     if (!found) {
-      const near = Math.max(...declarations.map((n) => sharedDirs(n.filePath, ref.filePath)));
+      const near = maxOf(declarations.map((n) => sharedDirs(n.filePath, ref.filePath)));
       const nearest = declarations.filter((n) => sharedDirs(n.filePath, ref.filePath) === near);
       found = nearest.length === 1 ? nearest[0]! : null;
     }
@@ -389,7 +392,7 @@ function declarationFor(name: string, written: string, ref: UnresolvedRef, from:
  * to the type on that path, and a bare name of a nested type out of its
  * scope to one in scope — or the reference is left unresolved.
  */
-export function gateSwiftTypeTarget(result: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function gateSwiftTypeTargetReference(result: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   if (!result || ref.language !== 'swift' || ref.referenceKind === 'imports') return result;
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target || target.language !== 'swift' || !TYPE_KINDS.has(target.kind)) return result;
@@ -407,6 +410,18 @@ export function gateSwiftTypeTarget(result: ResolvedRef | null, ref: UnresolvedR
   if (!declared) return null;
   return declared.id === result.targetNodeId ? result : { ...result, targetNodeId: declared.id };
 }
+
+/**
+ * `gateSwiftTypeTargetReference`, answered by the native kernel's port where
+ * it has one (codegraph-kernel/src/resolve/swift_type_visibility.rs; the gate
+ * form of kernel-route.ts). The gate is its first refusal: a null result, a
+ * reference that is not Swift, or an import.
+ */
+export const gateSwiftTypeTarget = routedGate(
+  'gateSwiftTypeTarget',
+  (result, ref) => !!result && ref.language === 'swift' && ref.referenceKind !== 'imports',
+  gateSwiftTypeTargetReference,
+);
 
 /**
  * A call through a type path, `API.PackageController.GetRoute.query` — at
@@ -427,7 +442,7 @@ const PATH_MEMBER_KINDS: ReadonlySet<Node['kind']> = new Set<Node['kind']>(['met
  * qualifier (`Vapor.HTTPStatus`) still fits. No type on the path, or two,
  * leaves the call unresolved.
  */
-export function resolveSwiftTypePathCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function resolveSwiftTypePathCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const name = ref.referenceName;
   const dot = name.lastIndexOf('.');
   const member = name.slice(dot + 1);
@@ -467,10 +482,17 @@ export function resolveSwiftTypePathCall(ref: UnresolvedRef, context: Resolution
   return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'qualified-name' };
 }
 
+/**
+ * `resolveSwiftTypePathCallReference`, answered by the native kernel's port
+ * where it has one (swift_type_visibility.rs). No first refusal reads the
+ * reference alone (every answer asks the context), so the gate passes every
+ * call; the name matcher calls it only for a name `SWIFT_TYPE_PATH_CALL` matches.
+ */
+export const resolveSwiftTypePathCall = routed('resolveSwiftTypePathCall', () => true, resolveSwiftTypePathCallReference, null);
+
 /** Is this case declared in a `@Reducer enum`? */
 function isReducerEnum(member: Node, context: ResolutionContext): boolean {
-  const owner = context
-    .getNodesInFile(member.filePath)
+  const owner = nodesAroundLine(context, member.filePath, member.startLine)
     .filter((t) => t.kind === 'enum' && t.startLine <= member.startLine && t.endLine >= member.endLine)
     .reduce<Node | null>((inner, t) => (!inner || t.startLine >= inner.startLine ? t : inner), null);
   if (!owner) return false;
@@ -502,8 +524,7 @@ function ownerPath(member: Node, context: ResolutionContext): string | null {
   let path: string | null = cut < 0 ? null : member.qualifiedName.slice(0, cut);
   if (path !== null) {
     const first = path.split('::')[0]!;
-    const outer = context
-      .getNodesInFile(member.filePath)
+    const outer = nodesAroundLine(context, member.filePath, member.startLine)
       .filter((t) => t.name === first && TYPE_KINDS.has(t.kind) && t.startLine <= member.startLine && t.endLine >= member.endLine)
       .reduce<Node | null>((out, t) => (!out || t.startLine < out.startLine ? t : out), null);
     const extended = outer ? extendedPath(outer, context) : null;

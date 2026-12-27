@@ -280,3 +280,73 @@ describe('EventEmitter synthesis pairs an emit with its own object (#2973)', () 
     expect(edges).toEqual([]);
   });
 });
+
+/**
+ * A script on one line (#3501). Every function of the file is around every
+ * call on it, so the pass does for the line, once, what it does for each
+ * registration in ordinary code. What it decides is unchanged: these are the
+ * answers it gave before, when a 0.4 MB bundle took it 37 seconds.
+ */
+describe('EventEmitter synthesis on a script minified to one line (#3501)', () => {
+  /** Enough functions on the line that what is around it is read once, not for each registration. */
+  const filler = Array.from({ length: 90 }, (_, i) => `function pad${i}(t){return t+${i}}`).join('');
+
+  it('resolves a handler the file imports, declares, or binds, among a hundred functions on its line', async () => {
+    const edges = await emitterEdges({
+      'src/handlers.js': 'export function onSaved(doc) { return doc; }\nexport function onGone(doc) { return doc; }\n',
+      'src/bundle.js': [
+        'import{onSaved,onGone}from"./handlers";',
+        filler,
+        'function onMoved(t){return t}',
+        'function wire(bus){bus.on("saved",onSaved);bus.on("moved",onMoved);bus.on("gone",onGone);bus.on("saved",onSaved)}',
+        'function fire(bus){bus.emit("saved",1);bus.emit("moved",2);bus.emit("gone",3)}',
+      ].join(''),
+    });
+    expect(edges.map((e) => `${e.event}: ${e.to}@${e.toFile}`).sort()).toEqual([
+      'gone: onGone@src/handlers.js',
+      'moved: onMoved@src/bundle.js',
+      'saved: onSaved@src/handlers.js',
+    ]);
+    // One line: each link is from the function that line is read as being in, registered on it.
+    expect(new Set(edges.map((e) => `${e.fromFile}:${e.line} ${e.registeredAt}`))).toEqual(new Set(['src/bundle.js:1 src/bundle.js:1']));
+  });
+
+  it('takes no handler from an inline function that has no name, or from a word that is none', async () => {
+    const edges = await emitterEdges({
+      'src/bundle.js': [
+        filler,
+        'function wire(bus){bus.on("saved",function(doc){return doc});bus.on("moved",function (doc){return doc});bus.on("gone",null);bus.on("lost",new Listener())}',
+        'function fire(bus){bus.emit("saved",1);bus.emit("moved",2);bus.emit("gone",3);bus.emit("lost",4)}',
+      ].join(''),
+    });
+    expect(edges).toEqual([]);
+  });
+
+  it('still takes a method of this whose name is such a word, and an inline function by its name', async () => {
+    const edges = await emitterEdges({
+      'lib/ticker.ts': [
+        "import { EventEmitter } from 'events';",
+        'export class Ticker extends EventEmitter {',
+        "  fire() { this.emit('tick'); }",
+        '}',
+        'export class Clock extends Ticker {',
+        "  constructor() { super(); this.on('tick', this.delete); }",
+        '  delete() { return 1; }',
+        '}',
+      ].join('\n'),
+      'lib/application.js': [
+        'var app = exports = module.exports = {};',
+        'app.init = function init() {',
+        "  this.on('mount', function onmount(parent) { return parent; });",
+        '};',
+        'app.use = function use(fn) {',
+        "  fn.emit('mount', this);",
+        '};',
+      ].join('\n'),
+    });
+    expect(edges.map(hop)).toEqual([
+      'use@lib/application.js -> onmount@lib/application.js',
+      'fire@lib/ticker.ts -> delete@lib/ticker.ts',
+    ]);
+  });
+});

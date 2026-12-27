@@ -45,7 +45,9 @@ import {
   atomicWriteFileSync,
   getMcpServerConfig,
   jsonDeepEqual,
+  mcpServersForWrite,
   readJsonFile,
+  readJsonFileForWrite,
   stripMarkedSections,
   writeJsonFile,
 } from './shared';
@@ -177,7 +179,7 @@ function buildCursorMcpConfig(loc: Location): { type: string; command: string; a
 
 function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   const file = mcpJsonPath(loc);
-  const existing = readJsonFile(file);
+  const existing = readJsonFileForWrite(file);
   const before = existing.mcpServers?.codegraph;
   const after = buildCursorMcpConfig(loc);
 
@@ -185,8 +187,7 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
     return { path: file, action: 'unchanged' };
   }
   const action: 'created' | 'updated' = before ? 'updated' : (fs.existsSync(file) ? 'updated' : 'created');
-  if (!existing.mcpServers) existing.mcpServers = {};
-  existing.mcpServers.codegraph = after;
+  mcpServersForWrite(existing, file).codegraph = after;
   writeJsonFile(file, existing);
   return { path: file, action };
 }

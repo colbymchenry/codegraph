@@ -7,8 +7,10 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Language, Node } from '../types';
+import { parse as parseJsonc } from 'jsonc-parser';
+import { Language, LANGUAGES, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
+import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
 import { resolveWorkspaceImport, workspaceImportTargets, type WorkspaceImportTargets } from './workspace-packages';
@@ -16,8 +18,12 @@ import { blankStringContents, stripCommentsForRegex, templateLiteralTextAt } fro
 import { makeLineAt } from './synth-utils';
 import { dartDirectiveFile } from './dart-libraries';
 import { ambientModuleDeclares, declaringFileAnswers, findAmbientModuleExport, findAmbientModuleFile, inBlock, isDeclarationFile, isInModuleBlock, namespaceBlocks, type NamespaceBlock } from './ambient-modules';
+import { logDebug } from '../errors';
 import { isTestFile } from '../search/query-utils';
 import { moduleReferenceKeys, moduleTail } from '../db/reference-tail';
+import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
+import { loadWebRoot } from '../project-config';
+import { underWebRoot } from './php-web-root';
 import {
   resolveMethodOnType,
   resolveObjectLiteralMember,
@@ -43,6 +49,8 @@ import {
   retargetSelfOverload,
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
+import { nodesNamed } from './nodes-around';
+import { dropKernelImportMemos, helperResolved, jsonAnswer, nodeOfAnswer, nodeOfHelperArg, registerHostHelper, routed, routedJson, routedStrings } from './kernel-route';
 
 /**
  * Extension resolution order by language
@@ -172,11 +180,16 @@ const DEFAULT_BINDING_RE = /^([A-Za-z_$][\w$]*)\s*;?[ \t]*(?:\r?\n|$)/;
 /**
  * The value of the `export default` statement whose value starts at `at`, in
  * comment-stripped code: the name a declaration or a binding gives it,
- * `'anonymous'` for a function, class or arrow function without one, or null
- * for any other expression.
+ * `'anonymous'` for a function, class or arrow function without one, an
+ * object literal (named `default` by its owner, #3393), or null for any other
+ * expression.
  */
-function readDefaultExport(code: string, at: number): { name: string; nameAt: number; declared: boolean } | 'anonymous' | null {
+function readDefaultExport(
+  code: string,
+  at: number
+): { name: string; nameAt: number; declared: boolean; object?: true } | 'anonymous' | null {
   const rest = code.slice(at, at + 2048);
+  if (rest.startsWith('{')) return { name: 'default', nameAt: at, declared: true, object: true };
   const decl = DEFAULT_DECLARATION_RE.exec(rest);
   if (decl) {
     const name = decl[1] ?? decl[2];
@@ -214,12 +227,16 @@ function readDefaultExport(code: string, at: number): { name: string; nameAt: nu
  *   default () => …` — anonymous: no node is the default export, and any
  *   exported function beside it (or nested in it, which the extractor flags
  *   exported too) would be the wrong one.
- * Anything else — an expression (`memo(Card)`, `new Service()`, `{ … }`), a
- * binding the file doesn't declare, no statement at all, a non-JS file — is
- * `'unstated'`. Comments are stripped first. Strings are not masked: a
- * template whose `${…}` holds another template, or a regex with a backtick,
- * sets a masker out of step, and it blanked the real statement after it
- * (outline's 2,900-line styled-components `Styles.ts`). A statement must
+ * - `export default { fetchUser() {…} }` — the object's owner, the constant
+ *   `default` the extractor gives an object with function members, at the
+ *   statement (#3393).
+ * Anything else — an expression (`memo(Card)`, `new Service()`, an object
+ * with no function member, which has no owner), a binding the file doesn't
+ * declare, no statement at all, a non-JS file — is `'unstated'`. Comments are
+ * stripped first. Strings are not masked: a template whose `${…}` holds
+ * another template, or a regex with a backtick, sets a masker out of step,
+ * and it blanked the real statement after it (outline's 2,900-line
+ * styled-components `Styles.ts`). A statement must
  * name a node of the file instead, and of several statements, one that does
  * wins. A line of a template's text is no statement either, though it can
  * name one: a code generator's `export default App` names the file's own
@@ -250,7 +267,10 @@ function statedDefaultExport(filePath: string, idx: FileExportIndex, context: Re
       // the statement breaks before it (`export default\nfunction X`).
       const from = lineAt(m.index);
       const to = lineAt(value.nameAt);
-      const node = value.declared
+      // An object literal's owner is the statement itself (#3393).
+      const node = value.object
+        ? named.find((n) => n.kind === 'constant' && n.startLine === from)
+        : value.declared
         ? named.find((n) => DEFAULT_DECLARATION_KINDS.has(n.kind) && n.startLine >= from && n.startLine <= to)
         : moduleBindingsFirst(filePath, named
             .filter((n) => DEFAULT_BINDING_KINDS.has(n.kind))
@@ -330,7 +350,7 @@ function moduleBindingsFirst(filePath: string, nodes: Node[]): Node[] {
 
 /** The file's nodes named `name`, in `getNodesInFile` order. */
 function nodesInFileNamed(filePath: string, name: string, context: ResolutionContext): Node[] {
-  return context.getNodesInFileNamed?.(filePath, name) ?? context.getNodesInFile(filePath).filter((n) => n.name === name);
+  return context.getNodesInFileNamed?.(filePath, name) ?? nodesNamed(context, filePath, name).filter((n) => n.name === name);
 }
 
 /**
@@ -412,9 +432,30 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   PROJECT_FOLDER_SUFFIXES.delete(context);
   pythonModuleIndexes.delete(context);
   pythonStarExportMemos.delete(context);
+  // The native kernel's port keeps the same memos for this context object: they go together.
+  dropKernelImportMemos(context);
 }
 
-export function resolveImportPath(
+/**
+ * The languages the native kernel's port of `resolveImportPath` answers for
+ * (codegraph-kernel/src/resolve/import_path.rs): every language the index
+ * knows. Any other string stays with the reference, which reads
+ * `EXTENSION_RESOLUTION[language]` from `Object.prototype` for a name such as
+ * `constructor`.
+ */
+const IMPORT_PATH_LANGUAGES: ReadonlySet<string> = new Set<string>(LANGUAGES);
+
+/**
+ * The project file an import specifier written in `fromFile` names, or null:
+ * the reference below, answered by the native kernel's port where it is
+ * loaded (kernel-route.ts, `routedStrings`).
+ */
+export const resolveImportPath: (importPath: string, fromFile: string, language: Language, context: ResolutionContext) => string | null =
+  routedStrings('resolveImportPath', (_importPath, _fromFile, language) => IMPORT_PATH_LANGUAGES.has(language), (a, b, c, context) =>
+    resolveImportPathReference(a, b, c as Language, context)
+  );
+
+export function resolveImportPathReference(
   importPath: string,
   fromFile: string,
   language: Language,
@@ -572,13 +613,17 @@ function resolveCobolCopybook(
  * Two kinds of root, both derived from evidence:
  *  - PROJECT roots — what `sys.path` holds for any code in the repo: the repo
  *    root; each service root (a directory with its own `pyproject.toml`,
- *    `setup.cfg` or `setup.py`); the `src/` of any of those; and the package
- *    directories their build config declares. These may answer an importer
- *    anywhere, but only unambiguously.
+ *    `setup.cfg` or `setup.py`); the `src/` of any of those; the package
+ *    directories their build config declares; and the import paths a config
+ *    at the top of the repo declares for pytest or Pyright ({@link
+ *    declaredPythonImportPaths}). These may answer an importer anywhere, but
+ *    only unambiguously.
  *  - LOCAL roots — the parent of every top-level regular package, a script's
- *    own directory, a namespace package's parent seen from inside it. These
- *    answer only importers within their REACH: a fixture's `tests/fixtures/
- *    proj/requests/` must never become the application's `requests`.
+ *    own directory, a namespace package's parent seen from inside it, and an
+ *    import path declared by a config below the top, or lying in a folder
+ *    like `tests/` ({@link pythonImportRootAt}). These answer only importers
+ *    within their REACH: a fixture's `tests/fixtures/proj/requests/` must
+ *    never become the application's `requests`.
  *
  * A service root counts as a project root unless it is nested inside a
  * package (its reach is then itself) or under a directory whose NAME marks
@@ -723,22 +768,61 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
     while (top && packageDirs.has(parentDir(top))) top = parentDir(top);
     if (top) addLocal(parentDir(top), parentDir(top));
   }
+  // Whether `dir` is a regular package or lies inside one.
+  const inPackage = (dir: string): boolean => {
+    for (let d = dir; d; d = parentDir(d)) if (packageDirs.has(d)) return true;
+    return false;
+  };
+  // The directories that hold another directory of Python.
+  const withSubdirs = new Set<string>();
+  for (const dir of dirs) if (dir) withSubdirs.add(parentDir(dir));
   for (const service of dirs) {
     const hasConfig =
       files.has(joinRel(service, 'setup.py')) ||
       context.fileExists(joinRel(service, 'pyproject.toml')) ||
       context.fileExists(joinRel(service, 'setup.cfg'));
-    if (!hasConfig && service !== '') continue;
-    const reach = service === '' ? null : serviceReach(service);
-    const roots = [service];
-    const src = joinRel(service, 'src');
-    if (dirs.has(src) && !packageDirs.has(src)) roots.push(src);
-    for (const declared of declaredPythonRoots(context, service)) {
-      if (dirs.has(declared)) roots.push(declared);
+    const isService = hasConfig || service === '';
+    // A tool's own config file (`pytest.ini`, `pyrightconfig.json`) can sit
+    // in a folder with no build config, and looking for one is six probes of
+    // the disk ({@link PYTHON_TOOL_CONFIGS}). So it is looked for only where
+    // it can name a folder: in one that holds another folder of Python, and
+    // is no part of a package, which is not where a tool is run from. That
+    // leaves out the leaves of the tree, nearly all of it, and a tree of
+    // packages whole.
+    if (!isService && (!withSubdirs.has(service) || inPackage(service))) continue;
+    // The folder's config files, each read once. A build config is read as it
+    // always was, outright, and a folder that is no service was just asked
+    // for both and has neither. A tool's own file is read only if it is
+    // there: a probe for a missing file is a fraction of a failed read.
+    const texts = new Map<string, string | null>();
+    const read = (name: string): string | null => {
+      let text = texts.get(name);
+      if (text === undefined) {
+        const file = joinRel(service, name);
+        if (name === 'pyproject.toml' || name === 'setup.cfg') text = isService ? context.readFile(file) : null;
+        else text = context.fileExists(file) ? context.readFile(file) : null;
+        texts.set(name, text);
+      }
+      return text;
+    };
+    if (isService) {
+      const reach = service === '' ? null : serviceReach(service);
+      const roots = [service];
+      const src = joinRel(service, 'src');
+      if (dirs.has(src) && !packageDirs.has(src)) roots.push(src);
+      for (const declared of declaredPythonRoots(read, service)) {
+        if (dirs.has(declared)) roots.push(declared);
+      }
+      for (const root of roots) {
+        if (reach === null) projectRoots.add(root);
+        else addLocal(root, reach);
+      }
     }
-    for (const root of roots) {
-      if (reach === null) projectRoots.add(root);
-      else addLocal(root, reach);
+    for (const written of declaredPythonImportPaths(read)) {
+      const declared = pythonImportRootAt(service, written);
+      if (declared === null || !dirs.has(declared.root)) continue;
+      if (declared.reach === '') projectRoots.add(declared.root);
+      else addLocal(declared.root, declared.reach);
     }
   }
   for (const root of projectRoots) localRoots.delete(root);
@@ -753,16 +837,17 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
  * `[tool.setuptools]`), poetry `packages = [{ from = … }]`, hatch
  * `packages = ["src/pkg"]`, and `setup.cfg`'s `[options] package_dir` and
  * `[options.packages.find] where`. A miss only costs the namespace-package
- * case, which the `__init__.py` chain can't see either.
+ * case, which the `__init__.py` chain can't see either. `read` gives a file
+ * of the service by name, or null.
  */
-function declaredPythonRoots(context: ResolutionContext, service: string): string[] {
+function declaredPythonRoots(read: (name: string) => string | null, service: string): string[] {
   const out: string[] = [];
   const add = (raw: string): void => {
     const dir = raw.trim().replace(/^["']|["']$/g, '').replace(/^\.(?:\/|$)/, '').replace(/\/+$/, '');
     if (!dir || dir.startsWith('..') || path.isAbsolute(dir)) return;
     out.push(joinRel(service, dir));
   };
-  const toml = context.readFile(joinRel(service, 'pyproject.toml'));
+  const toml = read('pyproject.toml');
   if (toml) {
     for (const [table, body] of iniTables(toml)) {
       if (table === 'tool.setuptools.packages.find') {
@@ -788,7 +873,7 @@ function declaredPythonRoots(context: ResolutionContext, service: string): strin
       }
     }
   }
-  const cfg = context.readFile(joinRel(service, 'setup.cfg'));
+  const cfg = read('setup.cfg');
   if (cfg) {
     for (const [table, body] of iniTables(cfg)) {
       if (table === 'options') {
@@ -803,16 +888,217 @@ function declaredPythonRoots(context: ResolutionContext, service: string): strin
   return out;
 }
 
-/** `[table]` sections of a TOML / INI file, with the body under each. */
-function iniTables(content: string): Array<[string, string]> {
-  const out: Array<[string, string]> = [];
-  const headers = [...content.matchAll(/^[ \t]*\[([^\[\]\n]+)\][ \t]*(?:#.*)?$/gm)];
-  headers.forEach((h, i) => {
-    const end = i + 1 < headers.length ? headers[i + 1]!.index! : content.length;
-    out.push([h[1]!.trim().replace(/["']/g, ''), content.slice(h.index! + h[0].length, end)]);
-  });
+/**
+ * The import paths the tool configs of one folder declare, as written there:
+ * pytest's `pythonpath` and Pyright's `extraPaths`, the two settings that say
+ * "modules are imported from this folder" and nothing else (#3470). `import
+ * helpers` in `tests/test_attr.py` is `server/helpers.py` in a project whose
+ * `pyproject.toml` says `pythonpath = ["server"]`, and no `__init__.py` chain
+ * or `src/` convention shows it.
+ *
+ * Each tool is read as it reads itself, so a setting it ignores declares
+ * nothing:
+ *  - pytest takes one config file, the first of `pytest.toml`, `.pytest.toml`,
+ *    `pytest.ini` and `.pytest.ini` that exists, whatever it holds, then
+ *    `pyproject.toml` with a `[tool.pytest]` or `[tool.pytest.ini_options]`
+ *    table, `tox.ini` with `[pytest]`, `setup.cfg` with `[tool:pytest]`.
+ *  - Pyright and BasedPyright take `pyrightconfig.json`, and their
+ *    `pyproject.toml` tables only without one. The `extraPaths` of one
+ *    execution environment are that environment's, and are not read.
+ *
+ * `read` gives a file of the folder by name, or null. Exported for the tests.
+ */
+export function declaredPythonImportPaths(read: (name: string) => string | null): string[] {
+  const out: string[] = [];
+  for (const written of [...pytestPythonPath(read), ...pyrightExtraPaths(read)]) {
+    if (written && !out.includes(written)) out.push(written);
+  }
   return out;
 }
+
+/**
+ * The config files of the tools themselves, which {@link
+ * declaredPythonImportPaths} reads beside the two build configs. For the top
+ * of the project a sync asks the disk for these, not its memo of what exists,
+ * so that one added there since the last sync is found by the next.
+ */
+export const PYTHON_TOOL_CONFIGS: ReadonlySet<string> = new Set([
+  'pytest.toml', '.pytest.toml', 'pytest.ini', '.pytest.ini', 'tox.ini', 'pyrightconfig.json',
+]);
+
+/** The bodies of the tables of `content` named one of `names`; none for a file that is not there. */
+function tableBodies(content: string | null, names: readonly string[]): string[] {
+  if (!content) return [];
+  return iniTables(content).filter(([name]) => names.includes(name)).map(([, body]) => body);
+}
+
+/** pytest's `pythonpath`, from the one config file pytest takes ({@link declaredPythonImportPaths}). */
+function pytestPythonPath(file: (name: string) => string | null): string[] {
+  const toml = (bodies: string[]): string[] => bodies.flatMap((body) => tomlPathList(body, 'pythonpath', true));
+  const ini = (bodies: string[]): string[] => bodies.flatMap((body) => iniPathList(body));
+  for (const name of ['pytest.toml', '.pytest.toml']) {
+    const text = file(name);
+    if (text !== null) return toml(tableBodies(text, ['pytest']));
+  }
+  for (const name of ['pytest.ini', '.pytest.ini']) {
+    const text = file(name);
+    if (text !== null) return ini(tableBodies(text, ['pytest']));
+  }
+  // The other three are pytest's only with its table in them.
+  const pyproject = tableBodies(file('pyproject.toml'), ['tool.pytest', 'tool.pytest.ini_options']);
+  if (pyproject.length > 0) return toml(pyproject);
+  const tox = tableBodies(file('tox.ini'), ['pytest']);
+  if (tox.length > 0) return ini(tox);
+  return ini(tableBodies(file('setup.cfg'), ['tool:pytest']));
+}
+
+/** Pyright's and BasedPyright's project-wide `extraPaths` ({@link declaredPythonImportPaths}). */
+function pyrightExtraPaths(file: (name: string) => string | null): string[] {
+  const json = file('pyrightconfig.json');
+  if (json !== null) {
+    // Pyright reads it as JSON with comments and trailing commas.
+    const config: unknown = parseJsonc(json, [], { allowTrailingComma: true });
+    const extra = config && typeof config === 'object' ? (config as { extraPaths?: unknown }).extraPaths : null;
+    return Array.isArray(extra) ? extra.filter((item): item is string => typeof item === 'string') : [];
+  }
+  return tableBodies(file('pyproject.toml'), ['tool.pyright', 'tool.basedpyright']).flatMap((body) =>
+    tomlPathList(body, 'extraPaths', false)
+  );
+}
+
+/** Where the value of each key {@link tomlPathList} reads starts, on a line of a table body. */
+const TOML_PATH_KEYS = {
+  pythonpath: /^[ \t]*["']?pythonpath["']?[ \t]*=[ \t]*/m,
+  extraPaths: /^[ \t]*["']?extraPaths["']?[ \t]*=[ \t]*/m,
+};
+
+/**
+ * The strings of the TOML value of `key` in a table body: the items of an
+ * array, which may run over lines with comments and a trailing comma, or,
+ * where `splitString` says a plain string is a space-separated list (pytest's
+ * `ini_options`, kept in the form of the INI file they replace), its words.
+ */
+function tomlPathList(body: string, key: 'pythonpath' | 'extraPaths', splitString: boolean): string[] {
+  const at = TOML_PATH_KEYS[key].exec(body);
+  if (!at) return [];
+  let i = at.index + at[0].length;
+  /** The string that starts at `i`, leaving `i` past it; null where there is none on that line. */
+  const string = (): string | null => {
+    const quote = body[i];
+    if ((quote !== '"' && quote !== "'") || body.startsWith(quote.repeat(3), i)) return null;
+    let value = '';
+    for (i++; i < body.length; i++) {
+      const ch = body[i]!;
+      if (ch === quote) {
+        i++;
+        return value;
+      }
+      if (ch === '\n' || ch === '\r') return null;
+      // A basic string escapes a backslash or a quote; a literal one escapes nothing.
+      value += ch === '\\' && quote === '"' ? body[++i] ?? '' : ch;
+    }
+    return null;
+  };
+  if (body[i] !== '[') {
+    const one = splitString ? string() : null;
+    return one === null ? [] : one.split(/\s+/).filter(Boolean);
+  }
+  const out: string[] = [];
+  for (i++; i < body.length && body[i] !== ']'; ) {
+    const ch = body[i]!;
+    if (ch === '#') {
+      while (i < body.length && body[i] !== '\n') i++;
+    } else if (ch === ',' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+    } else {
+      const item = string();
+      // Anything else is no path list: keep what was read.
+      if (item === null) break;
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/**
+ * The paths of the INI value of `pythonpath` in a section body, as pytest
+ * reads a list of paths: split on spaces, over the indented lines that
+ * continue the value, with quotes around a path that has a space. A comment
+ * is a line of its own; what follows ` #` on a line is dropped too, which
+ * costs a folder with that name and never adds one.
+ */
+function iniPathList(body: string): string[] {
+  const value = /^pythonpath[ \t]*[=:](.*(?:\r?\n[ \t]+.*)*)/m.exec(body);
+  if (!value) return [];
+  const out: string[] = [];
+  for (const line of value[1]!.split(/\r?\n/)) {
+    const text = line.trim();
+    if (text.startsWith('#') || text.startsWith(';')) continue;
+    for (const word of text.replace(/\s[#;].*$/, '').matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
+      out.push(word[1] ?? word[2] ?? word[3]!);
+    }
+  }
+  return out;
+}
+
+/**
+ * The root a declared import path names, and the folder whose code it
+ * answers. `written` is relative to `service`, the folder of the config, and
+ * may climb out of it (`../code` in `tests/pytest.ini`) but not out of the
+ * repo; an absolute path, a home folder or a variable names nothing the index
+ * holds. The config governs the code of its own folder, so that is the reach
+ * (the whole project, for a config at the top), except for a path through a
+ * folder named as non-project code ({@link PYTHON_NON_PROJECT_DIRS}):
+ * `pythonpath = ["tests/support"]` puts the helpers of the tests on the path
+ * of the tests, and must not make `tests/support/requests.py` the
+ * application's `requests`. Null for a path that names no folder of the repo.
+ */
+function pythonImportRootAt(service: string, written: string): { root: string; reach: string } | null {
+  const rel = written.trim().replace(/\\/g, '/');
+  if (!rel || rel.startsWith('/') || rel.startsWith('~') || /^[A-Za-z]:/.test(rel) || rel.includes('$')) return null;
+  const joined = path.posix.normalize(joinRel(service, rel)).replace(/\/+$/, '');
+  if (joined === '..' || joined.startsWith('../')) return null;
+  const root = joined === '.' ? '' : joined;
+  let reach = service;
+  if (isWithin(root, service)) {
+    const below = service ? root.slice(service.length + 1) : root;
+    let at = service;
+    for (const segment of below.split('/')) {
+      if (!segment) break;
+      at = joinRel(at, segment);
+      if (PYTHON_NON_PROJECT_DIRS.has(segment)) {
+        reach = at;
+        break;
+      }
+    }
+  }
+  return { root, reach };
+}
+
+/**
+ * `[table]` sections of a TOML / INI file, with the body under each. A TOML
+ * `[[array.of.tables]]` header ends the table before it and is kept under its
+ * doubled brackets, so that no key of one of its entries reads as a key of
+ * the table above it.
+ */
+function iniTables(content: string): Array<[string, string]> {
+  // A service's `pyproject.toml` is asked for its tables three times in a
+  // row: for package roots, for pytest and for Pyright.
+  if (lastIniTables?.content === content) return lastIniTables.tables;
+  const out: Array<[string, string]> = [];
+  const headers = [...content.matchAll(/^[ \t]*(\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\])[ \t]*(?:#.*)?$/gm)];
+  headers.forEach((h, i) => {
+    const end = i + 1 < headers.length ? headers[i + 1]!.index! : content.length;
+    const header = h[1]!;
+    const name = header.replace(/^\[+|\]+$/g, '').trim().replace(/["']/g, '');
+    out.push([header.startsWith('[[') ? `[[${name}]]` : name, content.slice(h.index! + h[0].length, end)]);
+  });
+  lastIniTables = { content, tables: out };
+  return out;
+}
+
+/** The last file {@link iniTables} split, and its tables. */
+let lastIniTables: { content: string; tables: Array<[string, string]> } | null = null;
 
 /**
  * The module file at `base` (dir-relative path), in Python's own order: a
@@ -972,14 +1258,14 @@ function pythonModuleOfScript(
   context: ResolutionContext
 ): string | null {
   if (PYTHON_STDLIB_MODULES.has(specifier.split('.')[0]!)) return null;
-  const taken = context.getImportMappings(fromFile, 'python')
-    .filter((imp) => imp.source === specifier && !imp.isNamespace)
+  const taken = importsFrom(context.getImportMappings(fromFile, 'python'), specifier)
+    .filter((imp) => !imp.isNamespace)
     .map((imp) => imp.exportedName);
   if (taken.length === 0) return null;
   for (let dir = importerDir; dir; dir = parentDir(dir)) {
     if (dir !== importerDir && index.packageDirs.has(dir)) continue;
     const file = pythonModuleUnder(dir, relPath, index);
-    if (!file || context.getImportMappings(file, 'python').some((imp) => imp.source === specifier)) continue;
+    if (!file || importsFrom(context.getImportMappings(file, 'python'), specifier).length > 0) continue;
     const defined = new Set(context.getNodesInFile(file).filter(isPythonModuleLevelDef).map((n) => n.name));
     if (taken.every((name) => defined.has(name))) return file;
   }
@@ -994,6 +1280,10 @@ function pythonModuleOfScript(
  * touch; see {@link pythonReopenScope}. Built fresh, not from the memo.
  */
 export function pythonRootFingerprint(context: ResolutionContext): string {
+  return pythonRootFingerprintRoute(undefined, context, undefined);
+}
+
+export function pythonRootFingerprintReference(context: ResolutionContext): string {
   const index = buildPythonModuleIndex(context);
   if (index.files.size === 0) return '';
   const hash = crypto.createHash('sha1');
@@ -1015,6 +1305,13 @@ export function pythonRootFingerprint(context: ResolutionContext): string {
  * resolve.
  */
 export function pythonReopenScope(
+  context: ResolutionContext,
+  changedFiles: string[]
+): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
+  return pythonReopenScopeRoute(undefined, context, undefined, changedFiles);
+}
+
+export function pythonReopenScopeReference(
   context: ResolutionContext,
   changedFiles: string[]
 ): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
@@ -1066,6 +1363,13 @@ export function pythonScriptModuleScope(
   context: ResolutionContext,
   editedFiles: string[]
 ): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
+  return pythonScriptModuleScopeRoute(undefined, context, undefined, editedFiles);
+}
+
+export function pythonScriptModuleScopeReference(
+  context: ResolutionContext,
+  editedFiles: string[]
+): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
   const index = pythonModuleIndex(context);
   const targetFiles: string[] = [];
   const moduleLeaves: string[] = [];
@@ -1103,6 +1407,13 @@ export function pythonScriptModuleScope(
  * its own importers are included too, to a fixed point.
  */
 export function pythonPackageImporters(
+  context: ResolutionContext,
+  initFiles: string[]
+): Map<string, Map<string, string | null>> {
+  return pythonPackageImportersRoute(undefined, context, undefined, initFiles);
+}
+
+export function pythonPackageImportersReference(
   context: ResolutionContext,
   initFiles: string[]
 ): Map<string, Map<string, string | null>> {
@@ -1381,8 +1692,16 @@ function resolveRelativeImport(
   const relativePath = path.relative(projectRoot, basePath).replace(/\\/g, '/');
 
   // Try each extension. `require('..')` up to the project root is its `index.js`.
+  let mainTried = false;
   for (const ext of extensions) {
     if (relativePath === '' && !ext.startsWith('/')) continue;
+    // A directory's `package.json` `main` comes before its index files, as
+    // Node loads a directory (#2964).
+    if (ext.startsWith('/') && !mainTried && FOLDER_MAIN_LANGUAGES.has(language)) {
+      mainTried = true;
+      const main = relativeDirectoryMain(relativePath, language, context);
+      if (main) return main;
+    }
     const candidatePath = relativePath === '' ? ext.slice(1) : relativePath + ext;
     if (context.fileExists(candidatePath)) {
       return candidatePath;
@@ -1395,6 +1714,43 @@ function resolveRelativeImport(
   }
 
   return findSourceForEmittedSpecifier(relativePath, language, context);
+}
+
+/**
+ * The importers whose relative import of a folder reads the folder's
+ * `package.json` `main`, as Node and the bundlers do. Nix (`/default.nix`),
+ * Python (`/__init__.py`) and the rest load a folder their own way.
+ */
+const FOLDER_MAIN_LANGUAGES: ReadonlySet<Language> = new Set<Language>(['javascript', 'typescript', 'tsx', 'jsx']);
+
+/** A `package.json`'s `main`, trimmed; null when it has none or doesn't parse. A leading byte-order mark is skipped, as Node skips it. */
+export function packageJsonMain(text: string): string | null {
+  let main: unknown;
+  try {
+    main = (JSON.parse(text.replace(/^\uFEFF/, '')) as { main?: unknown } | null)?.main;
+  } catch {
+    return null;
+  }
+  return typeof main === 'string' && main.trim() ? main.trim() : null;
+}
+
+/**
+ * The indexed file a directory's `package.json` names as `main`: fastify's
+ * tests `require('..')` for the root's `"main": "fastify.js"`. Null when the
+ * directory has no manifest, no `main`, or one outside the project. A
+ * manifest it reads joins the module-config snapshot, so a sync after an
+ * edit to its `main` resolves the folder's importers again.
+ */
+function relativeDirectoryMain(dir: string, language: Language, context: ResolutionContext): string | null {
+  const manifestPath = dir === '' ? 'package.json' : `${dir}/package.json`;
+  const manifest = context.readFile(manifestPath);
+  if (!manifest) return null;
+  context.noteModuleConfigFile?.(manifestPath);
+  const main = packageJsonMain(manifest);
+  if (!main) return null;
+  const entry = path.posix.normalize(path.posix.join(dir, main));
+  if (entry.startsWith('..') || entry === '.') return null;
+  return indexedTarget(entry, language, context);
 }
 
 /**
@@ -1734,7 +2090,16 @@ export const CPP_COMPILE_DB_FILES = [
 export function loadCppIncludeDirsFromCompileDB(projectRoot: string): string[] | null {
   for (const file of CPP_COMPILE_DB_FILES) {
     const dbPath = path.join(projectRoot, file);
-    if (fs.statSync(dbPath, { throwIfNoEntry: false })?.isFile()) return readCompileDbIncludeDirs(dbPath, projectRoot);
+    let stat: fs.Stats | undefined;
+    try {
+      stat = fs.statSync(dbPath, { throwIfNoEntry: false });
+    } catch (error) {
+      // One that can't be looked at is not there, whatever the reason: a build
+      // folder the user may not enter, a link to itself. The sync's snapshot of
+      // these files counts it the same way (`moduleConfigEntry`).
+      logDebug('Skipping a compile database that cannot be looked at', { file, error: String(error) });
+    }
+    if (stat?.isFile()) return readCompileDbIncludeDirs(dbPath, projectRoot);
   }
   return null;
 }
@@ -1953,7 +2318,10 @@ export function isLuaRequireRef(ref: UnresolvedRef): boolean {
  *
  * PHP resolves includes relative to the including file's directory (the
  * common case for procedural codebases); php.ini `include_path` is not
- * modeled. Callers pass an already-extracted static literal path.
+ * modeled. Callers pass an already-extracted static path: a literal, or one
+ * appended to `__DIR__` / `dirname(__FILE__)`, which the extractor writes as
+ * `./x.php` or `../x.php` relative to the including file (#3298), or one
+ * appended to `$_SERVER['DOCUMENT_ROOT']`, written behind PHP_DOCUMENT_ROOT.
  */
 function resolvePhpIncludePath(
   includePath: string,
@@ -1961,10 +2329,27 @@ function resolvePhpIncludePath(
   context: ResolutionContext
 ): string | null {
   const projectRoot = context.getProjectRoot();
+  // The web server's root is in its own configuration, not the project's
+  // code (#3298): a `codegraph.json` `webRoot` names it, or the project's own
+  // includes show it clearly enough (php-web-root.ts). A guess at the project
+  // root would link `public/index.php`'s include of
+  // `$_SERVER['DOCUMENT_ROOT'] . '/config.php'` to the root's config.php,
+  // not the public/config.php PHP loads, so with neither it links nothing.
+  // Loaded exactly as written, like `./x`, and never outside the project.
+  if (includePath.startsWith(`${PHP_DOCUMENT_ROOT}/`)) {
+    const webRoot = context.getPhpWebRoot ? context.getPhpWebRoot(fromFile) : loadWebRoot(projectRoot);
+    if (webRoot === null) return null;
+    const target = underWebRoot(webRoot, includePath.slice(PHP_DOCUMENT_ROOT.length + 1));
+    return target !== null && context.fileExists(target) ? target : null;
+  }
   const fromDir = path.dirname(path.join(projectRoot, fromFile));
   const basePath = path.resolve(fromDir, includePath);
   const relativePath = path.relative(projectRoot, basePath).replace(/\\/g, '/');
   if (context.fileExists(relativePath)) return relativePath;
+  // A path anchored to the file's own directory (`./x`, `../x`, as the
+  // extractor writes `__DIR__ . '/x'`) is loaded exactly as written: PHP adds
+  // no extension, so `__DIR__ . '/settings.local'` is never settings.local.php.
+  if (includePath.startsWith('./') || includePath.startsWith('../')) return null;
   // The literal may omit the .php extension (e.g. include "config").
   for (const ext of EXTENSION_RESOLUTION.php ?? []) {
     if (context.fileExists(relativePath + ext)) return relativePath + ext;
@@ -1980,10 +2365,10 @@ export function extractImportMappings(
   content: string,
   language: Language
 ): ImportMapping[] {
-  const mappings: ImportMapping[] = [];
-
+  // Each language's list is handed on as it is. Spread into a `push`, a
+  // file of some hundred thousand imports overflowed the stack.
   if (language === 'typescript' || language === 'javascript' || language === 'tsx' || language === 'jsx' || language === 'arkts') {
-    mappings.push(...extractJSImports(content));
+    return extractJSImports(content);
   } else if (language === 'svelte' || language === 'vue' || language === 'astro') {
     // Svelte/Vue single-file components import via plain ES6 inside their
     // `<script>` block (Astro: the `---` frontmatter). Without this, a
@@ -1994,20 +2379,20 @@ export function extractImportMappings(
     // component's real name, yielding a false 0 callers (#629). The ES6
     // import regex only matches `import … from '…'`, so running it over the
     // whole SFC (markup + styles included) is safe.
-    mappings.push(...extractJSImports(content));
+    return extractJSImports(content);
   } else if (language === 'python') {
-    mappings.push(...extractPythonImports(stripCommentsForRegex(content, 'python')));
+    return extractPythonImports(stripCommentsForRegex(content, 'python'));
   } else if (language === 'go') {
-    mappings.push(...extractGoImports(content));
+    return extractGoImports(content);
   } else if (language === 'java' || language === 'kotlin') {
-    mappings.push(...extractJavaImports(content));
+    return extractJavaImports(content);
   } else if (language === 'php') {
-    mappings.push(...extractPHPImports(content));
+    return extractPHPImports(content);
   } else if (language === 'c' || language === 'cpp') {
-    mappings.push(...extractCppImports(content));
+    return extractCppImports(content);
   }
 
-  return mappings;
+  return [];
 }
 
 /** A JavaScript identifier — `$`, `_` and Unicode letters included. Use with the `u` flag. */
@@ -2198,6 +2583,12 @@ function extractJSImports(content: string): ImportMapping[] {
   const requireRegex = /(?:\b(?:const|let|var)\s+|,\s*)(?:([A-Za-z_$][\w$]*)|{([^}]+)})\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)(?:\s*\.\s*([A-Za-z_$][\w$]*))?/g;
   while ((match = requireRegex.exec(content)) !== null) {
     const [, defaultName, destructured, source, member] = match;
+    // `const app = require('./app')(opts)` holds what the module's export
+    // returns, not the module: a member of it is no export of the module's
+    // (the call's type, when known, is read where the local is declared). A
+    // package's call result stays bound to the package, which keeps a name
+    // match off it, as before.
+    if (source!.startsWith('.') && /^\s*\(/.test(content.slice(requireRegex.lastIndex, requireRegex.lastIndex + 40))) continue;
 
     if (defaultName) {
       mappings.push({
@@ -2657,7 +3048,7 @@ function extractPythonReExports(content: string): ReExport[] {
  * `qualifiedName` index instead — populated by the package_header /
  * package_declaration namespace wrappers in the extractor.
  */
-export function resolveJvmImport(
+export function resolveJvmImportReference(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
@@ -2801,7 +3192,7 @@ function pickJvmDeclaration(declarations: Node[], ref: UnresolvedRef): Node {
  * undefined means this is not an imported static call; null means the import
  * owns the call but its method is unavailable, so name fallbacks must not guess.
  */
-export function resolvePhpImportedStaticCall(
+export function resolvePhpImportedStaticCallReference(
   ref: UnresolvedRef,
   context: ResolutionContext,
 ): ResolvedRef | null | undefined {
@@ -2880,7 +3271,7 @@ export function isJsPathImportRef(ref: UnresolvedRef): boolean {
 function isJsBareModuleRef(ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (ref.referenceKind !== 'imports' || !ESM_IMPORT_LANGUAGES.has(ref.language) || isJsPathSpecifier(ref.referenceName)) return false;
   const imports = context.getImportMappings(ref.filePath, ref.language);
-  return imports.some((m) => m.source === ref.referenceName) && !imports.some((m) => m.localName === ref.referenceName);
+  return importsFrom(imports, ref.referenceName).length > 0 && importsBoundTo(imports, ref.referenceName).length === 0;
 }
 
 /**
@@ -2913,7 +3304,7 @@ const PHP_CLASS_NAME_REFS: ReadonlySet<string> = new Set(['instantiates', 'exten
  * class inherits); null means it is but no single project class has that name
  * — it lives outside the project — so name fallbacks must not guess.
  */
-export function resolvePhpQualifiedClassRef(
+export function resolvePhpQualifiedClassRefReference(
   ref: UnresolvedRef,
   context: ResolutionContext,
 ): ResolvedRef | null | undefined {
@@ -2989,7 +3380,7 @@ const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
  * package's or a global the project doesn't declare, or has no such member —
  * so name fallbacks must not guess.
  */
-export function resolveTsQualifiedTypeRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+export function resolveTsQualifiedTypeRefReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.referenceKind !== 'references' || !ESM_IMPORT_LANGUAGES.has(ref.language) || !TS_JS_FILE.test(ref.filePath)) return undefined;
   const qualifier = typeQualifier(ref, context);
   if (!qualifier) return undefined;
@@ -3152,7 +3543,7 @@ function typesFirst(a: Node, b: Node): number {
 function declarationsIn(file: string, scope: string[], name: string, context: ResolutionContext): Node[] {
   const blocks = namespaceBlocks(file, context);
   const want = scope.join('.');
-  return (context.getNodesInFileNamed?.(file, name) ?? context.getNodesInFile(file).filter((n) => n.name === name))
+  return (context.getNodesInFileNamed?.(file, name) ?? nodesNamed(context, file, name).filter((n) => n.name === name))
     .filter((n) => n.qualifiedName === name && MEMBER_DECLARATION_KINDS.has(n.kind) && (innermostBlock(n, blocks)?.path ?? '') === want)
     .sort(typesFirst);
 }
@@ -3230,7 +3621,68 @@ function namespaceExportModule(
   return null;
 }
 
-export function resolveViaImport(
+/**
+ * A reference resolved through the imports of the file it is written in: the
+ * reference below, answered by the native kernel's port where it is loaded
+ * (codegraph-kernel/src/resolve/via_import.rs; kernel-route.ts, `routed`).
+ * The function has no first refusal of its own that the reference alone
+ * shows (every branch asks the context), so the gate passes every reference,
+ * and `null` is its answer when nothing resolves.
+ */
+export const resolveViaImport: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null = routed(
+  'resolveViaImport',
+  () => true,
+  (ref, context) => resolveViaImportReference(ref, context),
+  null,
+);
+
+// The name matcher's functions the port of resolveViaImport calls back, until
+// the name-matching packages port them (codegraph-kernel/src/resolve/context.rs,
+// `HELPERS`): each is the reference's own function, run for the run's
+// reference and through the same context view. Arguments arrive as JSON (a
+// node as its handle in the route, so the very object is handed on); answers
+// leave as JSON (`undefined` as itself, a result without `original`, a node as
+// its id, a set as its list, a pattern as `[source, flags]`).
+const helperArgs = (a: string | null): unknown[] => (a === null ? [] : (JSON.parse(a) as unknown[]));
+const asJson = (v: unknown): string | undefined => (v === undefined ? undefined : JSON.stringify(v));
+registerHostHelper('goRefQualifier', (_a, ref, context) => asJson(goRefQualifier(ref, context)));
+registerHostHelper('isKotlinExtensionInScope', (a, ref, context) =>
+  JSON.stringify(isKotlinExtensionInScope(nodeOfHelperArg(JSON.parse(a!)), ref, context)));
+registerHostHelper('localReceiverTypePatterns', (a) => {
+  const [language, receiver] = helperArgs(a) as [Language, string];
+  return JSON.stringify(localReceiverTypePatterns(language, receiver).map((p) => [p.source, p.flags]));
+});
+registerHostHelper('pythonFunctionImportKeys', (a, _ref, context) => {
+  const [name, filePath] = helperArgs(a) as [string, string];
+  return JSON.stringify([...pythonFunctionImportKeys(name, filePath, context)]);
+});
+registerHostHelper('pythonFunctionModuleAlias', (a, ref, context) => JSON.stringify(pythonFunctionModuleAlias(JSON.parse(a!) as string, ref, context)));
+registerHostHelper('pythonModuleImportKeys', (a, _ref, context) => {
+  const [name, filePath] = helperArgs(a) as [string, string];
+  return JSON.stringify([...pythonModuleImportKeys(name, filePath, context)]);
+});
+registerHostHelper('pythonReceiverBinding', (a, ref, context) => JSON.stringify(pythonReceiverBinding(JSON.parse(a!) as string, ref, context)));
+registerHostHelper('resolveMethodOnType', (a, ref, context) => {
+  const [typeName, member, confidence, resolvedBy, declaring] = helperArgs(a) as [string, string, number, ResolvedRef['resolvedBy'], string | null];
+  return helperResolved(resolveMethodOnType(typeName, member, ref, context, confidence, resolvedBy, declaring ?? undefined), ref);
+});
+registerHostHelper('resolveObjectLiteralBinding', (a, ref, context) => {
+  const [node, member] = helperArgs(a) as [unknown, string];
+  return helperResolved(resolveObjectLiteralBinding(nodeOfHelperArg(node), member, ref, context), ref);
+});
+registerHostHelper('resolveObjectLiteralMember', (a, ref, context) => {
+  const [node, member, confidence, resolvedBy] = helperArgs(a) as [unknown, string, number, ResolvedRef['resolvedBy']];
+  return helperResolved(resolveObjectLiteralMember(nodeOfHelperArg(node), member, ref, context, confidence, resolvedBy), ref);
+});
+registerHostHelper('retargetSelfOverload', (a, ref, context) =>
+  helperResolved(retargetSelfOverload({ original: ref, ...(JSON.parse(a!) as Omit<ResolvedRef, 'original'>) }, ref, context), ref));
+registerHostHelper('rustPathTarget', (_a, ref, context) => JSON.stringify(rustPathTarget(ref, context)?.id ?? null));
+registerHostHelper('tsImportedTypeFile', (a, ref, context) => {
+  const [written, filePath, language] = helperArgs(a) as [string, string, Language];
+  return asJson(tsImportedTypeFile(written, { ...ref, filePath, language }, context));
+});
+
+export function resolveViaImportReference(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
@@ -3457,7 +3909,7 @@ export function resolveViaImport(
   }
 
   // Check if the reference name matches any import
-  for (const imp of imports) {
+  for (const imp of importsReadBy(imports, ref.referenceName)) {
     if (imp.localName === ref.referenceName || ref.referenceName.startsWith(imp.localName + '.')) {
       // Resolve the import path
       // Python absolute and relative specifiers alike resolve here, from the
@@ -3702,6 +4154,10 @@ const LAST_NAME_KINDS: ReadonlySet<string> = new Set(['references', 'extends', '
  * count for the file (see declaringFileAnswers).
  */
 export function reachesAmbientModule(ref: UnresolvedRef, specifier: string, declaringFile: string, context: ResolutionContext): boolean {
+  return reachesAmbientModuleRoute(ref, context, undefined, specifier, declaringFile);
+}
+
+export function reachesAmbientModuleReference(ref: UnresolvedRef, specifier: string, declaringFile: string, context: ResolutionContext): boolean {
   const answers = declaringFileAnswers(declaringFile, ref.filePath, context);
   if (answers && isInModuleBlock(ref.filePath, ref.line, ref.column ?? 0, specifier, context)) return true;
   const mappings = context.getImportMappings(ref.filePath, ref.language);
@@ -3836,7 +4292,7 @@ function resolvePythonModuleMember(
     return target ? { original: ref, targetNodeId: target.id, confidence: 0.85, resolvedBy: 'import' } : null;
   }
 
-  for (const imp of imports) {
+  for (const imp of pythonMemberImports(imports, receiver, ref.referenceName)) {
     // `import pkg.mod` binds `pkg`, so a call spells the whole path out —
     // `pkg.mod.func()`. The mapping names the module by its last segment, which
     // never matches that receiver; match the full dotted source instead.
@@ -4037,8 +4493,7 @@ function resolveModuleImportToFile(
   if (ref.referenceKind !== 'imports') return null;
   if (ref.referenceName.includes('.')) return null;
 
-  for (const imp of imports) {
-    if (imp.localName !== ref.referenceName) continue;
+  for (const imp of importsBoundTo(imports, ref.referenceName)) {
 
     let modulePath: string;
     if (imp.isNamespace || imp.isDefault) {
@@ -4233,7 +4688,7 @@ function resolveJavaImportedReference(
 ): ResolvedRef | null {
   if (imports.length === 0) return null;
 
-  for (const imp of imports) {
+  for (const imp of importsReadBy(imports, ref.referenceName)) {
     const matchesBare = imp.localName === ref.referenceName;
     const matchesQualified = ref.referenceName.startsWith(imp.localName + '.');
     if (!matchesBare && !matchesQualified) continue;
@@ -4710,6 +5165,14 @@ export function isBoundToOutOfRepoImport(
   context: ResolutionContext,
   target?: Node | null
 ): boolean {
+  return isBoundToOutOfRepoImportRoute(ref, context, undefined, target);
+}
+
+export function isBoundToOutOfRepoImportReference(
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  target?: Node | null
+): boolean {
   const name = ref.referenceName;
   if (name.includes('::') || name.includes('.')) return false; // qualified refs resolve by path
 
@@ -4786,6 +5249,10 @@ export function isBoundToOutOfRepoImport(
  * only. `readContext` is the one the attempt to resolve `ref` read it in.
  */
 export function importBindingTail(ref: UnresolvedRef, context: ResolutionContext, readContext: ResolutionContext = context): string | undefined {
+  return importBindingTailRoute(ref, context, readContext, readContext);
+}
+
+export function importBindingTailReference(ref: UnresolvedRef, context: ResolutionContext, readContext: ResolutionContext = context): string | undefined {
   if (ref.language === 'python') return pythonImportBindingTail(ref, context);
   if (!ESM_IMPORT_LANGUAGES.has(ref.language)) return undefined;
   // An import's dotted name is a path, not a member.
@@ -4793,7 +5260,7 @@ export function importBindingTail(ref: UnresolvedRef, context: ResolutionContext
   const name = receiver ?? ref.referenceName;
   if (!receiver && !IDENTIFIER.test(name)) return undefined;
   const mappings = context.getImportMappings(ref.filePath, ref.language);
-  let binding = mappings.find((m) => m.localName === name);
+  let binding = importsBoundTo(mappings, name)[0];
   if (!binding && receiver && ref.referenceKind === 'calls') {
     // A receiver typed through another file's signature — a callback's
     // parameter, a call's result — waits for that file, whose edit may
@@ -4853,7 +5320,7 @@ export function importBindingTail(ref: UnresolvedRef, context: ResolutionContext
  */
 function pythonImportBindingTail(ref: UnresolvedRef, context: ResolutionContext): string | undefined {
   if (!IDENTIFIER.test(ref.referenceName)) return undefined;
-  const binding = context.getImportMappings(ref.filePath, 'python').find((m) => m.localName === ref.referenceName);
+  const binding = importsBoundTo(context.getImportMappings(ref.filePath, 'python'), ref.referenceName)[0];
   if (!binding || isExternalImport(binding.source, 'python', context)) return undefined;
   const declared = binding.isNamespace ? binding.source.slice(binding.source.lastIndexOf('.') + 1) : binding.exportedName;
   if (declared === binding.localName && (binding.isNamespace || !isProjectPythonModule(binding.source, context))) return undefined;
@@ -4949,6 +5416,10 @@ function localTypeBinding(receiver: string, ref: UnresolvedRef, context: Resolut
  * The lookup resolveViaImport makes for that binding, memoized with it.
  */
 export function moduleDefaultExport(filePath: string, language: Language, context: ResolutionContext): Node | undefined {
+  return moduleDefaultExportRoute(undefined, context, undefined, filePath, language);
+}
+
+export function moduleDefaultExportReference(filePath: string, language: Language, context: ResolutionContext): Node | undefined {
   return findExportedSymbol(filePath, { isDefault: true, isNamespace: false, exportedName: 'default', memberName: null }, language, context, new Set());
 }
 
@@ -4970,3 +5441,172 @@ export function isModuleBindingName(name: string): boolean {
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 /** The receiver of a direct member reference: `store` of `store.get`, none of `store.get().then` or `a.b.c`. */
 const MEMBER_RECEIVER = /^([A-Za-z_$][\w$]*)\.[A-Za-z_$][\w$]*$/;
+
+// ---------------------------------------------------------------------------
+// The rest of the import resolver: the functions the resolver calls from this module, answered by the native
+// kernel's port where it is loaded (codegraph-kernel/src/resolve/import_rest.rs,
+// import_rest_python.rs; kernel-route.ts, `routed` and `routedJson`). Each
+// `…Reference` above is the definition; each gate is the function's own first
+// refusals that read the reference alone.
+
+/** `resolveJvmImport`'s first refusals: a Java or Kotlin import whose name has a `.` past its start and no `.*` end. */
+function jvmImportGate(ref: UnresolvedRef): boolean {
+  if (ref.referenceKind !== 'imports' || (ref.language !== 'java' && ref.language !== 'kotlin')) return false;
+  const lastDot = ref.referenceName.lastIndexOf('.');
+  return lastDot > 0 && ref.referenceName.substring(lastDot + 1) !== '*';
+}
+export const resolveJvmImport: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null =
+  routed('resolveJvmImport', jvmImportGate, resolveJvmImportReference, null);
+
+export const resolvePhpImportedStaticCall: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
+  'resolvePhpImportedStaticCall',
+  (ref) => ref.language === 'php' && ref.referenceKind === 'calls' && /^(\w+)\.(\w+)$/.test(ref.referenceName),
+  resolvePhpImportedStaticCallReference,
+  undefined,
+);
+
+export const resolvePhpQualifiedClassRef: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
+  'resolvePhpQualifiedClassRef',
+  (ref) => ref.language === 'php' && (ref.referenceKind === 'calls'
+    ? !/^\(\s*new\s/i.test(ref.referenceName) && /^(.*\\[^\\.:]+)(?:\.|::)(\w+)$/.test(ref.referenceName)
+    : PHP_CLASS_NAME_REFS.has(ref.referenceKind) && ref.referenceName.includes('\\')),
+  resolvePhpQualifiedClassRefReference,
+  undefined,
+);
+
+export const resolveTsQualifiedTypeRef: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
+  'resolveTsQualifiedTypeRef',
+  (ref) => ref.referenceKind === 'references' && ESM_IMPORT_LANGUAGES.has(ref.language) && TS_JS_FILE.test(ref.filePath),
+  resolveTsQualifiedTypeRefReference,
+  undefined,
+);
+
+const asBoolean = (v: boolean): string => JSON.stringify(v);
+const asStringOrUndefined = (v: string | undefined): string | undefined => (v === undefined ? undefined : JSON.stringify(v));
+type Scope = { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] };
+
+/** No refusal reads the reference alone: the first step asks the context (`declaringFileAnswers` reads a package.json). */
+const reachesAmbientModuleRoute = routedJson<[string, string], boolean>(
+  'reachesAmbientModule',
+  { withRef: true, gate: () => true, notMine: false, args: (specifier: string, declaringFile: string) => [specifier, declaringFile], answer: asBoolean, decode: (v) => v as boolean },
+  (ref, context, specifier: string, declaringFile: string) => reachesAmbientModuleReference(ref!, specifier, declaringFile, context),
+);
+
+const isBoundToOutOfRepoImportRoute = routedJson<[(Node | null)?], boolean>(
+  'isBoundToOutOfRepoImport',
+  {
+    withRef: true,
+    // A qualified name, or a language that is neither Rust, Python nor an ES module's: false at once.
+    gate: (ref) => !ref!.referenceName.includes('::') && !ref!.referenceName.includes('.') &&
+      (ref!.language === 'rust' || ref!.language === 'python' || ESM_IMPORT_LANGUAGES.has(ref!.language)),
+    notMine: false,
+    // Only the target's file and whether there is one are read.
+    args: (target?: Node | null) => [target ? { filePath: target.filePath } : null],
+    answer: asBoolean,
+    decode: (v) => v as boolean,
+  },
+  (ref, context, target?: Node | null) => isBoundToOutOfRepoImportReference(ref!, context, target),
+);
+
+const importBindingTailRoute = routedJson<[ResolutionContext], string | undefined>(
+  'importBindingTail',
+  {
+    withRef: true,
+    // Python with an identifier; an ES module's language with an identifier or (but for an import) a direct member of one.
+    gate: (ref) => (ref!.language === 'python' ? IDENTIFIER.test(ref!.referenceName)
+      : ESM_IMPORT_LANGUAGES.has(ref!.language) &&
+        ((ref!.referenceKind !== 'imports' && MEMBER_RECEIVER.test(ref!.referenceName)) || IDENTIFIER.test(ref!.referenceName))),
+    notMine: undefined as string | undefined,
+    // The read context crosses as the route's second context (its helper reads through it), not as JSON.
+    args: (_readContext: ResolutionContext) => [],
+    answer: asStringOrUndefined,
+    decode: (v) => v as string | undefined,
+  },
+  (ref, context, readContext: ResolutionContext) => importBindingTailReference(ref!, context, readContext),
+);
+
+/** Strings in, a node out: no refusal before the export walk, which asks the context. */
+const moduleDefaultExportRoute = routedJson<[string, Language], Node | undefined>(
+  'moduleDefaultExport',
+  {
+    withRef: false,
+    gate: () => true,
+    notMine: undefined as Node | undefined,
+    args: (filePath: string, language: Language) => [filePath, language],
+    answer: (v) => (v === undefined ? undefined : JSON.stringify(v)),
+    decode: (v, context) => (v === undefined ? undefined : nodeOfAnswer(v, context)),
+  },
+  (_ref, context, filePath: string, language: Language) => moduleDefaultExportReference(filePath, language, context),
+);
+
+/** A context in, a string out: the index is built before any refusal. */
+const pythonRootFingerprintRoute = routedJson<[], string>(
+  'pythonRootFingerprint',
+  { withRef: false, gate: () => true, notMine: '', args: () => [], answer: (v: string) => JSON.stringify(v), decode: (v) => v as string },
+  (_ref, context) => pythonRootFingerprintReference(context),
+);
+
+const scopeRoute = (name: string, reference: (context: ResolutionContext, files: string[]) => Scope) => routedJson<[string[]], Scope>(
+  name,
+  { withRef: false, gate: () => true, notMine: { targetFiles: [], sourceDirs: [], moduleLeaves: [] } as Scope, args: (files: string[]) => [files], answer: (v: Scope) => JSON.stringify(v), decode: (v) => v as Scope },
+  (_ref, context, files: string[]) => reference(context, files),
+);
+const pythonReopenScopeRoute = scopeRoute('pythonReopenScope', pythonReopenScopeReference);
+const pythonScriptModuleScopeRoute = scopeRoute('pythonScriptModuleScope', pythonScriptModuleScopeReference);
+
+const pythonPackageImportersRoute = routedJson<[string[]], Map<string, Map<string, string | null>>>(
+  'pythonPackageImporters',
+  {
+    withRef: false,
+    gate: () => true,
+    notMine: new Map() as Map<string, Map<string, string | null>>,
+    args: (initFiles: string[]) => [initFiles],
+    answer: (v: Map<string, Map<string, string | null>>) => jsonAnswer(v),
+    decode: (v) => v as Map<string, Map<string, string | null>>,
+  },
+  (_ref, context, initFiles: string[]) => pythonPackageImportersReference(context, initFiles),
+);
+
+// The name matcher's functions this closure calls back from the rest of the import resolver, until the
+// name-matching packages port them: each the reference's own function, run
+// for the run's reference; `jsReceiverTypeFile` through the second context
+// `importBindingTail` was handed.
+registerHostHelper('tsGlobalScope', (a, _ref, context) => {
+  const scope = tsGlobalScope(JSON.parse(a!) as string, context);
+  return JSON.stringify(scope ? [...scope.importAliases] : null);
+});
+registerHostHelper('isRustNameFromStd', (_a, ref, context) => JSON.stringify(isRustNameFromStd(ref, context)));
+registerHostHelper('jsReceiverTypeFile', (a, ref, _context, second) => asJson(jsReceiverTypeFile(JSON.parse(a!) as string, ref, second)));
+registerHostHelper('inferLocalReceiverType', (a, ref, context) => {
+  const decl: { raw?: string } = {};
+  const type = inferLocalReceiverType(JSON.parse(a!) as string, ref, context, decl);
+  return JSON.stringify([type ?? null, decl.raw ?? null]);
+});
+
+/**
+ * Test support: the functions and tables of this module that the native
+ * kernel's port of `resolveImportPath` is held to one by one
+ * (codegraph-kernel/src/resolve/import_path.rs, python_modules.rs;
+ * __tests__/kernel-resolve-import-path.test.ts). Nothing else reads it.
+ */
+export const IMPORT_PATH_INTERNALS_FOR_TESTS = {
+  EXTENSION_RESOLUTION,
+  PYTHON_STDLIB_MODULES,
+  PYTHON_NON_PROJECT_DIRS,
+  PYTHON_MODULE_LEVEL_KINDS,
+  C_CPP_STDLIB_HEADERS,
+  ESM_IMPORT_LANGUAGES,
+  FOLDER_MAIN_LANGUAGES,
+  EMITTED_SPECIFIER_LANGUAGES,
+  EMITTED_TO_SOURCE_EXTENSIONS,
+  iniTables,
+  tomlPathList,
+  iniPathList,
+  pythonImportRootAt,
+  pyrightExtraPaths,
+  declaredPythonRoots,
+  builtSourcesOf,
+  /** The entries of `importPathMemos` and `cppIncludeSearches` the reference holds for `context`. */
+  importMemoEntries: (context: ResolutionContext): number =>
+    (importPathMemos.get(context)?.size ?? 0) + (cppIncludeSearches.get(context)?.size ?? 0),
+};

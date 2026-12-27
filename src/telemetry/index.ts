@@ -32,10 +32,19 @@ const randomUUID = (): string => (require('crypto') as typeof import('crypto')).
 export const TELEMETRY_ENDPOINT = 'https://telemetry.getcodegraph.com/v1/events';
 export const TELEMETRY_DOCS = 'https://github.com/colbymchenry/codegraph/blob/main/TELEMETRY.md';
 
-// v2: dropped the `sqlite_backend` field from the `index` event — node:sqlite is
-// now the only backend (the better-sqlite3-native / wasm-fallback split is gone),
-// so the value was a constant carrying no signal. See TELEMETRY.md.
-const SCHEMA_VERSION = 2;
+/**
+ * The version of what is sent, bumped when TELEMETRY.md's list of fields changes.
+ * v2 dropped the `sqlite_backend` field from the `index` event: node:sqlite is the
+ * only backend, so the value was a constant carrying no signal. v3 added the
+ * envelope's `container`.
+ */
+const SCHEMA_VERSION = 3;
+/**
+ * The version of a line in the on-disk queue. Its own number: a queue written by
+ * the release before an upgrade is still read by the one after it, and a new
+ * envelope field is no reason to drop a day of counts.
+ */
+const QUEUE_VERSION = 2;
 const MAX_BUFFER_BYTES = 256 * 1024;
 const MAX_EVENTS_PER_REQUEST = 100;
 const DEFAULT_FLUSH_TIMEOUT_MS = 1500;
@@ -99,7 +108,7 @@ interface ConfigFile {
 export interface TelemetryStatus {
   enabled: boolean;
   /** What decided the current state — mirrors the precedence order. */
-  decidedBy: 'DO_NOT_TRACK' | 'CODEGRAPH_TELEMETRY' | 'config' | 'default';
+  decidedBy: 'DO_NOT_TRACK' | 'CODEGRAPH_TELEMETRY' | 'dev-build' | 'config' | 'default';
   machineId: string | null;
   configPath: string;
 }
@@ -161,7 +170,7 @@ function parseLines(text: string): BufferLine[] {
     if (!raw.trim()) continue;
     try {
       const parsed = JSON.parse(raw) as BufferLine;
-      if (parsed && typeof parsed === 'object' && parsed.v === SCHEMA_VERSION) lines.push(parsed);
+      if (parsed && typeof parsed === 'object' && parsed.v === QUEUE_VERSION) lines.push(parsed);
     } catch {
       /* skip corrupt line */
     }
@@ -169,15 +178,136 @@ function parseLines(text: string): BufferLine[] {
   return lines;
 }
 
+/**
+ * True when the code in `root` is a source checkout and not a release: the folder
+ * above `dist/` holds the repository (`.git`, a file in a linked worktree), or the
+ * sources it was built from. Neither is in the npm package (`dist`, `scripts`,
+ * `README.md`) or in a release bundle (`dist` and its dependencies).
+ *
+ * A build someone is working on is not a user. Its runs were counted as usage,
+ * and each one started in a fresh home folder (a test sandbox, an agent's scratch
+ * directory) as a machine never seen before.
+ */
+export function isSourceCheckout(root: string = path.resolve(__dirname, '..', '..')): boolean {
+  try {
+    if (fs.existsSync(path.join(root, '.git'))) return true;
+    return fs.existsSync(path.join(root, 'tsconfig.json')) && fs.existsSync(path.join(root, 'src'));
+  } catch {
+    return false;
+  }
+}
+
+/** True for a variable that is set to something other than a spelling of "no". */
+function isSet(value: string | undefined): boolean {
+  return value !== undefined && value !== '' && value !== '0' && value.toLowerCase() !== 'false';
+}
+
+/**
+ * Variables a CI system sets on its build machines. `CI` is the convention, and
+ * several systems do not follow it (Jenkins, TeamCity, Azure Pipelines): their runs
+ * were counted with people's machines.
+ */
+const CI_VARIABLES = [
+  'CI',
+  'CONTINUOUS_INTEGRATION',
+  'GITHUB_ACTIONS',
+  'GITLAB_CI',
+  'BUILDKITE',
+  'CIRCLECI',
+  'TRAVIS',
+  'APPVEYOR',
+  'DRONE',
+  'TF_BUILD',
+  'TEAMCITY_VERSION',
+  'JENKINS_URL',
+  'CODEBUILD_BUILD_ID',
+  'BITBUCKET_BUILD_NUMBER',
+] as const;
+
+/** True when the environment says this is a CI run. An explicit `CI=false` is taken at its word. */
+export function inCi(env: NodeJS.ProcessEnv): boolean {
+  if (env.CI !== undefined && env.CI !== '') return isSet(env.CI);
+  return CI_VARIABLES.some((name) => isSet(env[name]));
+}
+
+/** What inContainer looks at, injectable so that the tests need no container. */
+export interface ContainerProbes {
+  platform: NodeJS.Platform;
+  exists(file: string): boolean;
+  read(file: string): string;
+}
+
+const HOST_PROBES: ContainerProbes = {
+  platform: process.platform,
+  exists: (file) => fs.existsSync(file),
+  read: (file) => fs.readFileSync(file, 'utf8'),
+};
+
+/**
+ * True when this process runs inside a container or a cloud workspace built on
+ * one: a Docker or Podman container, a Kubernetes pod, a GitHub Codespace, a
+ * Gitpod workspace, a VS Code dev container.
+ *
+ * Such a machine usually starts with an empty home folder, so it mints a new
+ * machine id every time it is created, and the dashboard counted each as a
+ * machine never seen before. Sent as one boolean so that they can be told apart;
+ * nothing about the container is read beyond whether there is one, and no name,
+ * id or path of it is sent.
+ *
+ * The signals are the ones the runtimes document, cheapest first:
+ * - variables the platform sets: `CODESPACES`, `GITPOD_WORKSPACE_ID`,
+ *   `REMOTE_CONTAINERS`, `KUBERNETES_SERVICE_HOST`;
+ * - the marker files Docker (`/.dockerenv`) and Podman (`/run/.containerenv`) put
+ *   at the root of every container;
+ * - the runtime named in `/proc/1/cgroup` (cgroup v1), or `/etc/hostname` mounted
+ *   from the runtime's own store (cgroup v2, where the first says nothing).
+ * A virtual machine that is not a container (WSL, a cloud VM, a microVM sandbox)
+ * shows none of them and is not one.
+ */
+export function inContainer(env: NodeJS.ProcessEnv, probes: ContainerProbes = HOST_PROBES): boolean {
+  if (isSet(env.CODESPACES) || isSet(env.REMOTE_CONTAINERS)) return true;
+  if (env.GITPOD_WORKSPACE_ID || env.KUBERNETES_SERVICE_HOST) return true;
+  if (probes.platform !== 'linux') return false;
+  try {
+    if (probes.exists('/.dockerenv') || probes.exists('/run/.containerenv')) return true;
+  } catch {
+    /* fall through to the files below */
+  }
+  try {
+    if (/docker|kubepods|containerd|podman|libpod|lxc/.test(probes.read('/proc/1/cgroup'))) return true;
+  } catch {
+    /* no /proc, or not readable */
+  }
+  try {
+    // "<id> <parent> <dev> <root> <mount point> …": a container's /etc/hostname is a
+    // single file mounted from where its runtime keeps it. On a host it is a file.
+    for (const line of probes.read('/proc/self/mountinfo').split('\n')) {
+      const fields = line.split(' ');
+      if (fields[4] === '/etc/hostname' && /\/(containers|sandboxes|pods)\//.test(fields[3] ?? '')) return true;
+    }
+  } catch {
+    /* no /proc, or not readable */
+  }
+  return false;
+}
+
 export interface TelemetryOptions {
   /** Global state dir; defaults to ~/.codegraph. Tests inject a temp dir. */
   dir?: string;
+  /**
+   * Whether this is a development build, which sends nothing. Looked up from where
+   * the code sits when omitted (isSourceCheckout); tests of a release's behaviour
+   * pass false, since they run from the repository.
+   */
+  devBuild?: boolean;
   fetchImpl?: typeof globalThis.fetch;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   stderr?: (line: string) => void;
   /** Tests opt out so short-lived instances don't pile onto process 'exit'. */
   installExitHook?: boolean;
+  /** Whether this runs in a container. Looked up when first sent (inContainer) if omitted. */
+  container?: boolean;
 }
 
 // One process-level 'exit' listener for ALL instances (in practice: the
@@ -209,8 +339,14 @@ export class Telemetry {
   private exitHookInstalled = false;
   private configCache: ConfigFile | null | undefined; // last observed identity, not a lifetime cache
   private intervalHandle: NodeJS.Timeout | null = null;
+  /** Looked up once, on the first status asked for that the environment does not settle. */
+  private devBuild: boolean | undefined;
+  /** Looked up once, by the first send: nothing on a command's start-up path reads /proc. */
+  private container: boolean | undefined;
 
   constructor(opts: TelemetryOptions = {}) {
+    this.devBuild = opts.devBuild;
+    this.container = opts.container;
     this.dir = opts.dir ?? path.join(os.homedir(), '.codegraph');
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.now = opts.now ?? (() => new Date());
@@ -230,7 +366,8 @@ export class Telemetry {
 
   /**
    * Resolution order (first match wins) — keep in sync with TELEMETRY.md:
-   * DO_NOT_TRACK=1 > CODEGRAPH_TELEMETRY=0|1 > stored config > default on.
+   * DO_NOT_TRACK=1 > CODEGRAPH_TELEMETRY=0|1 > development build (off) >
+   * stored config > default on.
    */
   getStatus(): TelemetryStatus {
     const config = this.readConfig();
@@ -245,6 +382,15 @@ export class Telemetry {
       const on = forced !== '0' && forced.toLowerCase() !== 'false';
       if (!on) this.clearPending();
       return { enabled: on, decidedBy: 'CODEGRAPH_TELEMETRY', machineId, configPath: this.configPath };
+    }
+    // After the environment, so that CODEGRAPH_TELEMETRY=1 can still switch a
+    // checkout on to test telemetry itself; before the stored choice, which was made
+    // for the releases that share this home folder. Only what this process holds is
+    // dropped: the queue on disk may be a release's, and is left for it to send.
+    if (this.devBuild === undefined) this.devBuild = isSourceCheckout();
+    if (this.devBuild) {
+      this.clearPending();
+      return { enabled: false, decidedBy: 'dev-build', machineId, configPath: this.configPath };
     }
     if (config) {
       if (!config.enabled) this.clearPending();
@@ -294,7 +440,7 @@ export class Telemetry {
   /** Recheck shared consent, then increment in memory; no network or writes. */
   recordUsage(kind: UsageKind, name: string, ok: boolean, client?: ClientInfo): void {
     if (!this.isEnabled()) return;
-    const fresh: CountLine = { v: SCHEMA_VERSION, d: this.utcDay(), k: kind, n: name.slice(0, 64), c: 1, e: ok ? 0 : 1 };
+    const fresh: CountLine = { v: QUEUE_VERSION, d: this.utcDay(), k: kind, n: name.slice(0, 64), c: 1, e: ok ? 0 : 1 };
     const cn = client?.name?.slice(0, 64);
     const cv = client?.version?.slice(0, 32);
     if (cn) fresh.cn = cn;
@@ -313,7 +459,7 @@ export class Telemetry {
   /** install / index / uninstall — buffered like everything else. */
   recordLifecycle(event: LifecycleEvent, props: Record<string, unknown>): void {
     if (!this.isEnabled()) return;
-    this.events.push({ v: SCHEMA_VERSION, ev: event, ts: this.now().toISOString(), props });
+    this.events.push({ v: QUEUE_VERSION, ev: event, ts: this.now().toISOString(), props });
     this.ensureExitHook();
   }
 
@@ -573,7 +719,8 @@ export class Telemetry {
       os: process.platform,
       arch: process.arch,
       node_major: parseInt(process.versions.node.split('.')[0] ?? '0', 10),
-      ci: this.env.CI !== undefined && this.env.CI !== '' && this.env.CI !== '0' && this.env.CI !== 'false',
+      ci: inCi(this.env),
+      container: (this.container ??= inContainer(this.env)),
       schema_version: SCHEMA_VERSION,
     };
     const endpoint = this.env.CODEGRAPH_TELEMETRY_ENDPOINT || TELEMETRY_ENDPOINT;

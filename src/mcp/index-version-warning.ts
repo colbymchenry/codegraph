@@ -7,8 +7,9 @@ export interface IndexBuildInfo {
   extractionVersion: number | null;
 }
 
+/** How the note opens, whatever the versions and root: the proxy recognises a daemon's note by it. */
 export const INDEX_VERSION_WARNING_PREFIX =
-  "⚠️ This project's CodeGraph index predates the running extraction engine.";
+  "⚠️ This project's CodeGraph index is out of date:";
 
 /** Per-MCP-client bookkeeping for the one-time stale-index warning. */
 export class IndexVersionWarningState {
@@ -38,13 +39,24 @@ export function formatRunningVersion(): string {
   return `v${CodeGraphPackageVersion.replace(/^v/, '')} (extraction ${EXTRACTION_VERSION})`;
 }
 
-/** Actionable warning prepended to the first successful response for a stale project. */
-export function formatIndexVersionWarning(build: IndexBuildInfo): string {
+/**
+ * The note prepended, once per client per project, to the first successful
+ * response for a project whose index an older engine built. Rebuilding is the
+ * user's decision, so the agent is told to ask now and, on a yes, to run the
+ * rebuild itself; never to rebuild unasked. `projectRoot` is the directory the
+ * rebuild runs in. Keep it in step with the bullet in `server-instructions.ts`.
+ *
+ * The same whoever serves the project, the answering server included:
+ * `codegraph index` stops a shared daemon, and a direct-mode or in-process
+ * fallback server steps aside for it and comes back afterwards (`MCPEngine`).
+ */
+export function formatIndexVersionWarning(build: IndexBuildInfo, projectRoot: string): string {
   return (
-    `${INDEX_VERSION_WARNING_PREFIX} ` +
-    `It was built with ${formatIndexBuildVersion(build)}; the running engine is ` +
-    `CodeGraph ${formatRunningVersion()}. Answers can miss symbols and relationships this ` +
-    "engine adds. Indexing is the user's decision: they can run `codegraph index` in the " +
-    'project to rebuild it.'
+    `${INDEX_VERSION_WARNING_PREFIX} it was built with ${formatIndexBuildVersion(build)} and the ` +
+    `running engine is CodeGraph ${formatRunningVersion()}, so answers can miss symbols and ` +
+    'relationships this engine adds. Ask the user now whether to rebuild it. ' +
+    `If they say yes, run \`codegraph index\` in the project root (${projectRoot}), let it finish, ` +
+    "and carry on with the task. Never rebuild without the user's yes. " +
+    'If they say no, carry on with the answers as they are; this note is not repeated.'
   );
 }

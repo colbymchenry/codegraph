@@ -806,6 +806,9 @@ No layers/special/ungatedModes/addressOfOnly. NAME_STOPLIST applies
 - Defer policy: per-file `has_error()` → `defer:` — **including phantoms**
   (§Grammar prep (a): flag-true with zero ERROR nodes is COMMON in scala-3
   code; trust the flag). wasm recovery is canonical.
+  Since 2026-12-04 Scala is on policy `Ascii` (docs/design/kernel-error-trees.md):
+  an all-ASCII file whose tree has an error, phantoms included, is read
+  natively at parity; only one with a character outside ASCII still defers.
 - MAX_FILE_SIZE (1 MiB) / generated-file skips: shared, nothing
   scala-specific.
 

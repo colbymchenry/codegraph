@@ -206,6 +206,20 @@ export interface Node {
 
   /** When the node was last updated */
   updatedAt: number;
+
+  /**
+   * The members of the object literal this declaration is initialized with,
+   * by name (#3408): what finds one that has no node of its own. Set by
+   * extraction and stored beside the node, in the list a search by name reads
+   * (search/object-member-names.ts); a node read from the index never has it.
+   */
+  objectMembers?: ObjectMemberNames;
+}
+
+/** A declaration's listed members: see search/object-member-names.ts for both strings. */
+export interface ObjectMemberNames {
+  names: string;
+  lines: string;
 }
 
 /**
@@ -303,6 +317,13 @@ export interface IndexHealth {
    * they stay this way until the file (or the parser) changes.
    */
   parseErrors: string[];
+  /**
+   * Source files over the size limit (`MAX_SOURCE_FILE_SIZE_BYTES`): tracked,
+   * never parsed, so the graph holds none of their symbols. Empty on purpose,
+   * and nothing to repair, but reported: a search, a caller list or an impact
+   * report says nothing of what is in them, and silence reads as "not there".
+   */
+  oversize: { path: string; size: number }[];
 }
 
 // =============================================================================
@@ -443,6 +464,14 @@ export interface Subgraph {
 
   /** True when a traversal stopped at its node/edge safety budget. */
   truncated?: boolean;
+
+  /**
+   * The roots that are members the query matched as members (#3408): by name,
+   * by two of its words, or as the only thing it matched. A member of an
+   * object literal is used by nothing the graph records, so what says it
+   * belongs in the answer is this match and not its edges.
+   */
+  memberRoots?: string[];
 }
 
 /** Safety budgets for impact traversal on high-fanout graphs. */
@@ -494,6 +523,22 @@ export interface SearchOptions {
 
   /** Maximum results to return */
   limit?: number;
+
+  /**
+   * Only what the text index holds for the query: no scan of every name for a
+   * substring, and no nearest-name guess, when it holds nothing. For a caller
+   * that asks as a last resort and must not pay for a miss: those two read
+   * every name in the index, tens of milliseconds a word on a large one.
+   */
+  indexedTextOnly?: boolean;
+
+  /**
+   * Also the members object literals list by name (#3408), each as a `field`
+   * node: what a list of matches shows a person or an agent. Such a node is
+   * read from its owner's list and no table holds it, so a caller that goes
+   * on to ask the graph about its results must not ask for these.
+   */
+  listedMembers?: boolean;
 
   /** Offset for pagination */
   offset?: number;
@@ -749,4 +794,24 @@ export interface FindRelevantContextOptions {
    * SEGMENTS the query's words name are seeded here instead.
    */
   seedNames?: string[];
+
+  /**
+   * The query is anchored on names the index defines, so its words are matched
+   * as exact names and no other way: no stem or prefix of a name, no text
+   * search, no camelCase part of a name. Each of those widens a description
+   * into the code it may mean; around an exact name they only add code that
+   * shares a word with it (`goValueIsCall` → a C++ `Call`). The graph around
+   * the matched definitions is gathered as for any query.
+   */
+  exactNamesOnly?: boolean;
+
+  /**
+   * The names an anchored query (`exactNamesOnly`) resolved to definitions,
+   * looked up as exact names beside the ones its words are read as. The
+   * patterns that read a query's words do not read every name the graph holds:
+   * one with a digit in it (`Thing0`, `sha256Hex`, `parseV2`) is none of
+   * camelCase, snake_case or an acronym. The word search used to reach such a
+   * name; with it off, only the caller that resolved the name can hand it in.
+   */
+  exactNames?: string[];
 }

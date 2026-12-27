@@ -28,6 +28,7 @@ import { defaultExportBinding, extractLocalExportAliases } from './alias-binding
 import { isDeclarationFile, scanAmbientModules } from './ambient-modules';
 import { moduleReferenceKeys } from '../db/reference-tail';
 import { objectLiteralMembers } from './name-matcher';
+import { withoutObjectDataMembers } from './object-members';
 
 /**
  * Languages whose import bindings name what their references are written as:
@@ -385,11 +386,23 @@ export function reopenReferencesThroughObjectMembers(
       if (!members) continue;
       declaredAs ??= importedNames(reader.mappings(file.path, file.language));
       const names = new Map<string, Set<string>>();
+      const bind = (filePath: string, name: string): void => {
+        const set = names.get(filePath) ?? new Set<string>();
+        set.add(name);
+        names.set(filePath, set);
+      };
       for (const i of queries.getImportsInto(holder.id, holder.filePath)) {
         if (i.refName === null || !BARREL_LANGUAGES.has(i.language)) continue;
-        const set = names.get(i.filePath) ?? new Set<string>();
-        set.add(i.refName);
-        names.set(i.filePath, set);
+        bind(i.filePath, i.refName);
+      }
+      // The object a module default-exports (#3393), `export default { … }`:
+      // a default import binds it, and its binding links the module's file.
+      if (holder.kind === 'constant' && holder.qualifiedName === 'default') {
+        for (const i of queries.getImportsInto(`file:${holder.filePath}`, holder.filePath)) {
+          if (i.refName === null || !BARREL_LANGUAGES.has(i.language)) continue;
+          const name = i.refName;
+          if (reader.mappings(i.filePath, i.language).some((m) => m.isDefault && m.localName === name)) bind(i.filePath, name);
+        }
       }
       for (const [importer, bound] of names) {
         for (const e of queries.getResolutionEdgesThrough(importer, [...bound])) {
@@ -481,7 +494,7 @@ export function reopenReferencesThroughBarrels(
   if (level.length === 0) return 0;
   const waiting = new Set(queries.getFailedModuleKeys());
   const keys = new Set<string>();
-  const declared = new Set(queries.getNodesByFiles(level.map((module) => module.path)).map((node) => node.name));
+  const declared = new Set(withoutObjectDataMembers(queries.getNodesByFiles(level.map((module) => module.path))).map((node) => node.name));
   // The importers below a barrel, with the names it passes the files on as,
   // and with those of them the files never declare.
   const importers: Importers = new Map();

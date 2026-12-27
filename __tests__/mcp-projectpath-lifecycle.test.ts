@@ -201,7 +201,7 @@ describe('MCP explicit projectPath lifecycle (#1835)', { timeout: 30_000 }, () =
       const response = await engine.getToolHandler().execute('codegraph_search', {
         projectPath: serviceA, query: 'alphaOriginal',
       });
-      expect(JSON.stringify(response)).toContain('rebuild is in progress');
+      expect(JSON.stringify(response)).toContain('index is being built right now');
       // Expected and temporary: guidance, never a tool error that teaches abandonment.
       expect(JSON.stringify(response)).not.toContain('"isError":true');
       expect(opened).toHaveLength(0);

@@ -1,0 +1,10 @@
+%% An OTP application resource file with an error in its properties.
+{application, broken_app,
+ [{description, "An app whose term is broken"},
+  {vsn, "1.0.0"},
+  {registered, [broken_app_sup, ]},
+  {mod, {broken_app_app, []}},
+  {applications, [kernel, stdlib, , crypto, 'ssl']},
+  {included_applications, [inner_app]},
+  {env, [{port, 8080}, {opts, #{}}]}
+ ]}.

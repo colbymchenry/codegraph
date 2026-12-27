@@ -84,8 +84,9 @@ jget() {
 
 day_ago() { node -e 'console.log(new Date(Date.now()-process.argv[1]*864e5).toISOString().slice(0,10))' "$1"; }
 
-# Inside the ingest clamp window (30 days) and outside the cron's 3-day lookback.
-DAY="$(day_ago 5)"
+# Inside the ingest clamp window (30 days) and not a day the cron rolls up again
+# (the last 7, and the ones 14 and 31 days back).
+DAY="$(day_ago 10)"
 RANGE="from=$DAY&to=$DAY"
 
 # ---------------------------------------------------------------------------
@@ -101,8 +102,10 @@ RANGE="from=$DAY&to=$DAY"
 #   m3       linux   arm64  22    1.4.1    TRUE   index([go], <100, <10s)
 #                                                 uninstall([claude])
 #
-# The three deliberate traps:
+# The four deliberate traps:
 #   * m3 is ci=true, so it counts as active but NOT as a production user.
+#   * m3 never ran the installer and no agent ever started the engine on it: it
+#     indexed, as a sandbox does, so it is a machine and not a user.
 #   * tool_calls must SUM the `count` prop (12 + 8 = 20), not count the 2 rows.
 #   * m3's uninstall carries targets=[claude], so a `target` breakdown that forgets
 #     to scope by event would report claude twice.
@@ -181,7 +184,7 @@ echo "summary panel reads back what was ingested"
 S=$(api "summary?$RANGE")
 is "production users (ci machine excluded)" 2 "$(jget "$S" production_users)"
 is "active machines"                        3 "$(jget "$S" active_machines)"
-is "new machines"                           3 "$(jget "$S" new_machines)"
+is "new users: m1 and m2 installed, m3 only indexed" 2 "$(jget "$S" new_users)"
 is "installs"                               2 "$(jget "$S" installs)"
 is "uninstalls"                             1 "$(jget "$S" uninstalls)"
 is "indexing runs"                          3 "$(jget "$S" index_runs)"
@@ -227,7 +230,7 @@ ts() { # ts <desc> <metric> <series-0> [series-1]
   [ $# -ge 4 ] && is "$1 — second series" "$4" "$(jget "$body" datasets.1.data)"
 }
 ts "installs and uninstalls" installs_uninstalls '[2]' '[1]'
-ts "new installs"            new_installs        '[3]'
+ts "new users"               new_installs        '[2]'
 ts "production users"        production_users    '[2]'
 ts "indexing activity"       indexing_activity   '[3]' '[3]'
 ts "tool calls (sums the prop)" tool_calls       '[20]' '[2]'
@@ -244,13 +247,14 @@ is "meta reports the last day ingest stored" "$DAY" "$(jget "$MET" latest_ingest
 # This is the seam: ingest writes the column, the dashboard reads it. If neither
 # writer set it, "activated" here would read 0.
 #
-# Its denominator is FIRST-SEEN MACHINES, not `install` events (api.ts: "a machine
-# that reinstalls does not re-enter the funnel"). m3 is the discriminator: it never
-# sent an install event, but it is new and it indexed, so it belongs in both legs.
-# Reading 2 here would mean the funnel had quietly become an install-event ratio.
+# Its denominator is the MACHINES THAT BECAME USERS, each once, not `install`
+# events (api.ts: "a machine that reinstalls does not re-enter the funnel") and not
+# every machine seen. m3 is the discriminator: it is new and it indexed, but nothing
+# was ever installed on it for an agent, so it is in neither leg. Reading 3 here
+# would mean a sandbox that indexed once was being counted as a user again.
 ACT=$(api "activation?$RANGE&window=1")
-is "funnel counts new machines, not install events" 3 "$(jget "$ACT" installs)"
-is "all three indexed within the window"            3 "$(jget "$ACT" activated)"
+is "funnel counts new users, not machines or install events" 2 "$(jget "$ACT" installs)"
+is "both indexed within the window"                         2 "$(jget "$ACT" activated)"
 is "nobody dropped out"                             0 "$(jget "$ACT" dropped)"
 is "cohorts are counted through the rolled-up day" "$DAY" "$(jget "$ACT" covered_through)"
 

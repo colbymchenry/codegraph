@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<!--
+  A mapper that holds every shape the MyBatis extractor reads: the kernel's
+  reading of it is pinned against the reference in kernel-document-parity.
+  <mapper namespace="com.example.commented.OutMapper"> in a comment is no root.
+-->
+<mapper namespace="com.example.mapper.UserMapper">
+
+  <cache eviction="LRU" flushInterval="60000"/>
+
+  <resultMap id="BaseResultMap" type="com.example.model.User">
+    <id column="id" property="id" jdbcType="BIGINT"/>
+    <result column="user_name" property="userName"/>
+  </resultMap>
+
+  <sql id="Base_Column_List">
+    id, user_name, email, created_at
+  </sql>
+
+  <sql id='Where_Active'>WHERE active = 1</sql>
+
+  <!-- <select id="commentedOut">SELECT 1</select> and <include refid="Ghost"/> -->
+
+  <select id="selectById" resultType="com.example.model.User" parameterType="long">
+    SELECT <include refid="Base_Column_List"/>
+    FROM users
+    <include refid='Where_Active' />
+      AND id = #{id}
+  </select>
+
+  <select id='selectByName' resultType='User' parameterType='string' databaseId="mysql">
+    SELECT * FROM users WHERE user_name LIKE CONCAT('%', #{name}, '%')
+  </select>
+
+  <select id="dual" databaseId="oracle">SELECT 1 FROM dual</select><select id="dual" databaseId="mysql">SELECT 1</select>
+
+  <select id="selectPage" resultMap="BaseResultMap">
+    SELECT
+    <include refid="com.example.mapper.CommonMapper.Paging_Columns"/>
+    FROM users
+    <where>
+      <if test="name != null and name != ''">
+        AND user_name = #{name}
+      </if>
+      <if test="ids != null">
+        AND id IN
+        <foreach collection="ids" item="i" open="(" separator="," close=")">#{i}</foreach>
+      </if>
+    </where>
+    <include refid="com.a.b.c.Shared.Order_By"/>
+    LIMIT #{offset}, #{limit}
+  </select>
+
+  <insert id="insertUser" parameterType="com.example.model.User" useGeneratedKeys="true" keyProperty="id">
+    <selectKey keyProperty="id" resultType="long" order="AFTER">SELECT LAST_INSERT_ID()</selectKey>
+    INSERT INTO users (user_name, email) VALUES (#{userName}, #{email})
+  </insert>
+
+  <update id="updateUser" parameterType="User">
+    UPDATE users
+    <set>
+      <if test="userName != null">user_name = #{userName},</if>
+      <if test="email != null">email = #{email},</if>
+    </set>
+    WHERE id = #{id}
+  </update >
+
+  <delete id="deleteById" parameterType="long">DELETE FROM users WHERE id = #{id}</delete>
+
+  <select id="cdataCompare" resultType="int"><![CDATA[
+    SELECT count(*) FROM users WHERE age < 18 AND score > 3 -- <!-- not a comment -->
+  ]]></select>
+
+  <select id="cdataCloses"><![CDATA[ SELECT '</select>' ]]> AND tail </select>
+
+  <select resultType="int">SELECT 0 -- no id: skipped, and its include is not read <include refid="Skipped"/></select>
+
+  <select id="longSql" resultType="map">
+    SELECT u.id, u.user_name, u.email, u.created_at, u.updated_at, o.id AS order_id, o.total, o.status,
+           p.id AS product_id, p.name AS product_name, p.price, p.stock, c.id AS category_id, c.name AS category
+    FROM users u LEFT JOIN orders o ON o.user_id = u.id LEFT JOIN products p ON p.id = o.product_id
+    LEFT JOIN categories c ON c.id = p.category_id WHERE u.id = #{id} ORDER BY o.created_at DESC
+  </select>
+
+  <select id="wide" resultType="string">
+    SELECT '名前', 'émoji 😀', '𝒳𝒳' FROM dual WHERE a <> b
+  </select>
+
+  <select id="lessThan">SELECT * FROM t WHERE a < b AND c > d AND e < f</select>
+
+  <select data-id="dataIdQuirk" databaseId="pg">SELECT 1</select>
+
+  <select id="selfClosing"/>
+  <update id="swallowed">UPDATE t SET a = 1</update>
+  </select>
+
+  <select id = "spacedAttrs"  resultType = 'T'  parameterType= "P">SELECT 2</select>
+
+  <select id="twoRefids"><include refid="first" refid='second'/> <include
+     refid="multiLine"
+  /></select>
+
+  <sqlx id="notAVerb">nothing</sqlx>
+  <selects id="alsoNot">nothing</selects>
+
+</mapper>
+<mapper namespace="com.example.SecondRoot"><select id="afterTheFirstRoot">SELECT 3</select></mapper>

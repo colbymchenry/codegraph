@@ -561,6 +561,8 @@ function tGraph(nodes: Node[], edges: Edge[]): GraphTraverser {
     },
     getOutgoingEdges: (source: string, kinds?: string[]) =>
       edges.filter((e) => e.source === source && (!kinds || kinds.includes(e.kind))),
+    getOutgoingEdgesToKinds: (source: string, kinds?: string[]) =>
+      edges.filter((e) => e.source === source && (!kinds || kinds.includes(e.kind))),
     getIncomingEdges: (target: string, kinds?: string[]) =>
       edges.filter((e) => e.target === target && (!kinds || kinds.includes(e.kind))),
     getIncomingEdgesExceptContains: (target: string) =>
@@ -659,6 +661,155 @@ describe('Traversal edge-completeness & limits (#1086–#1090)', () => {
     const sub = tGraph(nodes, edges).traverseBFS('A', { limit: 3, direction: 'outgoing' });
     // Pre-fix: all 5 neighbors were added in one pass → 6 nodes despite limit 3.
     expect(sub.nodes.size).toBeLessThanOrEqual(3);
+  });
+
+  // The breadth-first walk fetches a step's neighbours in batches, only while
+  // it can still keep one, and never those of a kind it was not asked for
+  // (#3408). It used to fetch every neighbour first. What it returns is the same.
+  describe('traverseBFS fetches only the neighbours it can keep', () => {
+    /** The walk as it was: every neighbour of a step fetched before any is looked at. */
+    function fetchAllFirst(nodes: Node[], edges: Edge[], startId: string, options: {
+      limit?: number; maxDepth?: number; direction?: 'outgoing' | 'incoming' | 'both'; nodeKinds?: Node['kind'][]; edgeKinds?: Edge['kind'][];
+    }): { nodes: string[]; edges: string[] } {
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const opts = { limit: 1000, maxDepth: Infinity, direction: 'outgoing' as const, nodeKinds: [] as Node['kind'][], edgeKinds: [] as Edge['kind'][], ...options };
+      const site = (e: Edge) => `${e.source}|${e.target}|${e.kind}|${e.line ?? -1}|${e.column ?? -1}`;
+      const of = (list: Edge[]) => (opts.edgeKinds.length > 0 ? list.filter((e) => opts.edgeKinds.includes(e.kind)) : list);
+      const adjacent = (id: string): Edge[] => {
+        const out = of(edges.filter((e) => e.source === id));
+        const into = of(edges.filter((e) => e.target === id));
+        return opts.direction === 'outgoing' ? out : opts.direction === 'incoming' ? into : [...out, ...into];
+      };
+      const kept = new Map<string, Node>([[startId, byId.get(startId)!]]);
+      const keptEdges: Edge[] = [];
+      const visited = new Set<string>();
+      const enqueued = new Set<string>([startId]);
+      const seen = new Set<string>();
+      const queue: Array<{ node: Node; depth: number }> = [{ node: byId.get(startId)!, depth: 0 }];
+      while (queue.length > 0 && kept.size < opts.limit) {
+        const { node, depth } = queue.shift()!;
+        if (visited.has(node.id)) continue;
+        visited.add(node.id);
+        if (depth >= opts.maxDepth) continue;
+        const adjacentEdges = adjacent(node.id);
+        const priority = (e: Edge) => (e.kind === 'contains' ? 0 : e.kind === 'calls' ? 1 : 2);
+        adjacentEdges.sort((a, b) => priority(a) - priority(b));
+        const fetched = new Map<string, Node>();
+        for (const e of adjacentEdges) {
+          const id = e.source === node.id ? e.target : e.source;
+          if (!visited.has(id) && !enqueued.has(id) && byId.has(id)) fetched.set(id, byId.get(id)!);
+        }
+        for (const e of adjacentEdges) {
+          const id = e.source === node.id ? e.target : e.source;
+          const next = fetched.get(id) ?? kept.get(id);
+          if (!next) continue;
+          if (opts.nodeKinds.length > 0 && !opts.nodeKinds.includes(next.kind)) continue;
+          if (!visited.has(id) && !enqueued.has(id)) {
+            if (kept.size >= opts.limit) continue;
+            enqueued.add(id);
+            kept.set(id, next);
+            queue.push({ node: next, depth: depth + 1 });
+          }
+          if (!seen.has(site(e))) {
+            seen.add(site(e));
+            keptEdges.push(e);
+          }
+        }
+      }
+      return { nodes: [...kept.keys()], edges: keptEdges.map(site) };
+    }
+
+    /** A graph traverser that records what was asked of `getNodesByIds`. */
+    function counted(nodes: Node[], edges: Edge[], honourKinds: boolean) {
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const asked: Array<{ ids: number; kinds: readonly string[] | undefined }> = [];
+      const q = {
+        getNodeById: (id: string) => byId.get(id) ?? null,
+        getNodesByIds: (ids: readonly string[], kinds?: readonly string[]) => {
+          asked.push({ ids: ids.length, kinds });
+          const m = new Map<string, Node>();
+          for (const id of ids) {
+            const n = byId.get(id);
+            if (n && (!honourKinds || !kinds || kinds.includes(n.kind))) m.set(id, n);
+          }
+          return m;
+        },
+        getOutgoingEdges: (source: string, kinds?: string[]) => edges.filter((e) => e.source === source && (!kinds || kinds.includes(e.kind))),
+        // With `honourKinds`, as the database answers it: no edge to a node of a kind not asked for.
+        getOutgoingEdgesToKinds: (source: string, kinds: string[] | undefined, nodeKinds: readonly string[]) =>
+          edges.filter((e) => e.source === source && (!kinds || kinds.includes(e.kind)) &&
+            (!honourKinds || !byId.has(e.target) || nodeKinds.includes(byId.get(e.target)!.kind))),
+        getIncomingEdges: (target: string, kinds?: string[]) => edges.filter((e) => e.target === target && (!kinds || kinds.includes(e.kind))),
+      };
+      return { traverser: new GraphTraverser(q as never), asked };
+    }
+
+    const site = (e: Edge) => `${e.source}|${e.target}|${e.kind}|${e.line ?? -1}|${e.column ?? -1}`;
+
+    it('returns what fetching every neighbour first returned, on graphs of every shape', () => {
+      // A generator with a fixed seed: the same graphs on every run.
+      let seed = 3408;
+      const random = (below: number) => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed % below;
+      };
+      const kinds: Node['kind'][] = ['function', 'method', 'class', 'field', 'constant', 'import'];
+      const edgeKinds: Edge['kind'][] = ['contains', 'calls', 'references', 'imports'];
+      let compared = 0;
+      for (let round = 0; round < 60; round++) {
+        // Some rounds have a node with more neighbours than a batch holds.
+        const count = round % 6 === 0 ? 700 : 5 + random(60);
+        const nodes = Array.from({ length: count }, (_, i) => tNode(`n${i}`, kinds[random(kinds.length)]));
+        const edges: Edge[] = [];
+        if (round % 6 === 0) {
+          for (let i = 1; i < count; i++) edges.push({ source: 'n0', target: `n${i}`, kind: i % 3 === 0 ? 'calls' : 'contains' } as Edge);
+        }
+        for (let i = 0; i < count * 2; i++) {
+          // Parallel edges, an edge to a node that does not exist, a loop back to the start.
+          const target = random(40) === 0 ? 'missing' : `n${random(count)}`;
+          edges.push({ source: `n${random(count)}`, target, kind: edgeKinds[random(edgeKinds.length)], line: random(4) } as Edge);
+        }
+        for (const options of [
+          {},
+          { direction: 'both' as const },
+          { direction: 'both' as const, limit: 1 + random(12) },
+          { direction: 'incoming' as const, maxDepth: 1 + random(3) },
+          { direction: 'both' as const, nodeKinds: ['function', 'method', 'class', 'constant'] as Node['kind'][], limit: 3 + random(300) },
+          { direction: 'both' as const, nodeKinds: ['field'] as Node['kind'][], maxDepth: 2 },
+          { direction: 'both' as const, edgeKinds: ['contains', 'calls'] as Edge['kind'][], limit: 2 + random(600), maxDepth: 2 },
+        ]) {
+          const expected = fetchAllFirst(nodes, edges, 'n0', options);
+          for (const honourKinds of [true, false]) {
+            const sub = counted(nodes, edges, honourKinds).traverser.traverseBFS('n0', options);
+            expect([...sub.nodes.keys()], `round ${round} ${JSON.stringify(options)}`).toEqual(expected.nodes);
+            expect(sub.edges.map(site), `round ${round} ${JSON.stringify(options)}`).toEqual(expected.edges);
+            compared++;
+          }
+        }
+      }
+      expect(compared).toBe(60 * 7 * 2);
+    });
+
+    it('stops fetching when it has the nodes it may keep, and asks only for the kinds it was given', () => {
+      // One declaration with ten thousand members.
+      const members = Array.from({ length: 10_000 }, (_, i) => tNode(`m${i}`, i % 2 ? 'method' : 'field'));
+      const nodes = [tNode('owner', 'class'), ...members];
+      const edges: Edge[] = members.map((m) => ({ source: 'owner', target: m.id, kind: 'contains' } as Edge));
+
+      // Room for twenty: one batch is fetched, not ten thousand nodes.
+      const few = counted(nodes, edges, true);
+      const kept = few.traverser.traverseBFS('owner', { limit: 21 });
+      expect(kept.nodes.size).toBe(21);
+      expect(few.asked.reduce((sum, call) => sum + call.ids, 0)).toBeLessThanOrEqual(256);
+
+      // Asked for methods only: the fields are left where they are.
+      const methods = counted(nodes, edges, true);
+      const sub = methods.traverser.traverseBFS('owner', { nodeKinds: ['method'], limit: 50 });
+      expect([...sub.nodes.values()].filter((n) => n.kind === 'field')).toEqual([]);
+      expect(sub.nodes.size).toBe(50);
+      expect(methods.asked.every((call) => call.kinds?.length === 1 && call.kinds[0] === 'method')).toBe(true);
+      expect(methods.asked.reduce((sum, call) => sum + call.ids, 0)).toBeLessThanOrEqual(256);
+    });
   });
 
   it('traverseDFS does not overshoot opts.limit on a high-degree node (#1088)', () => {

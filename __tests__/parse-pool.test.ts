@@ -163,7 +163,12 @@ describe('ParseWorkerPool', () => {
       wait: (async () => { active++; maxActive = Math.max(maxActive, active); await gate; active--; return result(); })(),
     }));
     const ps = [0, 1, 2, 3].map((i) => pool.requestParse(task(`f${i}.ts`)));
-    await sleep(60); // let the pool grow to size and dispatch all four
+    // Let the pool grow to size and dispatch all four. It starts one worker at
+    // a time, each on a timer of its own, so how long that takes is the
+    // machine's to say: a fixed 60 ms was too short about half the time on a
+    // busy Windows machine. Every parse is held open until `release()`, so a
+    // pool that serialized them would stop at one and the wait would run out.
+    for (let waited = 0; maxActive < 4 && waited < 5000; waited += 10) await sleep(10);
     expect(maxActive).toBe(4);
     release();
     await Promise.all(ps);

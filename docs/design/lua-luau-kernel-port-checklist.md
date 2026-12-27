@@ -176,9 +176,9 @@ Luau overrides (luau.ts:20-35): typeAliasTypes=[`type_definition`] (lua: []);
 **isExported** = `source.slice(node.startIndex, node.startIndex + 7) ===
 'export '` (raw UTF-16 slice of the node's own first 7 chars — `export type X`
 nodes START at `export`, probed); **getSignature** = params text + `: <text of
-the named child AFTER parameters>` unless that child's type is `block`
-(finds params by `startIndex` match in `namedChildren`, so a leading
-`generic_type_list` never disturbs it — probed `(v: T): T`).
+the first non-comment named child after parameters>` unless that child is
+the body (`block`). Starting at the end of `parameters` skips a leading
+`generic_type_list` — probed `(v: T): T`.
 
 Hooks PRESENT (port each exactly):
 

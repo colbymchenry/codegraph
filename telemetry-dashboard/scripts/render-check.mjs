@@ -17,7 +17,7 @@
  * portable floor, and this is the deeper check where a browser exists.
  */
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -205,7 +205,14 @@ function cleanup() {
       /* already gone */
     }
   }
-  if (profileDir) rmSync(profileDir, { recursive: true, force: true });
+  // The browser can still be writing its profile as it exits, for seconds on a busy
+  // machine. A temp folder left behind is not a failed check: this runs inside
+  // `process.exit`, where a throw used to turn a clean run into exit code 1.
+  try {
+    if (profileDir) rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    /* the OS clears its temp folder */
+  }
 }
 process.on('exit', cleanup);
 process.on('SIGINT', () => process.exit(130));
@@ -435,7 +442,9 @@ async function main() {
   // -- a few numbers checked against the fixture by hand --------------------
   console.log('\nSpot checks against the fixture, worked out by hand');
   const byId = Object.fromEntries(view.panels.map((p) => [p.id, p]));
-  same('production users is 11 (m12 is the CI machine)', '11', byId['production-users'].stat);
+  // Machines are counted for the 7-, 14-, 30- and 90-day windows; the fixture's ten days are none of them.
+  same('no machine count is shown for a range that is not a counted window', '—', byId['production-users'].stat);
+  same('the headline tile is users', 'Users', byId['production-users'].title);
   same('installs is 12', '12', byId['installs'].stat);
   same('uninstalls is 2', '2', byId['uninstalls'].stat);
   same('indexing runs is 13', '13', byId['indexing-runs'].stat);
@@ -466,13 +475,16 @@ async function main() {
   );
   const edge = Object.fromEntries((await cdp.evaluate(sessionId, PROBE)).panels.map((p) => [p.id, p]));
   same(
-    'daily production users ends in gaps after Jul 10',
-    [[2, 3, 2, 1, 1, 1, null, null, null, null]],
+    'daily users, and every machine beside them, end in gaps after Jul 10',
+    [
+      [2, 3, 2, 1, 1, 1, null, null, null, null],
+      [2, 3, 2, 1, 1, 1, null, null, null, null],
+    ],
     edge['daily-production-users'].chart?.datasets.map((d) => d.data),
   );
   same(
-    'new installs are live, so they stay zero rather than gap',
-    [[2, 0, 0, 1, 2, 0, 0, 0, 0, 0]],
+    'new installs end in gaps after the newest counted cohort, like the rest',
+    [[2, 0, 0, 1, 2, 0, null, null, null, null]],
     edge['new-installs'].chart?.datasets.map((d) => d.data),
   );
 
@@ -499,6 +511,37 @@ async function main() {
   check('no shouty panel titles', capsy.length === 0, capsy.map((p) => p.title).join(', '));
   check('every panel says what it is counting', view.panels.every((p) => p.note.length > 20));
   check('tables start closed', view.panels.every((p) => p.tableHidden));
+
+  // After an outage the cron fills the weeks behind the newest days over several
+  // runs, and a day not counted yet draws as an empty one: the page has to say so.
+  console.log('\nA run that left work for the next is called out');
+  const d1 = (sql) =>
+    execFileSync('npx', ['wrangler', 'd1', 'execute', 'codegraph-telemetry', '--local', '--command', sql], { cwd: root, stdio: 'ignore' });
+  d1(
+    `INSERT INTO rollup_state (key, value, updated_at) VALUES
+       ('last_run', '{"deferred":3,"short_left":23,"days_left":23,"failed":0,"windows_left":0,"cohorts_complete":true}', '2026-07-11T00:41:00.000Z'),
+       ('last_error', '{"at":"2026-07-11T00:41:00.000Z","message":"window count of 2026-07-07: D1_ERROR: D1 DB is overloaded."}', '2026-07-11T00:41:00.000Z')`,
+  );
+  try {
+    await cdp.send('Network.setCacheDisabled', { cacheDisabled: true }, sessionId);
+    await cdp.evaluate(sessionId, `document.body.dataset.ready = ""; document.querySelector('[data-role="refresh"]').click();`);
+    await waitFor('the refreshed render', async () =>
+      (await cdp.evaluate(sessionId, 'document.body.dataset.ready === "true"')) === true,
+    );
+    const after = await cdp.evaluate(sessionId, PROBE);
+    check(
+      'the days not counted yet are named above the panels',
+      after.warning?.includes('Still catching up. 23 days are not counted yet') === true,
+      String(after.warning),
+    );
+    check(
+      'a failed run is named too, though the daily counts are current',
+      after.warning?.includes('The last counting run failed on Jul 11.') === true,
+      String(after.warning),
+    );
+  } finally {
+    d1('DELETE FROM rollup_state');
+  }
 
   return fail;
 }

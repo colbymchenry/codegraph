@@ -1,3 +1,5 @@
+import { withOpenCodeToolNames } from './opencode-tool-names';
+
 /**
  * Server-level instructions emitted in the MCP `initialize` response.
  *
@@ -16,6 +18,10 @@
  * DEFAULT_MCP_TOOLS in tools.ts) — reference only that tool here. The other
  * tools (node/search/callers/…) stay defined and are re-enablable via
  * CODEGRAPH_MCP_TOOLS, but they are NOT listed to agents, so don't name them.
+ *
+ * An OpenCode client gets this text with each tool named the way OpenCode lists
+ * it (`codegraph_codegraph_explore`, #1267): see {@link openCodeInstructions}.
+ * Write tool names here as the tools are named; the rewrite is applied for it.
  */
 export const SERVER_INSTRUCTIONS = `# Codegraph — code intelligence over an indexed knowledge graph
 
@@ -65,6 +71,7 @@ calls; a grep/read exploration is dozens.
 - **Don't grep or Read first** to find or understand indexed code — ONE \`codegraph_explore\` returns the relevant symbols' source together in a single round-trip. Reach for raw \`Read\`/\`Grep\` only to confirm a specific detail codegraph didn't cover, or for what codegraph doesn't index (configs, docs).
 - **Don't reconstruct a flow by hand** — name the endpoints in one \`codegraph_explore\` and it surfaces the path between them, dynamic-dispatch hops included.
 - **After editing, check the staleness banner.** When a tool response starts with "⚠️ Some files referenced below were edited since the last index sync…", the listed files are pending re-index — Read those specific files for accurate content. Every file NOT in that banner is fresh, so still trust codegraph. A different, rarer banner — "⚠️ CodeGraph auto-sync is DISABLED…" or "⚠️ CodeGraph auto-sync is RECOVERING…" — means the whole index may be stale; until the full catch-up completes, Read files directly to confirm anything that may have changed. If a response refuses to answer from changed files or says freshness could not be verified within its budget, retry after sync or narrow the query; that refusal is not an error in the tool.
+- **"⚠️ This project's CodeGraph index is out of date…" means an older engine built the index**, so answers can miss symbols and relationships; they are still usable. It appears once per project. Ask the user right away whether to rebuild it; on a yes, run \`codegraph index\` in the project root the note names, let it finish, and carry on; a call made while it runs answers that the index is being rebuilt, so ask again once it has finished. Rebuilding is the user's decision: never run it without their yes, and on a no carry on without asking again.
 - **A file flagged "⚠ changed on disk after the last index sync" drifted from its index** (most common on projects queried via \`projectPath\`, which have no live watcher). Codegraph never serves a possibly-mis-sliced body from such a file — it either shows the file's full CURRENT source (trust it as a Read) or omits the source with this flag. When the source was omitted, Read that specific file; line numbers referencing it elsewhere in the response may be shifted until that project's next sync. All unflagged files remain trustworthy.
 
 - **Source is re-served on every call by default**, including for fresh subagents and after context compaction. Cross-call dedup requires \`CODEGRAPH_EXPLORE_DEDUP=1\` and is only suitable for hosts that guarantee one durable context per connection. With that opt-in, **"Already sent earlier in this conversation"** points to exact, unchanged source returned by an earlier \`codegraph_explore\` in that context. Use that copy; don't re-fetch it and don't Read the file. The bytes it freed went into source you have not seen yet, elsewhere in the same response.
@@ -109,3 +116,26 @@ default project — but the tools are available and work **per project**:
   if it comes up they can run \`codegraph init\` in a project to enable codegraph
   there (a new index is picked up live, no restart).
 `;
+
+/**
+ * The sentence an OpenCode client gets under the instructions' title (#1267):
+ * why every tool name starts with the server's key, and what changes when the
+ * server is registered under a key other than the one `codegraph install` writes.
+ */
+export const OPENCODE_SERVER_KEY_NOTE =
+  "In OpenCode each tool's name starts with this server's key, so the tool names below begin with " +
+  '`codegraph_codegraph_`; if the server is registered under another key, that key replaces the first `codegraph_`.';
+
+/**
+ * What an OpenCode client gets in place of `instructions` (#1267): the same
+ * text, with each of `toolNames` written the way OpenCode lists it and
+ * {@link OPENCODE_SERVER_KEY_NOTE} under the title. Nothing else changes, so
+ * the `codegraph` CLI commands and `CODEGRAPH_*` variables read as they do for
+ * every other client. See `./opencode-tool-names`.
+ */
+export function openCodeInstructions(instructions: string, toolNames: readonly string[]): string {
+  const renamed = withOpenCodeToolNames(instructions, toolNames);
+  const titleEnd = renamed.indexOf('\n');
+  if (titleEnd === -1) return `${renamed}\n\n${OPENCODE_SERVER_KEY_NOTE}`;
+  return `${renamed.slice(0, titleEnd + 1)}\n${OPENCODE_SERVER_KEY_NOTE}\n${renamed.slice(titleEnd + 1)}`;
+}
