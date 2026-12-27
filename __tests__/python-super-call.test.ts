@@ -491,6 +491,8 @@ describe.each(ARMS)('a Python call through super() ($arm)', ({ env }) => {
     [['    run: object = helper']],
     [['    other = run = helper']],
     [['    from lib import run']],
+    [['    from lib import (', '        other,', '        run,', '    )']],
+    [['    (other,', '     run) = helper, helper']],
     [['    if helper:', '        run = helper']],
     [['    class run:', '        pass']],
   ])('stops at a base that binds the name without a def: %j', async (binding) => {
@@ -612,6 +614,21 @@ describe.each(ARMS)('a Python call through super() ($arm)', ({ env }) => {
     await index({ 'stacked.py': lines });
     expect(callees('Z::run')).toEqual(['L0::run']);
   }, 30_000);
+
+  it('reads the body of a large class once, not once for each name looked for in it', async () => {
+    const count = 6000;
+    const big = (name: string, method: string): string[] => [`class ${name}:`,
+      ...Array.from({ length: count }, (_, i) => [`    def ${method}${i}(self): return ${i}`, `    ${method}_v${i} = ${i}`]).flat()];
+    await index({
+      'big.py': [
+        ...big('Mixin', 'm'), '    b7 = helper', ...big('Base', 'b'), 'class C(Mixin, Base):',
+        ...Array.from({ length: count }, (_, i) => `    def b${i}(self): return super().b${i}()`),
+      ],
+    });
+    expect(callees('C::b5999')).toEqual(['Base::b5999']);
+    // The one name the mixin does bind.
+    expect(callees('C::b7')).toEqual([]);
+  }, 60_000);
 
   it.each<[string[], string, string[]]>([
     [['from abc import ABC'], 'ABC', ['Local::run']],

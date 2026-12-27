@@ -1507,8 +1507,35 @@ export function pythonClassAssigns(cls: Node, name: string, context: ResolutionC
         n.qualifiedName === `${cls.qualifiedName}::${name}`)) return true;
     const lines = pythonMemberLines(cls.filePath, context);
     const statements = pythonStatementStarts(cls.filePath, context);
-    return pythonOwnLines(cls, cls.filePath, context).some((i) => i >= cls.startLine &&
+    return (pythonClassBodyWords(cls, context).get(name) ?? []).some((i) =>
       pythonLineBindings(lines, i, statements, name).some((b) => b.kind !== 'assign' || b.value !== ''));
+  });
+}
+
+/**
+ * By each word of a class's own body, the lines a binding of it can be read
+ * from: the line it is on, and the one that line's statement starts on. Read
+ * once per class, since every name called through `super()` asks it of every
+ * class it passes over: a mixin of some thousand methods was read whole for each.
+ */
+function pythonClassBodyWords(cls: Node, context: ResolutionContext): Map<string, number[]> {
+  return pythonNameScan(context, `classwords\0${cls.id}`, () => {
+    const lines = pythonMemberLines(cls.filePath, context);
+    const statements = pythonStatementStarts(cls.filePath, context);
+    const words = new Map<string, number[]>();
+    const add = (from: number, at: number): void => {
+      for (const [word] of lines[from]!.matchAll(/\w+/g)) {
+        const found = words.get(word);
+        if (!found) words.set(word, [at]);
+        else if (found[found.length - 1] !== at) found.push(at);
+      }
+    };
+    for (const i of pythonOwnLines(cls, cls.filePath, context)) {
+      if (i < cls.startLine) continue;
+      add(i, i);
+      if (statements[i]) for (let j = i + 1; j < lines.length && !statements[j]; j++) add(j, i);
+    }
+    return words;
   });
 }
 

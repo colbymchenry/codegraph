@@ -521,6 +521,8 @@ export class ReferenceResolver {
   private supertypeNodeMemo = new Map<string, { gen: number; nodes: Node[] }>();
   // getSuperclassNodes' memo (`extends` edges alone), the same way.
   private superclassNodeMemo = new Map<string, { gen: number; nodes: Node[] }>();
+  // getSuperclassEdges' memo, the same way: the query reads past every edge of the class.
+  private superclassEdgeMemo = new Map<string, { gen: number; edges: Array<{ target: Node; line?: number; column?: number }> }>();
 
   /** Invalidate the getSupertypes memo — call when resolved edges may have advanced. */
   private advanceSupertypeGeneration(): void {
@@ -532,6 +534,7 @@ export class ReferenceResolver {
     if (this.supertypeMemo.size > 50_000) this.supertypeMemo.clear();
     if (this.supertypeNodeMemo.size > 50_000) this.supertypeNodeMemo.clear();
     if (this.superclassNodeMemo.size > 50_000) this.superclassNodeMemo.clear();
+    if (this.superclassEdgeMemo.size > 50_000) this.superclassEdgeMemo.clear();
   }
   // Node kinds are a small fixed set (~24), so this is a plain Map, not an LRU.
   // getNodesByKind returns the FULL node list for a kind; it was previously
@@ -883,6 +886,7 @@ export class ReferenceResolver {
     this.supertypeMemo.clear();
     this.supertypeNodeMemo.clear();
     this.superclassNodeMemo.clear();
+    this.superclassEdgeMemo.clear();
     this.supertypeGen++;
     this.nodesByKindCache.clear();
     this.fileExistsMemo.clear();
@@ -1369,10 +1373,16 @@ export class ReferenceResolver {
         return nodes;
       },
 
-      getSuperclassEdges: (id: string) => this.queries.getOutgoingEdges(id, ['extends']).flatMap((edge) => {
-        const target = this.nodeById(edge.target);
-        return target ? [{ target, line: edge.line, column: edge.column }] : [];
-      }),
+      getSuperclassEdges: (id: string) => {
+        const hit = this.superclassEdgeMemo.get(id);
+        if (hit && hit.gen === this.supertypeGen) return hit.edges;
+        const edges = this.queries.getOutgoingEdges(id, ['extends']).flatMap((edge) => {
+          const target = this.nodeById(edge.target);
+          return target ? [{ target, line: edge.line, column: edge.column }] : [];
+        });
+        this.superclassEdgeMemo.set(id, { gen: this.supertypeGen, edges });
+        return edges;
+      },
 
       getImportMappings: (filePath: string, language) => {
         const cacheKey = filePath;
