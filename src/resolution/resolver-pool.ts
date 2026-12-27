@@ -475,8 +475,10 @@ export class ResolverPool {
         pw.worker.postMessage({ type: 'stage', id, edges });
       })));
       this.stagedDeadline = limit(STAGED_PASSES_LIMIT_MS, 'finished no synthesis pass in time');
-    } catch {
-      /* the pool has failed; runSynthPass says so */
+    } catch (err) {
+      // Also when a message could not be sent, which fails nothing by itself:
+      // that worker would run its passes without the overlay.
+      this.fail(err instanceof Error ? err : new Error(String(err)));
     } finally {
       clearTimeout(answer);
     }

@@ -179,6 +179,7 @@ describe.skipIf(process.platform === 'win32')('synthesis passes of a sync on wor
   // [what goes wrong, how]
   it.each([
     ['cannot stage the edges', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => post(m.type === 'stage' ? { ...m, edges: null } : m);"],
+    ['cannot be sent the edges', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => { if (m.type === 'stage') throw new Error('could not be cloned'); post(m); };"],
     ['dies before it staged them', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => m.type === 'stage' ? void w.terminate() : post(m);"],
     ['never answers', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => { if (m.type !== 'stage') post(m); }; const later = setTimeout; globalThis.setTimeout = (fn, ms) => later(fn, ms === 30000 ? 300 : ms);"],
     ['dies in a pass', "const w = pool.workers[1].worker, post = w.postMessage.bind(w); w.postMessage = (m) => m.type === 'synth' ? void w.terminate() : post(m);"],
