@@ -37,6 +37,7 @@ import {
   jsonDeepEqual,
   mcpServersForWrite,
   readJsonFile,
+  readJsonFileForWrite,
   removeMarkedSection,
   writeJsonFile,
   upsertInstructionsEntry,
@@ -131,10 +132,7 @@ class GeminiTarget implements AgentTarget {
 
 function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   const file = settingsJsonPath(loc);
-  const dir = path.dirname(file);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-  const existing = readJsonFile(file);
+  const existing = readJsonFileForWrite(file);
   const before = existing.mcpServers?.codegraph;
   const after = getMcpServerConfig();
 

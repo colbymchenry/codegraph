@@ -38,6 +38,7 @@ import {
   jsonDeepEqual,
   mcpServersForWrite,
   readJsonFile,
+  readJsonFileForWrite,
   writeJsonFile,
 } from './shared';
 
@@ -131,10 +132,7 @@ class KiroTarget implements AgentTarget {
 
 function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   const file = mcpJsonPath(loc);
-  const dir = path.dirname(file);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-  const existing = readJsonFile(file);
+  const existing = readJsonFileForWrite(file);
   const before = existing.mcpServers?.codegraph;
   const after = getMcpServerConfig();
 
