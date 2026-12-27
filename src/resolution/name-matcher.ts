@@ -37762,6 +37762,68 @@ function tsClassTypeParameter(cls: Node, name: string, context: ResolutionContex
   return true;
 }
 
+/** How much text before a `{` jsBlockRebindsThis reads: a parameter list or a return type, not a file. */
+const JS_BLOCK_HEAD_CHARS = 1000;
+/** A `{…}` in a type, one more nested in it. */
+const JS_TYPE_BRACES = String.raw`\{(?:[^{}]|\{[^{}]*\})*\}`;
+/** The end of `(…): T`, a function's return type, before its body. */
+const JS_RETURN_TYPE_END = new RegExp(String.raw`\)\s*:(?:[^;{}]|${JS_TYPE_BRACES})*$`);
+/** The end of a class's head, before its body; not a JSX `class="…"`. */
+const JS_CLASS_HEAD_END = new RegExp(String.raw`(?<![\w$.])class(?![\w$]|\s*=)(?:[^;{}]|${JS_TYPE_BRACES})*$`);
+
+/**
+ * Whether code in the block that opens at `open` has another `this` than the
+ * code around it: a class's body, or the body of a function that is not an
+ * arrow, a method included. A head too long to read counts as one.
+ */
+function jsBlockRebindsThis(code: string, open: number): boolean {
+  const head = code.slice(Math.max(0, open - JS_BLOCK_HEAD_CHARS), open).trimEnd();
+  if (head.endsWith('=>')) return false;
+  if (!head.endsWith(')')) return JS_RETURN_TYPE_END.test(head) || JS_CLASS_HEAD_END.test(head);
+  let depth = 0;
+  for (let i = head.length - 1; i >= 0; i--) {
+    if (head[i] === ')') depth++;
+    else if (head[i] === '(' && --depth === 0) {
+      return !/(?<![\w$.])(?:if|for|for\s+await|while|switch|catch|with)\s*$/.test(head.slice(Math.max(0, i - 32), i));
+    }
+  }
+  return true;
+}
+
+/**
+ * The class member whose `this` a call written in `written` sees, when
+ * `written` is an arrow function declared in that member, at any depth
+ * (`run() { const go = () => this.svc.load(); }`). Null when a function that
+ * is not an arrow, or a class, stands between the call and the member: one
+ * with a node of its own on the way up, or an anonymous one, which has none,
+ * by the blocks around the call.
+ */
+function tsArrowThisMember(written: Node, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  let member = written;
+  while (member.kind === 'function' || member.kind === 'component') {
+    if (!isArrowMember(member, context)) return null;
+    // Out of the object literals it is a member of, else out of the function.
+    const scope = thisScopeCaller(member, context);
+    const up = scope.id !== member.id ? scope : qualifiedParentOf(member, context);
+    if (!up) return null;
+    member = up;
+  }
+  if (member.id === written.id || (member.kind !== 'method' && member.kind !== 'property')) return null;
+  const code = maskedJsSource(ref.filePath, context);
+  const index = jsBlockIndex(ref.filePath, context);
+  if (code === null || !index) return null;
+  const start = jsOffset(index, member.startLine, member.startColumn);
+  let block = jsBlockAt(index, jsOffset(index, ref.line, ref.column));
+  while (block && block[0] > start) {
+    const outer = jsBlockAt(index, block[0]);
+    // The method's own body.
+    if (member.kind === 'method' && (!outer || outer[0] < start)) break;
+    if (jsBlockRebindsThis(code, block[0])) return null;
+    block = outer;
+  }
+  return member;
+}
+
 /**
  * Resolve a TS/JS `this.<field>.<method>()` call (#1496) through the field's
  * declared type, read off the ENCLOSING class's own declaration lines, or
@@ -37785,8 +37847,8 @@ function matchTsThisFieldCall(
   const written = context.getNodeById?.(ref.fromNodeId);
   if (!written) return null;
   // An arrow member of an object literal written in a method has that
-  // method's `this` (#2300).
-  const caller = thisScopeCaller(written, context);
+  // method's `this` (#2300), and so has an arrow function the method declares.
+  const caller = tsArrowThisMember(written, ref, context) ?? thisScopeCaller(written, context);
   const sep = caller.qualifiedName.lastIndexOf('::');
   if (sep <= 0) return null; // not inside a class
   const owner = caller.qualifiedName.slice(0, sep).split('::').pop();

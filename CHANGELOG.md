@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- In JavaScript and TypeScript, a call through a class field, such as `this.service.save()`, written in a named arrow function inside a method now counts as a caller of that method, as it already did outside one; re-index a project to pick these up.
 - When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
 - If the session updating the index closes, another session on the same project can take over automatic updates.
 - Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
