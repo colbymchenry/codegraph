@@ -181,7 +181,7 @@ struct DataMemberHolder<'t> {
 /// as the two strings src/search/object-member-names.ts describes, built in
 /// place. `line` is the last listed member's.
 #[derive(Default)]
-struct ObjectMemberList {
+pub(crate) struct ObjectMemberList {
     names: String,
     lines: String,
     line: u32,

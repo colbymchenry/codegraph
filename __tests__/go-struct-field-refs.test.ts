@@ -25,6 +25,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
+import { ToolHandler } from '../src/mcp/tools';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { tryKernelExtract, resetKernelForTests } from '../src/extraction/kernel';
@@ -285,6 +286,12 @@ const MODULE: Record<string, string> = {
   // A lookup by name meets these first.
   'alpha/names.go': [
     'package alpha',
+    '',
+    'type Opts struct {',
+    '  OpenEightMaps bool `db:"row_label" json:"open_eight_maps,omitempty"`',
+    '  Count int `json:"itemCount"`',
+    '  Internal bool `json:"-"`',
+    '}',
     '',
     'type ResponseHeader struct{}',
     '',
@@ -584,6 +591,19 @@ describe.each([
       'gin/gin.go:methodTrees',
       'gin/gin.go:node',
     ]);
+  });
+
+  it('finds the declaring struct by its JSON names, without indexing tag options (#3845)', async () => {
+    const opts = nodeNamed('alpha/names.go', 'Opts');
+    const matches = (term: string) => cg!.searchNodes(term, { listedMembers: true }).map(({ node }) => node.id);
+    expect(matches('open_eight_maps')).toContain(opts.id);
+    expect(matches('itemCount')).toContain(opts.id);
+    expect(matches('omitempty')).not.toContain(opts.id);
+    expect(matches('row_label')).not.toContain(opts.id);
+    const result = await new ToolHandler(cg!).execute('codegraph_explore', { query: 'open_eight_maps' });
+    const text = result.content?.[0]?.text ?? '';
+    expect(text).toContain('alpha/names.go');
+    expect(text).not.toContain('Not in the index');
   });
 
   it('no Go field is a node', () => {

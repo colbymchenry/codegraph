@@ -221,7 +221,7 @@ export interface ObjectMemberScanBudget {
 }
 
 /** The score findObjectMembers gives a member whose whole name the term is; two thirds of it for one that begins with the term, a third for one that holds it. */
-const LISTED_MEMBER_WHOLE_NAME_SCORE = 30;
+export const LISTED_MEMBER_WHOLE_NAME_SCORE = 30;
 
 /** A listed member that has no node, as the `field` node a documented member has: what its owner's list says of it (#3408). */
 function listedMemberNode(owner: Node, member: ListedMember): Node {
@@ -2040,8 +2040,9 @@ export class QueryBuilder {
     // names whole; when nothing matched, any it finds, and before the guess
     // below: a listed name is a match, the nearest spelling is not.
     let listed: SearchResult[] = [];
-    if (options.listedMembers && text && (!kinds || kinds.length === 0 || kinds.includes('field'))) {
+    if (options.listedMembers && text && (!kinds?.length || kinds.includes('field') || kinds.includes('struct'))) {
       listed = this.findObjectMembers(text, { limit })
+        .filter((r) => !kinds?.length || kinds.includes(r.node.kind))
         .filter((r) => !languages || languages.length === 0 || languages.includes(r.node.language));
       if (results.length > 0) listed = listed.filter((r) => r.score >= LISTED_MEMBER_WHOLE_NAME_SCORE);
     }
@@ -2101,7 +2102,15 @@ export class QueryBuilder {
       }
     }
 
-    if (listed.length > 0) results = [...results, ...listed];
+    if (listed.length > 0) {
+      // Several JSON names can point to the same Go struct, including one already found by name.
+      const seen = new Set(results.map((r) => r.node.id));
+      for (const result of listed) {
+        if (seen.has(result.node.id)) continue;
+        seen.add(result.node.id);
+        results.push(result);
+      }
+    }
 
     // The filters once more, before the cut below: every source above has
     // applied them already, so this only guards against a candidate source
@@ -2716,6 +2725,8 @@ export class QueryBuilder {
    * the list says of it.
    */
   private memberNode(owner: Node, member: ListedMember): Node {
+    // A Go JSON tag is a search term for its declaring struct.
+    if (owner.language === 'go' && owner.kind === 'struct') return owner;
     if (member.hasNode) {
       this.stmts.getFieldAt ??= prepareNodeStatement(
         this.db,
