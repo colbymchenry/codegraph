@@ -736,10 +736,19 @@ async function recordIndexTelemetry(
 // Commands
 // =============================================================================
 
+function gitignoreMetadata(projectPath: string): fs.BigIntStats | undefined {
+  try {
+    return fs.lstatSync(path.join(getCodeGraphDir(projectPath), '.gitignore'), { bigint: true, throwIfNoEntry: false });
+  } catch {
+    return undefined;
+  }
+}
+
 /** `init --local-only`: make the project's `.gitignore` ignore itself, and say what happened. */
 function applyLocalOnlyGitignore(
   clack: { log: { success(message: string): void; info(message: string): void; warn(message: string): void } },
   projectPath: string,
+  beforeRepair: fs.BigIntStats | undefined,
   result = makeGitignoreLocalOnly(projectPath),
 ): void {
   const file = `${path.basename(getCodeGraphDir(projectPath))}/.gitignore`;
@@ -753,9 +762,22 @@ function applyLocalOnlyGitignore(
     case 'customized':
       clack.log.warn(`Left ${file} as it is because it has your own rules. A lone * in it would keep the whole folder out of git.`);
       break;
-    case 'tracked':
-      clack.log.warn(`Left ${file} as it is because it is committed to this repository, so changing it would show up in git.`);
+    case 'linked':
+      clack.log.warn(`Left ${file} as it is because it is a link. Index files may still appear in git status.`);
       break;
+    case 'tracked': {
+      // The normal init/open path still restores a missing or stale default.
+      const afterRepair = gitignoreMetadata(projectPath);
+      if (beforeRepair && afterRepair &&
+          beforeRepair.dev === afterRepair.dev && beforeRepair.ino === afterRepair.ino &&
+          beforeRepair.size === afterRepair.size &&
+          beforeRepair.mtimeNs === afterRepair.mtimeNs && beforeRepair.ctimeNs === afterRepair.ctimeNs) {
+        clack.log.warn(`Left ${file} as it is because it is committed to this repository, so changing it would show up in git.`);
+      } else {
+        clack.log.warn(`Skipped local-only conversion of ${file} because Git tracks it.`);
+      }
+      break;
+    }
   }
 }
 
@@ -830,6 +852,7 @@ async function runInit(
       return;
     }
 
+    const ignoreBeforeRepair = options.localOnly ? gitignoreMetadata(projectPath) : undefined;
     if (isInitialized(projectPath)) {
       // `.codegraph/` alone isn't a working index: a first run that was killed
       // or failed partway leaves it behind, and "Already initialized" then reads
@@ -845,7 +868,7 @@ async function runInit(
           ? 'An index rebuild ("codegraph index") is running in another process.'
           : 'Use "codegraph index" to re-index or "codegraph sync" to update');
       }
-      if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath);
+      if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath, ignoreBeforeRepair);
       try {
         const { offerWatchFallback } = await import('../installer');
         await offerWatchFallback(clack, projectPath, { yes: options.yes });
@@ -877,7 +900,7 @@ async function runInit(
     release = await holdProjectForIndexing(projectPath);
     const cg = await CodeGraph.init(projectPath, { index: false });
     clack.log.success(`Initialized in ${projectPath}`);
-    if (localOnly) applyLocalOnlyGitignore(clack, projectPath, localOnly);
+    if (localOnly) applyLocalOnlyGitignore(clack, projectPath, ignoreBeforeRepair, localOnly);
     // A fresh index on a Windows drive under WSL gets its own directory (#995).
     // It isn't the documented name, so say where it went and why.
     const dataDir = path.basename(getCodeGraphDir(projectPath));
