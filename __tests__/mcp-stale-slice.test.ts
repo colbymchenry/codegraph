@@ -121,6 +121,30 @@ describe('MCP stale-slice guard (#1474)', () => {
     fs.writeFileSync(p, insertedPrelude() + fs.readFileSync(p, 'utf-8'));
   }
 
+  it('rechecks the same symbol immediately after an edit and again after sync (cross-project)', async () => {
+    const lookup = async () => getText(await handler.execute('codegraph_node', {
+      symbol: 'handler0',
+      includeCode: true,
+      projectPath: fixtureDir,
+    }));
+    const clean = await lookup();
+    expect(clean).toContain('-step0-h0');
+    expect(clean).not.toContain('changed on disk');
+
+    // The first inserted function now occupies handler0's indexed lines.
+    shiftBigFile();
+    const shifted = await lookup();
+    expect(shifted).not.toContain('insertedHelper0');
+    expect(shifted).toContain('changed on disk after it was last indexed');
+
+    await cgFixture.sync();
+    const synced = await lookup();
+    expect(synced).not.toContain('changed on disk');
+    expect(synced).not.toContain('insertedHelper0');
+    expect(synced).toContain('-step0-h0');
+    expect(synced).toContain('src/big.ts:47');
+  });
+
   it('codegraph_node never serves another symbol\'s body from a drifted file (cross-project)', async () => {
     shiftBigFile();
     const result = await handler.execute('codegraph_node', {
