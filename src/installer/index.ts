@@ -435,8 +435,9 @@ export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsu
 /**
  * Per-target outcome of a refresh sweep. `refreshed` means at least one
  * filesystem entry was created, updated, or removed; `unchanged` means the target was
- * already current (every write reported byte-identical); `failed` means a
- * write threw (`error` says why); the other two mirror `UninstallStatus`.
+ * already current (every write reported byte-identical). A `failed` report
+ * explains why detection or installation threw. The other two statuses
+ * mirror `UninstallStatus`.
  */
 export interface RefreshReport {
   id: TargetId;
@@ -500,16 +501,15 @@ export function refreshTargets(
     if (!target.supportsLocation(location)) {
       return { ...base, status: 'unsupported' as const, changedPaths: [] };
     }
-    if (noProjectHere || !target.detect(location).alreadyConfigured) {
-      return { ...base, status: 'not-configured' as const, changedPaths: [] };
-    }
     let result: WriteResult;
     try {
+      if (noProjectHere || !target.detect(location).alreadyConfigured) {
+        return { ...base, status: 'not-configured' as const, changedPaths: [] };
+      }
       result = target.install(location, { autoAllow: false, promptHook: undefined });
     } catch (err) {
-      // One agent's file that can't be written (a symbolic link to a
-      // read-only file, say: #2721) must not stop the rest of the sweep
-      // `codegraph upgrade` runs.
+      // An agent's file that can't be read or written must not stop the
+      // rest of the sweep `codegraph upgrade` runs.
       const error = err instanceof Error ? err.message : String(err);
       return { ...base, status: 'failed' as const, changedPaths: [], error };
     }

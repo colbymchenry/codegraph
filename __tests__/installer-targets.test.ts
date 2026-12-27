@@ -2149,6 +2149,56 @@ describe('Installer — refreshTargets sweep (codegraph install --refresh)', () 
     fs.rmSync(tmpCwd, { recursive: true, force: true });
   });
 
+  describe('Refresh detection failures', () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each([
+      ['opencode', 'global'], ['opencode', 'local'],
+      ['copilot-vscode', 'global'], ['copilot-vscode', 'local'],
+      ['copilot-jetbrains', 'global'],
+    ] as const)('%s %s reports a read failure and continues', (id, location) => {
+      const target = getTarget(id)!;
+      target.install(location, { autoAllow: false });
+      const file = target.detect(location).configPath!;
+      const before = fs.readFileSync(file, 'utf-8');
+      const claude = getTarget('claude')!;
+      claude.install(location, { autoAllow: false });
+      const claudeMd = path.join(location === 'global' ? tmpHome : tmpCwd, '.claude', 'CLAUDE.md');
+      fs.writeFileSync(claudeMd, LEGACY_BLOCK + '\n');
+      const originalRead = fs.readFileSync;
+      const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((name: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+        if (name === file) throw new Error('config read failed');
+        return (originalRead as (...args: any[]) => any)(name, ...args);
+      }) as typeof fs.readFileSync);
+      const reports = refreshTargets([target, claude], location);
+      spy.mockRestore();
+      expect(reports[0]).toMatchObject({ status: 'failed', error: 'config read failed', changedPaths: [] });
+      expect(fs.readFileSync(file, 'utf-8')).toBe(before);
+      expect(reports[1].status).toBe('refreshed');
+      expect(reports[1].changedPaths).toContain(claudeMd);
+    });
+
+    it('skips unsupported and unsafe local targets without detecting them', () => {
+      const jetbrains = getTarget('copilot-jetbrains')!;
+      const opencode = getTarget('opencode')!;
+      const file = opencode.detect('global').configPath!;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, '{}');
+      process.chdir(tmpHome);
+      const jetbrainsDetect = vi.spyOn(jetbrains, 'detect');
+      const opencodeDetect = vi.spyOn(opencode, 'detect');
+      const reports = refreshTargets([jetbrains, opencode], 'local');
+      expect(jetbrainsDetect).not.toHaveBeenCalled();
+      expect(opencodeDetect).not.toHaveBeenCalled();
+      jetbrainsDetect.mockRestore();
+      opencodeDetect.mockRestore();
+      expect(reports.map((r) => [r.status, r.changedPaths])).toEqual([
+        ['unsupported', []], ['not-configured', []],
+      ]);
+      expect(fs.readFileSync(file, 'utf-8')).toBe('{}');
+    });
+  });
+
   it('rewrites a stale instructions block a previous version left, and reports refreshed', () => {
     const claude = getTarget('claude')!;
     claude.install('global', { autoAllow: true });
