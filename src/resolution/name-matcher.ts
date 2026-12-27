@@ -32,7 +32,7 @@ import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
-import { nodesAroundLine, nodesNamed, nodesNamedIn, nodesAroundLineIn } from './nodes-around';
+import { nodesAroundLine, nodesNamed, nodesNamedIn, nodesAroundLineIn, nodesUnder } from './nodes-around';
 /**
  * Ceiling on how many same-named definitions a FUZZY name-match strategy will
  * score. A name defined more times than this is "ubiquitous" — a method/symbol
@@ -37844,14 +37844,17 @@ function jsThisBracket({ code, index, opens }: JsThisBrackets, open: number, out
   if (code[open] === '(') {
     // Parameters, which a default value can call in, are followed by a body or a return type.
     const next = /\S/.exec(code.slice(index.close.get(open)! + 1, index.close.get(open)! + 200))?.[0];
-    return next === undefined || next === ':' || (next === '{' && !isControl(open)) ? null : 'expression';
+    // `ok ? wrap(…) : null` is a call before a `:` all the same.
+    const isOperand = (): boolean => /\?\s*(?:(?:await|new)\s+)?(?!function$)[\w$.]*$/.test(before(open));
+    return next === undefined || (next === ':' && !isOperand()) || (next === '{' && !isControl(open)) ? null : 'expression';
   }
   const head = before(open);
   if (head.endsWith('=>')) return 'statements';
   if (head.endsWith(')')) return isControl(opens.get(code.lastIndexOf(')', open))!) ? 'statements' : null;
   if (outer === 'statements' &&
-      (/[;{]$/.test(head) || /(?<![\w$.])(?:else|try|do|finally|default\s*:|case\s[^;{}]*:)$/.test(head))) return 'statements';
-  if (/(?:[([,=:?&|!{]|\.\.\.|(?<![\w$.])return)$/.test(head) || JSX_TAG_END.test(head)) return 'expression';
+      // A `catch` with no binding, a label (`rows: {`).
+      (/[;{]$|[;{}]\s*[\w$]+\s*:$/.test(head) || /(?<![\w$.])(?:else|try|catch|do|finally|default\s*:|case\s[^;{}]*:)$/.test(head))) return 'statements';
+  if (/(?:[([,=:?&|!{]|\.\.\.|(?<![\w$.])(?:return|throw|await|yield|in))$/.test(head) || JSX_TAG_END.test(head)) return 'expression';
   return null;
 }
 
@@ -37880,8 +37883,11 @@ function jsCallHasThisOf(member: Node, ref: UnresolvedRef, context: ResolutionCo
   while (chain.length > 0) {
     const bracket = chain.pop()!;
     // The outermost is a method's own parameter list or body.
-    const own = open < start && member.kind === 'method';
-    outer = own ? (code[bracket] === '{' ? 'statements' : 'expression') : jsThisBracket(brackets, bracket, outer);
+    if (open < start && member.kind === 'method') {
+      // One that declares its `this` (`run(this: Other)`) has that one.
+      const declares = code[bracket] === '{' ? /\(\s*this\s*:/.test(code.slice(start, bracket)) : /^\(\s*this\s*:/.test(code.slice(bracket, bracket + 1000));
+      outer = declares ? null : code[bracket] === '{' ? 'statements' : 'expression';
+    } else outer = jsThisBracket(brackets, bracket, outer);
     held.set(bracket, outer);
     open = bracket;
   }
@@ -37892,9 +37898,8 @@ function jsCallHasThisOf(member: Node, ref: UnresolvedRef, context: ResolutionCo
  * The class member whose `this` a call written in `written` sees, and its
  * class, when `written` is an arrow function declared in that member, at any
  * depth (`run() { const go = () => this.svc.load(); }`). Null when something
- * between the call and the member may have a `this` of its own
- * (jsCallHasThisOf), or the member says its `this` is something else
- * (`run(this: Other)`).
+ * between the call and the member may have a `this` of its own, or the member
+ * declares one (jsCallHasThisOf).
  */
 function tsArrowThisMember(written: Node, ref: UnresolvedRef, context: ResolutionContext): { member: Node; cls: Node } | null {
   let member = written;
@@ -37907,7 +37912,6 @@ function tsArrowThisMember(written: Node, ref: UnresolvedRef, context: Resolutio
     member = up;
   }
   if (member.id === written.id || (member.kind !== 'method' && member.kind !== 'property')) return null;
-  if (/^\(\s*this\s*:/.test(member.signature ?? '')) return null;
   const cls = qualifiedParentOf(member, context);
   if (!cls || (cls.kind !== 'class' && cls.kind !== 'component')) return null;
   return jsCallHasThisOf(member, ref, context) ? { member, cls } : null;
@@ -37919,7 +37923,9 @@ function tsArrowThisMember(written: Node, ref: UnresolvedRef, context: Resolutio
  * member the others, and a class nested in `cls` declares its own.
  */
 function tsFieldIsMembers(field: string, cls: Node, member: Node, context: ResolutionContext): boolean {
-  const fields = nodesNamed(context, cls.filePath, field).filter((n) =>
+  const named = nodesNamed(context, cls.filePath, field);
+  const under = nodesUnder(context, cls.filePath, cls.qualifiedName);
+  const fields = (named.length < under.length ? named : under).filter((n) =>
     n.name === field && (n.kind === 'property' || n.kind === 'field' || n.kind === 'method') && rangeWithin(n, cls));
   const isStatic = member.isStatic === true;
   return (fields.length > 0 || !isStatic) &&
