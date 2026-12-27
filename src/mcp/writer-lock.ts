@@ -260,6 +260,45 @@ export function readWriterLock(projectRoot: string, lockName: 'writer.pid' | 're
   }
 }
 
+const MAX_FRESHNESS_LOCK_BYTES = 4096;
+
+function lockBlocksFreshness(directory: string, name: 'rebuild.pid' | 'writer.pid'): boolean {
+  const pidPath = path.join(directory, name);
+  const entry = fs.lstatSync(pidPath, { throwIfNoEntry: false });
+  if (!entry) return false;
+  if (!entry.isFile() || entry.size > MAX_FRESHNESS_LOCK_BYTES) return true;
+
+  // The name can be replaced between lstat and open. A FIFO must never park
+  // the worker, and the size limit applies to the opened file too.
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(pidPath, flags);
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== entry.dev || opened.ino !== entry.ino ||
+        opened.size > MAX_FRESHNESS_LOCK_BYTES) return true;
+    const bytes = Buffer.alloc(opened.size + 1);
+    const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    if (size !== opened.size) return true;
+    const lock = decodeWriterLockInfo(bytes.toString('utf8', 0, size));
+    if (!lock || !Number.isSafeInteger(lock.pid) || lock.pid <= 0 || lock.pid > 0x7fffffff ||
+        !lock.mode.trim() || !Number.isSafeInteger(lock.startedAt) || lock.startedAt <= 0) return true;
+
+    return (name === 'rebuild.pid' || lock.mode === 'rebuild') && isProcessAlive(lock.pid);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Whether a live rebuild or an unreadable lock makes freshness counts uncertain. */
+export function rebuildBlocksFreshness(root: string): boolean {
+  try {
+    const directory = path.dirname(getWriterPidPath(root));
+    return lockBlocksFreshness(directory, 'rebuild.pid') || lockBlocksFreshness(directory, 'writer.pid');
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Actionable message when another live process owns the writer lock (#1740).
  */

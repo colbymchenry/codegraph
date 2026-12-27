@@ -1304,7 +1304,7 @@ export function ensureSubdirectory(projectRoot: string, subdirName: string): str
 /**
  * Check if the .codegraph directory has valid structure
  */
-export function validateDirectory(projectRoot: string): {
+export function validateDirectory(projectRoot: string, options: { repairGitignore?: boolean } = {}): {
   valid: boolean;
   errors: string[];
 } {
@@ -1325,7 +1325,7 @@ export function validateDirectory(projectRoot: string): {
   // recreated; a stale pre-wildcard default that never ignored daemon.pid is
   // regenerated in place (issue #788); a user-authored file is left alone.
   const gitignorePath = path.join(codegraphDir, '.gitignore');
-  if (!ensureGitignore(gitignorePath)) {
+  if (options.repairGitignore !== false && !ensureGitignore(gitignorePath)) {
     // Only a missing-and-uncreatable file is surfaced; a failed in-place
     // upgrade of an existing file is non-fatal — the index still works.
     errors.push('.gitignore missing in .codegraph directory and could not be created');
