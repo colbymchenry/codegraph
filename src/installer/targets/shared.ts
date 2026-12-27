@@ -8,6 +8,7 @@
  * shape onto everyone.
  */
 
+import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -120,10 +121,10 @@ export function isPromptHookCommand(command: unknown): boolean {
 }
 
 /**
- * Write a file atomically: write to `<path>.tmp.<pid>`, then rename.
+ * Write a file atomically: exclusively create a temporary sibling, then rename.
  *
- * Prevents corruption if the process crashes mid-write. The temp
- * file is cleaned up on rename failure.
+ * Prevents corruption if the process crashes mid-write. The temporary
+ * file is cleaned up on write or rename failure.
  *
  * A symbolic link is written through, never replaced (#2721). Renaming
  * onto the link's own path swapped the link for a regular copy, so a
@@ -151,17 +152,39 @@ export function atomicWriteFileSync(filePath: string, content: string): void {
 }
 
 function writeThenRename(filePath: string, content: string, createFolder: boolean): void {
+  const name = path.basename(filePath);
+  if (!name || !filePath.endsWith(name)) {
+    throw Object.assign(new Error(`Expected a config file path: ${filePath}`), { code: 'EISDIR' });
+  }
   const dir = path.dirname(filePath);
   if (createFolder && !fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  const tmpPath = filePath + '.tmp.' + process.pid;
-  try {
-    fs.writeFileSync(tmpPath, content);
-    fs.renameSync(tmpPath, filePath);
-  } catch (err) {
-    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-    throw err;
+  // Keep the original parent spelling, including Windows drive-relative paths.
+  const prefix = filePath.slice(0, -name.length);
+  // Start with a different character so the temp can never have the destination's name.
+  const marker = name.startsWith('.') ? '_' : '.';
+  for (let attempt = 1; ; attempt++) {
+    const tmpPath = prefix + marker + randomBytes(6).toString('base64url');
+    let fd: number;
+    try {
+      fd = fs.openSync(tmpPath, 'wx');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST' && attempt < 5) continue;
+      throw err;
+    }
+    try {
+      try {
+        fs.writeFileSync(fd, content);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      throw err;
+    }
+    return;
   }
 }
 
