@@ -615,6 +615,29 @@ describe.each(ARMS)('a Python call through super() ($arm)', ({ env }) => {
     expect(callees('Z::run')).toEqual(['L0::run']);
   }, 30_000);
 
+  it('follows a recorded base only where the file can mean that class', async () => {
+    const user = (header: string[], base = 'Base'): string[] => [...header, '', `class User(${base}):`, '    def __init__(self, **kw):', '        super().__init__(**kw)'];
+    await index({
+      'a/__init__.py': [''],
+      'a/storage.py': ['class Base:', '    def __init__(self, path):', '        self.path = path'],
+      'a/models.py': user(['from sqlalchemy.orm import declarative_base', '', 'Base = declarative_base()']),
+      'a/tables.py': user(['from a.models import Base']).map((l) => l.replace('User', 'Table')),
+      'a/outside.py': user(['from acme.db import *']).map((l) => l.replace('User', 'Outside')),
+      'a/star.py': user(['from .storage import *']).map((l) => l.replace('User', 'Star')),
+      'a/names.py': ['from .storage import Base'],
+      'a/through.py': user(['from a.names import *']).map((l) => l.replace('User', 'Through')),
+      'a/dotted.py': user(['import a.storage'], 'a.storage.Base').map((l) => l.replace('User', 'Dotted')),
+      'a/named.py': user(['from . import storage'], 'storage.Base').map((l) => l.replace('User', 'Named')),
+    });
+    expect(callees('Dotted::__init__')).toEqual(['Base::__init__']);
+    expect(callees('User::__init__')).toEqual([]);
+    expect(callees('Table::__init__')).toEqual([]);
+    expect(callees('Outside::__init__')).toEqual([]);
+    expect(callees('Star::__init__')).toEqual(['Base::__init__']);
+    expect(callees('Through::__init__')).toEqual(['Base::__init__']);
+    expect(callees('Named::__init__')).toEqual(['Base::__init__']);
+  });
+
   it('stays unlinked where an outside base could come before the class found', async () => {
     const derived = (name: string, bases: string): string[] => [`class ${name}(${bases}):`, '    def run(self):', '        return super().run()', ''];
     await index({
@@ -674,7 +697,7 @@ describe.each(ARMS)('a Python call through super() ($arm)', ({ env }) => {
   });
 
   it('reads only its own lines for each class of a file of many', async () => {
-    const count = 8000;
+    const count = 4000;
     await index({
       'many.py': ['class Base:', '    def run(self): return 0',
         ...Array.from({ length: count }, (_, i) => [

@@ -1567,8 +1567,30 @@ function pythonClassBodyWords(cls: Node, context: ResolutionContext): Map<string
 
 /** Whether a Python file star-imports a module, which can bind any name. Read once per file. */
 export function pythonStarImports(filePath: string, context: ResolutionContext): boolean {
+  return pythonStarSources(filePath, context).length > 0;
+}
+
+/** The modules a Python file star-imports, as written. Read once per file. */
+function pythonStarSources(filePath: string, context: ResolutionContext): string[] {
   return pythonNameScan(context, `starimports\0${filePath}`, () =>
-    pythonMemberLines(filePath, context).some((line) => /^\s*from\s+[\w.]+\s+import[\s(]*\*/.test(line)));
+    pythonMemberLines(filePath, context).flatMap((line) => /^\s*from\s+([\w.]+)\s+import[\s(]*\*/.exec(line)?.[1] ?? []));
+}
+
+/**
+ * Whether a star import of `filePath` can bring `name` in from `target`: the
+ * module it names is that file, or itself imports the name or star-imports on.
+ */
+export function pythonStarImportReaches(name: string, target: string, filePath: string, context: ResolutionContext): boolean {
+  return pythonNameScan(context, `starreaches\0${filePath}\0${name}\0${target}`, () => {
+    const files = new Set([filePath]);
+    for (const file of files) {
+      if (file !== filePath && (file === target || importsBoundTo(context.getImportMappings(file, 'python'), name).length > 0)) return true;
+      const next = pythonNameScan(context, `starfiles\0${file}`, () =>
+        pythonStarSources(file, context).flatMap((source) => pythonModuleFiles(source, file, context)));
+      for (const f of next) files.add(f);
+    }
+    return false;
+  });
 }
 
 /** Every binding of module global `name` in `filePath`: at module scope, and in each function that declares it `global`. */

@@ -20,7 +20,7 @@ import * as path from 'path';
 import type { Node } from '../types';
 import { importsBoundTo } from './import-lookup';
 import { PYTHON_STDLIB_MODULES } from './import-resolver';
-import { pythonClassAssigns, pythonClassRebinds, pythonReceiverBinding, pythonStarImports } from './name-matcher';
+import { pythonClassAssigns, pythonClassRebinds, pythonReceiverBinding, pythonStarImportReaches, pythonStarImports } from './name-matcher';
 import { nodesAroundLine, nodesNamed } from './nodes-around';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 
@@ -176,6 +176,23 @@ function outsidePaths(base: WrittenBase, cls: Node, context: ResolutionContext):
 }
 
 /**
+ * Whether the class an `extends` edge names is one the file can mean: its own,
+ * or one it imports. Some edges go by the name alone, so `Base` after
+ * `Base = declarative_base()` can be recorded as another file's `class Base`.
+ */
+function isWithinReach(base: WrittenBase, target: Node, cls: Node, context: ResolutionContext): boolean {
+  if (target.filePath === cls.filePath) return true;
+  const first = base.name?.split('.')[0];
+  if (!first) return false;
+  const imports = context.getImportMappings(cls.filePath, 'python');
+  if (importsBoundTo(imports, first).length > 0) return true;
+  // `import a.b` binds `a`, and is kept under `b`.
+  if (base.name !== first && imports.some((imp) => imp.isNamespace && imp.source.startsWith(`${first}.`))) return true;
+  if (nodesNamed(context, cls.filePath, first).some((n) => n.kind !== 'import' && n.qualifiedName === first)) return false;
+  return pythonStarImportReaches(first, target.filePath, cls.filePath, context);
+}
+
+/**
  * A class's bases in the order its header lists them. Each is matched to its
  * `extends` edge by where it's written, the one thing that tells apart two
  * bases imported as `First` and `Second` that are both named `Base`.
@@ -186,7 +203,8 @@ function basesOf(cls: Node, method: string, context: ResolutionContext): Entry[]
   const edges = context.getSuperclassEdges?.(cls.id) ?? [];
   const bases: Entry[] = [];
   written.forEach((base, i) => {
-    const target = edges.find((e) => e.line === base.line && e.column === base.column)?.target;
+    const recorded = edges.find((e) => e.line === base.line && e.column === base.column)?.target;
+    const target = recorded && isWithinReach(base, recorded, cls, context) ? recorded : undefined;
     if (target?.kind === 'class') bases.push({ id: target.id, cls: target });
     else {
       const paths = target ? [] : outsidePaths(base, cls, context);
