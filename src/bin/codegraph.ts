@@ -51,9 +51,10 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
-import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
+import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
+import { isWslWindowsDrive } from '../sync/watch-policy';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
 import { getGlyphs } from '../ui/glyphs';
@@ -295,6 +296,98 @@ function resolveProjectPath(pathArg?: string): string {
 
   // Not found - return original path (will fail later with helpful error)
   return absolutePath;
+}
+
+type UninitTarget = {
+  projectPath: string;
+  indexDir: string;
+  projectIdentity: string;
+  entryIdentity: string;
+  entryIsLink: boolean;
+  directoryIdentity: string;
+  databaseIdentity: string;
+};
+
+function uninitFileIdentity(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+function uninitStat(file: string, allowNonDirectory = false): fs.BigIntStats | undefined {
+  try {
+    return fs.statSync(file, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || (allowNonDirectory && code === 'ENOTDIR')) return;
+    throw new Error(`Could not inspect ${file}. Check access and retry.`, { cause: err });
+  }
+}
+
+/**
+ * Destructive commands cannot use the read lookup's best-effort absence check.
+ * Keep skipped directories to check for rebuild markers only below the target.
+ * The second lookup is bounded by the original target.
+ */
+function findUninitTarget(startPath: string, stopPath = path.parse(startPath).root): UninitTarget | undefined {
+  const skipped: string[] = [];
+  for (let current = startPath; ; current = path.dirname(current)) {
+    const wslFallback = !process.env.CODEGRAPH_DIR?.trim() && isWslWindowsDrive(current);
+    const preferredDir = path.join(current, wslFallback ? WSL_CODEGRAPH_DIR : codeGraphDirName());
+    const preferredStat = uninitStat(preferredDir, true);
+    // A legacy WSL index may disappear from its usual lookup during rebuild.
+    const checkLegacy = wslFallback && !preferredStat?.isDirectory();
+    const indexDir = checkLegacy ? path.join(current, DEFAULT_CODEGRAPH_DIR) : preferredDir;
+    const directory = checkLegacy ? uninitStat(indexDir, true) : preferredStat;
+
+    if (directory?.isDirectory()) {
+      const project = uninitStat(current);
+      let entry: fs.BigIntStats | undefined;
+      try {
+        // Cleanup unlinks a directory link and recursively removes a real
+        // directory. Both can still point the schema probe at the same DB.
+        entry = fs.lstatSync(indexDir, { bigint: true, throwIfNoEntry: false });
+      } catch (err) {
+        throw new Error(`Could not inspect ${indexDir}. Check access and retry.`, { cause: err });
+      }
+      if (!project?.isDirectory() || !entry || (!entry.isSymbolicLink() && !entry.isDirectory())) {
+        throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+      }
+
+      const database = path.join(indexDir, 'codegraph.db');
+      const stat = uninitStat(database);
+      if (stat) {
+        const schema = inspectCodeGraphSchema(database, stat);
+        if (schema === 'unknown') throw new Error(`Could not inspect ${database}. Check access and retry.`);
+        if (schema === 'schema') {
+          for (const descendantDir of skipped) {
+            const marker = path.join(descendantDir, 'rebuild.pid');
+            try {
+              // Presence is enough to make fallback ambiguous. Never open a
+              // marker, which may be a link, pipe or device.
+              fs.lstatSync(marker);
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException).code;
+              if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+              throw new Error(`Could not inspect ${marker}. Check access and retry.`, { cause: err });
+            }
+            throw new Error(
+              `An index build may be in progress in ${path.dirname(descendantDir)}. ` +
+              'Retry when it finishes or run uninit from the intended project root.'
+            );
+          }
+          return {
+            projectPath: current, indexDir,
+            projectIdentity: uninitFileIdentity(project),
+            entryIdentity: uninitFileIdentity(entry), entryIsLink: entry.isSymbolicLink(),
+            directoryIdentity: uninitFileIdentity(directory), databaseIdentity: uninitFileIdentity(stat),
+          };
+        }
+      }
+    }
+
+    skipped.push(indexDir);
+    if (checkLegacy) skipped.push(preferredDir);
+    if (current === stopPath) return;
+  }
 }
 
 /**
@@ -986,13 +1079,15 @@ program
   .description('Remove CodeGraph from a project (deletes .codegraph/ directory)')
   .option('-f, --force', 'Skip confirmation prompt')
   .action(async (pathArg: string | undefined, options: { force?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg);
+    const startPath = path.resolve(pathArg || process.cwd());
 
     try {
-      if (!isInitialized(projectPath)) {
-        warn(`CodeGraph is not initialized in ${projectPath}`);
+      const target = findUninitTarget(startPath);
+      if (!target) {
+        warn(`CodeGraph is not initialized in ${startPath}`);
         return;
       }
+      const { projectPath } = target;
 
       if (!options.force) {
         // Confirm with user
@@ -1013,6 +1108,13 @@ program
       }
 
       const { default: CodeGraph } = await loadCodeGraph();
+      const current = findUninitTarget(startPath, projectPath);
+      if (!current || current.projectPath !== projectPath || current.indexDir !== target.indexDir ||
+        current.projectIdentity !== target.projectIdentity ||
+        current.entryIdentity !== target.entryIdentity || current.entryIsLink !== target.entryIsLink ||
+        current.directoryIdentity !== target.directoryIdentity || current.databaseIdentity !== target.databaseIdentity) {
+        throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+      }
       const cg = CodeGraph.openSync(projectPath);
       cg.uninitialize();
 
