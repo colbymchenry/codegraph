@@ -233,29 +233,13 @@ const READY_RETRY_DELAYS_MS = [10, 15, 25, 45, 80];
  */
 export function markWriterReady(projectRoot: string): boolean {
   const pidPath = getWriterPidPath(projectRoot);
-  const tmp = `${pidPath}.${process.pid}.ready.tmp`;
   try {
     const info = readWriterLock(projectRoot);
     if (!info || info.pid !== process.pid) return false;
-    fs.writeFileSync(tmp, encode({ ...info, ready: true }), { mode: 0o600 });
-    for (let attempt = 0; ; attempt++) {
-      try {
-        fs.renameSync(tmp, pidPath);
-        return true;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        const delay = READY_RETRY_DELAYS_MS[attempt];
-        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || delay === undefined) {
-          return false;
-        }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay + Math.floor(Math.random() * 25));
-        if (readWriterLock(projectRoot)?.pid !== process.pid) return false;
-      }
-    }
+    return publishWriterRecord(pidPath, 'ready', { ...info, ready: true },
+      () => readWriterLock(projectRoot)?.pid === process.pid);
   } catch {
     return false;
-  } finally {
-    try { fs.unlinkSync(tmp); } catch { /* renamed, or never written */ }
   }
 }
 
@@ -272,28 +256,59 @@ const SWAP_RETRY_DELAYS_MS = [25, 50, 100, 200];
  */
 export function swapWriterLock(projectRoot: string, fromPid: number, next: WriterLockInfo): boolean {
   const pidPath = getWriterPidPath(projectRoot);
-  const tmp = `${pidPath}.${process.pid}.swap.tmp`;
+  const ownsWriter = () => readWriterLock(projectRoot)?.pid === fromPid;
   try {
-    if (readWriterLock(projectRoot)?.pid !== fromPid) return false;
-    fs.writeFileSync(tmp, encode(next), { mode: 0o600 });
-    for (let attempt = 0; ; attempt++) {
+    if (!ownsWriter()) return false;
+    return publishWriterRecord(pidPath, 'swap', next, ownsWriter);
+  } catch {
+    return false;
+  }
+}
+
+function publishWriterRecord(
+  pidPath: string,
+  operation: 'ready' | 'swap',
+  next: WriterLockInfo,
+  ownsWriter: () => boolean,
+): boolean {
+  const tmp = `${pidPath}.${process.pid}.${operation}.tmp`;
+  const retryDelays = operation === 'ready' ? READY_RETRY_DELAYS_MS : SWAP_RETRY_DELAYS_MS;
+  let created: fs.BigIntStats | undefined;
+  const ownsStaged = (): boolean => {
+    const entry = fs.lstatSync(tmp, { bigint: true, throwIfNoEntry: false });
+    return !!created && !!entry && entry.dev === created.dev && entry.ino === created.ino &&
+      entry.birthtimeNs === created.birthtimeNs;
+  };
+
+  try {
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    try {
+      // Save the identity before writing so a partial write can be cleaned up.
+      created = fs.fstatSync(fd, { bigint: true });
+      fs.writeFileSync(fd, encode(next));
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    for (let attempt = 0; ownsStaged(); attempt++) {
       try {
         fs.renameSync(tmp, pidPath);
+        created = undefined;
         return true;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        const delay = SWAP_RETRY_DELAYS_MS[attempt];
+        const delay = retryDelays[attempt];
         if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || delay === undefined) {
           return false;
         }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
-        if (readWriterLock(projectRoot)?.pid !== fromPid) return false;
+        const jitter = operation === 'ready' ? Math.floor(Math.random() * 25) : 0;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay + jitter);
+        if (!ownsWriter()) return false;
       }
     }
-  } catch {
     return false;
   } finally {
-    try { fs.unlinkSync(tmp); } catch { /* renamed, or never written */ }
+    if (created) releaseOwnedFileSync(tmp, ownsStaged);
   }
 }
 
