@@ -31,6 +31,7 @@ import {
   WriteResult,
 } from './types';
 import {
+  ConfigNotEditableError,
   getCodeGraphPermissions,
   getMcpServerConfig,
   isPromptHookCommand,
@@ -132,46 +133,56 @@ class ClaudeCodeTarget implements AgentTarget {
     // 1. MCP server entry
     files.push(writeMcpEntry(loc));
 
-    // 1b. Migrate away any stale ./.claude.json left by a pre-#207
-    // local install, so the project isn't left with two competing
-    // (one dead) MCP configs.
-    if (loc === 'local') {
-      const migrated = cleanupLegacyLocalMcp();
-      if (migrated) files.push(migrated);
+    try {
+      // 1b. Migrate away any stale ./.claude.json left by a pre-#207
+      // local install, so the project isn't left with two competing
+      // (one dead) MCP configs.
+      if (loc === 'local') {
+        const migrated = cleanupLegacyLocalMcp();
+        if (migrated) files.push(migrated);
+      }
+
+      // 2. Permissions (only when autoAllow)
+      if (opts.autoAllow) {
+        files.push(writePermissionsEntry(loc));
+      }
+
+      // 2b. Strip stale auto-sync hooks left by a pre-0.8 install. Those
+      // versions wrote `codegraph mark-dirty` / `sync-if-dirty` hooks to
+      // settings.json; both subcommands are gone from the CLI, so the
+      // Stop hook now fails every turn with "unknown command
+      // 'sync-if-dirty'". Cleaning up on install makes an upgrade
+      // self-healing. Only surfaced when something was actually removed.
+      const hookCleanup = cleanupLegacyHooks(loc);
+      if (hookCleanup.action === 'removed') files.push(hookCleanup);
+
+      // 2c. Front-load prompt hook (Claude UserPromptSubmit). Opt-in via the
+      // installer prompt (default-yes): `promptHook === true` writes it;
+      // `=== false` strips any a prior install wrote so opting out round-trips
+      // (and an upgrade re-run honors the new choice); `undefined` leaves it
+      // untouched for callers that don't manage it.
+      if (opts.promptHook === true) {
+        files.push(writePromptHookEntry(loc));
+      } else if (opts.promptHook === false) {
+        const removed = removePromptHookEntry(loc);
+        if (removed.action === 'removed') files.push(removed);
+      }
+
+      // 3. CLAUDE.md instructions — the short marker-fenced CodeGraph
+      // block (#704). The MCP initialize instructions reach only the main
+      // agent; CLAUDE.md is what Task-tool subagents (and non-MCP
+      // harnesses) actually see, so the block carries the codegraph
+      // pointers there. Upsert self-heals a stale pre-#529 long block.
+      files.push(upsertInstructionsEntry(instructionsPath(loc)));
+    } catch (err) {
+      if (err instanceof ConfigNotEditableError) {
+        const changedFiles = files.filter(({ action }) =>
+          action === 'created' || action === 'updated' || action === 'removed',
+        );
+        if (changedFiles.length > 0) err.changedFiles = changedFiles;
+      }
+      throw err;
     }
-
-    // 2. Permissions (only when autoAllow)
-    if (opts.autoAllow) {
-      files.push(writePermissionsEntry(loc));
-    }
-
-    // 2b. Strip stale auto-sync hooks left by a pre-0.8 install. Those
-    // versions wrote `codegraph mark-dirty` / `sync-if-dirty` hooks to
-    // settings.json; both subcommands are gone from the CLI, so the
-    // Stop hook now fails every turn with "unknown command
-    // 'sync-if-dirty'". Cleaning up on install makes an upgrade
-    // self-healing. Only surfaced when something was actually removed.
-    const hookCleanup = cleanupLegacyHooks(loc);
-    if (hookCleanup.action === 'removed') files.push(hookCleanup);
-
-    // 2c. Front-load prompt hook (Claude UserPromptSubmit). Opt-in via the
-    // installer prompt (default-yes): `promptHook === true` writes it;
-    // `=== false` strips any a prior install wrote so opting out round-trips
-    // (and an upgrade re-run honors the new choice); `undefined` leaves it
-    // untouched for callers that don't manage it.
-    if (opts.promptHook === true) {
-      files.push(writePromptHookEntry(loc));
-    } else if (opts.promptHook === false) {
-      const removed = removePromptHookEntry(loc);
-      if (removed.action === 'removed') files.push(removed);
-    }
-
-    // 3. CLAUDE.md instructions — the short marker-fenced CodeGraph
-    // block (#704). The MCP initialize instructions reach only the main
-    // agent; CLAUDE.md is what Task-tool subagents (and non-MCP
-    // harnesses) actually see, so the block carries the codegraph
-    // pointers there. Upsert self-heals a stale pre-#529 long block.
-    files.push(upsertInstructionsEntry(instructionsPath(loc)));
 
     return { files };
   }
@@ -299,7 +310,7 @@ function cleanupLegacyLocalMcp(): WriteResult['files'][number] | null {
   delete config.mcpServers.codegraph;
   if (Object.keys(config.mcpServers).length === 0) delete config.mcpServers;
   if (Object.keys(config).length === 0) {
-    removeFileUnlessLinked(file, '{}\n');
+    if (!removeFileUnlessLinked(file, '{}\n')) return null;
   } else {
     writeJsonFile(file, config);
   }

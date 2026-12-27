@@ -12,6 +12,7 @@ import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import type { WriteResult } from './types';
 import {
   CODEGRAPH_INSTRUCTIONS_BLOCK,
   CODEGRAPH_SECTION_START,
@@ -237,18 +238,26 @@ function linkWriteError(link: string, target: string, cause: unknown): Error {
  * it. A symbolic link is kept instead and `emptied` is written through it:
  * the link is the user's, usually into a shared dotfiles folder, and
  * deleting it would leave codegraph's entry behind in the shared file
- * (#2721).
+ * (#2721). Returns false if unlinking the file failed.
  */
-export function removeFileUnlessLinked(filePath: string, emptied: string): void {
+export function removeFileUnlessLinked(filePath: string, emptied: string): boolean {
   if (isSymbolicLink(filePath)) {
     atomicWriteFileSync(filePath, emptied);
-    return;
+    return true;
   }
-  try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+  try {
+    fs.unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-/** An agent's config can't be edited, so nothing was written for that agent. */
+/** A config file can't be edited safely. */
 export class ConfigNotEditableError extends Error {
+  /** Files changed before the install reached the config it could not edit. */
+  changedFiles?: WriteResult['files'];
+
   constructor(fileOrMessage: string, problem?: string) {
     super(problem === undefined ? fileOrMessage :
       `${fileOrMessage} ${problem}. CodeGraph can't add or update its server there safely, ` +
