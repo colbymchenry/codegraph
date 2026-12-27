@@ -502,6 +502,41 @@ export function releaseOwnedFileSync(filePath: string, isOwned: () => boolean): 
 }
 
 /**
+ * Publish a complete lock record with hard links. Returns undefined when the
+ * caller must fall back to exclusive creation, or false when the slot is held.
+ */
+export function linkLockFile(filePath: string, staged: string, text: string, mode?: number): boolean | undefined {
+  let created: fs.BigIntStats | undefined;
+  const ownsStaged = (): boolean => {
+    const entry = fs.lstatSync(staged, { bigint: true, throwIfNoEntry: false });
+    return !!created && !!entry && entry.dev === created.dev && entry.ino === created.ino &&
+      entry.birthtimeNs === created.birthtimeNs;
+  };
+
+  try {
+    const fd = fs.openSync(staged, 'wx', mode);
+    try {
+      created = fs.fstatSync(fd, { bigint: true });
+      fs.writeFileSync(fd, text);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (!ownsStaged()) return undefined;
+    try {
+      fs.linkSync(staged, filePath);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    }
+  } catch {
+    // A staging name collision or unavailable hard links needs no staging file.
+  } finally {
+    if (created) releaseOwnedFileSync(staged, ownsStaged);
+  }
+  return undefined;
+}
+
+/**
  * Cross-process file lock using a lock file with PID tracking.
  *
  * Prevents multiple processes (e.g., git hooks, CLI, MCP server) from
@@ -584,16 +619,8 @@ export class FileLock {
   private create(): boolean {
     const pid = String(process.pid);
     const tmp = `${this.lockPath}.${process.pid}.${threadId}.tmp`;
-    try {
-      fs.writeFileSync(tmp, pid);
-      fs.linkSync(tmp, this.lockPath);
-      return true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
-      // No hard links here (or no private file): create in place instead.
-    } finally {
-      try { fs.unlinkSync(tmp); } catch { /* never written */ }
-    }
+    const linked = linkLockFile(this.lockPath, tmp, pid);
+    if (linked !== undefined) return linked;
     try {
       fs.writeFileSync(this.lockPath, pid, { flag: 'wx' });
       return true;
@@ -606,7 +633,7 @@ export class FileLock {
   private readHolder(): LockHolder {
     let content: string;
     try {
-      content = readRegularFileSync(this.lockPath, 'utf-8').trim();
+      content = readRegularFileSync(this.lockPath, 'utf-8', 4096).trim();
     } catch (err) {
       // Unreadable (or no regular file: a FIFO would park the read) is not proof
       // the holder is gone: leave it to `codegraph unlock`.
@@ -633,7 +660,7 @@ export class FileLock {
   release(): void {
     if (!this.held) return;
     releaseOwnedFileSync(this.lockPath, () => {
-      const content = readRegularFileSync(this.lockPath, 'utf-8').trim();
+      const content = readRegularFileSync(this.lockPath, 'utf-8', 4096).trim();
       return parseInt(content, 10) === process.pid;
     });
     this.held = false;

@@ -202,12 +202,11 @@ function hasCodeGraphSchema(dbPath: string, st: fs.Stats): boolean {
 }
 
 /**
- * Inspect an index candidate for an operation that must distinguish an unreadable
- * database from a missing schema and see replacements even when the size and
- * mtime match. The caller supplies a fresh stat and handles failed stats.
+ * Inspect the schema before removing a candidate. Always read it fresh to see
+ * changes even when size and mtime match. The caller supplies a fresh stat.
  */
-export function inspectCodeGraphSchema(dbPath: string, st: fs.BigIntStats): ReturnType<typeof probeSchema> {
-  return st.isFile() && st.size >= SQLITE_HEADER_SIZE ? probeSchema(dbPath) : 'no-schema';
+export function inspectCodeGraphRemovalSchema(dbPath: string, st: fs.BigIntStats): ReturnType<typeof probeSchema> {
+  return st.isFile() && st.size >= SQLITE_HEADER_SIZE ? probeSchema(dbPath, true) : 'no-schema';
 }
 
 /**
@@ -216,7 +215,8 @@ export function inspectCodeGraphSchema(dbPath: string, st: fs.BigIntStats): Retu
  * all (SQLITE_NOTADB), or `unknown` — locked, busy, a WAL db in a directory we
  * cannot create `-shm` in (read-only checkout, mount, another user's tree),
  * disk I/O. Callers treat `unknown` as initialized: the pre-existing behaviour
- * for a database we cannot inspect.
+ * for a database we cannot inspect. Removal also distinguishes `unverified`,
+ * where a `nodes` table exists but the core schema does not match.
  *
  * The file is never read through a descriptor of our own, not even for its
  * 16-byte header. Closing ANY descriptor on a database file drops every POSIX
@@ -226,7 +226,7 @@ export function inspectCodeGraphSchema(dbPath: string, st: fs.BigIntStats): Retu
  * its writer. SQLite's own connections share one lock table per file, so a
  * second connection opened and closed here leaves the first one's locks alone.
  */
-function probeSchema(dbPath: string): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' {
+function probeSchema(dbPath: string, forRemoval = false): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' | 'unverified' {
   let db: any = null;
   try {
     // A runtime without node:sqlite can't inspect the file: `unknown`, so the
@@ -234,7 +234,31 @@ function probeSchema(dbPath: string): 'schema' | 'no-schema' | 'not-sqlite' | 'u
     const { DatabaseSync } = loadNodeSqlite();
     db = new DatabaseSync(dbPath, { readOnly: true });
     const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get();
-    return row !== undefined ? 'schema' : 'no-schema';
+    if (row === undefined) return 'no-schema';
+    if (forRemoval) {
+      // Legacy core columns identify the index without relying on migrations,
+      // FTS, or indexes that temporarily disappear during bulk loading.
+      const missing = db.prepare(`
+        WITH required(table_name, column_name) AS (VALUES
+          ('schema_versions', 'version'), ('schema_versions', 'applied_at'),
+          ('nodes', 'id'), ('nodes', 'qualified_name'), ('nodes', 'file_path'), ('nodes', 'start_line'),
+          ('files', 'path'), ('files', 'content_hash'), ('files', 'indexed_at'),
+          ('edges', 'source'), ('edges', 'target'), ('edges', 'kind'),
+          ('unresolved_refs', 'from_node_id'), ('unresolved_refs', 'reference_name'),
+          ('unresolved_refs', 'reference_kind')
+        )
+        SELECT table_name, column_name FROM required
+        EXCEPT
+        SELECT schema.name, column_info.name
+        FROM sqlite_master AS schema
+        JOIN pragma_table_info(schema.name, 'main') AS column_info
+        WHERE schema.type = 'table' AND schema.rootpage > 0
+          AND schema.name IN (SELECT table_name FROM required)
+        LIMIT 1
+      `).get();
+      if (missing !== undefined) return 'unverified';
+    }
+    return 'schema';
   } catch (error) {
     return (error as { errcode?: number })?.errcode === SQLITE_NOTADB ? 'not-sqlite' : 'unknown';
   } finally {
