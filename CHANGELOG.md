@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
 - Refreshing agent settings now continues with other agents when one configuration cannot be read.
 - The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
 - The installer now reports a partial Claude Code setup when it changes some files but cannot finish configuring the agent.

@@ -75,7 +75,7 @@ export function getCodeGraphPermissions(): string[] {
   return ['mcp__codegraph__*'];
 }
 
-function isJsonObject(value: unknown): value is Record<string, unknown> {
+export function isJsonObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
@@ -107,15 +107,30 @@ export function readJsonFile(filePath: string): Record<string, any> {
 
 /** Read before adding an entry, so an unreadable file is never treated as empty. */
 export function readJsonFileForWrite(filePath: string): Record<string, any> {
-  let text: string;
+  const text = readFileForWrite(filePath, () => fs.readFileSync(filePath, 'utf-8'));
+  return text === undefined ? {} : parseJsonObject(text);
+}
+
+interface JsonFileSnapshot {
+  bytes: Buffer | undefined;
+  data: Record<string, any>;
+}
+
+/** Keep the original bytes when the caller needs to detect a competing edit. */
+export function readJsonFileSnapshotForWrite(filePath: string): JsonFileSnapshot {
+  const bytes = readFileForWrite(filePath, () => fs.readFileSync(filePath));
+  return { bytes, data: bytes === undefined ? {} : parseJsonObject(bytes.toString('utf-8')) };
+}
+
+function readFileForWrite<T>(filePath: string, read: () => T): T | undefined {
   try {
-    text = fs.readFileSync(filePath, 'utf-8');
+    return read();
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       try {
         // Follow links: a dangling target may be created, but a file that
         // has appeared since the failed read must not be replaced.
-        if (!fs.statSync(filePath, { throwIfNoEntry: false })) return {};
+        if (!fs.statSync(filePath, { throwIfNoEntry: false })) return undefined;
       } catch (statError) {
         err = statError;
       }
@@ -125,7 +140,6 @@ export function readJsonFileForWrite(filePath: string): Record<string, any> {
       `${path.resolve(filePath)} could not be read (${reason}), so it was left as it is.`,
     );
   }
-  return parseJsonObject(text);
 }
 
 function parseJsonObject(text: string): Record<string, any> {
@@ -169,21 +183,27 @@ export function isPromptHookCommand(command: unknown): boolean {
  * linked file can't be written, the error names the link and nothing
  * changes.
  */
-export function atomicWriteFileSync(filePath: string, content: string): void {
+export function atomicWriteFileSync(filePath: string, content: string, beforeRename?: (target: string) => void): void {
   if (!isSymbolicLink(filePath)) {
-    writeThenRename(filePath, content, true);
+    writeThenRename(filePath, content, true, beforeRename);
     return;
   }
   let target = filePath;
   try {
     target = linkTarget(filePath);
-    writeThenRename(target, content, false);
+    writeThenRename(target, content, false, beforeRename);
   } catch (err) {
+    if (err instanceof ConfigNotEditableError) throw err;
     throw linkWriteError(filePath, target, err);
   }
 }
 
-function writeThenRename(filePath: string, content: string, createFolder: boolean): void {
+function writeThenRename(
+  filePath: string,
+  content: string,
+  createFolder: boolean,
+  beforeRename?: (target: string) => void,
+): void {
   const name = path.basename(filePath);
   if (!name || !filePath.endsWith(name)) {
     throw Object.assign(new Error(`Expected a config file path: ${filePath}`), { code: 'EISDIR' });
@@ -211,6 +231,7 @@ function writeThenRename(filePath: string, content: string, createFolder: boolea
       } finally {
         fs.closeSync(fd);
       }
+      beforeRename?.(filePath);
       fs.renameSync(tmpPath, filePath);
     } catch (err) {
       try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
@@ -302,10 +323,11 @@ export class ConfigNotEditableError extends Error {
  * Back up invalid JSON or a non-object root before replacing it.
  * Leave missing files and JSON objects alone.
  */
-export function backupUnparseableJson(filePath: string): void {
-  if (!fs.existsSync(filePath)) return;
+export function backupUnparseableJson(filePath: string, bytes?: Buffer): void {
+  if (bytes === undefined && !fs.existsSync(filePath)) return;
   try {
-    if (isJsonObject(JSON.parse(fs.readFileSync(filePath, 'utf-8')))) return;
+    const text = bytes?.toString('utf-8') ?? fs.readFileSync(filePath, 'utf-8');
+    if (isJsonObject(JSON.parse(text))) return;
     console.warn(`  Warning: ${path.basename(filePath)} is not a JSON object.`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -314,7 +336,7 @@ export function backupUnparseableJson(filePath: string): void {
   backupJsonFile(filePath);
 }
 
-function backupJsonFile(filePath: string): void {
+export function backupJsonFile(filePath: string): void {
   let reason = 'all 1000 backup names are taken';
   for (let i = 0; i < 1000; i++) {
     const dest = i === 0 ? filePath + '.backup' : `${filePath}.backup.${i}`;
@@ -360,9 +382,17 @@ export function mcpServersForWrite(config: Record<string, unknown>, filePath: st
  * where an unparseable one gets preserved (issue #1870) — reading a
  * config no longer has that side effect.
  */
-export function writeJsonFile(filePath: string, data: Record<string, any>): void {
-  backupUnparseableJson(filePath);
-  atomicWriteFileSync(filePath, JSON.stringify(data, null, 2) + '\n');
+export function writeJsonFile(filePath: string, data: Record<string, any>, snapshot?: JsonFileSnapshot): void {
+  if (snapshot === undefined || snapshot.bytes !== undefined) backupUnparseableJson(filePath, snapshot?.bytes);
+  const beforeRename = snapshot && ((target: string) => {
+    const current = readFileForWrite(target, () => fs.readFileSync(target));
+    const original = snapshot.bytes;
+    const unchanged = original === undefined ? current === undefined : current !== undefined && original.equals(current);
+    if (!unchanged) {
+      throw new ConfigNotEditableError(`${path.resolve(filePath)} changed during installation, so it was left as it is. Run the install again to apply the changes.`);
+    }
+  });
+  atomicWriteFileSync(filePath, JSON.stringify(data, null, 2) + '\n', beforeRename);
 }
 
 /**
