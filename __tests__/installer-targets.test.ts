@@ -37,6 +37,9 @@ import {
   OPENCODE_INSTRUCTIONS_BLOCK,
 } from '../src/installer/instructions-template';
 
+// Keep real file operations while allowing targeted read failures on every platform.
+vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
+
 /**
  * A fresh temp folder, by its real path. On macOS `os.tmpdir()` is under
  * `/var`, a link to `/private/var`, and a process that chdirs there reads its
@@ -5851,6 +5854,122 @@ describe('Installer targets — Codex prompt hook (#3335)', () => {
     expect(promptHookQuestion(pick('claude', 'cursor', 'codex'))).toMatch(/; Claude Code and Codex CLI\)\.$/);
     // Every target that says it has the hook does something with the option.
     expect(ALL_TARGETS.filter((t) => t.supportsPromptHook).map((t) => t.id).sort()).toEqual(['claude', 'codex']);
+  });
+});
+
+describe('Installer config read failures', () => {
+  const dirs = useTmpDirs('config-read');
+  const cursor = getTarget('cursor')!;
+  const cursorConfig = () => path.join(dirs.home(), '.cursor', 'mcp.json');
+  const backupBytes = 'An earlier backup\r\n';
+
+  afterEach(() => vi.restoreAllMocks());
+
+  function seedConfig(file: string, config: object): string {
+    const bytes = JSON.stringify(config, null, 4) + '\r\n';
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    fs.writeFileSync(file + '.backup', backupBytes);
+    return bytes;
+  }
+
+  function failFirstRead(file: string, code: string) {
+    const readFile = fs.readFileSync;
+    let failed = false;
+    return vi.spyOn(fs, 'readFileSync').mockImplementation(((
+      readPath: fs.PathOrFileDescriptor,
+      options?: Parameters<typeof fs.readFileSync>[1],
+    ) => {
+      if (readPath === file && !failed) {
+        failed = true;
+        throw Object.assign(new Error('Simulated config read failure'), { code });
+      }
+      return readFile(readPath, options);
+    }) as typeof fs.readFileSync);
+  }
+
+  function expectInstallToStop(file: string, bytes: string, code: string, install: () => void): void {
+    const reads = failFirstRead(file, code);
+    // Report both failures if an install silently replaces the config.
+    expect.soft(install).toThrow(file);
+    expect(reads.mock.calls.some(([readPath]) => readPath === file)).toBe(true);
+    reads.mockRestore();
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+    expect(fs.existsSync(file + '.backup.1')).toBe(false);
+  }
+
+  it.each(['EACCES', 'ENOENT'])('preserves Cursor config and backup when the first read fails with %s, then retries', (code) => {
+    const file = cursorConfig();
+    const original = { theme: 'dark', mcpServers: { other: { command: 'other-server' } } };
+    const bytes = seedConfig(file, original);
+    const install = () => cursor.install('global', { autoAllow: false });
+
+    expectInstallToStop(file, bytes, code, install);
+
+    expect(install().files).toContainEqual({ path: file, action: 'updated' });
+    const config = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    expect(config).toMatchObject(original);
+    expect(config.mcpServers.codegraph).toBeDefined();
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+  });
+
+  it('preserves Claude settings and backup when the first read fails with EIO, then retries', () => {
+    const file = path.join(dirs.home(), '.claude', 'settings.json');
+    const bytes = seedConfig(file, { theme: 'dark', permissions: { allow: ['Read'] } });
+    const claude = getTarget('claude')!;
+    const install = () => claude.install('global', { autoAllow: true });
+
+    expectInstallToStop(file, bytes, 'EIO', install);
+
+    expect(install().files).toContainEqual({ path: file, action: 'updated' });
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+      theme: 'dark', permissions: { allow: ['Read', 'mcp__codegraph__*'] },
+    });
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+  });
+
+  it('detects an unreadable config silently without touching it', () => {
+    const file = cursorConfig();
+    const bytes = seedConfig(file, { mcpServers: { codegraph: { command: 'codegraph' } } });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const reads = failFirstRead(file, 'EACCES');
+
+    expect(cursor.detect('global')).toMatchObject({ configPath: file, alreadyConfigured: false });
+    expect(warn).not.toHaveBeenCalled();
+    expect(reads.mock.calls.some(([readPath]) => readPath === file)).toBe(true);
+    reads.mockRestore();
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+    expect(fs.existsSync(file + '.backup.1')).toBe(false);
+    expect(cursor.detect('global').alreadyConfigured).toBe(true);
+  });
+
+  it('creates a missing config without a backup', () => {
+    const file = cursorConfig();
+
+    expect(cursor.install('global', { autoAllow: false }).files).toContainEqual({ path: file, action: 'created' });
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.codegraph).toBeDefined();
+    expect(fs.existsSync(file + '.backup')).toBe(false);
+  });
+
+  it.runIf(FILE_SYMLINKS)('creates the target of a dangling config link only when its folder exists', () => {
+    const file = cursorConfig();
+    const linkedFile = path.join(dirs.home(), 'dotfiles', 'cursor.json');
+    fs.mkdirSync(path.dirname(file));
+    fs.symlinkSync(linkedFile, file, 'file');
+    const install = () => cursor.install('global', { autoAllow: false });
+
+    expect(install).toThrow(/mcp\.json is a symbolic link to .*its folder does not exist/);
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(path.dirname(linkedFile))).toBe(false);
+
+    fs.mkdirSync(path.dirname(linkedFile));
+    expect(install().files).toContainEqual({ path: file, action: 'created' });
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(linkedFile, 'utf-8')).mcpServers.codegraph).toBeDefined();
+    expect(fs.existsSync(file + '.backup')).toBe(false);
   });
 });
 

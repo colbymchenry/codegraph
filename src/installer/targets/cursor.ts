@@ -47,6 +47,7 @@ import {
   jsonDeepEqual,
   mcpServersForWrite,
   readJsonFile,
+  readJsonFileForWrite,
   stripMarkedSections,
   writeJsonFile,
 } from './shared';
@@ -178,7 +179,7 @@ function buildCursorMcpConfig(loc: Location): { type: string; command: string; a
 
 function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   const file = mcpJsonPath(loc);
-  const existing = readJsonFile(file);
+  const existing = readJsonFileForWrite(file);
   const before = existing.mcpServers?.codegraph;
   const after = buildCursorMcpConfig(loc);
 

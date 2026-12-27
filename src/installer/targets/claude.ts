@@ -39,6 +39,7 @@ import {
   mcpServersForWrite,
   PROMPT_HOOK_FORMS,
   readJsonFile,
+  readJsonFileForWrite,
   removeFileUnlessLinked,
   removeMarkedSection,
   writeJsonFile,
@@ -273,7 +274,7 @@ class ClaudeCodeTarget implements AgentTarget {
  */
 export function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   const file = mcpJsonPath(loc);
-  const existing = readJsonFile(file);
+  const existing = readJsonFileForWrite(file);
   const before = existing.mcpServers?.codegraph;
   const after = getClaudeMcpServerConfig();
 
@@ -430,7 +431,7 @@ export function removePromptHookEntry(loc: Location): WriteResult['files'][numbe
 
 export function writePermissionsEntry(loc: Location): WriteResult['files'][number] {
   const file = settingsJsonPath(loc);
-  const settings = readJsonFile(file);
+  const settings = readJsonFileForWrite(file);
   const created = !fs.existsSync(file);
 
   if (!settings.permissions) settings.permissions = {};
@@ -461,8 +462,8 @@ export function writePermissionsEntry(loc: Location): WriteResult['files'][numbe
  */
 export function writePromptHookEntry(loc: Location): WriteResult['files'][number] {
   const file = settingsJsonPath(loc);
+  const settings = readJsonFileForWrite(file);
   const created = !fs.existsSync(file);
-  const settings = readJsonFile(file);
 
   if (!settings.hooks || typeof settings.hooks !== 'object' || Array.isArray(settings.hooks)) {
     settings.hooks = {};

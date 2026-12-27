@@ -99,7 +99,38 @@ export function readJsonFile(filePath: string): Record<string, any> {
     return {};
   }
   try {
-    const config = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    return parseJsonObject(fs.readFileSync(filePath, 'utf-8'));
+  } catch {
+    return {};
+  }
+}
+
+/** Read before adding an entry, so an unreadable file is never treated as empty. */
+export function readJsonFileForWrite(filePath: string): Record<string, any> {
+  let text: string;
+  try {
+    text = fs.readFileSync(filePath, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      try {
+        // Follow links: a dangling target may be created, but a file that
+        // has appeared since the failed read must not be replaced.
+        if (!fs.statSync(filePath, { throwIfNoEntry: false })) return {};
+      } catch (statError) {
+        err = statError;
+      }
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new ConfigNotEditableError(
+      `${path.resolve(filePath)} could not be read (${reason}), so it was left as it is.`,
+    );
+  }
+  return parseJsonObject(text);
+}
+
+function parseJsonObject(text: string): Record<string, any> {
+  try {
+    const config = JSON.parse(text);
     return isJsonObject(config) ? config : {};
   } catch {
     return {};
