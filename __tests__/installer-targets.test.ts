@@ -29,7 +29,7 @@ import {
   writePromptHookEntry as writeCodexPromptHook,
   removePromptHookEntry as removeCodexPromptHook,
 } from '../src/installer/targets/codex';
-import { atomicWriteFileSync, configDirFromEnv, replaceOrAppendMarkedSection, removeMarkedSection } from '../src/installer/targets/shared';
+import { atomicWriteFileSync, ConfigNotEditableError, configDirFromEnv, replaceOrAppendMarkedSection, removeMarkedSection } from '../src/installer/targets/shared';
 import {
   CODEGRAPH_INSTRUCTIONS_BLOCK,
   CODEGRAPH_SECTION_END,
@@ -1290,6 +1290,254 @@ describe('Installer targets — partial-state idempotency', () => {
   const promptCommands = (s: any): string[] =>
     (s.hooks?.UserPromptSubmit ?? []).flatMap((g: any) => (g.hooks ?? []).map((h: any) => h.command));
 
+  describe('Claude settings backups', () => {
+    const claude = getTarget('claude')!;
+    const permission = 'mcp__codegraph__*';
+    const ownHook = [{ hooks: [{ type: 'command', command: 'my-own-hook' }] }];
+    const promptHook = [{ hooks: [{ type: 'command', command: HOOK_CMD }] }];
+
+    it.each([
+      { label: 'a permissions string', permissions: 'mine', extra: {} },
+      { label: 'a permissions array', permissions: ['mine'], extra: {} },
+      { label: 'an allow string', permissions: { allow: 'mine', deny: ['Bash'] }, extra: { deny: ['Bash'] } },
+    ])('backs up $label before adding the opted-in permission', ({ permissions, extra }) => {
+      const file = seedSettings('global', { permissions, hooks: 'untouched', other: { keep: true } });
+      const original = fs.readFileSync(file, 'utf-8');
+
+      claude.install('global', { autoAllow: true, promptHook: false });
+
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(original);
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+        permissions: { ...extra, allow: [permission] },
+        hooks: 'untouched',
+        other: { keep: true },
+      });
+    });
+
+    it.each([
+      { label: 'a hooks string', hooks: 'mine', extra: {} },
+      { label: 'a UserPromptSubmit object', hooks: { UserPromptSubmit: { mine: true }, Stop: ownHook }, extra: { Stop: ownHook } },
+    ])('backs up $label before adding the opted-in hook', ({ hooks, extra }) => {
+      const file = seedSettings('global', { hooks, permissions: 'untouched', other: { keep: true } });
+      const original = fs.readFileSync(file, 'utf-8');
+
+      claude.install('global', { autoAllow: false, promptHook: true });
+
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(original);
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+        hooks: { ...extra, UserPromptSubmit: promptHook },
+        permissions: 'untouched',
+        other: { keep: true },
+      });
+    });
+
+    it('keeps an earlier backup and captures both malformed fields in one backup', () => {
+      const file = seedSettings('global', { permissions: { allow: 'mine' }, hooks: { UserPromptSubmit: {} } });
+      const original = fs.readFileSync(file, 'utf-8');
+      fs.writeFileSync(file + '.backup', 'earlier backup');
+
+      claude.install('global', { autoAllow: true, promptHook: true });
+
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe('earlier backup');
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe(original);
+      expect(fs.existsSync(file + '.backup.2')).toBe(false);
+      const repaired = fs.readFileSync(file, 'utf-8');
+      expect(JSON.parse(repaired)).toEqual({
+        permissions: { allow: [permission] },
+        hooks: { UserPromptSubmit: promptHook },
+      });
+
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const second = claude.install('global', { autoAllow: true, promptHook: true });
+        expect(second.files).toContainEqual({ path: file, action: 'unchanged' });
+        expect(fs.readFileSync(file, 'utf-8')).toBe(repaired);
+        expect(fs.existsSync(file + '.backup.2')).toBe(false);
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('backs up the original settings before permission and legacy hook edits', () => {
+      const file = seedSettings('global', {
+        permissions: { allow: ['Bash'] },
+        hooks: {
+          UserPromptSubmit: {},
+          Stop: [{ hooks: [{ type: 'command', command: 'codegraph sync-if-dirty' }] }, ...ownHook],
+        },
+      });
+      const original = fs.readFileSync(file, 'utf-8');
+
+      claude.install('global', { autoAllow: true, promptHook: true });
+
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(original);
+      expect(fs.existsSync(file + '.backup.1')).toBe(false);
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+        permissions: { allow: ['Bash', permission] },
+        hooks: { UserPromptSubmit: promptHook, Stop: ownHook },
+      });
+    });
+
+    it('preserves a user edit made immediately after the settings write', () => {
+      const legacyHook = { hooks: [{ type: 'command', command: 'codegraph sync-if-dirty' }] };
+      const file = seedSettings('global', {
+        permissions: { allow: ['Read'] },
+        hooks: { UserPromptSubmit: ownHook, Stop: [legacyHook, ...ownHook] },
+      });
+      const userEdit = JSON.stringify({
+        permissions: { allow: ['Read', permission] },
+        hooks: { UserPromptSubmit: 'draft hook', Stop: [legacyHook, ...ownHook] },
+        preferredTheme: 'dark',
+      });
+      let installed: unknown;
+      let settingsWrites = 0;
+      const renameSync = fs.renameSync;
+      const rename = vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+        renameSync(source, destination);
+        if (destination !== file) return;
+        settingsWrites += 1;
+        if (settingsWrites !== 1) return;
+        installed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        fs.writeFileSync(file, userEdit);
+      });
+      try {
+        claude.install('global', { autoAllow: true, promptHook: true });
+      } finally {
+        rename.mockRestore();
+      }
+
+      expect(fs.readFileSync(file, 'utf-8')).toBe(userEdit);
+      expect(settingsWrites).toBe(1);
+      expect(installed).toEqual({
+        permissions: { allow: ['Read', permission] },
+        hooks: { UserPromptSubmit: [...ownHook, ...promptHook], Stop: ownHook },
+      });
+      expect(fs.existsSync(file + '.backup')).toBe(false);
+    });
+
+    it('refuses to overwrite a user edit made after reading settings', () => {
+      const file = seedSettings('global', {
+        permissions: { allow: [permission] },
+        hooks: { UserPromptSubmit: ownHook },
+      });
+      const userEdit = JSON.stringify({
+        permissions: { allow: [permission] },
+        hooks: { UserPromptSubmit: 'draft hook', Stop: ownHook },
+        preferredTheme: 'dark',
+      }, null, '\t').replace(/\n/g, '\r\n') + '\r\n';
+      const readFile = fs.readFileSync;
+      let edited = false;
+      const read = vi.spyOn(fs, 'readFileSync').mockImplementation(((
+        source: fs.PathOrFileDescriptor,
+        options?: Parameters<typeof fs.readFileSync>[1],
+      ) => {
+        const bytes = readFile(source, options);
+        if (source === file && !edited) {
+          edited = true;
+          fs.writeFileSync(file, userEdit);
+        }
+        return bytes;
+      }) as typeof fs.readFileSync);
+
+      let error: unknown;
+      try {
+        claude.install('global', { autoAllow: true, promptHook: true });
+      } catch (caught) {
+        error = caught;
+      } finally {
+        read.mockRestore();
+      }
+
+      expect(edited).toBe(true);
+      expect.soft(error).toBeInstanceOf(ConfigNotEditableError);
+      expect.soft(fs.readFileSync(file, 'utf-8')).toBe(userEdit);
+      expect(error).toMatchObject({ changedFiles: [{ path: path.join(tmpHome, '.claude.json'), action: 'created' }] });
+      expect(fs.existsSync(file + '.backup')).toBe(false);
+    });
+
+    it.each(['created', 'deleted'] as const)('refuses to replace settings %s during the write', (change) => {
+      const file = path.join(tmpHome, '.claude', 'settings.json');
+      claude.install('global', { autoAllow: false });
+      if (change === 'deleted') seedSettings('global', { preferredTheme: 'dark' });
+      const userEdit = '{"preferredTheme":"light"}\r\n';
+      const writeFile = fs.writeFileSync;
+      let edited = false;
+      // Settings are the only file this install will write. Intervene after
+      // it stages the replacement and before it renames the temporary file.
+      const write = vi.spyOn(fs, 'writeFileSync').mockImplementation((destination, data, options) => {
+        writeFile(destination, data, options);
+        if (typeof destination !== 'number' || edited) return;
+        edited = true;
+        if (change === 'created') writeFile(file, userEdit);
+        else fs.unlinkSync(file);
+      });
+      try {
+        expect(() => claude.install('global', { autoAllow: true })).toThrow(ConfigNotEditableError);
+      } finally {
+        write.mockRestore();
+      }
+
+      expect(edited).toBe(true);
+      if (change === 'created') expect(fs.readFileSync(file, 'utf-8')).toBe(userEdit);
+      else expect(fs.existsSync(file)).toBe(false);
+    });
+
+    it('refuses to change settings when the backup cannot be made', () => {
+      const file = seedSettings('global', { permissions: { allow: ['Bash'] }, hooks: 'mine' });
+      const original = fs.readFileSync(file, 'utf-8');
+      for (let i = 0; i < 1000; i++) {
+        const suffix = i === 0 ? '.backup' : `.backup.${i}`;
+        fs.writeFileSync(file + suffix, 'earlier backup');
+      }
+
+      expect(() => claude.install('global', { autoAllow: true, promptHook: true }))
+        .toThrow(ConfigNotEditableError);
+      expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe('earlier backup');
+    });
+
+    it('leaves malformed settings alone during detection, refresh and opt-out', () => {
+      claude.install('global', { autoAllow: false });
+      const file = seedSettings('global', { permissions: 'mine', hooks: { UserPromptSubmit: {} } });
+      const original = fs.readFileSync(file, 'utf-8');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(claude.detect('global').alreadyConfigured).toBe(true);
+        expect(refreshTargets([claude], 'global')[0].status).toBe('unchanged');
+        claude.install('global', { autoAllow: false, promptHook: false });
+        expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+        expect(fs.existsSync(file + '.backup')).toBe(false);
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('adds missing settings without a backup and preserves valid user preferences', () => {
+      const file = seedSettings('global', { permissions: { deny: ['Bash'] }, hooks: { Stop: ownHook } });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        claude.install('global', { autoAllow: true, promptHook: true });
+        expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+          permissions: { allow: [permission], deny: ['Bash'] },
+          hooks: { UserPromptSubmit: promptHook, Stop: ownHook },
+        });
+        fs.writeFileSync(file, JSON.stringify({
+          permissions: { allow: ['Read', permission], deny: ['Bash'] },
+          hooks: { UserPromptSubmit: [...ownHook, ...promptHook], Stop: ownHook },
+        }));
+        const edited = fs.readFileSync(file, 'utf-8');
+        claude.install('global', { autoAllow: true, promptHook: true });
+        expect(fs.readFileSync(file, 'utf-8')).toBe(edited);
+        expect(fs.existsSync(file + '.backup')).toBe(false);
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
   it('claude: install with promptHook:true writes the UserPromptSubmit hook (alongside permissions)', () => {
     const claude = getTarget('claude')!;
     claude.install('global', { autoAllow: true, promptHook: true });
@@ -2147,6 +2395,56 @@ describe('Installer — refreshTargets sweep (codegraph install --refresh)', () 
     process.chdir(origCwd);
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpCwd, { recursive: true, force: true });
+  });
+
+  describe('Refresh detection failures', () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each([
+      ['opencode', 'global'], ['opencode', 'local'],
+      ['copilot-vscode', 'global'], ['copilot-vscode', 'local'],
+      ['copilot-jetbrains', 'global'],
+    ] as const)('%s %s reports a read failure and continues', (id, location) => {
+      const target = getTarget(id)!;
+      target.install(location, { autoAllow: false });
+      const file = target.detect(location).configPath!;
+      const before = fs.readFileSync(file, 'utf-8');
+      const claude = getTarget('claude')!;
+      claude.install(location, { autoAllow: false });
+      const claudeMd = path.join(location === 'global' ? tmpHome : tmpCwd, '.claude', 'CLAUDE.md');
+      fs.writeFileSync(claudeMd, LEGACY_BLOCK + '\n');
+      const originalRead = fs.readFileSync;
+      const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((name: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+        if (name === file) throw new Error('config read failed');
+        return (originalRead as (...args: any[]) => any)(name, ...args);
+      }) as typeof fs.readFileSync);
+      const reports = refreshTargets([target, claude], location);
+      spy.mockRestore();
+      expect(reports[0]).toMatchObject({ status: 'failed', error: 'config read failed', changedPaths: [] });
+      expect(fs.readFileSync(file, 'utf-8')).toBe(before);
+      expect(reports[1].status).toBe('refreshed');
+      expect(reports[1].changedPaths).toContain(claudeMd);
+    });
+
+    it('skips unsupported and unsafe local targets without detecting them', () => {
+      const jetbrains = getTarget('copilot-jetbrains')!;
+      const opencode = getTarget('opencode')!;
+      const file = opencode.detect('global').configPath!;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, '{}');
+      process.chdir(tmpHome);
+      const jetbrainsDetect = vi.spyOn(jetbrains, 'detect');
+      const opencodeDetect = vi.spyOn(opencode, 'detect');
+      const reports = refreshTargets([jetbrains, opencode], 'local');
+      expect(jetbrainsDetect).not.toHaveBeenCalled();
+      expect(opencodeDetect).not.toHaveBeenCalled();
+      jetbrainsDetect.mockRestore();
+      opencodeDetect.mockRestore();
+      expect(reports.map((r) => [r.status, r.changedPaths])).toEqual([
+        ['unsupported', []], ['not-configured', []],
+      ]);
+      expect(fs.readFileSync(file, 'utf-8')).toBe('{}');
+    });
   });
 
   it('rewrites a stale instructions block a previous version left, and reports refreshed', () => {

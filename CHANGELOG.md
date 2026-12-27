@@ -66,6 +66,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
+- Refreshing agent settings now continues with other agents when one configuration cannot be read.
 - The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
 - The installer now reports a partial Claude Code setup when it changes some files but cannot finish configuring the agent.
 - Updating agent settings during installation now leaves existing neighboring files intact.
@@ -91,6 +93,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
 - Fixed a rare crash on Windows where indexing could stop partway with exit code 0xC0000409 and a `UV_HANDLE_CLOSING` assertion.
+- In Python, a call through `super()`, like `super().__init__()` or `super().save()`, now links to the method it runs, following the class's bases in Python's own order, so a base class shows the subclasses that call it, and a call that reaches a base from outside the project first stays unlinked.
 - A CodeGraph server without the shared daemon (`CODEGRAPH_NO_DAEMON=1`) that your agent starts while `codegraph index` is running no longer exits: it says the index is being built, and serves the project as soon as that is done.
 - Fixed `codegraph init` and `codegraph index` failing with "database is locked", and leaving an incomplete or empty index, when your agent started or made a CodeGraph call, or another CodeGraph command checked the project, while the index was being built.
 - Fixed a fault where `codegraph index` or `codegraph init` could fail with "database is locked", and leave an incomplete index, when `codegraph sync` ran at the same time, for example from the git hooks after a commit.
@@ -118,7 +121,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing no longer fails on calls inside Kotlin types or their extensions when the type name matches a built-in JavaScript property (re-index such projects to pick it up).
 - A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
 - Looking up a function again right after an edit no longer shows another function’s code under its name.
-- In Python, a call through `super()`, like `super().__init__()` or `super().save()`, now links to the method it runs, following the class's bases in Python's own order, so a base class shows the subclasses that call it, and a call that reaches a base from outside the project first stays unlinked.
+- Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
 
 ## [1.6.7] - 2026-11-30
 

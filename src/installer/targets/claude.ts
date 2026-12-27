@@ -31,15 +31,18 @@ import {
   WriteResult,
 } from './types';
 import {
+  backupJsonFile,
   ConfigNotEditableError,
   getCodeGraphPermissions,
   getMcpServerConfig,
+  isJsonObject,
   isPromptHookCommand,
   jsonDeepEqual,
   mcpServersForWrite,
   PROMPT_HOOK_FORMS,
   readJsonFile,
   readJsonFileForWrite,
+  readJsonFileSnapshotForWrite,
   removeFileUnlessLinked,
   removeMarkedSection,
   writeJsonFile,
@@ -143,31 +146,8 @@ class ClaudeCodeTarget implements AgentTarget {
         if (migrated) files.push(migrated);
       }
 
-      // 2. Permissions (only when autoAllow)
-      if (opts.autoAllow) {
-        files.push(writePermissionsEntry(loc));
-      }
-
-      // 2b. Strip stale auto-sync hooks left by a pre-0.8 install. Those
-      // versions wrote `codegraph mark-dirty` / `sync-if-dirty` hooks to
-      // settings.json; both subcommands are gone from the CLI, so the
-      // Stop hook now fails every turn with "unknown command
-      // 'sync-if-dirty'". Cleaning up on install makes an upgrade
-      // self-healing. Only surfaced when something was actually removed.
-      const hookCleanup = cleanupLegacyHooks(loc);
-      if (hookCleanup.action === 'removed') files.push(hookCleanup);
-
-      // 2c. Front-load prompt hook (Claude UserPromptSubmit). Opt-in via the
-      // installer prompt (default-yes): `promptHook === true` writes it;
-      // `=== false` strips any a prior install wrote so opting out round-trips
-      // (and an upgrade re-run honors the new choice); `undefined` leaves it
-      // untouched for callers that don't manage it.
-      if (opts.promptHook === true) {
-        files.push(writePromptHookEntry(loc));
-      } else if (opts.promptHook === false) {
-        const removed = removePromptHookEntry(loc);
-        if (removed.action === 'removed') files.push(removed);
-      }
+      // 2. Permissions and hooks share a settings file and are written together.
+      files.push(...installSettings(loc, opts));
 
       // 3. CLAUDE.md instructions — the short marker-fenced CodeGraph
       // block (#704). The MCP initialize instructions reach only the main
@@ -351,32 +331,20 @@ const PROMPT_HOOK_COMMAND = process.platform === 'win32'
   : 'codegraph prompt-hook';
 
 /**
- * Remove stale codegraph auto-sync hooks from Claude `settings.json`.
+ * Remove matching commands from Claude settings.
  *
- * Surgical at the individual-command level: only entries matching
- * `isLegacyCodegraphHookCommand` are dropped, so a sibling hook sharing
- * a matcher group (or the Stop event) with ours survives. We prune a
+ * Surgical at the individual-command level, so a sibling hook sharing
+ * a matcher group or event with ours survives. We prune a
  * matcher group only once its `hooks` array is empty, an event only
- * once it has no groups left, and `hooks` itself only once every event
- * is gone — and none of that runs unless we actually removed a
- * codegraph command, so a settings.json with no legacy hooks is left
- * byte-for-byte untouched and reported `unchanged`.
- *
- * Exported so it can be unit-tested directly and reused by both
- * `install` (an upgrade self-heals) and `uninstall`.
+ * once it has no groups left, and `hooks` itself only once every event is
+ * gone. Callers only write when a command was removed.
  */
-function removeHookCommandsMatching(
-  loc: Location,
+function pruneHookCommands(
+  settings: Record<string, any>,
   match: (command: unknown) => boolean,
-): WriteResult['files'][number] {
-  const file = settingsJsonPath(loc);
-  if (!fs.existsSync(file)) return { path: file, action: 'not-found' };
-
-  const settings = readJsonFile(file);
+): boolean {
   const hooks = settings.hooks;
-  if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) {
-    return { path: file, action: 'unchanged' };
-  }
+  if (!isJsonObject(hooks)) return false;
 
   // Pass 1: drop matching command(s) from inside every matcher group.
   let removedAny = false;
@@ -391,7 +359,7 @@ function removeHookCommandsMatching(
     }
   }
 
-  if (!removedAny) return { path: file, action: 'unchanged' };
+  if (!removedAny) return false;
 
   // Pass 2: prune empty matcher groups, then events with no groups left,
   // then an empty top-level `hooks`. Guarded by `removedAny` so we never
@@ -400,13 +368,24 @@ function removeHookCommandsMatching(
   for (const event of Object.keys(hooks)) {
     const groups = hooks[event];
     if (!Array.isArray(groups)) continue;
-    hooks[event] = groups.filter(
+    const kept = groups.filter(
       (g: any) => !(g && Array.isArray(g.hooks) && g.hooks.length === 0),
     );
-    if (hooks[event].length === 0) delete hooks[event];
+    if (kept.length === 0) delete hooks[event];
+    else hooks[event] = kept;
   }
   if (Object.keys(hooks).length === 0) delete settings.hooks;
+  return true;
+}
 
+function removeHookCommandsMatching(
+  loc: Location,
+  match: (command: unknown) => boolean,
+): WriteResult['files'][number] {
+  const file = settingsJsonPath(loc);
+  if (!fs.existsSync(file)) return { path: file, action: 'not-found' };
+  const settings = readJsonFile(file);
+  if (!pruneHookCommands(settings, match)) return { path: file, action: 'unchanged' };
   writeJsonFile(file, settings);
   return { path: file, action: 'removed' };
 }
@@ -429,26 +408,84 @@ export function removePromptHookEntry(loc: Location): WriteResult['files'][numbe
   return removeHookCommandsMatching(loc, isPromptHookCommand);
 }
 
+function malformedSettingsField(
+  settings: Record<string, unknown>,
+  objectKey: string,
+  arrayKey: string,
+): string | undefined {
+  const section = settings[objectKey];
+  if (section === undefined) return undefined;
+  if (!isJsonObject(section)) return objectKey;
+  const entries = section[arrayKey];
+  return entries !== undefined && !Array.isArray(entries) ? `${objectKey}.${arrayKey}` : undefined;
+}
+
+function backupMalformedSettings(file: string, settings: Record<string, unknown>, options: InstallOptions): void {
+  const malformed = [
+    options.autoAllow ? malformedSettingsField(settings, 'permissions', 'allow') : undefined,
+    options.promptHook === true ? malformedSettingsField(settings, 'hooks', 'UserPromptSubmit') : undefined,
+  ].filter((field) => field !== undefined);
+  if (malformed.length === 0) return;
+  console.warn(`  Warning: Malformed Claude Code settings in ${path.basename(file)} (${malformed.join(', ')}).`);
+  backupJsonFile(file);
+}
+
+function installSettings(loc: Location, opts: InstallOptions): WriteResult['files'] {
+  const file = settingsJsonPath(loc);
+  const adding = opts.autoAllow || opts.promptHook === true;
+
+  // Back up the original before editing and keep all changes on this snapshot.
+  let snapshot;
+  try {
+    snapshot = readJsonFileSnapshotForWrite(file);
+  } catch (err) {
+    if (adding || !(err instanceof ConfigNotEditableError)) throw err;
+    return [];
+  }
+  const settings = snapshot.data;
+  const existed = snapshot.bytes !== undefined;
+  if (adding) backupMalformedSettings(file, settings, opts);
+
+  const actions: WriteResult['files'][number]['action'][] = [];
+  if (opts.autoAllow) {
+    const changed = addPermissions(settings);
+    actions.push(!existed ? 'created' : changed ? 'updated' : 'unchanged');
+  }
+  if (pruneHookCommands(settings, isLegacyCodegraphHookCommand)) actions.push('removed');
+  if (opts.promptHook === true) {
+    const changed = addPromptHook(settings);
+    const action = existed || opts.autoAllow ? 'updated' : 'created';
+    actions.push(changed ? action : 'unchanged');
+  } else if (opts.promptHook === false && pruneHookCommands(settings, isPromptHookCommand)) {
+    actions.push('removed');
+  }
+
+  if (actions.some((action) => action !== 'unchanged')) writeJsonFile(file, settings, snapshot);
+  return actions.map((action) => ({ path: file, action }));
+}
+
 export function writePermissionsEntry(loc: Location): WriteResult['files'][number] {
   const file = settingsJsonPath(loc);
-  const settings = readJsonFileForWrite(file);
-  const created = !fs.existsSync(file);
+  const snapshot = readJsonFileSnapshotForWrite(file);
+  const settings = snapshot.data;
+  backupMalformedSettings(file, settings, { autoAllow: true });
+  const created = snapshot.bytes === undefined;
+  if (!addPermissions(settings) && !created) return { path: file, action: 'unchanged' };
+  writeJsonFile(file, settings, snapshot);
+  return { path: file, action: created ? 'created' : 'updated' };
+}
 
-  if (!settings.permissions) settings.permissions = {};
+function addPermissions(settings: Record<string, any>): boolean {
+  if (!isJsonObject(settings.permissions)) settings.permissions = {};
   if (!Array.isArray(settings.permissions.allow)) settings.permissions.allow = [];
 
-  const want = getCodeGraphPermissions();
-  const before = [...settings.permissions.allow];
-  for (const perm of want) {
+  const before = settings.permissions.allow.length;
+  for (const perm of getCodeGraphPermissions()) {
     if (!settings.permissions.allow.includes(perm)) {
       settings.permissions.allow.push(perm);
     }
   }
-  if (jsonDeepEqual(before, settings.permissions.allow) && !created) {
-    return { path: file, action: 'unchanged' };
-  }
-  writeJsonFile(file, settings);
-  return { path: file, action: created ? 'created' : 'updated' };
+  return settings.permissions.allow.length !== before;
 }
 
 /**
@@ -462,10 +499,17 @@ export function writePermissionsEntry(loc: Location): WriteResult['files'][numbe
  */
 export function writePromptHookEntry(loc: Location): WriteResult['files'][number] {
   const file = settingsJsonPath(loc);
-  const settings = readJsonFileForWrite(file);
-  const created = !fs.existsSync(file);
+  const snapshot = readJsonFileSnapshotForWrite(file);
+  const settings = snapshot.data;
+  backupMalformedSettings(file, settings, { autoAllow: false, promptHook: true });
+  const created = snapshot.bytes === undefined;
+  if (!addPromptHook(settings)) return { path: file, action: 'unchanged' };
+  writeJsonFile(file, settings, snapshot);
+  return { path: file, action: created ? 'created' : 'updated' };
+}
 
-  if (!settings.hooks || typeof settings.hooks !== 'object' || Array.isArray(settings.hooks)) {
+function addPromptHook(settings: Record<string, any>): boolean {
+  if (!isJsonObject(settings.hooks)) {
     settings.hooks = {};
   }
   if (!Array.isArray(settings.hooks.UserPromptSubmit)) settings.hooks.UserPromptSubmit = [];
@@ -490,17 +534,12 @@ export function writePromptHookEntry(loc: Location): WriteResult['files'][number
   const already = settings.hooks.UserPromptSubmit.some(
     (g: any) => g && Array.isArray(g.hooks) && g.hooks.some((h: any) => isPromptHookCommand(h?.command)),
   );
-  if (already) {
-    if (!migrated) return { path: file, action: 'unchanged' };
-    writeJsonFile(file, settings);
-    return { path: file, action: 'updated' };
-  }
+  if (already) return migrated;
 
   settings.hooks.UserPromptSubmit.push({
     hooks: [{ type: 'command', command: PROMPT_HOOK_COMMAND }],
   });
-  writeJsonFile(file, settings);
-  return { path: file, action: created ? 'created' : 'updated' };
+  return true;
 }
 
 /**
