@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- `codegraph uninit` now asks you to retry if another process is building or updating the project index.
 - Checking MCP status during an index rebuild no longer interrupts the rebuild.
 - `codegraph uninit` now refuses to remove a parent project's index when a nested index is being rebuilt or the selected index changes.
 - When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.

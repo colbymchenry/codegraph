@@ -30,7 +30,7 @@ const waitFor = (file) => {
 
 if (pause === 'pause') {
   const target = path.resolve(lockPath);
-  const read = fs.readFileSync;
+  const read = fs.readSync;
   // The lock is read through a descriptor (readRegularFileSync opens it, checks
   // that it is a regular file, then reads): note the descriptors opened on it.
   const open = fs.openSync;
@@ -46,15 +46,14 @@ if (pause === 'pause') {
     return close.call(this, fd);
   };
   let paused = false;
-  fs.readFileSync = function readThenPause(file, ...rest) {
-    const content = read.call(this, file, ...rest);
-    const isLock = typeof file === 'string' ? path.resolve(file) === target : onLock.has(file);
-    if (!paused && isLock) {
+  fs.readSync = function readThenPause(fd, buffer, offset, length, position) {
+    const bytes = read.call(this, fd, buffer, offset, length, position);
+    if (!paused && onLock.has(fd)) {
       paused = true;
-      mark('read', String(content));
+      mark('read', buffer.toString('utf8', offset, offset + bytes));
       waitFor(path.join(markers, 'go'));
     }
-    return content;
+    return bytes;
   };
 }
 

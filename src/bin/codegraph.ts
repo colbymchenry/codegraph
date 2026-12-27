@@ -51,7 +51,7 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
-import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
+import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphRemovalSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { isWslWindowsDrive } from '../sync/watch-policy';
@@ -322,6 +322,8 @@ function uninitStat(file: string, allowNonDirectory = false): fs.BigIntStats | u
   }
 }
 
+class UninitVerificationError extends Error {}
+
 /**
  * Destructive commands cannot use the read lookup's best-effort absence check.
  * Keep skipped directories to check for rebuild markers only below the target.
@@ -355,8 +357,11 @@ function findUninitTarget(startPath: string, stopPath = path.parse(startPath).ro
       const database = path.join(indexDir, 'codegraph.db');
       const stat = uninitStat(database);
       if (stat) {
-        const schema = inspectCodeGraphSchema(database, stat);
+        const schema = inspectCodeGraphRemovalSchema(database, stat);
         if (schema === 'unknown') throw new Error(`Could not inspect ${database}. Check access and retry.`);
+        if (schema === 'unverified') {
+          throw new UninitVerificationError(`Could not verify ${database} as a CodeGraph index. Removal cancelled.`);
+        }
         if (schema === 'schema') {
           for (const descendantDir of skipped) {
             const marker = path.join(descendantDir, 'rebuild.pid');
@@ -387,6 +392,76 @@ function findUninitTarget(startPath: string, stopPath = path.parse(startPath).ro
     skipped.push(indexDir);
     if (checkLegacy) skipped.push(preferredDir);
     if (current === stopPath) return;
+  }
+}
+
+function assertUninitTarget(startPath: string, target: UninitTarget): void {
+  const current = findUninitTarget(startPath, target.projectPath);
+  if (!current || current.projectPath !== target.projectPath || current.indexDir !== target.indexDir ||
+    current.projectIdentity !== target.projectIdentity ||
+    current.entryIdentity !== target.entryIdentity || current.entryIsLink !== target.entryIsLink ||
+    current.directoryIdentity !== target.directoryIdentity || current.databaseIdentity !== target.databaseIdentity) {
+    throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+  }
+}
+
+class UninitCleanupError extends Error {}
+
+async function removeUninitTarget(startPath: string, target: UninitTarget): Promise<void> {
+  const { holdIndexForRemoval } = await import('../mcp/writer-lock');
+  const { FileLock } = await import('../utils');
+  assertUninitTarget(startPath, target);
+  const directory = fs.realpathSync(target.indexDir);
+  const stat = fs.statSync(directory, { bigint: true });
+  if (uninitFileIdentity(stat) !== target.directoryIdentity) {
+    throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+  }
+
+  const databaseName = 'codegraph.db';
+  const lockName = 'codegraph.lock';
+  const rebuildName = 'rebuild.pid';
+  let databaseRemoved = false;
+  try {
+    const release = holdIndexForRemoval(directory);
+    try {
+      const lock = new FileLock(path.join(directory, lockName));
+      lock.acquire();
+      try {
+        // Recheck identity and schema under both locks. A rebuild or schema
+        // change may have finished between confirmation and the claim.
+        assertUninitTarget(startPath, target);
+        if (target.entryIsLink) {
+          fs.unlinkSync(target.indexDir);
+          return;
+        }
+
+        const names = new Set(fs.readdirSync(directory));
+        // Unlink the selected database first. A failed unlink must leave all
+        // of SQLite's sidecars intact, including commits still only in WAL.
+        fs.unlinkSync(path.join(directory, databaseName));
+        databaseRemoved = true;
+        for (const name of names) {
+          const folded = name.toLowerCase();
+          // On case-insensitive filesystems the on-disk name may differ from
+          // the lookup name. Keep the held locks and skip the deleted DB. A
+          // separate case variant can exist only alongside the exact name.
+          if ((folded === databaseName || folded === lockName || folded === rebuildName) &&
+              (folded === name || !names.has(folded))) continue;
+          fs.rmSync(path.join(directory, name), { recursive: true, force: true });
+        }
+      } finally {
+        lock.release();
+      }
+    } finally {
+      release();
+    }
+    // A new init can start as soon as we release the slot. If it has already
+    // created anything, this fails without touching the new index.
+    fs.rmdirSync(directory);
+  } catch (err) {
+    if (!databaseRemoved) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new UninitCleanupError(`The selected CodeGraph index was removed, but its directory could not be cleared. ${detail}`);
   }
 }
 
@@ -1107,16 +1182,14 @@ program
         }
       }
 
-      const { default: CodeGraph } = await loadCodeGraph();
-      const current = findUninitTarget(startPath, projectPath);
-      if (!current || current.projectPath !== projectPath || current.indexDir !== target.indexDir ||
-        current.projectIdentity !== target.projectIdentity ||
-        current.entryIdentity !== target.entryIdentity || current.entryIsLink !== target.entryIsLink ||
-        current.directoryIdentity !== target.directoryIdentity || current.databaseIdentity !== target.databaseIdentity) {
-        throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+      try {
+        await removeUninitTarget(startPath, target);
+      } catch (err) {
+        if (err instanceof UninitCleanupError || err instanceof UninitVerificationError) throw err;
+        const reason = err instanceof Error ? err.message : String(err);
+        if (/\bretry\b/i.test(reason)) throw err;
+        throw new Error(`${reason} Retry after any other CodeGraph process finishes.`);
       }
-      const cg = CodeGraph.openSync(projectPath);
-      cg.uninitialize();
 
       // Clean up any git sync hooks we installed (no-op if none / not a repo).
       try {
@@ -1136,7 +1209,8 @@ program
         await getTelemetry().flushNow();
       } catch { /* non-fatal */ }
     } catch (err) {
-      error(`Failed to uninitialize: ${err instanceof Error ? err.message : String(err)}`);
+      const message = err instanceof Error ? err.message : String(err);
+      error(err instanceof UninitCleanupError ? message : `Failed to uninitialize: ${message}`);
       process.exit(1);
     }
   });
