@@ -20,13 +20,14 @@ import '../compile-cache';
 import { parentPort, threadId } from 'worker_threads';
 import { createDatabase, SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
+import { createSynthesisOverlay } from '../db/synthesis-stage';
 import { ReferenceResolver } from './index';
 import { SYNTH_PASSES } from './callback-synthesizer';
 import { createYielder } from './cooperative-yield';
 import { collectBeforeExit } from '../worker-teardown';
 import type { ProjectScans } from './project-scans';
 import { flushKernelRouteCounts } from './kernel-route';
-import type { UnresolvedReference } from '../types';
+import type { Edge, UnresolvedReference } from '../types';
 
 if (!parentPort) {
   throw new Error('resolver-worker must be run as a worker thread');
@@ -42,6 +43,7 @@ type InMessage =
   | { type: 'scans'; scans: ProjectScans }
   | { type: 'recycle'; id: number }
   | { type: 'resolve'; id: number; refs: UnresolvedReference[] }
+  | { type: 'stage'; id: number; edges: Edge[] }
   | { type: 'synth'; id: number; pass: string }
   | { type: 'close' };
 
@@ -95,6 +97,17 @@ port.on('message', (msg: InMessage) => {
         const out = resolver.resolveListForAdmission(msg.refs);
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] worker resolve: ${msg.refs.length} refs in ${Date.now() - tRes}ms`);
         port.postMessage({ type: 'result', id: msg.id, ...out });
+        break;
+      }
+      case 'stage': {
+        // A sync's passes read the edges as its SynthesisStage has them: not
+        // the synthesized ones it is about to replace, and with the Go ones it
+        // has made so far. The overlay goes with this connection, so a
+        // `recycle` after it would lose it; nothing recycles during synthesis.
+        if (!db || !queries) throw new Error('resolver-worker: stage before open');
+        createSynthesisOverlay(db);
+        queries.insertEdges(msg.edges);
+        port.postMessage({ type: 'staged', id: msg.id });
         break;
       }
       case 'synth': {

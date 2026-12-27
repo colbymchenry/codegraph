@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- After an edit, a sync of a large project is faster: the callback, event and interface links it rebuilds across the whole project are now worked out on several CPU cores at once, as a full index already does. It uses more memory while it runs; `CODEGRAPH_RESOLVE_WORKERS=0` turns it off, and Windows keeps the old way for now.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.

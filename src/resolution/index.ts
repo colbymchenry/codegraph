@@ -58,7 +58,7 @@ import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
-import { synthesizeCallbackEdges } from './callback-synthesizer';
+import { syncPassesWorthWorkers, synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
@@ -72,7 +72,7 @@ import { createHash } from 'crypto';
 import { aliasConfigFields, loadProjectAliases, type AliasMap } from './path-aliases';
 import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
-import { logDebug } from '../errors';
+import { logDebug, logWarn } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
 import { lexicalPathWithinRoot } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
@@ -3524,6 +3524,16 @@ export class ReferenceResolver {
     return changed;
   }
 
+  /** Set when a sync's workers fail, for as long as this resolver lives: a machine where they can't run would pay for it on every edit. */
+  private syncWorkersFailed = false;
+
+  private stopSyncWorkers(reason: unknown): void {
+    this.syncWorkersFailed = true;
+    logWarn('Worker threads failed during a sync. Syncs of a large project are slower until this process restarts; no links are lost.', {
+      reason: reason instanceof Error ? reason.message : String(reason),
+    });
+  }
+
   /** Replace synthesis only after every base-resolution pass has finished. */
   async refreshSynthesis(
     dbPath: string,
@@ -3533,12 +3543,38 @@ export class ReferenceResolver {
     this.clearCaches();
     const stage = new SynthesisStage(dbPath);
     let fresh: ReferenceResolver | undefined;
+    let pool: ResolverPool | null = null;
     try {
       fresh = new ReferenceResolver(this.projectRoot, stage.queries);
-      const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, null, backpressure);
+      if (!this.syncWorkersFailed && syncPassesWorthWorkers(stage.queries.getNodeCount())) {
+        pool = ResolverPool.tryCreate(dbPath, this.projectRoot, this.getDetectedFrameworks());
+      }
+      if (pool) {
+        let ready = false;
+        await poolStartSettled(pool.ready().then(() => { ready = true; }));
+        if (!ready) {
+          this.stopSyncWorkers('they did not start');
+          await pool.destroy();
+          pool = null;
+        }
+      }
+      const workers = pool;
+      const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, workers && {
+        size: workers.size,
+        runSynthPass: (name) => workers.runSynthPass(name),
+        beforePasses: (edges) => workers.stage(edges),
+        beforeRetries: (reason) => {
+          this.stopSyncWorkers(reason);
+          return workers.destroy();
+        },
+      }, backpressure);
+      // Gone before the edges are replaced: a reader would hold up the WAL.
+      await pool?.destroy();
+      pool = null;
       await stage.publish(backpressure);
       return count;
     } finally {
+      await pool?.destroy();
       fresh?.endKernelSession();
       stage.close();
       this.clearCaches();

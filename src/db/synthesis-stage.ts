@@ -5,6 +5,39 @@ import { createYielder } from '../resolution/cooperative-yield';
 // Ownership is independent of provenance: Go method containment is structural.
 export const SYNTHESIZED_EDGE = "CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.synthesizedBy') END IS NOT NULL";
 
+/**
+ * On this connection, `edges` reads as the base edges plus the synthesized ones
+ * inserted here; the synthesized edges already stored are hidden. All of it is
+ * TEMP, so a read-only connection can have it and no other connection sees it.
+ */
+export function createSynthesisOverlay(db: SqliteDatabase): void {
+  db.exec(`
+    CREATE TEMP TABLE synthesis_inputs (file_path TEXT PRIMARY KEY);
+    CREATE TEMP TABLE synthesis_edges (
+      id INTEGER PRIMARY KEY, source TEXT, target TEXT, kind TEXT,
+      metadata TEXT, line INTEGER, col INTEGER, provenance TEXT
+    );
+    CREATE UNIQUE INDEX temp.synthesis_identity ON synthesis_edges
+      (source, target, kind, IFNULL(line, -1), IFNULL(col, -1));
+    CREATE INDEX temp.synthesis_source ON synthesis_edges(source, kind);
+    CREATE INDEX temp.synthesis_target ON synthesis_edges(target, kind);
+    CREATE TEMP VIEW edges AS
+      SELECT * FROM main.edges WHERE NOT COALESCE((${SYNTHESIZED_EDGE}), 0)
+      UNION ALL SELECT * FROM synthesis_edges;
+    CREATE TEMP TRIGGER synthesis_insert INSTEAD OF INSERT ON edges BEGIN
+      INSERT OR IGNORE INTO synthesis_edges
+        (source, target, kind, metadata, line, col, provenance)
+      SELECT NEW.source, NEW.target, NEW.kind, NEW.metadata, NEW.line, NEW.col, NEW.provenance
+      WHERE NOT EXISTS (
+        SELECT 1 FROM main.edges WHERE source = NEW.source AND target = NEW.target
+          AND kind = NEW.kind AND IFNULL(line, -1) = IFNULL(NEW.line, -1)
+          AND IFNULL(col, -1) = IFNULL(NEW.col, -1)
+          AND NOT COALESCE((${SYNTHESIZED_EDGE}), 0)
+      );
+    END;
+  `);
+}
+
 /** A private edge overlay: passes see base edges plus their new Go prerequisites. */
 export class SynthesisStage {
   readonly db: SqliteDatabase;
@@ -17,31 +50,7 @@ export class SynthesisStage {
       this.db.pragma('foreign_keys = ON');
       this.db.pragma('synchronous = NORMAL');
       this.db.pragma('wal_autocheckpoint = 0');
-      this.db.exec(`
-        CREATE TEMP TABLE synthesis_inputs (file_path TEXT PRIMARY KEY);
-        CREATE TEMP TABLE synthesis_edges (
-          id INTEGER PRIMARY KEY, source TEXT, target TEXT, kind TEXT,
-          metadata TEXT, line INTEGER, col INTEGER, provenance TEXT
-        );
-        CREATE UNIQUE INDEX temp.synthesis_identity ON synthesis_edges
-          (source, target, kind, IFNULL(line, -1), IFNULL(col, -1));
-        CREATE INDEX temp.synthesis_source ON synthesis_edges(source, kind);
-        CREATE INDEX temp.synthesis_target ON synthesis_edges(target, kind);
-        CREATE TEMP VIEW edges AS
-          SELECT * FROM main.edges WHERE NOT COALESCE((${SYNTHESIZED_EDGE}), 0)
-          UNION ALL SELECT * FROM synthesis_edges;
-        CREATE TEMP TRIGGER synthesis_insert INSTEAD OF INSERT ON edges BEGIN
-          INSERT OR IGNORE INTO synthesis_edges
-            (source, target, kind, metadata, line, col, provenance)
-          SELECT NEW.source, NEW.target, NEW.kind, NEW.metadata, NEW.line, NEW.col, NEW.provenance
-          WHERE NOT EXISTS (
-            SELECT 1 FROM main.edges WHERE source = NEW.source AND target = NEW.target
-              AND kind = NEW.kind AND IFNULL(line, -1) = IFNULL(NEW.line, -1)
-              AND IFNULL(col, -1) = IFNULL(NEW.col, -1)
-              AND NOT COALESCE((${SYNTHESIZED_EDGE}), 0)
-          );
-        END;
-      `);
+      createSynthesisOverlay(this.db);
       this.queries = new QueryBuilder(this.db);
     } catch (error) {
       this.db.close();
