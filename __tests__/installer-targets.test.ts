@@ -28,7 +28,7 @@ import {
   writePromptHookEntry as writeCodexPromptHook,
   removePromptHookEntry as removeCodexPromptHook,
 } from '../src/installer/targets/codex';
-import { configDirFromEnv, replaceOrAppendMarkedSection, removeMarkedSection } from '../src/installer/targets/shared';
+import { atomicWriteFileSync, configDirFromEnv, replaceOrAppendMarkedSection, removeMarkedSection } from '../src/installer/targets/shared';
 import {
   CODEGRAPH_INSTRUCTIONS_BLOCK,
   CODEGRAPH_SECTION_END,
@@ -2582,6 +2582,84 @@ function canCreateFileSymlink(): boolean {
 const FILE_SYMLINKS = canCreateFileSymlink();
 const NO_FILE_SYMLINKS = ' — skipped: creating a file symlink needs Developer Mode or admin rights on Windows';
 
+describe('Installer atomic config writes', () => {
+  let dir: string;
+  let config: string;
+
+  beforeEach(() => {
+    dir = mkTmpDir('atomic-config');
+    config = path.join(dir, 'config.json');
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('updates a config without consuming an existing sibling file', () => {
+    const sibling = config + '.tmp.' + process.pid;
+    fs.writeFileSync(sibling, 'existing sibling contents');
+    fs.writeFileSync(config, 'old config');
+
+    atomicWriteFileSync(config, 'updated config');
+
+    expect(fs.readFileSync(config, 'utf8')).toBe('updated config');
+    expect(fs.existsSync(sibling)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf8')).toBe('existing sibling contents');
+    expect(fs.readdirSync(dir).sort()).toEqual([path.basename(config), path.basename(sibling)].sort());
+  });
+
+  it.runIf(FILE_SYMLINKS)(`leaves a neighboring backup intact${FILE_SYMLINKS ? '' : NO_FILE_SYMLINKS}`, () => {
+    const backup = config + '.backup';
+    const sibling = config + '.tmp.' + process.pid;
+    fs.writeFileSync(backup, 'saved config');
+    fs.symlinkSync(backup, sibling, 'file');
+
+    atomicWriteFileSync(config, 'new config');
+
+    expect(fs.readFileSync(backup, 'utf8')).toBe('saved config');
+    expect(fs.lstatSync(sibling).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(config).isFile()).toBe(true);
+    expect(fs.readFileSync(config, 'utf8')).toBe('new config');
+  });
+
+  it('cleans up after a rename failure and keeps existing files', () => {
+    const sibling = config + '.tmp.' + process.pid;
+    fs.mkdirSync(config);
+    fs.writeFileSync(path.join(config, 'keep.txt'), 'existing directory contents');
+    fs.writeFileSync(sibling, 'existing sibling contents');
+
+    expect(() => atomicWriteFileSync(config, 'updated config')).toThrow();
+
+    expect(fs.readFileSync(path.join(config, 'keep.txt'), 'utf8')).toBe('existing directory contents');
+    expect(fs.existsSync(sibling)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf8')).toBe('existing sibling contents');
+    expect(fs.readdirSync(dir).sort()).toEqual([path.basename(config), path.basename(sibling)].sort());
+  });
+
+  it('supports a config filename near the filesystem component limit', () => {
+    const longConfig = path.join(dir, 'a'.repeat(250) + '.json');
+
+    atomicWriteFileSync(longConfig, 'new config');
+
+    expect(fs.readFileSync(longConfig, 'utf8')).toBe('new config');
+    expect(fs.readdirSync(dir)).toEqual([path.basename(longConfig)]);
+  });
+
+  it('creates and updates a regular config with standard file creation permissions', () => {
+    const reference = path.join(dir, 'reference.json');
+    fs.writeFileSync(reference, '');
+
+    atomicWriteFileSync(config, 'new config');
+    expect(fs.readFileSync(config, 'utf8')).toBe('new config');
+    expect(fs.statSync(config).mode).toBe(fs.statSync(reference).mode);
+
+    atomicWriteFileSync(config, 'updated config');
+    expect(fs.readFileSync(config, 'utf8')).toBe('updated config');
+    expect(fs.statSync(config).mode).toBe(fs.statSync(reference).mode);
+    expect(fs.readdirSync(dir).sort()).toEqual(['config.json', 'reference.json']);
+  });
+});
+
 describe.skipIf(!FILE_SYMLINKS)(`Installer — a symbolic link is written through, never replaced (#2721)${FILE_SYMLINKS ? '' : NO_FILE_SYMLINKS}`, () => {
   let tmpHome: string;
   let tmpCwd: string;
@@ -2755,7 +2833,7 @@ describe.skipIf(!FILE_SYMLINKS)(`Installer — a symbolic link is written throug
     expect(() => getTarget('codex')!.install('global', { autoAllow: false })).toThrow(/AGENTS\.md is a symbolic link to .*it is read-only/);
     expect(isLink(agentsMd)).toBe(true);
     expect(fs.readFileSync(shared, 'utf-8')).toBe('# managed by home-manager\n');
-    expect(fs.readdirSync(path.dirname(shared)).filter((n) => n.includes('.tmp.'))).toEqual([]);
+    expect(fs.readdirSync(path.dirname(shared))).toEqual([path.basename(shared)]);
   });
 
   it('uninstall empties a linked file that held only CodeGraph\'s part, instead of deleting the link', () => {
