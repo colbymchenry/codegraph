@@ -11,6 +11,9 @@ import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 
+/** A return type too long to look back over. */
+const LONG_TYPE = Array.from({ length: 200 }, (_, i) => `'v${i}'`).join(' | ');
+
 let dir: string;
 let cg: CodeGraph;
 
@@ -45,6 +48,16 @@ export class A {
   literalInArrow() { const inner = () => { const o = { load: () => this.svc.run('1') }; return o; }; return inner(); }
   isPrivate() { const inner = () => this.#hidden.run('1'); return inner(); }
   element() { const inner = () => this.list[0].run('1'); return inner(); }
+  inTemplate() { const inner = () => \`a \${this.svc.run('1')}\`; return inner(); }
+  afterDivision(a: number) { const inner = () => { const half = (a + 1) / (a / 2); return this.svc.run(String(half)); }; return inner(); }
+  inSwitch(k: string) {
+    const inner = () => {
+      switch (k) {
+        case 'a': { if (/[}/]/.test(k)) { return this.svc.run(k); } }
+      }
+    };
+    return inner();
+  }
   // The arrow is named like the method it calls (#1496).
   sameName() { const run = (x: string) => this.svc.run(x); return run('1'); }
   builtin() { const push = (x: string) => this.items.push(x); return push('1'); }
@@ -67,16 +80,61 @@ export class B {
   objectMethod() { const o = { svc: new Other(), load() { const inner = () => this.svc.run('1'); return inner(); } }; return o; }
   anonymous(xs: string[]) { const inner = () => { xs.forEach(function (this: any, x) { this.svc.run(x); }); }; return inner(); }
   anonymousTyped(xs: string[]) { const inner = () => xs.map(function (this: any, x): { a: { b: string } } { return this.svc.run(x); }); return inner(); }
+  anonymousDefault() { const inner = () => (function (this: any, x = this.svc.run('1')) { return x; }).call({ svc: new Other() }); return inner(); }
+  afterRegex() { const inner = () => { (function (this: any) { const r = /}/; this.svc.run('1'); }).call({ svc: new Other() }); }; return inner(); }
+  longReturnType() { const inner = () => { (function (this: any): ${LONG_TYPE} { return this.svc.run('1'); }).call({ svc: new Other() }); }; return inner(); }
+  inTemplate() { const inner = () => \`\${(function (this: any) { return this.svc.run('1'); }).call({ svc: new Other() })}\`; return inner(); }
+  keywordMethod() { const inner = () => ({ svc: new Other(), catch() { this.svc.run('1'); } }).catch(); return inner(); }
   passedObject(use: (o: object) => void) { const inner = () => { use({ svc: new Other(), load() { if (1) { this.svc.run('1'); } } }); }; return inner(); }
   passedGetter(use: (o: object) => void) { const inner = () => { use({ svc: new Other(), get load() { return this.svc.run('1'); } }); }; return inner(); }
   classExpression() { const inner = () => class extends Object { svc = new Other(); load = () => { this.svc.run('1'); }; }; return inner(); }
+}
+`);
+  // Which class, and which of its fields, `this` reaches.
+  w('which-class.ts', `import { Svc, Other } from './svc';
+export class Both {
+  static svc = new Other();
+  svc = new Svc();
+  static onClass() { const inner = () => this.svc.run('1'); return inner(); }
+  onInstance() { const inner = () => this.svc.run('1'); return inner(); }
+}
+export class OnlyStatic {
+  static svc = new Svc();
+  static onClass() { const inner = () => this.svc.run('1'); return inner(); }
+}
+export class Same {
+  svc = new Svc();
+  make() {
+    class Same {
+      svc = new Other();
+      go() { const inner = () => this.svc.run('1'); return inner(); }
+    }
+    return Same;
+  }
+}
+export class Outer {
+  make() {
+    class Nested {
+      svc = new Other();
+    }
+    const inner = () => this.svc.run('1');
+    return [Nested, inner()];
+  }
+  svc = new Svc();
+}
+export class Host {
+  svc = new Svc();
+  Worker(this: Worker) { const inner = () => this.svc.run('1'); return inner(); }
+}
+class Worker {
+  svc = new Other();
 }
 `);
   w('view.tsx', `import { Svc } from './svc';
 export class View {
   constructor(private readonly svc: Svc) {}
   render() {
-    const row = (x: string) => <li class="row">{x} is {this.svc.run(x)}</li>;
+    const row = (x: string) => <li class="row">{this.svc.run(x)}</li>;
     const Cell = (p: { x: string }) => <td>{this.svc.run(p.x)}</td>;
     return <ul>{row('1')}<Cell x="1" /></ul>;
   }
@@ -105,10 +163,13 @@ const callersIn = (qn: string, file: string) => {
 describe('this.<field>.<method>() in an arrow function a class member declares', () => {
   it('links to the method of the field\'s type, from the arrow', () => {
     expect(callersIn('Svc::run', 'links.ts')).toEqual([
+      'A::afterDivision::inner',
       'A::callback::inner',
       'A::element::inner',
       'A::field::inner',
       'A::inLiteral::o::load::inner',
+      'A::inSwitch::inner',
+      'A::inTemplate::inner',
       'A::isAsync::inner',
       'A::isPrivate::inner',
       'A::literalInArrow::inner::o::load',
@@ -134,5 +195,12 @@ describe('this.<field>.<method>() in an arrow function a class member declares',
 
   it('links nothing where a function, an object\'s method or a class has its own `this`', () => {
     expect(callersIn('Svc::run', 'own-this.ts')).toEqual([]);
+    expect(callersIn('Other::run', 'own-this.ts')).toEqual([]);
+  });
+
+  it('reads the field of the class `this` is, static or not, or links nothing', () => {
+    expect(callersIn('Svc::run', 'which-class.ts')).toEqual(['OnlyStatic::onClass::inner']);
+    // `Worker(this: Worker)` says what its `this` is.
+    expect(callersIn('Other::run', 'which-class.ts')).toEqual(['Host::Worker::inner', 'Same::make::Same::go::inner']);
   });
 });
