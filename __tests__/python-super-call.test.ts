@@ -466,41 +466,41 @@ describe.each(ARMS)('a Python call through super() ($arm)', ({ env }) => {
     expect(callees('Mixin::run')).toEqual([]);
   });
 
-  it('stops at a base that binds the name without a def', async () => {
-    const files = (binding: string[]): Record<string, string[]> => ({
-      'bind.py': [
-        'def helper(self):',
-        '    return 0',
-        '',
-        'class P1:',
-        ...binding,
-        '',
-        'class P2:',
-        '    def run(self):',
-        '        return 2',
-        '',
-        'class C(P1, P2):',
-        '    def run(self):',
-        '        return super().run()',
-      ],
-    });
-    for (const binding of [
-      ['    run = helper'],
-      ['    run = None'],
-      ['    run = lambda self: 1'],
-      ['    run: object = helper'],
-      ['    other = run = helper'],
-      ['    from lib import run'],
-      ['    if helper:', '        run = helper'],
-      ['    class run:', '        pass'],
-    ]) {
-      await index(files(binding));
-      expect(callees('C::run'), binding.join('|')).toEqual([]);
-      cg.destroy();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+  const withFirstBase = (body: string[]): Record<string, string[]> => ({
+    'bind.py': [
+      'def helper(self):',
+      '    return 0',
+      '',
+      'class P1:',
+      ...body,
+      '',
+      'class P2:',
+      '    def run(self):',
+      '        return 2',
+      '',
+      'class C(P1, P2):',
+      '    def run(self):',
+      '        return super().run()',
+    ],
+  });
+
+  it.each([
+    [['    run = helper']],
+    [['    run = None']],
+    [['    run = lambda self: 1']],
+    [['    run: object = helper']],
+    [['    other = run = helper']],
+    [['    from lib import run']],
+    [['    if helper:', '        run = helper']],
+    [['    class run:', '        pass']],
+  ])('stops at a base that binds the name without a def: %j', async (binding) => {
+    await index(withFirstBase(binding));
+    expect(callees('C::run')).toEqual([]);
+  });
+
+  it('passes over a base that only mentions the name', async () => {
     // An annotation alone binds nothing, nor does a use of the name, an instance's attribute or a nested def's local.
-    await index(files([
+    await index(withFirstBase([
       '    run: object',
       '    table = dict(run=1)',
       '    def __init__(self):',
@@ -591,24 +591,18 @@ describe.each(ARMS)('a Python call through super() ($arm)', ({ env }) => {
     expect(callees('E::code')).toEqual(['Coded::code']);
   });
 
-  it('keeps outside classes apart when they only look alike', async () => {
-    const pair = (first: string[], a: string, second: string[], b: string): Record<string, string[]> => ({
+  it.each([
+    [['from django.db.models import Model'], 'Model', ['from peewee import Model'], 'Model'],
+    [['from collections import namedtuple'], "namedtuple('X', 'a')", ['from collections import namedtuple'], "namedtuple('Y', 'b')"],
+    [['from errors import *'], 'Failure', ['from faults import *'], 'Failure'],
+    [['import lib'], 'lib.Base', ['import lib'], 'lib.sub.Base'],
+  ])('keeps outside classes apart when they only look alike: %j %s, %j %s', async (first, a, second, b) => {
+    await index({
       'one.py': [...first, `class A(${a}):`, '    pass'],
       'two.py': [...second, `class B(${b}):`, '    def save(self):', '        return 1'],
       'three.py': ['from one import A', 'from two import B', '', 'class C(A, B):', '    def save(self):', '        return super().save()'],
     });
-    for (const files of [
-      pair(['from django.db.models import Model'], 'Model', ['from peewee import Model'], 'Model'),
-      pair(['from collections import namedtuple'], "namedtuple('X', 'a')", ['from collections import namedtuple'], "namedtuple('Y', 'b')"),
-      pair(['from errors import *'], 'Failure', ['from faults import *'], 'Failure'),
-      pair(['import lib'], 'lib.Base', ['import lib'], 'lib.sub.Base'),
-    ]) {
-      await index(files);
-      expect(callees('C::save'), files['one.py']!.join('|')).toEqual([]);
-      cg.destroy();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-    await index({ 'last.py': ['class A:', '    def run(self): pass'] });
+    expect(callees('C::save')).toEqual([]);
   });
 
   it('reads each class of stacked diamonds once', async () => {
@@ -618,4 +612,92 @@ describe.each(ARMS)('a Python call through super() ($arm)', ({ env }) => {
     await index({ 'stacked.py': lines });
     expect(callees('Z::run')).toEqual(['L0::run']);
   }, 30_000);
+
+  it.each<[string[], string, string[]]>([
+    [['from abc import ABC'], 'ABC', ['Local::run']],
+    [['import abc'], 'abc.ABC', ['Local::run']],
+    [['import typing as t', "T = t.TypeVar('T')"], 't.Generic[T]', ['Local::run']],
+    [['try:', '    from typing import Protocol', 'except ImportError:', '    from typing_extensions import Protocol'], 'Protocol', ['Local::run']],
+    [['from thirdparty import ABC'], 'ABC', []],
+    [['import thirdparty'], 'thirdparty.Protocol', []],
+    [['try:', '    from typing import Protocol', 'except ImportError:', '    from thirdparty import Protocol'], 'Protocol', []],
+  ])('passes over ABC, Generic and Protocol only when they are the standard ones: %j %s', async (header, base, expected) => {
+    await index({
+      'origin.py': [
+        ...header,
+        'class Local:',
+        '    def run(self):',
+        '        return 1',
+        '',
+        `class C(${base}, Local):`,
+        '    def run(self):',
+        '        return super().run()',
+      ],
+    });
+    expect(callees('C::run')).toEqual(expected);
+  });
+
+  it('reads the bases after type parameters that hold brackets', async () => {
+    await index({
+      'params.py': [
+        'class Mixin:',
+        '    pass',
+        '',
+        'class Base[T]:',
+        '    def run(self):',
+        '        return 1',
+        '',
+        'class Bounded[T: dict[str, int], *Ts, **P](Mixin, Base[T]):',
+        '    def run(self):',
+        '        return super().run()',
+        '',
+        'class Wrapped[',
+        '    T: (list[int], dict[str, int]),',
+        '](Base[T]):',
+        '    def run(self):',
+        '        return super().run()',
+        '',
+        'class Alone[T: dict[str, int]]:',
+        '    def run(self):',
+        '        return super().run()',
+      ],
+    });
+    expect(callees('Bounded::run')).toEqual(['Base::run']);
+    expect(callees('Wrapped::run')).toEqual(['Base::run']);
+    expect(callees('Alone::run')).toEqual([]);
+  });
+
+  it('stays out of a super that is not the builtin', async () => {
+    const base = ['class A:', '    def run(self):', '        return 1', ''];
+    await index({
+      'shadow.py': [
+        ...base,
+        'class B(A):',
+        '    def param(self, super):',
+        '        return super().run()',
+        '',
+        '    def local(self):',
+        '        super = make()',
+        '        return super().run()',
+        '',
+        '    def closure(self, super):',
+        '        def inner():',
+        '            return super().run()',
+        '        return inner()',
+        '',
+        '    def plain(self):',
+        '        return super().run()',
+      ],
+      'defined.py': ['def super():', '    return 1', '', 'class D:', '    def run(self):', '        return 1', '', 'class E(D):', '    def run(self):', '        return super().run()'],
+      'imported.py': ['from thirdparty import super', '', 'class F:', '    def run(self):', '        return 1', '', 'class G(F):', '    def run(self):', '        return super().run()'],
+      'compat.py': ['from builtins import super', '', 'class H:', '    def run(self):', '        return 1', '', 'class I(H):', '    def run(self):', '        return super().run()'],
+    });
+    expect(callees('B::param')).toEqual([]);
+    expect(callees('B::local')).toEqual([]);
+    expect(callees('B::closure::inner')).toEqual([]);
+    expect(callees('B::plain')).toEqual(['A::run']);
+    expect(callees('E::run')).toEqual([]);
+    expect(callees('G::run')).toEqual([]);
+    expect(callees('I::run')).toEqual(['H::run']);
+  });
 });

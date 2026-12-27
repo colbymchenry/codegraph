@@ -19,15 +19,20 @@
 import * as path from 'path';
 import type { Node } from '../types';
 import { importsBoundTo } from './import-lookup';
-import { pythonClassAssigns, pythonStarImports } from './name-matcher';
+import { pythonClassAssigns, pythonReceiverBinding, pythonStarImports } from './name-matcher';
 import { nodesAroundLine, nodesNamed } from './nodes-around';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 
 const SUPER_CALL = /^super\(\)\.([A-Za-z_]\w*)$/;
 /** How many lines the arguments of one `super(…)` are read over. */
 const MOST_ARGUMENT_LINES = 40;
-/** Bases with no method of their own for a project's `super()` to reach. */
-const EMPTY_BASES = new Set(['object', 'ABC', 'Generic', 'Protocol']);
+/** Bases with no method of their own for a project's `super()` to reach, by the path each is imported by. */
+const EMPTY_BASES = new Set([
+  'object', 'builtins.object', 'abc.ABC',
+  'typing.Generic', 'typing.Protocol', 'typing_extensions.Generic', 'typing_extensions.Protocol',
+]);
+/** The modules whose `super` is Python's own: `from builtins import super`, as code that also runs on Python 2 writes it. */
+const SUPER_SOURCES = new Set(['builtins', 'future.builtins']);
 /** What `Generic` and `Protocol` do define: for these names each is a base like any from outside. */
 const TYPING_HOOKS = new Set(['__init_subclass__', '__class_getitem__']);
 
@@ -52,10 +57,13 @@ interface WrittenBase {
 /** What each class of one walk came to: a hierarchy reaches the same class along many paths. */
 type Seen = Map<string, Entry[] | null>;
 
-/** Whether a base with no node can be stepped over when looking for `method`. */
-function definesNothing(base: string, method: string): boolean {
-  if (!EMPTY_BASES.has(base)) return false;
-  return !((base === 'Generic' || base === 'Protocol') && TYPING_HOOKS.has(method));
+/**
+ * Whether a base with no node can be stepped over when looking for `method`:
+ * every class it can be is one that defines nothing. Another package's `ABC`
+ * may define anything.
+ */
+function definesNothing(paths: string[], method: string): boolean {
+  return paths.length > 0 && paths.every((p) => EMPTY_BASES.has(p) && !(p.startsWith('typing') && TYPING_HOOKS.has(method)));
 }
 
 export function isPythonSuperCall(ref: UnresolvedRef): boolean {
@@ -65,15 +73,16 @@ export function isPythonSuperCall(ref: UnresolvedRef): boolean {
 /** The bases a class header lists, in order, past any `metaclass=…`. Null when the header can't be read. */
 function writtenBases(cls: Node, context: ResolutionContext): WrittenBase[] | null {
   const lines = context.getFileLines?.(cls.filePath) ?? context.readFile(cls.filePath)?.split(/\r?\n/) ?? [];
-  const opening = new RegExp(`^\\s*class\\s+${cls.name}\\s*(?:\\[[^\\]]*\\]\\s*)?`);
+  const opening = new RegExp(`^\\s*class\\s+${cls.name}(?!\\w)`);
   let row = cls.startLine - 1;
   while (row < cls.endLine && row < lines.length && !opening.test(lines[row]!)) row++;
   const head = opening.exec(lines[row] ?? '');
   if (!head) return null;
-  if (lines[row]![head[0].length] !== '(') return [];
 
   const bases: WrittenBase[] = [];
   let depth = 0;
+  // Past any type parameters, `[T: dict[str, int]]`, which can hold brackets of their own.
+  let listing = false;
   let expecting = true;
   for (let from = head[0].length; row < cls.endLine && row < lines.length; row++, from = 0) {
     const text = lines[row]!;
@@ -85,14 +94,19 @@ function writtenBases(cls: Node, context: ResolutionContext): WrittenBase[] | nu
         if (c < 0) break;
       } else if (ch === '(' || ch === '[' || ch === '{') {
         depth++;
-        if (depth === 1) continue;
+        if (depth === 1) {
+          listing = ch === '(';
+          continue;
+        }
       } else if (ch === ')' || ch === ']' || ch === '}') {
-        if (--depth === 0) return bases;
+        if (--depth === 0 && listing) return bases;
+      } else if (ch === ':' && depth === 0) {
+        return bases;
       } else if (ch === ',' && depth === 1) {
         expecting = true;
         continue;
       }
-      if (expecting && depth === 1 && !/\s/.test(ch)) {
+      if (expecting && listing && depth === 1 && !/\s/.test(ch)) {
         expecting = false;
         const rest = text.slice(c);
         const name = /^[\w.]+/.exec(rest)?.[0] ?? null;
@@ -105,25 +119,23 @@ function writtenBases(cls: Node, context: ResolutionContext): WrittenBase[] | nu
 }
 
 /**
- * Which class from outside a base is, so that two classes naming the same one
- * share it: Python puts it after both. That is the path it is imported by, or
- * its name where the file binds that nowhere and it can only be a builtin.
- * Null when that can't be told; the base is then like no other.
+ * Which class from outside a base is: the path it is imported by, or its name
+ * where the file binds that nowhere and it can only be a builtin. More than one
+ * for `from a import X` in a `try` and `from b import X` in its `except`, and
+ * none when it can't be told.
  */
-function outsideClass(base: WrittenBase, cls: Node, context: ResolutionContext): string | null {
-  if (base.name === null || !base.plain) return null;
+function outsidePaths(base: WrittenBase, cls: Node, context: ResolutionContext): string[] {
+  if (base.name === null || !base.plain) return [];
   const dot = base.name.indexOf('.');
   const first = dot < 0 ? base.name : base.name.slice(0, dot);
-  if (nodesNamed(context, cls.filePath, first).some((n) => n.name === first && n.kind !== 'import')) return null;
+  if (nodesNamed(context, cls.filePath, first).some((n) => n.name === first && n.kind !== 'import')) return [];
   const imports = importsBoundTo(context.getImportMappings(cls.filePath, 'python'), first);
-  // `from a import X` in a `try` and `from b import X` in its `except`: either one.
   const paths = new Set(imports.map((imp) => {
     const from = imp.source.startsWith('.') ? `${path.posix.dirname(cls.filePath)}/${imp.source}` : imp.source;
     return (imp.isNamespace ? from : `${from}.${imp.exportedName}`) + base.name!.slice(first.length);
   }));
-  if (paths.size > 1) return null;
-  if (paths.size === 1) return [...paths][0]!;
-  return pythonStarImports(cls.filePath, context) ? null : base.name;
+  if (paths.size > 0) return [...paths];
+  return base.name !== 'object' && pythonStarImports(cls.filePath, context) ? [] : [base.name];
 }
 
 /**
@@ -139,8 +151,13 @@ function basesOf(cls: Node, method: string, context: ResolutionContext): Entry[]
   written.forEach((base, i) => {
     const target = edges.find((e) => e.line === base.line && e.column === base.column)?.target;
     if (target?.kind === 'class') bases.push({ id: target.id, cls: target });
-    else if (!target && definesNothing(base.name?.split('.').pop() ?? '', method)) return;
-    else bases.push({ id: `?${(target ? null : outsideClass(base, cls, context)) ?? `${cls.id}?${i}`}`, cls: null });
+    else {
+      const paths = target ? [] : outsidePaths(base, cls, context);
+      if (definesNothing(paths, method)) return;
+      // Two classes naming the same outside class share it, and Python puts it
+      // after both. One that can't be told is like no other.
+      bases.push({ id: `?${paths.length === 1 ? paths[0] : `${cls.id}?${i}`}`, cls: null });
+    }
   });
   return bases;
 }
@@ -216,6 +233,16 @@ function superArguments(ref: UnresolvedRef, context: ResolutionContext): string 
   return null;
 }
 
+/**
+ * Whether `super` is something else where the call is: a parameter or a local
+ * of a function around it, or what the module itself defines or imports.
+ */
+function superIsRebound(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (pythonReceiverBinding('super', ref, context) !== 'module') return true;
+  if (nodesNamed(context, ref.filePath, 'super').some((n) => n.kind !== 'import' && n.qualifiedName === 'super')) return true;
+  return importsBoundTo(context.getImportMappings(ref.filePath, 'python'), 'super').some((imp) => !SUPER_SOURCES.has(imp.source));
+}
+
 /** Whether a call's `super(…)` starts from the class it is written in: `super()`, or that class named first. */
 function startsFrom(cls: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   const given = superArguments(ref, context);
@@ -231,7 +258,7 @@ export function matchPythonSuperCall(ref: UnresolvedRef, context: ResolutionCont
   const name = SUPER_CALL.exec(ref.referenceName)?.[1];
   const cls = name ? classAround(ref, context) : null;
   if (!name || !cls) return null;
-  if (!startsFrom(cls, ref, context)) return null;
+  if (superIsRebound(ref, context) || !startsFrom(cls, ref, context)) return null;
 
   for (const entry of (linearization({ id: cls.id, cls }, name, context, new Map()) ?? []).slice(1)) {
     if (!entry.cls) return null;
