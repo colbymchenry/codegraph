@@ -19,7 +19,8 @@
 import * as path from 'path';
 import type { Node } from '../types';
 import { importsBoundTo } from './import-lookup';
-import { pythonClassAssigns, pythonReceiverBinding, pythonStarImports } from './name-matcher';
+import { PYTHON_STDLIB_MODULES } from './import-resolver';
+import { pythonClassAssigns, pythonClassRebinds, pythonReceiverBinding, pythonStarImports } from './name-matcher';
 import { nodesAroundLine, nodesNamed } from './nodes-around';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 
@@ -40,6 +41,8 @@ const TYPING_HOOKS = new Set(['__init_subclass__', '__class_getitem__']);
 interface Entry {
   id: string;
   cls: Node | null;
+  /** For a base with no node: whether it may itself extend a class of the project, as a plugin's can and Python's own can't. */
+  mayExtend?: boolean;
 }
 
 /**
@@ -55,7 +58,41 @@ interface WrittenBase {
 }
 
 /** What each class of one walk came to: a hierarchy reaches the same class along many paths. */
-type Seen = Map<string, Entry[] | null>;
+interface Seen {
+  orders: Map<string, Entry[] | null>;
+  /** By class, its bases as listed. */
+  bases: Map<string, Entry[]>;
+}
+
+/** Whether a class from outside, by the paths it can be imported by, is a builtin or the standard library's. */
+function isPythonsOwn(paths: string[]): boolean {
+  return paths.length > 0 && paths.every((p) => /^\w+$/.test(p) || PYTHON_STDLIB_MODULES.has(p.split('.')[0]!));
+}
+
+/**
+ * Whether `found` runs before every class from outside that comes after it in
+ * the order. With `A(Root)`, `C(A, External)` is read as C, A, Root, External;
+ * but if `External` extends `Root` too, Python puts it first, and what it
+ * defines is what runs. That can't be where `found` has to come before it: as
+ * a class does before its bases, and a base before the ones listed after it.
+ */
+function comesFirst(found: Entry, rest: Entry[], seen: Seen): boolean {
+  const unknown = new Set(rest.filter((e) => e.mayExtend).map((e) => e.id));
+  if (unknown.size === 0) return true;
+  const after = new Map<string, string[]>();
+  for (const [id, bases] of seen.bases) {
+    let before = id;
+    for (const base of bases) {
+      const next = after.get(before);
+      if (next) next.push(base.id);
+      else after.set(before, [base.id]);
+      before = base.id;
+    }
+  }
+  const reached = new Set([found.id]);
+  for (const id of reached) for (const next of after.get(id) ?? []) reached.add(next);
+  return [...unknown].every((id) => reached.has(id));
+}
 
 /**
  * Whether a base with no node can be stepped over when looking for `method`:
@@ -156,7 +193,7 @@ function basesOf(cls: Node, method: string, context: ResolutionContext): Entry[]
       if (definesNothing(paths, method)) return;
       // Two classes naming the same outside class share it, and Python puts it
       // after both. One that can't be told is like no other.
-      bases.push({ id: `?${paths.length === 1 ? paths[0] : `${cls.id}?${i}`}`, cls: null });
+      bases.push({ id: `?${paths.length === 1 ? paths[0] : `${cls.id}?${i}`}`, cls: null, mayExtend: !isPythonsOwn(paths) });
     }
   });
   return bases;
@@ -165,18 +202,19 @@ function basesOf(cls: Node, method: string, context: ResolutionContext): Entry[]
 /** C3, Python's linearization. Null for a hierarchy Python would refuse, or one that loops. */
 function linearization(entry: Entry, method: string, context: ResolutionContext, seen: Seen): Entry[] | null {
   if (!entry.cls) return [entry];
-  const known = seen.get(entry.id);
+  const known = seen.orders.get(entry.id);
   if (known !== undefined) return known;
   // What a class that comes back to itself finds.
-  seen.set(entry.id, null);
+  seen.orders.set(entry.id, null);
   const order = linearized(entry, entry.cls, method, context, seen);
-  seen.set(entry.id, order);
+  seen.orders.set(entry.id, order);
   return order;
 }
 
 function linearized(entry: Entry, cls: Node, method: string, context: ResolutionContext, seen: Seen): Entry[] | null {
   const bases = basesOf(cls, method, context);
   if (!bases) return null;
+  seen.bases.set(entry.id, bases);
   const parents = bases.map((base) => linearization(base, method, context, seen));
   if (parents.some((p) => p === null)) return null;
 
@@ -260,13 +298,18 @@ export function matchPythonSuperCall(ref: UnresolvedRef, context: ResolutionCont
   if (!name || !cls) return null;
   if (superIsRebound(ref, context) || !startsFrom(cls, ref, context)) return null;
 
-  for (const entry of (linearization({ id: cls.id, cls }, name, context, new Map()) ?? []).slice(1)) {
+  const seen: Seen = { orders: new Map(), bases: new Map() };
+  const order = linearization({ id: cls.id, cls }, name, context, seen) ?? [];
+  for (let at = 1; at < order.length; at++) {
+    const entry = order[at]!;
     if (!entry.cls) return null;
     const base = entry.cls;
     // The last `def` of a name in a class body is the one the name holds, below any `@overload` stubs.
     const defined = nodesNamed(context, base.filePath, name)
       .filter((n) => n.kind === 'method' && n.name === name && n.qualifiedName === `${base.qualifiedName}::${name}`)
       .sort((a, b) => b.startLine - a.startLine)[0];
+    // Below it, `run = helper` takes the name from the def.
+    if (defined && (pythonClassRebinds(base, defined, context) || !comesFirst(entry, order.slice(at + 1), seen))) return null;
     if (defined) return { original: ref, targetNodeId: defined.id, confidence: 0.95, resolvedBy: 'instance-method' };
     // `run = helper` in its body is what runs, and what that is can't be told.
     if (pythonClassAssigns(base, name, context)) return null;

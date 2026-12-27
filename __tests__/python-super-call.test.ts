@@ -615,6 +615,75 @@ describe.each(ARMS)('a Python call through super() ($arm)', ({ env }) => {
     expect(callees('Z::run')).toEqual(['L0::run']);
   }, 30_000);
 
+  it('stays unlinked where an outside base could come before the class found', async () => {
+    const derived = (name: string, bases: string): string[] => [`class ${name}(${bases}):`, '    def run(self):', '        return super().run()', ''];
+    await index({
+      'plugin.py': [
+        'import argparse',
+        'from plugin import External',
+        '',
+        'class Root:',
+        '    def run(self):',
+        '        return 1',
+        '',
+        'class A(Root):',
+        '    pass',
+        '',
+        'class Over(External):',
+        '    def run(self):',
+        '        return 2',
+        '',
+        ...derived('Hidden', 'A, External'),
+        ...derived('Listed', 'Root, External'),
+        ...derived('Above', 'A, Over'),
+        ...derived('Own', 'A, argparse.Namespace'),
+        ...derived('Builtin', 'A, dict'),
+      ],
+    });
+    // `External` may extend `Root`, and Python would then run it first.
+    expect(callees('Hidden::run')).toEqual([]);
+    expect(callees('Above::run')).toEqual([]);
+    // Listed after `Root`, it can't; nor can a class of Python's own.
+    expect(callees('Listed::run')).toEqual(['Root::run']);
+    expect(callees('Own::run')).toEqual(['Root::run']);
+    expect(callees('Builtin::run')).toEqual(['Root::run']);
+  });
+
+  it('goes by what a base binds the name to below its def', async () => {
+    const base = (name: string, below: string[]): string[] => [
+      `class ${name}:`, '    def run(self):', '        return 1', ...below, '',
+      `class Of${name}(${name}):`, '    def run(self):', '        return super().run()', '',
+    ];
+    await index({
+      'below.py': [
+        'def helper(self):',
+        '    return 0',
+        '',
+        ...base('Replaced', ['    run = helper']),
+        ...base('Removed', ['    run = None']),
+        ...base('Wrapped', ['    run = staticmethod(run)']),
+        ...base('Declared', ['    run: object']),
+        ...base('Other', ['    walk = run']),
+      ],
+    });
+    expect(callees('OfReplaced::run')).toEqual([]);
+    expect(callees('OfRemoved::run')).toEqual([]);
+    expect(callees('OfWrapped::run')).toEqual(['Wrapped::run']);
+    expect(callees('OfDeclared::run')).toEqual(['Declared::run']);
+    expect(callees('OfOther::run')).toEqual(['Other::run']);
+  });
+
+  it('reads only its own lines for each class of a file of many', async () => {
+    const count = 8000;
+    await index({
+      'many.py': ['class Base:', '    def run(self): return 0',
+        ...Array.from({ length: count }, (_, i) => [
+          `class M${i}:`, `    x = ${i}`, `class D${i}(M${i}, Base):`, '    def run(self): return super().run()',
+        ]).flat()],
+    });
+    expect(callees(`D${count - 1}::run`)).toEqual(['Base::run']);
+  }, 60_000);
+
   it('reads the body of a large class once, not once for each name looked for in it', async () => {
     const count = 6000;
     const big = (name: string, method: string): string[] => [`class ${name}:`,

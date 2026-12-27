@@ -734,10 +734,20 @@ function pythonOwnLinesUncached(scope: Node | null, filePath: string, context: R
   const from = scope ? scope.startLine : 1;
   const to = scope ? Math.min(scope.endLine, count) : count;
   const nested = new Uint8Array(to - from + 1);
-  for (const n of context.getNodesInFile(filePath)) {
-    if ((n.kind !== 'function' && n.kind !== 'method' && n.kind !== 'class') || n.id === scope?.id) continue;
-    if (n.startLine < from || n.endLine > to || (scope && n.startLine <= scope.startLine)) continue;
-    nested.fill(1, n.startLine - from, n.endLine - from + 1);
+  // Only what starts inside the scope: a file of ten thousand classes asks this of each of them.
+  const blocks = pythonNameScan(context, `blocks\0${filePath}`, () => context.getNodesInFile(filePath)
+    .filter((n) => n.kind === 'function' || n.kind === 'method' || n.kind === 'class')
+    .sort((a, b) => a.startLine - b.startLine));
+  const first = scope ? scope.startLine + 1 : from;
+  let low = 0;
+  for (let high = blocks.length; low < high;) {
+    const mid = (low + high) >> 1;
+    if (blocks[mid]!.startLine < first) low = mid + 1;
+    else high = mid;
+  }
+  for (let b = low; b < blocks.length && blocks[b]!.startLine <= to; b++) {
+    const n = blocks[b]!;
+    if (n.endLine <= to) nested.fill(1, n.startLine - from, n.endLine - from + 1);
   }
   const own: number[] = [];
   for (let l = from; l <= to; l++) if (!nested[l - from]) own.push(l - 1);
@@ -1510,6 +1520,22 @@ export function pythonClassAssigns(cls: Node, name: string, context: ResolutionC
     return (pythonClassBodyWords(cls, context).get(name) ?? []).some((i) =>
       pythonLineBindings(lines, i, statements, name).some((b) => b.kind !== 'assign' || b.value !== ''));
   });
+}
+
+/**
+ * Whether a class's body gives `name` something else below its `def`, which is
+ * then not what the name holds: `run = helper`, `run = None`. One made from the
+ * def, `run = staticmethod(run)`, still runs it.
+ */
+export function pythonClassRebinds(cls: Node, def: Node, context: ResolutionContext): boolean {
+  const name = def.name;
+  const lines = pythonMemberLines(cls.filePath, context);
+  const statements = pythonStatementStarts(cls.filePath, context);
+  if (nodesNamed(context, cls.filePath, name).some((n) => n.kind === 'class' && n.startLine > def.endLine &&
+      n.qualifiedName === `${cls.qualifiedName}::${name}`)) return true;
+  const itself = new RegExp(`(?<![\\w.])${escapeRegExp(name)}\\b`);
+  return (pythonClassBodyWords(cls, context).get(name) ?? []).some((i) => i >= def.endLine &&
+    pythonLineBindings(lines, i, statements, name).some((b) => b.kind !== 'assign' || (b.value !== '' && !itself.test(b.value))));
 }
 
 /**
