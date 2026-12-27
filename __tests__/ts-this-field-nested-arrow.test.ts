@@ -148,6 +148,46 @@ class Worker {
   svc = new Other();
 }
 `);
+  // A `this:` in the head of a member that is not the member's own.
+  w('others-this.ts', `import { Svc, Other } from './svc';
+type Fn = (this: void) => void;
+const Dec = (f: Fn) => (...a: any[]): any => f;
+export class First {
+  svc = new Svc();
+  Worker(cb: (this: void) => void) { const inner = () => this.svc.run('1'); return inner(); }
+}
+export class Later {
+  svc = new Svc();
+  Worker(a: string, cb: (this: void) => void): void { const inner = () => this.svc.run('1'); inner(); }
+}
+export class Returned {
+  svc = new Svc();
+  Worker(): (this: void) => void { const inner = () => this.svc.run('1'); inner(); return () => {}; }
+}
+export class Decorated {
+  svc = new Svc();
+  @Dec(function (this: void) {}) Worker() { const inner = () => this.svc.run('1'); return inner(); }
+}
+export class Constrained {
+  svc = new Svc();
+  Worker<T extends (this: void) => void>(cb: T) { const inner = () => this.svc.run('1'); return inner(); }
+}
+export class FieldFirst {
+  svc = new Svc();
+  Worker = function (cb: (this: void) => void) { const inner = () => this.svc.run('1'); return inner(); };
+}
+export class FieldTyped {
+  svc = new Svc();
+  Worker: (this: void) => void = () => { const inner = () => this.svc.run('1'); inner(); };
+}
+export class OwnToo {
+  svc = new Svc();
+  @Dec(() => {}) Worker<T extends (a: string) => void>(this: Worker, cb: T): (a: string) => void { const inner = () => this.svc.run('1'); inner(); return cb; }
+}
+class Worker {
+  svc = new Other();
+}
+`);
   w('view.tsx', `import { Svc } from './svc';
 export class View {
   constructor(private readonly svc: Svc) {}
@@ -221,6 +261,10 @@ describe('this.<field>.<method>() in an arrow function a class member declares',
   });
 
   it('reads the field of the class `this` is, static or not, or links nothing', () => {
+    expect(callersIn('Svc::run', 'others-this.ts')).toEqual(
+      ['Constrained', 'Decorated', 'FieldFirst', 'FieldTyped', 'First', 'Later', 'Returned'].map((c) => `${c}::Worker::inner`)
+    );
+    expect(callersIn('Other::run', 'others-this.ts')).toEqual(['OwnToo::Worker::inner']);
     expect(callersIn('Svc::run', 'which-class.ts')).toEqual(['OnlyStatic::onClass::inner']);
     // `Worker(this: Worker)` says what its `this` is.
     expect(callersIn('Other::run', 'which-class.ts')).toEqual([

@@ -37859,6 +37859,34 @@ function jsThisBracket({ code, index, opens }: JsThisBrackets, open: number, out
 }
 
 /**
+ * Whether the class member at `start` declares its `this`, as `run(this: Other)`
+ * and `run = function (this: Other)` do, in the parameter list before the body
+ * that opens at `body`: the first `(` in no type argument that the body or a
+ * return type follows. A decorator's, a callback type's or a constraint's is
+ * not the member's.
+ */
+function jsMemberDeclaresThis({ code, index }: JsThisBrackets, start: number, body: number): boolean {
+  let angles = 0;
+  for (let i = start; i < body; i++) {
+    const c = code[i]!;
+    if (c === '<') angles++;
+    else if (c === '>' && code[i - 1] !== '=') angles--;
+    const close = index.close.get(i);
+    if (close === undefined) continue;
+    if (c === '(' && angles === 0 && /^\s*(?::|$)/.test(code.slice(close + 1, body))) return declaresThisAt(code, i);
+    i = close;
+  }
+  return false;
+}
+
+/** Whether the parameter list that opens at `paren` starts with `this:`. */
+function declaresThisAt(code: string, paren: number): boolean {
+  const first = /\(\s*this\s*:/y;
+  first.lastIndex = paren;
+  return first.test(code);
+}
+
+/**
  * Whether the call at (line, column) has the `this` of the class member
  * `member`: every bracket around it, out to the member's own, keeps it.
  */
@@ -37885,7 +37913,7 @@ function jsCallHasThisOf(member: Node, ref: UnresolvedRef, context: ResolutionCo
     // The outermost is a method's own parameter list or body.
     if (open < start && member.kind === 'method') {
       // One that declares its `this` (`run(this: Other)`) has that one.
-      const declares = code[bracket] === '{' ? /\(\s*this\s*:/.test(code.slice(start, bracket)) : /^\(\s*this\s*:/.test(code.slice(bracket, bracket + 1000));
+      const declares = code[bracket] === '{' ? jsMemberDeclaresThis(brackets, start, bracket) : declaresThisAt(code, bracket);
       outer = declares ? null : code[bracket] === '{' ? 'statements' : 'expression';
     } else outer = jsThisBracket(brackets, bracket, outer);
     held.set(bracket, outer);
