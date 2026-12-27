@@ -20,6 +20,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { spawn, spawnSync } from 'child_process';
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser';
+import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { ALL_TARGETS, getTarget, resolveTargetFlag } from '../src/installer/targets/registry';
 import { uninstallTargets, uninstallSummary, refreshTargets, promptHookQuestion, type UninstallReport } from '../src/installer';
 import { upsertTomlTable, removeTomlTable, buildTomlTable, tomlDefinesTable } from '../src/installer/targets/toml';
@@ -4735,15 +4736,19 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
   const BROKEN = '{\n  "servers": {\n    "other": {"command": "x"\n  }\n}\n';
 
   /** The built CLI, in the test's throwaway home and project (`useTmpDirs` points both variables and cwd there). */
-  function run(...args: string[]): { status: number | null; stdout: string; stderr: string } {
+  function runWithNodeArgs(nodeArgs: string[], args: string[]) {
     const bin = path.resolve(__dirname, '../dist/bin/codegraph.js');
-    return spawnSync(process.execPath, [bin, ...args], {
+    return spawnSync(process.execPath, [...nodeArgs, bin, ...args], {
       cwd: dirs.cwd(),
       encoding: 'utf-8',
       env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', CODEGRAPH_NO_UPDATE_CHECK: '1', NO_COLOR: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 120_000,
     });
+  }
+
+  function run(...args: string[]) {
+    return runWithNodeArgs([], args);
   }
 
   function plantBroken(): string {
@@ -4811,6 +4816,125 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
     expect(fs.readFileSync(opencode, 'utf-8')).toBe('{ "mcp": {');
     expect(r.stdout).toContain('No agent was set up. Left alone: VS Code (Copilot Chat), opencode.');
     expect(r.status, r.stdout + r.stderr).toBe(1);
+  });
+
+  describe('Installer partial setup', () => {
+    const brokenSettings = '{ "permissions": {';
+    const backupText = 'previous backup';
+
+    function blockSettingsBackup(): string {
+      const settings = path.join(dirs.cwd(), '.claude', 'settings.json');
+      fs.mkdirSync(path.dirname(settings), { recursive: true });
+      fs.writeFileSync(settings, brokenSettings);
+      // Exhaust the backup names with ordinary files so the refusal works
+      // regardless of platform or the permissions of the test process.
+      for (let i = 0; i < 1000; i++) {
+        const suffix = i === 0 ? '.backup' : `.backup.${i}`;
+        fs.writeFileSync(settings + suffix, backupText);
+      }
+      return settings;
+    }
+
+    it('reports partial setup when the MCP entry was written before settings were refused', () => {
+      const settings = blockSettingsBackup();
+
+      const r = run('install', '--yes', '--location', 'local', '--target', 'claude');
+
+      const mcp = JSON.parse(fs.readFileSync(path.join(dirs.cwd(), '.mcp.json'), 'utf-8'));
+      expect(mcp.mcpServers.codegraph).toBeDefined();
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(fs.readFileSync(settings + '.backup', 'utf-8')).toBe(backupText);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('settings.json could not be backed up');
+      expect(r.stdout).toContain(`Claude Code: Created ${path.join(dirs.cwd(), '.mcp.json')}`);
+      expect(r.stdout).toContain('Claude Code: partially set up');
+      expect(r.stdout).toContain('Partially set up: Claude Code.');
+      expect(r.stdout).not.toContain('Left alone: Claude Code.');
+      expect(r.stdout).not.toContain('No agent was set up.');
+    });
+
+    it('reports partial setup alongside a success and an untouched agent', () => {
+      const settings = blockSettingsBackup();
+      const vscode = plantBroken();
+
+      const r = run('install', '--yes', '--location', 'local', '--target', 'claude,cursor,copilot-vscode');
+
+      const cursor = JSON.parse(fs.readFileSync(path.join(dirs.cwd(), '.cursor', 'mcp.json'), 'utf-8'));
+      expect(cursor.mcpServers.codegraph).toBeDefined();
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(fs.readFileSync(vscode, 'utf-8')).toBe(BROKEN);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('Installed for Cursor.');
+      expect(r.stdout).toContain('Partially set up: Claude Code.');
+      expect(r.stdout).toContain('Left alone: VS Code (Copilot Chat).');
+    });
+
+    it('reports Claude Code as left alone when its MCP entry was already current', () => {
+      const args = ['install', '--yes', '--location', 'local', '--target', 'claude'];
+      const initial = run(...args);
+      expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+      const mcp = path.join(dirs.cwd(), '.mcp.json');
+      const originalMcp = fs.readFileSync(mcp, 'utf-8');
+      const settings = blockSettingsBackup();
+
+      const r = run(...args);
+
+      expect(fs.readFileSync(mcp, 'utf-8')).toBe(originalMcp);
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('settings.json could not be backed up');
+      expect(r.stdout).toContain('No agent was set up. Left alone: Claude Code.');
+      expect(r.stdout).not.toContain('Partially set up: Claude Code.');
+    });
+
+    it.each([
+      ['is denied', true],
+      ['succeeds', false],
+    ] as const)('reports actual changes when legacy config removal %s', (_result, denyUnlink) => {
+      const args = ['install', '--yes', '--location', 'local', '--target', 'claude'];
+      const initial = run(...args);
+      expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+      const mcp = path.join(dirs.cwd(), '.mcp.json');
+      const originalMcp = fs.readFileSync(mcp, 'utf-8');
+      const legacy = path.join(dirs.cwd(), '.claude.json');
+      fs.writeFileSync(legacy, originalMcp);
+      const settings = blockSettingsBackup();
+
+      let nodeArgs: string[] = [];
+      if (denyUnlink) {
+        const preload = path.join(dirs.home(), 'deny-legacy-unlink.cjs');
+        fs.writeFileSync(preload, `
+          const fs = require('node:fs');
+          const unlink = fs.unlinkSync;
+          fs.unlinkSync = file => {
+            if (file === ${JSON.stringify(legacy)}) {
+              console.error('Fixture denied legacy config removal');
+              throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+            }
+            return unlink(file);
+          };
+        `);
+        nodeArgs = [...WASM_RUNTIME_FLAGS, '--require', preload];
+      }
+
+      const r = runWithNodeArgs(nodeArgs, args);
+
+      expect(fs.readFileSync(mcp, 'utf-8')).toBe(originalMcp);
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('settings.json could not be backed up');
+      if (denyUnlink) {
+        expect(r.stderr).toContain('Fixture denied legacy config removal');
+        expect(fs.readFileSync(legacy, 'utf-8')).toBe(originalMcp);
+        expect(r.stdout).toContain('No agent was set up. Left alone: Claude Code.');
+        expect(r.stdout).not.toContain('Claude Code: Removed ');
+        expect(r.stdout).not.toContain('Partially set up: Claude Code.');
+      } else {
+        expect(fs.existsSync(legacy)).toBe(false);
+        expect(r.stdout).toContain(`Claude Code: Removed ${legacy}`);
+        expect(r.stdout).toContain('Partially set up: Claude Code.');
+      }
+    });
   });
 
   it('install --refresh exits 1 on an out-of-date entry it left alone, and refreshes the others', () => {
