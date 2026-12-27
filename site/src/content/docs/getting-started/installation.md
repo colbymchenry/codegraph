@@ -71,4 +71,4 @@ Changed your mind? One command removes CodeGraph from every agent it configured 
 codegraph uninstall
 ```
 
-This reverses the installer — stripping CodeGraph's MCP server config, instructions, and permissions from each configured agent. Your project indexes (`.codegraph/`) are left untouched; remove those per-project with `codegraph uninit`. Use `--target` to remove from specific agents, or `--yes` to run non-interactively.
+This reverses the installer — stripping CodeGraph's MCP server config, instructions, and permissions from each configured agent. Your project indexes are left untouched, those [kept outside their projects](/codegraph/guides/indexing/#keep-the-index-outside-the-project) included; remove them per project with `codegraph uninit`. Use `--target` to remove from specific agents, or `--yes` to run non-interactively.

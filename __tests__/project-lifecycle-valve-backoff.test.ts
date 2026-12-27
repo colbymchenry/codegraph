@@ -22,10 +22,14 @@ import { acquireProject } from '../src/mcp/project-lifecycle';
 const VALVE_RETRY_BASE_MS = 5_000;
 
 /** The parts of a CodeGraph the lifecycle drives, with a sync that fails as told. */
+/** The data folder of the project under test, which the graph has open. */
+let dataDir = '';
+
 function fakeGraph(fail: (call: number) => Error | null) {
   let calls = 0;
   const graph = {
     get syncCalls() { return calls; },
+    getDataDir: () => dataDir,
     watch: () => false,
     isWatching: () => false,
     isIndexing: () => false,
@@ -52,6 +56,7 @@ describe('catch-up retries after the WAL valve stops it (#3273)', () => {
 
   beforeEach(async () => {
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-valve-backoff-')));
+    dataDir = path.join(root, '.codegraph');
     const cg = await CodeGraph.init(root);
     cg.close();
     stderr = [];

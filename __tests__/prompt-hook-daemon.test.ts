@@ -28,6 +28,9 @@ import { CodeGraphPackageVersion } from '../src/mcp/version';
 import { getTelemetry } from '../src/telemetry';
 import { exploreViaDaemon } from '../src/mcp/hook-client';
 import { daemonBindPath, startFakeDaemon, type FakeRequest } from './fake-daemon';
+import { indexRecordRoot } from '../src/directory';
+import { optInExternalIndex } from '../src/external-index';
+import { readIndexRecord } from '../src/index-records';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -359,6 +362,49 @@ describe('prompt-hook front-loads from a running daemon (#3284)', () => {
 
     expect(stdout).toMatch(/^<codegraph_context /);
     expect(stdout).toContain('chargeCard');
+  });
+
+  describe('with an external index', () => {
+    /** An externally indexed project inside an indexed parent, under the sandbox home. */
+    async function externalProject(): Promise<{ root: string; folder: string }> {
+      const parent = await indexedProject();
+      const root = path.join(parent, 'service');
+      fs.mkdirSync(root);
+      fs.writeFileSync(
+        path.join(root, 'billing.ts'),
+        'export function sendInvoice() { return renderInvoice(); }\nexport function renderInvoice() { return 7; }\n',
+      );
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-hookx-'));
+      cleanups.push(() => fs.rmSync(outside, { recursive: true, force: true }));
+      const { folder } = optInExternalIndex(root, { indexDir: outside, probe: () => null });
+      const record = readIndexRecord(indexRecordRoot(root))!.file;
+      cleanups.push(() => fs.rmSync(record, { force: true }));
+      (await CodeGraph.init(root, { index: true })).close();
+      return { root, folder };
+    }
+
+    const ASK = 'trace the call path of sendInvoice';
+
+    it('front-loads from it', async () => {
+      const { root } = await externalProject();
+
+      const { stdout } = runPromptHook(root, ASK);
+
+      expect(stdout).toMatch(/^<codegraph_context /);
+      expect(stdout).toContain('return 7;');
+      expect(fs.readdirSync(root)).toEqual(['billing.ts']);
+    });
+
+    it('names a missing folder instead of answering from the parent project', async () => {
+      const { root, folder } = await externalProject();
+      fs.rmSync(folder, { recursive: true });
+
+      const { stdout } = runPromptHook(root, 'trace the call path of placeOrder');
+
+      expect(stdout).toContain(folder);
+      expect(stdout).not.toContain('chargeCard');
+      expect(fs.existsSync(folder)).toBe(false);
+    });
   });
 
   it('runs its own explore under CODEGRAPH_NO_DAEMON=1, daemon or not', async () => {

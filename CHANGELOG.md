@@ -14,6 +14,12 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- You can keep a project's index outside the project with `codegraph init --external` or `--index-dir`, for a clean or read-only tree: every command, your agent's CodeGraph server and the prompt hook find it there on their own, and if that folder or the project's registration can't be read, they say so and what to do instead of answering from a project above. (#304)
+- `codegraph move` takes an existing index out of its project, or back into it, without indexing again, except that under WSL it leaves a Windows drive's `.codegraph` alone and `codegraph init --external` builds a separate index instead.
+- After you move or rename a project, `codegraph relink` connects its external index again, and `codegraph indexes` lists external indexes and can remove those whose project is gone.
+- With an external index, `codegraph sync` stops and changes nothing when the project folder is empty or not mounted, so the index isn't emptied by mistake.
+- `codegraph uninit` removes a project's external index as well as one inside it, after naming both, and can remove just the registration when the external folder is gone for good or holds nothing of its index.
+- The instructions CodeGraph adds to your agent now count a project as indexed when `codegraph status` reports an index, not only when it has a `.codegraph/` folder.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.
@@ -90,6 +96,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `codegraph uninit` now asks you to retry if another process is building or updating the project index.
 - Checking MCP status during an index rebuild no longer interrupts the rebuild.
 - `codegraph uninit` now refuses to remove a parent project's index when a nested index is being rebuilt or the selected index changes.
+- `codegraph uninit` now deletes only the files CodeGraph created and names anything else it keeps, where it used to delete the whole folder.
 - When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
 - Refreshing agent settings now continues with other agents when one configuration cannot be read.
 - The installer now leaves agent settings intact and names the affected file when it cannot read the settings.

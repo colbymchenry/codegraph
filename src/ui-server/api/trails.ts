@@ -50,7 +50,7 @@ import {
   MAX_TRAIL_NAME,
   MAX_TRAIL_NOTE,
   MAX_TRAILS,
-  TRAILS_RELATIVE_DIR,
+  trailsDirectoryLabel,
   TRAIL_FORMAT_VERSION,
   deleteStoredTrail,
   listStoredTrails,
@@ -291,7 +291,7 @@ export function buildTrails(
     trails: trails.map((stored) => resolveTrail(cg, stored)),
     readOnly: options.readOnly,
     readOnlyReason: options.readOnlyReason,
-    directory: TRAILS_RELATIVE_DIR,
+    directory: trailsDirectoryLabel(projectRoot),
     skipped,
     bounded: trails.length >= MAX_TRAILS,
   };
@@ -325,7 +325,7 @@ export function saveTrail(
   body: unknown,
   options: TrailsOptions
 ): WireTrails {
-  if (options.readOnly) throw readOnlyRefusal(options.readOnlyReason);
+  if (options.readOnly) throw readOnlyRefusal(projectRoot, options.readOnlyReason);
   const request = parseSaveRequest(body);
 
   const hops: StoredHop[] = [];
@@ -379,18 +379,18 @@ export function removeTrail(
   id: string,
   options: TrailsOptions
 ): WireTrails {
-  if (options.readOnly) throw readOnlyRefusal(options.readOnlyReason);
+  if (options.readOnly) throw readOnlyRefusal(projectRoot, options.readOnlyReason);
   if (!deleteStoredTrail(projectRoot, id)) {
     throw notFound(`There is no saved trail called "${id}".`);
   }
   return { ...buildTrails(cg, projectRoot, options), deleted: id };
 }
 
-function readOnlyRefusal(reason: string | null): ApiError {
+function readOnlyRefusal(projectRoot: string, reason: string | null): ApiError {
   return new ApiError(
     'refused',
     reason ?? 'This viewer is running read-only, so trails cannot be saved.',
-    `Restart without --read-only to let the viewer write trails into ${TRAILS_RELATIVE_DIR}.`
+    `Restart without --read-only to let the viewer write trails into ${trailsDirectoryLabel(projectRoot)}.`
   );
 }
 

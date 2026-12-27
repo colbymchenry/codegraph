@@ -108,7 +108,7 @@ describe('in-process project sharing (#2278)', () => {
     let opened = 0;
     const open = () => {
       opened++;
-      return { close() {}, isIndexing: () => false } as unknown as CodeGraph;
+      return { close() {}, isIndexing: () => false, getDataDir: () => path.join(root, '.codegraph') } as unknown as CodeGraph;
     };
     const a = acquireProject(root, open, {});
     const b = acquireProject(path.join(path.dirname(root), 'REPO'), open, {});

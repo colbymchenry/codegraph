@@ -40,7 +40,18 @@ import {
   isInitialized,
   createDirectory,
   removeDirectory,
+  removeIndexRecord,
+  assertRemovableIndex,
+  assertVerifiedDatabase,
+  removalPlan,
+  folderProblemMessage,
+  foreignFolderReason,
+  isKeptFolder,
+  type RemovalPlan,
+  locateDataDir,
+  type RemovedIndex,
   validateDirectory,
+  missingIndexMessage,
 } from './directory';
 import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } from './extraction';
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
@@ -51,6 +62,8 @@ import type { CallSiteRow } from './graph';
 import { findNamedCopybooks, type NamedCopybook } from './graph/cobol-copybooks';
 import { ContextBuilder, createContextBuilder } from './context';
 import { Mutex, FileLock, escapesRoot } from './utils';
+import { holdForRemoval } from './mcp/writer-lock';
+import { isDeepStrictEqual } from 'util';
 import type { FileWatcher, WatchOptions, PendingFile } from './sync';
 import { LockUnavailableError } from './errors';
 import { EXTRACTION_VERSION } from './extraction/extraction-version';
@@ -189,6 +202,58 @@ export function parseSynthMinIntervalEnv(raw: string | undefined): number | unde
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1000 || n > 86_400_000) return undefined;
   return n;
+}
+
+/**
+ * Empty an external folder that an index inside the project hides, and drop its
+ * record. A folder whose record alone goes is not claimed: nothing in it is
+ * written. `held` lets go of the claim on the index in use, for when a link
+ * inside the project leads to this same folder.
+ */
+function removeHiddenIndex(
+  projectRoot: string,
+  state: NonNullable<RemovalPlan['external']>,
+  held: () => void
+): RemovedIndex {
+  const { folder } = state;
+  const kept = { dir: folder, external: true, link: false, remaining: [], userState: [] };
+  if (state.kind === 'unreachable') {
+    const notEmptied =
+      `${folderProblemMessage(projectRoot, state)} It was left as it is and its record kept: ` +
+      'run "codegraph uninit" again once it can be reached.';
+    return { ...kept, notEmptied, stillRegistered: true };
+  }
+  if (state.kind === 'missing') {
+    removeIndexRecord(projectRoot, folder);
+    return { ...kept, missing: true };
+  }
+  if (isKeptFolder(state)) {
+    // The record is the way back to a database that may be this project's.
+    if (state.kind === 'foreign' && state.database) {
+      const notEmptied = `${foreignFolderReason(folder, projectRoot)} It was left as it is and its record kept.`;
+      return { ...kept, notEmptied, stillRegistered: true };
+    }
+    removeIndexRecord(projectRoot, folder);
+    return { ...kept, notEmptied: `${folder} holds no index of this project, so it was left as it is; its record is removed.` };
+  }
+  // Verified before the claim and again under it.
+  assertVerifiedDatabase(folder);
+  // By folder, not by project: a shadowed external one is held too. Where it is
+  // the one already held, its claim has to go before the folder can, unless the
+  // recorded path is only a link: then the index behind it is still to go.
+  const release = fs.realpathSync(folder) !== fs.realpathSync(getCodeGraphDir(projectRoot))
+    ? holdForRemoval(folder)
+    : fs.lstatSync(folder).isSymbolicLink() ? () => {} : held;
+  try {
+    assertVerifiedDatabase(folder);
+    // Only a linked folder's target keeps its database.
+    if (!fs.lstatSync(folder).isSymbolicLink()) {
+      removeDatabaseFiles(path.join(folder, 'codegraph.db'));
+    }
+    return removeDirectory(projectRoot, { dir: folder, external: true }, release);
+  } finally {
+    release();
+  }
 }
 
 export class CodeGraph {
@@ -482,7 +547,7 @@ export class CodeGraph {
 
     // Check if initialized
     if (!isInitialized(resolvedRoot)) {
-      throw new Error(`CodeGraph not initialized in ${resolvedRoot}. Run init() first.`);
+      throw new Error(missingIndexMessage(resolvedRoot) ?? `CodeGraph not initialized in ${resolvedRoot}. Run init() first.`);
     }
 
     // Validate directory structure
@@ -548,7 +613,7 @@ export class CodeGraph {
     // Check if initialized — recreate REBUILDS an existing project; it is not a
     // first-time `init`.
     if (!isInitialized(resolvedRoot)) {
-      throw new Error(`CodeGraph not initialized in ${resolvedRoot}. Run init() first.`);
+      throw new Error(missingIndexMessage(resolvedRoot) ?? `CodeGraph not initialized in ${resolvedRoot}. Run init() first.`);
     }
 
     const dbPath = getDatabasePath(resolvedRoot);
@@ -601,7 +666,7 @@ export class CodeGraph {
 
     // Check if initialized
     if (!isInitialized(resolvedRoot)) {
-      throw new Error(`CodeGraph not initialized in ${resolvedRoot}. Run init() first.`);
+      throw new Error(missingIndexMessage(resolvedRoot) ?? `CodeGraph not initialized in ${resolvedRoot}. Run init() first.`);
     }
 
     // Validate directory structure
@@ -673,6 +738,11 @@ export class CodeGraph {
   getProjectRoot(): string {
     return this.projectRoot;
   }
+  /** The folder of the database this instance has open. */
+  getDataDir(): string {
+    return path.dirname(this.db.getPath());
+  }
+
 
   // ===========================================================================
   // Indexing
@@ -1308,6 +1378,7 @@ export class CodeGraph {
         const watchRoutes = this.resolver.hasNavigationRouters();
         let routesBefore = null as Node[] | null;
         const flowChange = this.resolver.trackParameterFlows();
+        const external = escapesRoot(path.relative(this.projectRoot, this.db.getPath()));
         const result = await this.orchestrator.sync(options.onProgress, options.paths, backpressure,
           (filePath, content) => {
             flowChange.before(filePath);
@@ -1321,7 +1392,7 @@ export class CodeGraph {
           }, retrySynthesisPaths && {
             shouldRetry: (filePath) => !refreshSynthesis && retrySynthesisPaths.has(filePath),
             onReadable: requestSynthesis,
-          });
+          }, external);
 
         this.resolver.useIndexedShopifyJsonOwners(true);
 
@@ -3530,15 +3601,68 @@ export class CodeGraph {
   }
 
   /**
-   * Completely remove CodeGraph from the project.
-   * This closes the database and deletes the .CodeGraph directory.
+   * Completely remove CodeGraph from the project: close the database, delete the
+   * files CodeGraph created in the data folder, the folder if that empties it,
+   * and the record of an external index; a project with an index inside and an
+   * external one loses both. Anything else in a folder stays and is returned,
+   * one entry per folder. Throws, removing nothing, when there is no CodeGraph
+   * index or another process holds the project.
    *
    * WARNING: This permanently deletes all CodeGraph data for the project.
    */
-  uninitialize(): void {
+  uninitialize(): RemovedIndex[] {
     this.close();
-    removeDirectory(this.projectRoot);
+    return CodeGraph.removeIndex(this.projectRoot);
   }
+
+  /**
+   * {@link uninitialize} without opening the database first, which an
+   * interrupted run may already have removed. `confirmed` is the plan the user
+   * agreed to: if the folders differ by now, it throws and removes nothing.
+   * `verify` runs once the folder is claimed, before anything is removed.
+   */
+  static removeIndex(projectRoot: string, confirmed?: RemovalPlan, verify?: () => void): RemovedIndex[] {
+    const root = path.resolve(projectRoot);
+    // Before taking the locks: a refusal then leaves the folder untouched.
+    assertRemovableIndex(root);
+    const location = locateDataDir(root);
+    const release = holdForRemoval(location.dir);
+    try {
+      // A build or another `uninit` may have finished in between.
+      assertRemovableIndex(root);
+      verify?.();
+      // With an index inside, the external one on record goes first: once the
+      // database inside is gone the project would resolve to it.
+      const plan = removalPlan(root);
+      if (confirmed && !isDeepStrictEqual(plan, confirmed)) {
+        throw new Error(
+          `What "codegraph uninit" would remove from ${root} has changed since it was confirmed. ` +
+            'Nothing was removed. Run it again.'
+        );
+      }
+      const { inside, external } = plan;
+      const hidden = !location.external && external ? removeHiddenIndex(root, external, release) : null;
+      // What a move that was killed left in the project.
+      let leftover: RemovedIndex | null = null;
+      if (location.external && inside) {
+        const releaseLeftover = holdForRemoval(inside);
+        try {
+          leftover = removeDirectory(root, { dir: inside, external: false }, releaseLeftover);
+        } finally {
+          releaseLeftover();
+        }
+      }
+      // First the database. Not through a link: only the link goes.
+      if (!fs.lstatSync(location.dir).isSymbolicLink()) {
+        removeDatabaseFiles(path.join(location.dir, 'codegraph.db'));
+      }
+      const removed = removeDirectory(root, location, release);
+      return [removed, ...(hidden ? [hidden] : []), ...(leftover ? [leftover] : [])];
+    } finally {
+      release();
+    }
+  }
+
 }
 
 // Default export

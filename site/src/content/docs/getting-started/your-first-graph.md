@@ -51,4 +51,4 @@ These four each accept `--json` for machine-readable output. See the full [CLI r
 
 ## Hand it to your agent
 
-With a `.codegraph/` directory present and an agent configured (see [Installation](/codegraph/getting-started/installation/)), your agent uses the [MCP tools](/codegraph/reference/mcp-server/) automatically — no extra step.
+With the project initialized and an agent configured (see [Installation](/codegraph/getting-started/installation/)), your agent uses the [MCP tools](/codegraph/reference/mcp-server/) automatically — no extra step.

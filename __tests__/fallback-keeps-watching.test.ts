@@ -111,6 +111,7 @@ function stubSession(engine = '', make = '', env: Record<string, string> = {}, c
         say('ENGINE ' + n);
         return {
           ensureInitialized: async () => {},
+          hasDefaultCodeGraph: () => true,
           isReadOnly: () => false,
           isSyncing: () => false,
           getToolHandler: () => ({ execute: async () => ({ content: [{ type: 'text', text: 'answer ' + n }] }) }),

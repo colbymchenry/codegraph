@@ -21,7 +21,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { canonicalProjectRoot } from '../directory';
+import { canonicalProjectRoot, missingIndexMessage } from '../directory';
 import {
   getDaemonPidPath,
   getDaemonSocketCandidates,
@@ -33,9 +33,10 @@ import {
 import {
   getWriterPidPath,
   readWriterLock,
-  releaseWriterLock,
-  swapWriterLock,
-  tryAcquireWriterLock,
+  readWriterLockAt,
+  releaseWriterLockAt,
+  swapWriterLockAt,
+  tryAcquireWriterLockAt,
   writerLockHeldMessage,
   type WriterLockInfo,
 } from './writer-lock';
@@ -172,28 +173,47 @@ export async function listVerifiedDaemons(opts: { prune?: boolean } = {}): Promi
   return verified;
 }
 
+/** Where a daemon of `root` keeps its lock, its socket and the writer slot. */
+interface DaemonArtifacts {
+  pidPath: string;
+  writerPath: string;
+  sockets: string[];
+}
+
+/**
+ * Worked out once, before anything is awaited: the index may change place while
+ * a daemon stops, and what is left to clear stays where it was.
+ */
+function daemonArtifacts(root: string): DaemonArtifacts {
+  return { pidPath: getDaemonPidPath(root), writerPath: getWriterPidPath(root), sockets: getDaemonSocketCandidates(root) };
+}
+
 /** Remove stale artifacts while holding the project writer slot exclusively. */
 function cleanupDaemonArtifacts(
   root: string,
   expectedLockContents: string | null,
+  at = daemonArtifacts(root),
 ): boolean {
   // A daemon owns writer.pid before binding or relocating its socket. Claiming
   // the writer slot therefore freezes every legitimate daemon artifact writer
   // while we compare the inspected lock snapshot and clean it up.
-  if (readWriterLock(root)?.pid === process.pid) return false;
-  const claim = tryAcquireWriterLock(root, 'cleanup');
+  if (readWriterLockAt(at.writerPath)?.pid === process.pid) return false;
+  // Where the index can't be found no server can be its writer, and claiming
+  // the slot would create the folder.
+  if (missingIndexMessage(root) !== null) return removeDaemonArtifacts(root, expectedLockContents, at);
+  const claim = tryAcquireWriterLockAt(at.writerPath, 'cleanup');
   if (claim.kind === 'taken') return false;
 
   try {
-    return removeDaemonArtifacts(root, expectedLockContents);
+    return removeDaemonArtifacts(root, expectedLockContents, at);
   } finally {
-    releaseWriterLock(root);
+    releaseWriterLockAt(claim.pidPath);
   }
 }
 
 /** The removal behind {@link cleanupDaemonArtifacts}, for a caller already holding the writer slot. */
-function removeDaemonArtifacts(root: string, expectedLockContents: string | null): boolean {
-  const pidPath = getDaemonPidPath(root);
+function removeDaemonArtifacts(root: string, expectedLockContents: string | null, at: DaemonArtifacts): boolean {
+  const { pidPath } = at;
   if (expectedLockContents === null) {
     if (fs.existsSync(pidPath)) return false;
   } else {
@@ -207,7 +227,7 @@ function removeDaemonArtifacts(root: string, expectedLockContents: string | null
   // Sweep every candidate before releasing daemon.pid, so no successor can
   // acquire the lock and bind a socket that this cleanup then removes.
   if (process.platform !== 'win32') {
-    for (const candidate of getDaemonSocketCandidates(root)) {
+    for (const candidate of at.sockets) {
       try { fs.unlinkSync(candidate); } catch { /* gone */ }
     }
   }
@@ -366,8 +386,12 @@ function stopCommand(pid: number, force = false): string {
  * daemon lock in place (outcome `unverified` or `still-running`): the process
  * that holds it, what that process is, and a command that clears it (#2770).
  */
-export async function daemonStopFailureMessage(root: string, result: StopResult): Promise<string> {
-  const retry = 'then retry `codegraph index`';
+export async function daemonStopFailureMessage(
+  root: string,
+  result: StopResult,
+  command: 'index' | 'move' = 'index',
+): Promise<string> {
+  const retry = `then retry \`codegraph ${command}\``;
   if (result.outcome === 'still-running' && result.pid !== null) {
     return `The CodeGraph daemon serving this project (process ${result.pid}) did not exit when asked to stop. ` +
       `Stop it with \`${stopCommand(result.pid, true)}\`, ${retry}.`;
@@ -379,8 +403,8 @@ export async function daemonStopFailureMessage(root: string, result: StopResult)
     if (current && isProcessAlive(current.pid)) holder = current.pid;
   } catch { /* no lock now */ }
   if (holder !== null && result.pid !== null && holder !== result.pid) {
-    return `A new CodeGraph daemon (process ${holder}) started for this project while \`codegraph index\` was stopping the old one; ` +
-      'retry `codegraph index`.';
+    return `A new CodeGraph daemon (process ${holder}) started for this project while \`codegraph ${command}\` was stopping the old one; ` +
+      `retry \`codegraph ${command}\`.`;
   }
   const kind = holder === null ? null : classifyLockHolder(await describeProcess(holder));
   if (holder !== null && kind === 'codegraph-server') {
@@ -392,7 +416,7 @@ export async function daemonStopFailureMessage(root: string, result: StopResult)
     return `Process ${holder} holds this project's daemon lock (${lockPath}) but did not answer as a CodeGraph daemon, ` +
       'and CodeGraph could not tell what it is, so it was left running. ' +
       `If it is a CodeGraph server, stop it with \`${stopCommand(holder)}\`; if it is not, delete ${lockPath}. ` +
-      'Then retry `codegraph index`.';
+      `Then retry \`codegraph ${command}\`.`;
   }
   // The daemon lock names no daemon: no live process, or one that is not
   // CodeGraph. Such a lock is only cleared while holding the project's writer
@@ -410,7 +434,7 @@ export async function daemonStopFailureMessage(root: string, result: StopResult)
     return `Process ${holder} is not a CodeGraph process, so this project's daemon lock is stale, but it could not be removed: ` +
       `delete ${lockPath}, ${retry}.`;
   }
-  return 'The project\'s CodeGraph daemon changed while `codegraph index` was stopping it; retry `codegraph index`.';
+  return `The project's CodeGraph daemon changed while \`codegraph ${command}\` was stopping it; retry \`codegraph ${command}\`.`;
 }
 
 /**
@@ -423,11 +447,12 @@ async function stopVerifiedDaemon(
   identity: DaemonLockInfo,
   lockContents: string | null,
   shutdownGraceMs = DAEMON_SHUTDOWN_GRACE_MS,
+  at = daemonArtifacts(root),
 ): Promise<StopResult> {
   const { pid, version } = identity;
   // Identity probing awaits I/O: never act on a superseded ownership record.
   const sameLock = (): boolean => {
-    try { return fs.readFileSync(getDaemonPidPath(root), 'utf8') === lockContents; }
+    try { return fs.readFileSync(at.pidPath, 'utf8') === lockContents; }
     catch { return lockContents === null; }
   };
   if (!sameLock()) return { root, pid, outcome: 'unverified', version };
@@ -459,7 +484,7 @@ async function stopVerifiedDaemon(
     }
   }
   // Compares the lock with the one we signalled, so a successor's is kept.
-  cleanupDaemonArtifacts(root, lockContents);
+  cleanupDaemonArtifacts(root, lockContents, at);
   return { root, pid, outcome, version };
 }
 
@@ -487,8 +512,8 @@ async function stopVerifiedDaemon(
  * launcher already replaced it) or the slot could not be taken (another
  * launcher holds it to replace the same daemon). Otherwise says what became of
  * the daemon: `term` or `kill` when it was stopped, and this process now holds
- * the slot for its successor (release it with {@link releaseWriterLock} once
- * that one has taken over or failed); `not-running` when it had already exited
+ * the slot for its successor, at `writerSlot` (release it with
+ * {@link releaseWriterLockAt} once that one has taken over or failed); `not-running` when it had already exited
  * (its successor clears the stale lock); `unverified` or `still-running` when
  * it is still there.
  */
@@ -496,10 +521,11 @@ export async function stopOlderDaemon(
   root: string,
   version: string,
   options: { shutdownGraceMs?: number } = {},
-): Promise<StopResult | null> {
+): Promise<(StopResult & { writerSlot?: string }) | null> {
+  const at = daemonArtifacts(root);
   let lockContents: string;
   try {
-    lockContents = fs.readFileSync(getDaemonPidPath(root), 'utf8');
+    lockContents = fs.readFileSync(at.pidPath, 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     return { root, pid: null, outcome: 'unverified' };
@@ -515,15 +541,15 @@ export async function stopOlderDaemon(
   }
   const slot = takeWriterSlotFrom(root, pid);
   if (!slot) return null;
-  const result = await stopVerifiedDaemon(root, identity, lockContents, options.shutdownGraceMs);
+  const result = await stopVerifiedDaemon(root, identity, lockContents, options.shutdownGraceMs, at);
   if (result.outcome === 'term' || result.outcome === 'kill') {
     // The stop's own sweep needs the slot this process now holds: clear what
     // the old daemon left (all of it on Windows, where the stop is
     // TerminateProcess), so its successor starts on a clean lock.
-    removeDaemonArtifacts(root, lockContents);
-  } else {
-    slot.giveBack();
+    removeDaemonArtifacts(root, lockContents, at);
+    return { ...result, writerSlot: slot.pidPath };
   }
+  slot.giveBack();
   return result;
 }
 
@@ -534,18 +560,21 @@ export async function stopOlderDaemon(
  * the slot could not be taken: another live process holds it (another
  * launcher replacing the same daemon), or the swap lost a race.
  */
-function takeWriterSlotFrom(root: string, pid: number): { giveBack(): void } | null {
+function takeWriterSlotFrom(root: string, pid: number): { pidPath: string; giveBack(): void } | null {
   const previous = readWriterLock(root);
   if (previous && previous.pid !== pid && previous.pid !== process.pid && isProcessAlive(previous.pid)) return null;
   const claim: WriterLockInfo = { pid: process.pid, mode: 'handover', startedAt: Date.now(), ready: false };
+  // Kept: the index may change place while the daemon stops.
+  const pidPath = getWriterPidPath(root);
   const held = previous
-    ? swapWriterLock(root, previous.pid, claim)
-    : tryAcquireWriterLock(root, 'handover').kind === 'acquired';
+    ? swapWriterLockAt(pidPath, previous.pid, claim)
+    : tryAcquireWriterLockAt(pidPath, 'handover').kind === 'acquired';
   if (!held) return null;
   return {
+    pidPath,
     giveBack: () => {
-      if (previous?.pid === pid) swapWriterLock(root, process.pid, previous);
-      else releaseWriterLock(root);
+      if (previous?.pid === pid) swapWriterLockAt(pidPath, process.pid, previous);
+      else releaseWriterLockAt(pidPath);
     },
   };
 }

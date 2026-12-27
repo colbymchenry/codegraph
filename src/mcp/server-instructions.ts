@@ -78,7 +78,7 @@ calls; a grep/read exploration is dozens.
 
 ## Limitations
 
-- If a tool reports a project isn't indexed (no \`.codegraph/\`), stop calling codegraph tools for that project for the rest of the session and use your built-in tools there instead. Indexing is the user's decision — mention they can run \`codegraph init\` if it comes up, but don't run it yourself.
+- If a tool reports a project isn't indexed, stop calling codegraph tools for that project for the rest of the session and use your built-in tools there instead. Indexing is the user's decision — mention they can run \`codegraph init\` if it comes up, but don't run it yourself.
 - Index lags file writes by ~1 second.
 - Cross-file resolution is best-effort name matching; ambiguous calls may return multiple candidates.
 - No live correctness validation — that's still the TypeScript compiler / test suite / linter's job. Codegraph supplements those with structural context they don't have.
@@ -92,7 +92,7 @@ calls; a grep/read exploration is dozens.
  * indexed, and a server that started before `codegraph init` never surfaces the
  * tools afterward). Instead of an "inactive" note, this variant tells the agent
  * codegraph works **per project**: there's no default project to query, so pass
- * a `projectPath` to any project that HAS a `.codegraph/`. The full single-
+ * a `projectPath` to any project that HAS an index. The full single-
  * project playbook ({@link SERVER_INSTRUCTIONS}) is sent instead when the root
  * IS indexed, so the common case stays tight.
  */
@@ -103,15 +103,15 @@ files (30+ languages): one \`codegraph_explore\` call returns the verbatim, line
 of the relevant symbols PLUS the call paths between them and a blast-radius
 summary — replacing a grep + Read loop with one round-trip.
 
-This server started somewhere with no \`.codegraph/\` of its own, so there is no
+This server started somewhere with no index of its own, so there is no
 default project — but the tools are available and work **per project**:
 
-- To query a project that HAS a \`.codegraph/\` index (e.g. a service inside a
-  monorepo, or a second repo), pass its path as \`projectPath\` to
-  \`codegraph_explore\` (and any other codegraph tool). Codegraph resolves the
-  nearest \`.codegraph/\` at or above that path and answers from it — for as many
-  projects as you like in one session.
-- For a project with no \`.codegraph/\`, use your built-in tools (Read/Grep/Glob)
+- To query a project that HAS an index (a \`.codegraph/\` directory, or
+  \`codegraph status\` reporting one; e.g. a service inside a monorepo, or a
+  second repo), pass its path as \`projectPath\` to \`codegraph_explore\` (and any
+  other codegraph tool). Codegraph resolves the nearest index at or above that
+  path and answers from it — for as many projects as you like in one session.
+- For a project with no index, use your built-in tools (Read/Grep/Glob)
   for that project. Indexing is the user's decision — don't run it yourself, but
   if it comes up they can run \`codegraph init\` in a project to enable codegraph
   there (a new index is picked up live, no restart).

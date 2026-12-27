@@ -31,7 +31,8 @@ import { AmbiguousConfigPathError, ConfigNotEditableError } from './targets/in-p
 // installer must stay importable even when native modules can't load).
 import { watchDisabledReason } from '../sync/watch-policy';
 import { isGitRepo, isSyncHookInstalled, installGitSyncHook } from '../sync/git-hooks';
-import { getCodeGraphDir, unsafeIndexRootReason } from '../directory';
+import { locateDataDir, unsafeIndexRootReason } from '../directory';
+import { listIndexRecords } from '../index-records';
 import { getTelemetry, TELEMETRY_DOCS } from '../telemetry';
 import { maybeOfferBetaSignup } from './beta-signup';
 
@@ -606,11 +607,23 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
     for (const note of r.notes) clack.log.warn(`${r.displayName}: ${note}`);
   }
 
-  // Step 4: for local uninstall, the index dir is separate — point at
-  // `uninit` so the user knows it's still there (and how to remove it).
-  const indexDir = location === 'local' ? getCodeGraphDir(process.cwd()) : null;
-  if (indexDir && fs.existsSync(indexDir)) {
-    clack.log.info(`The ${path.basename(indexDir)}/ index for this project is still here. Run \`codegraph uninit\` to delete it.`);
+  // Step 4: indexes are not what install wrote, so they stay: point at
+  // `uninit` so the user knows they are still there (and how to remove them).
+  if (location === 'local') {
+    const { dir, external } = locateDataDir(process.cwd());
+    if (fs.existsSync(dir)) {
+      const what = external ? `This project's index in ${dir}` : `The ${path.basename(dir)}/ index for this project`;
+      clack.log.info(`${what} is still here. Run \`codegraph uninit\` to delete it.`);
+    }
+  } else {
+    const kept = listIndexRecords().flatMap(({ record }) => (record && fs.existsSync(record.folder) ? [record] : []));
+    if (kept.length > 0) {
+      clack.log.info(
+        `Indexes kept outside their projects are still here:\n` +
+          kept.map((r) => `  ${r.folder} (${r.root})`).join('\n') +
+          `\nRun \`codegraph uninit\` in a project to delete its index.`,
+      );
+    }
   }
 
   // Step 4b: the CLI binary itself (global uninstall only — a project-scoped
@@ -769,11 +782,14 @@ async function resolveTargets(
  *
  * No-op on environments where the watcher runs normally, so it's safe to
  * call unconditionally after init.
+ *
+ * With `external` (`init --external`, `--index-dir`) the hooks are not the
+ * default: the index was put outside so nothing is written into the project.
  */
 export async function offerWatchFallback(
   clack: typeof import('@clack/prompts'),
   projectPath: string,
-  opts: { yes?: boolean } = {},
+  opts: { yes?: boolean; external?: boolean } = {},
 ): Promise<void> {
   const reason = watchDisabledReason(projectPath);
   if (!reason) return; // Watcher runs normally — nothing to set up.
@@ -794,16 +810,27 @@ export async function offerWatchFallback(
   }
 
   let choice: 'hook' | 'manual';
+  if (opts.yes && opts.external) {
+    clack.log.info(
+      `Git sync hooks were not installed, to write nothing into the project: run \`codegraph init\` in ${projectPath} ` +
+      'and choose them to turn them on, or run `codegraph sync` after changes.',
+    );
+    return;
+  }
   if (opts.yes) {
     choice = 'hook';
   } else {
     const sel = await clack.select({
       message: 'How should CodeGraph keep its index fresh?',
       options: [
-        { value: 'hook' as const, label: 'Sync on git commit / pull / checkout', hint: 'installs git hooks (recommended)' },
+        {
+          value: 'hook' as const,
+          label: 'Sync on git commit / pull / checkout',
+          hint: opts.external ? 'installs git hooks in the project' : 'installs git hooks (recommended)',
+        },
         { value: 'manual' as const, label: 'I\'ll run `codegraph sync` myself', hint: 'fully manual' },
       ],
-      initialValue: 'hook' as const,
+      initialValue: opts.external ? ('manual' as const) : ('hook' as const),
     });
     if (clack.isCancel(sel)) {
       clack.log.info('Skipped — run `codegraph sync` after changes to refresh the index.');

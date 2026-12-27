@@ -318,6 +318,8 @@ export class FileWatcher {
   private lockRetryCount = 0;
   /** Consecutive generic (non-lock) sync failures; reset only by a clean sync. */
   private syncFailureRetryCount = 0;
+  /** Consecutive syncs refused because the project folder looks empty; waited out, never counted as failures. */
+  private emptyRetryCount = 0;
   /** Test-only inert mode: started, but with no OS watcher installed. */
   private inert = false;
   /**
@@ -983,6 +985,7 @@ export class FileWatcher {
     this.inotifyLimitWarned = false;
     this.lockRetryCount = 0;
     this.syncFailureRetryCount = 0;
+    this.emptyRetryCount = 0;
     // NB: degradedReason is intentionally NOT reset here — it must survive the
     // stop() that degrade() triggers so isDegraded() stays true. start() clears it.
     this.visitedRealDirs.clear();
@@ -1113,6 +1116,7 @@ export class FileWatcher {
       }
       this.lockRetryCount = 0; // a clean sync clears any contention backoff
       this.syncFailureRetryCount = 0; // ...and any generic-failure backoff
+      this.emptyRetryCount = 0;
       // Remove entries whose most recent event predates this sync — those
       // edits are now in the DB. Entries with lastSeenMs > syncStartedMs
       // arrived mid-sync; whether the in-flight sync captured them depends
@@ -1147,6 +1151,14 @@ export class FileWatcher {
             { pendingFiles: this.pendingFiles.size, retryCount: this.lockRetryCount },
             true
           );
+        }
+      } else if ((err as { code?: unknown } | null)?.code === 'PROJECT_EMPTY') {
+        // An unmounted or moved-away folder: back off until the files are back,
+        // however long that takes, and say so once.
+        this.lockRetryCount = 0;
+        if (++this.emptyRetryCount === 1) {
+          logWarn('Watch sync waiting for the project files', { error: (err as Error).message });
+          this.callHost('onSyncError', () => this.onSyncError?.(err as Error));
         }
       } else {
         this.lockRetryCount = 0; // a non-lock failure isn't contention; reset that streak
@@ -1190,7 +1202,7 @@ export class FileWatcher {
       // pending file, only `needsFullScan` — it still owes the full reconcile
       // it asked for (#1964).
       if ((this.pendingFiles.size > 0 || this.needsFullScan) && !this.stopped) {
-        const retryCount = Math.max(this.lockRetryCount, this.syncFailureRetryCount);
+        const retryCount = Math.max(this.lockRetryCount, this.syncFailureRetryCount, this.emptyRetryCount);
         if (retryCount > 0) {
           const retryDelayMs = Math.min(
             this.debounceMs * 2 ** Math.max(0, retryCount - 1),

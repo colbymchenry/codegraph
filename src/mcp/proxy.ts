@@ -388,6 +388,11 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     }
     const current = engine!;
     await engineReady;
+    // One opened while the index could not be found looks again, quietly and
+    // with the sub-project scan throttled.
+    if (!current.hasDefaultCodeGraph()) {
+      try { current.retryInitializeSync(deps.root); } catch { /* the next call tries again */ }
+    }
     return current;
   };
   // Stop the in-process engine once the calls it is serving have answered.

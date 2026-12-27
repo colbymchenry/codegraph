@@ -12,6 +12,83 @@ codegraph init      # creates .codegraph/ and builds the full graph — one step
 
 `codegraph init` creates the local `.codegraph/` directory and builds the full graph in the same step — one command, done. There's no separate index step to run afterward, and from here the graph [stays fresh automatically](#stay-fresh-automatically).
 
+## Keep the index outside the project
+
+By default the index lives in `.codegraph/` inside the project. You can keep it outside instead, for a tree that has to stay clean or is read-only.
+
+```bash
+codegraph init --external                # in your local data folder
+codegraph init --index-dir ~/cg-indexes  # in a folder of its own under one you choose
+```
+
+| Platform | `--external` puts it under |
+|----------|----------------------------|
+| Linux | `~/.local/share/codegraph/indexes/` (or `$XDG_DATA_HOME/codegraph/indexes/`) |
+| macOS | `~/Library/Application Support/codegraph/indexes/` |
+| Windows | `%LOCALAPPDATA%\codegraph-data\indexes\` |
+
+You say this once. Every command, the MCP server and the prompt hook find the index on their own, with no flag or environment variable, and `codegraph status` shows the folder. CodeGraph notes where each one is under `~/.codegraph/indexes/`, so a tool running as another user, or with another home folder, doesn't see it.
+
+Where the file watcher is off (a WSL `/mnt` drive, `CODEGRAPH_NO_WATCH`), plain `init` offers git hooks that sync the index; `init --external`, `--index-dir`, and `init` on a project whose index is already outside don't install them unless you choose them, so `-y` writes nothing into the project.
+
+### Move, relink and list
+
+```bash
+codegraph move --external            # or --index-dir <dir>; --internal brings it back
+codegraph relink <old path or folder> # after you move or rename the project
+codegraph indexes                    # every external index, its size and state
+codegraph indexes --prune            # offer to remove those whose project is gone
+```
+
+- `move` doesn't index again. It asks first (`-y` skips the question) and stops the project's background server.
+- `move` doesn't go from one external folder straight to another, also while an index inside the project hides the registered one. Move the index in, then out: `codegraph move --internal`, then `codegraph move --index-dir <dir>`. `codegraph uninit` instead removes the project's index.
+- If a move is interrupted, CodeGraph still finds a working index. Run the same `move` again to finish: it copies again from the index in use, or clears the copy that is no longer in use. If it says the index is already there, the move was complete.
+- On a WSL `/mnt` drive, `move --external` and `--index-dir` don't take an index out of `.codegraph`: it may be the one CodeGraph on Windows uses, and locks don't hold between the two. Run `codegraph init --external` (or `--index-dir <dir>`) instead, which builds an index for WSL outside the project and leaves `.codegraph/`, saved trails included, to Windows. An index in `.codegraph-wsl`, WSL's own folder, moves as on any other drive. With `CODEGRAPH_DIR=.codegraph` set there, every `move` is refused until you unset it.
+- If the project has an index inside and an older external one registered, `move --external` (or `--index-dir` naming the same parent folder) replaces the older one and `move --internal` removes it. The question it asks says what happens to the older one.
+- The older index's saved trails are added to the index you keep. If both have the same trail, the version of the index in use is kept and the other is dropped. The same holds when you finish an interrupted `move`, so a trail you delete between the interruption and the second run can come back.
+- If the registered folder is missing, `move` refuses to run in any direction. Mount its drive. The message says what else you can do: with the index outside the project, `codegraph init` creates it again there and `codegraph uninit` removes the registration; with an index inside the project, it names the registration file to delete.
+- `move` refuses an index that is still being built or whose last run did not finish. Run `codegraph index` first.
+- Run `relink` in the project's new place, then `codegraph sync`. If the folder name is unchanged, CodeGraph's "not initialized" message gives you the command. A different project put at the old path picks up the old index, and its next sync brings it up to date with the new files. After a `relink`, the folder still carries the old path's name, so `init --external` in a new project at that path refuses it: choose another place with `--index-dir`.
+- If you gave the project folder a new name, there is no such hint. Run `codegraph indexes` to find the old index, listed as `project missing`, then `codegraph relink` with the project path or index folder it shows.
+- `--prune` asks about each index (`-y` answers yes), and nothing is ever removed on its own. It also offers registrations whose project and index folder are both gone. A project on a drive that isn't mounted looks gone, so read the path before you agree.
+
+### What `codegraph indexes` shows
+
+| State | Meaning |
+|-------|---------|
+| `ok` | The project and its index are both there |
+| `project missing` | The project folder is gone, or its drive isn't mounted; `--prune` offers to remove the index |
+| `folder missing` | The index folder is gone, or its drive isn't mounted |
+| `project and folder missing` | Both are gone; `--prune` offers to remove the registration |
+| `no database` | The folder is there, but holds no CodeGraph index |
+| `shadowed` | An index inside the project is used instead; an interrupted `move` can leave this |
+| `corrupt record` | The file that says where the index is can't be used |
+| `unreadable` | The project or the index folder can't be read |
+
+### Removing it
+
+`codegraph uninit` deletes the files CodeGraph created in the index folder, saved trails included, then the folder if nothing else is in it. Anything else stays and is named, for an index inside the project too. While a server or command that writes to the index is running, `uninit` removes nothing: close it (a connected agent session, or the background server from `codegraph daemon`) and run it again.
+
+- A project with both an index inside and a registered external one loses both. The question it asks first names both folders.
+- If the external folder is gone for good, or holds neither this project's marker file nor an index, `uninit` offers to remove just its registration and touches nothing in the folder.
+- If that folder holds an index but its marker file does not name this project, `uninit` and `move` leave both folder and registration and say how to resolve it: write the project's path into the marker file, or delete the registration file. If the registration file can't be read, they and `relink` stop and name it, even with an index inside the project.
+- If `uninit` removes the index inside but has to keep the registration (the external folder can't be reached, or holds an index not marked as this project's), it says the project is still registered with that folder and how to end that. It exits 0, as when it keeps files CodeGraph didn't create.
+- From a folder without a CodeGraph index of its own, `uninit` acts on the nearest indexed project above, and stops if an index may be being built in between. An external folder that still carries this project's marker file counts as its index: running `uninit` again finishes a removal that was interrupted.
+- After an interrupted `move`, `uninit` removes CodeGraph's files both in the project and in the registered external folder, whichever index is in use.
+
+`codegraph uninstall` removes CodeGraph from your agents and leaves every index in place.
+
+### Good to know
+
+- An index inside the project wins over an external one, except a `.codegraph/` on a WSL `/mnt` drive (below). Once an index that appeared inside has finished indexing, or was left partly indexed with nothing still building it, the background server exits (a server that is already running ignores one with nothing indexed yet; commands and new sessions use the index inside at once), and a connected session or the next one you open starts a new server that uses it.
+- If the external folder is missing, CodeGraph says so instead of using another index; `codegraph init` creates it there again.
+- If the external folder can't be looked into (no permission, a dead mount, a file in its place), or the registration file can't be read, commands and your agent's CodeGraph tools name it and say what to do. They don't answer from a project above. An unreadable folder of registration files doesn't stop the search: it says nothing about this project.
+- `init --external` and `--index-dir` don't take over a folder that holds a database without CodeGraph's marker file.
+- If the project folder holds no source files while its external index still lists some, `codegraph sync` and automatic syncs stop instead of emptying the index. The folder may not be mounted, or it may be a repository with only `.git` left. If you did delete all the sources, run `codegraph index`.
+- An older CodeGraph doesn't see an external index. It reports the project as not initialized, and if you run `init` with it, the index it makes inside the project wins from then on.
+- CodeGraph warns when the folder you chose is on a network or virtual file system (checked on Linux and Windows).
+- Under WSL, an external index of a project on a Windows drive is used even if Windows CodeGraph has its own `.codegraph/` there, and `codegraph init --external` builds one beside it.
+
 ## Full vs. incremental
 
 ```bash

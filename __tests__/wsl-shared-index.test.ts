@@ -20,14 +20,26 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
 import { DatabaseConnection, DatabaseOpenError } from '../src/db';
 import { WslSharedIndexError, isSqliteIoError, toWslSharedIndexError } from '../src/db/wsl-shared-index';
-import { codeGraphDirNameFor, findNearestCodeGraphRoot, getCodeGraphDir, isInitialized } from '../src/directory';
+import {
+  codeGraphDirNameFor,
+  findNearestCodeGraphRoot,
+  findNearestIndex,
+  getCodeGraphDir,
+  indexRecordRoot,
+  insideIndexDir,
+  isInitialized,
+  missingIndexMessage,
+} from '../src/directory';
+import * as records from '../src/index-records';
+import { optInExternalIndex } from '../src/external-index';
+import { moveIndex } from '../src/index-management';
 import { __setWslWindowsDriveForTests, isWslWindowsDrive } from '../src/sync/watch-policy';
 import { ToolHandler } from '../src/mcp/tools';
 
@@ -185,6 +197,360 @@ describe('the data directory on a Windows drive under WSL', () => {
     expect(fs.existsSync(path.join(root, '.codegraph', 'codegraph.db'))).toBe(true);
     __setWslWindowsDriveForTests(onWslDrive);
     expect(codeGraphDirNameFor(root)).toBe('.codegraph-wsl');
+  });
+
+  it('reports an unreadable record instead of opening the .codegraph Windows uses', async () => {
+    __setWslWindowsDriveForTests(() => false);
+    (await CodeGraph.init(root, { index: true })).close();
+    __setWslWindowsDriveForTests(onWslDrive);
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    const record = records.indexRecordFile(indexRecordRoot(root));
+    try {
+      fs.mkdirSync(path.dirname(record), { recursive: true });
+      fs.writeFileSync(record, '{');
+
+      expect(isInitialized(root)).toBe(false);
+      expect(findNearestIndex(path.join(root, 'src')).missing).toContain(record);
+      expect(missingIndexMessage(root)).toContain(record);
+    } finally {
+      fs.rmSync(record, { force: true });
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it('a record of an external index wins over a .codegraph Windows builds, and not over WSL\'s own', async () => {
+    __setWslWindowsDriveForTests(onWslDrive);
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    try {
+      const { folder } = optInExternalIndex(root, { indexDir: indexes });
+      (await CodeGraph.init(root, { index: true })).close();
+      // Windows-native CodeGraph knows nothing of WSL's record and indexes inside.
+      __setWslWindowsDriveForTests(() => false);
+      fs.mkdirSync(path.join(root, '.codegraph'));
+      const elsewhere = path.join(indexes, 'windows-project');
+      fs.mkdirSync(elsewhere);
+      (await CodeGraph.init(elsewhere)).close();
+      fs.copyFileSync(path.join(elsewhere, '.codegraph', 'codegraph.db'), path.join(root, '.codegraph', 'codegraph.db'));
+      __setWslWindowsDriveForTests(onWslDrive);
+
+      expect(getCodeGraphDir(root)).toBe(folder);
+      expect(findNearestCodeGraphRoot(path.join(root, 'src'))).toBe(root);
+
+      process.env.CODEGRAPH_DIR = '.codegraph';
+      expect(getCodeGraphDir(root)).toBe(path.join(root, '.codegraph'));
+      delete process.env.CODEGRAPH_DIR;
+
+      fs.mkdirSync(path.join(root, '.codegraph-wsl'));
+      fs.copyFileSync(path.join(root, '.codegraph', 'codegraph.db'), path.join(root, '.codegraph-wsl', 'codegraph.db'));
+      expect(getCodeGraphDir(root)).toBe(path.join(root, '.codegraph-wsl'));
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it('moves an external index back into .codegraph-wsl, beside the .codegraph Windows uses', async () => {
+    __setWslWindowsDriveForTests(onWslDrive);
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    try {
+      optInExternalIndex(root, { indexDir: indexes });
+      (await CodeGraph.init(root, { index: true })).close();
+      fs.mkdirSync(path.join(root, '.codegraph'));
+      fs.writeFileSync(path.join(root, '.codegraph', 'codegraph.db'), 'the Windows index');
+
+      moveIndex(root, { external: false });
+
+      expect(getCodeGraphDir(root)).toBe(path.join(root, '.codegraph-wsl'));
+      expect(isInitialized(root)).toBe(true);
+      expect(fs.readFileSync(path.join(root, '.codegraph', 'codegraph.db'), 'utf8')).toBe('the Windows index');
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  /** A project indexed in \`.codegraph\` by an older WSL CodeGraph or by Windows, seen from WSL. */
+  async function indexedInCodegraph(): Promise<{ contents: () => Buffer[] }> {
+    await makeProject(root);
+    const contents = () => ['codegraph.db', '.gitignore'].map((file) => fs.readFileSync(path.join(root, '.codegraph', file)));
+    __setWslWindowsDriveForTests(onWslDrive);
+    return { contents };
+  }
+
+  it('refuses to move an index out of .codegraph, which Windows may use, and names init --external', async () => {
+    const { contents } = await indexedInCodegraph();
+    const before = contents();
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    try {
+      expect(() => moveIndex(root, { external: true })).toThrow('"codegraph init --external"');
+      expect(() => moveIndex(root, { external: true, indexDir: indexes })).toThrow(`"codegraph init --index-dir \"${indexes}\""`);
+
+      expect(contents()).toEqual(before);
+      expect(fs.readdirSync(indexes)).toEqual([]);
+      expect(getCodeGraphDir(root)).toBe(path.join(root, '.codegraph'));
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['.codegraph', 'a/b'])('refuses it too with CODEGRAPH_DIR=%s, and says to unset it', async (value) => {
+    const { contents } = await indexedInCodegraph();
+    const before = contents();
+    process.env.CODEGRAPH_DIR = value;
+
+    expect(() => moveIndex(root, { external: true })).toThrow('Unset CODEGRAPH_DIR');
+
+    expect(contents()).toEqual(before);
+  });
+
+  it('names a command that works when pasted: the expanded folder, the project, and where the trails stay', async () => {
+    await indexedInCodegraph();
+    const refusal = (indexDir: string) => () => moveIndex(root, { external: true, indexDir });
+
+    expect(refusal('~/cg-wsl')).toThrow(`"codegraph init --index-dir "${path.join(os.homedir(), 'cg-wsl')}"" in ${root}`);
+    expect(refusal('~/cg-wsl')).toThrow('saved trails stay');
+    expect(refusal('')).toThrow('it is empty');
+    expect(refusal(path.join(root, 'ix'))).toThrow('inside the project');
+  });
+
+  it('takes the parent of the recorded folder for that folder under another casing', () => {
+    __setWslWindowsDriveForTests(onWslDrive);
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    try {
+      const project = path.join(root, 'Proj');
+      const otherCasing = path.join(root, 'PROJ');
+      fs.mkdirSync(project);
+      fs.mkdirSync(otherCasing, { recursive: true });
+      const { folder } = optInExternalIndex(project, { indexDir: indexes });
+
+      expect(optInExternalIndex(otherCasing, { indexDir: indexes }).folder).toBe(folder);
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it('moves .codegraph-wsl out as on any other drive', async () => {
+    __setWslWindowsDriveForTests(onWslDrive);
+    await makeProject(root);
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    try {
+      moveIndex(root, { external: true, indexDir: indexes });
+
+      expect(getCodeGraphDir(root).startsWith(indexes)).toBe(true);
+      expect(isInitialized(root)).toBe(true);
+      expect(fs.existsSync(path.join(root, '.codegraph-wsl', 'codegraph.db'))).toBe(false);
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it('builds its own external index with init --external beside a .codegraph it leaves alone', async () => {
+    const { contents } = await indexedInCodegraph();
+    const before = contents();
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    const preload = path.join(indexes, 'wsl.cjs');
+    const policy = path.resolve(__dirname, '../dist/sync/watch-policy.js');
+    fs.writeFileSync(preload, `require(${JSON.stringify(policy)}).__setWslWindowsDriveForTests(() => true);\n`);
+    try {
+      const output = execFileSync(
+        process.execPath,
+        ['--liftoff-only', '--require', preload, path.resolve(__dirname, '../dist/bin/codegraph.js'), 'init', root, '--index-dir', indexes, '-y'],
+        {
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', NO_COLOR: '1' },
+        },
+      );
+
+      expect(getCodeGraphDir(root).startsWith(indexes), output).toBe(true);
+      expect(isInitialized(root)).toBe(true);
+      expect(contents()).toEqual(before);
+      const cg = CodeGraph.openSync(root);
+      expect(cg.searchNodes('parseToken').length).toBeGreaterThan(0);
+      cg.close();
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  /** An external index for WSL, with the variable then set to the folder Windows uses. */
+  async function externalThenChosen(indexes: string): Promise<string> {
+    __setWslWindowsDriveForTests(onWslDrive);
+    const { folder } = optInExternalIndex(root, { indexDir: indexes });
+    (await CodeGraph.init(root, { index: true })).close();
+    process.env.CODEGRAPH_DIR = '.codegraph';
+    return folder;
+  }
+
+  it.each([true, false])(
+    'does not move an index into .codegraph, or delete it for one there, with CODEGRAPH_DIR naming it (index there: %s)',
+    async (windows) => {
+      const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+      try {
+        const folder = await externalThenChosen(indexes);
+        const theirs = path.join(root, '.codegraph', 'codegraph.db');
+        if (windows) {
+          fs.mkdirSync(path.join(root, '.codegraph'));
+          fs.copyFileSync(path.join(folder, 'codegraph.db'), theirs);
+        }
+
+        expect(() => moveIndex(root, { external: false })).toThrow('Unset CODEGRAPH_DIR');
+        if (windows) {
+          expect(() => moveIndex(root, { external: true, indexDir: path.join(indexes, 'other') })).toThrow('Unset CODEGRAPH_DIR');
+        }
+
+        expect(fs.existsSync(path.join(folder, 'codegraph.db'))).toBe(true);
+        expect(fs.existsSync(theirs)).toBe(windows);
+      } finally {
+        fs.rmSync(indexes, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('neither scans nor clears .codegraph as leftovers with CODEGRAPH_DIR naming it', async () => {
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    try {
+      const folder = await externalThenChosen(indexes);
+      const theirs = path.join(root, '.codegraph', 'daemon.log');
+      fs.mkdirSync(path.join(root, '.codegraph'));
+      fs.writeFileSync(theirs, 'Windows');
+
+      expect(() => moveIndex(root, { external: true, indexDir: indexes })).toThrow('Unset CODEGRAPH_DIR');
+      CodeGraph.removeIndex(root);
+
+      expect(fs.existsSync(folder)).toBe(false);
+      expect(fs.readFileSync(theirs, 'utf8')).toBe('Windows');
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses every move with CODEGRAPH_DIR naming .codegraph, and keeps an index in .codegraph-wsl', async () => {
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    try {
+      const folder = await externalThenChosen(indexes);
+      // What an older CodeGraph's `init` builds beside the external index.
+      const own = path.join(root, '.codegraph-wsl', 'codegraph.db');
+      fs.mkdirSync(path.dirname(own));
+      fs.copyFileSync(path.join(folder, 'codegraph.db'), own);
+      const preload = path.join(indexes, 'wsl.cjs');
+      const policy = path.resolve(__dirname, '../dist/sync/watch-policy.js');
+      fs.writeFileSync(preload, `require(${JSON.stringify(policy)}).__setWslWindowsDriveForTests(() => true);\n`);
+      const bin = path.resolve(__dirname, '../dist/bin/codegraph.js');
+
+      for (const to of [['--index-dir', indexes], ['--external'], ['--internal']]) {
+        const run = spawnSync(process.execPath, ['--liftoff-only', '--require', preload, bin, 'move', root, ...to, '-y'], {
+          encoding: 'utf-8',
+          env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', NO_COLOR: '1' },
+        });
+        expect(run.status, run.stdout + run.stderr).toBe(1);
+        expect(run.stderr).toContain('Unset CODEGRAPH_DIR, then run the command again');
+      }
+      CodeGraph.removeIndex(root);
+
+      expect(fs.existsSync(own)).toBe(true);
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])('gives init advice that works with CODEGRAPH_DIR naming .codegraph (registered: %s)', async (registered) => {
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    const preload = path.join(indexes, 'wsl.cjs');
+    const policy = path.resolve(__dirname, '../dist/sync/watch-policy.js');
+    fs.writeFileSync(preload, `require(${JSON.stringify(policy)}).__setWslWindowsDriveForTests(() => true);\n`);
+    try {
+      if (registered) {
+        const folder = await externalThenChosen(path.join(indexes, 'first'));
+        fs.mkdirSync(path.join(root, '.codegraph'));
+        fs.copyFileSync(path.join(folder, 'codegraph.db'), path.join(root, '.codegraph', 'codegraph.db'));
+      } else {
+        await indexedInCodegraph();
+        process.env.CODEGRAPH_DIR = '.codegraph';
+      }
+
+      const output = execFileSync(
+        process.execPath,
+        ['--liftoff-only', '--require', preload, path.resolve(__dirname, '../dist/bin/codegraph.js'), 'init', root, '--index-dir', path.join(indexes, 'second'), '-y'],
+        {
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', NO_COLOR: '1' },
+        },
+      );
+
+      expect(output).toContain(registered ? 'Unset CODEGRAPH_DIR first' : 'unset CODEGRAPH_DIR, then run "codegraph init --index-dir');
+      if (!registered) expect(output).not.toContain('codegraph move');
+      // The commands, followed.
+      delete process.env.CODEGRAPH_DIR;
+      if (registered) {
+        moveIndex(root, { external: false });
+        moveIndex(root, { external: true, indexDir: path.join(indexes, 'second') });
+      } else {
+        optInExternalIndex(root, { indexDir: path.join(indexes, 'second') });
+        (await CodeGraph.init(root, { index: true })).close();
+      }
+      expect(getCodeGraphDir(root).startsWith(path.join(indexes, 'second'))).toBe(true);
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it('never touches the .codegraph beside an external index, by move or uninit', async () => {
+    __setWslWindowsDriveForTests(onWslDrive);
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    try {
+      optInExternalIndex(root, { indexDir: indexes });
+      (await CodeGraph.init(root, { index: true })).close();
+      fs.mkdirSync(path.join(root, '.codegraph'));
+      const theirs = path.join(root, '.codegraph', 'codegraph.db');
+      fs.writeFileSync(theirs, 'the Windows index');
+
+      expect(() => moveIndex(root, { external: true, indexDir: indexes })).toThrow('already in');
+      CodeGraph.removeIndex(root);
+
+      expect(fs.readFileSync(theirs, 'utf8')).toBe('the Windows index');
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it('finds the record under another casing of a root on the Windows drive', () => {
+    __setWslWindowsDriveForTests(onWslDrive);
+    const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-external-'));
+    try {
+      // DrvFs is case-insensitive and its realpath keeps the caller's spelling,
+      // which two folders here stand in for.
+      const project = path.join(root, 'Proj');
+      const otherCasing = path.join(root, 'PROJ');
+      fs.mkdirSync(project);
+      fs.mkdirSync(otherCasing, { recursive: true });
+      const { folder } = optInExternalIndex(project, { indexDir: indexes });
+      expect(getCodeGraphDir(otherCasing)).toBe(folder);
+    } finally {
+      fs.rmSync(indexes, { recursive: true, force: true });
+    }
+  });
+
+  it('takes a link to the Windows drive for what it leads to', () => {
+    const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-wsl-link-')));
+    try {
+      const real = path.join(base, 'drive', 'Proj');
+      fs.mkdirSync(real, { recursive: true });
+      const link = path.join(base, 'link');
+      fs.symlinkSync(real, link, 'junction');
+      __setWslWindowsDriveForTests((p) => p.startsWith(path.join(base, 'drive')));
+
+      expect(indexRecordRoot(link)).toBe(indexRecordRoot(real));
+      const { folder } = optInExternalIndex(link, { indexDir: path.join(base, 'ix') });
+      expect(getCodeGraphDir(real)).toBe(folder);
+      // The `.codegraph` Windows builds there wins through neither spelling.
+      fs.mkdirSync(path.join(real, '.codegraph'));
+      fs.writeFileSync(path.join(real, '.codegraph', 'codegraph.db'), 'the Windows index');
+      expect(getCodeGraphDir(real)).toBe(folder);
+      expect(getCodeGraphDir(link)).toBe(folder);
+      expect(insideIndexDir(link)).toBe(path.join(link, '.codegraph-wsl'));
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it('does not count a .codegraph with no database as an index', () => {

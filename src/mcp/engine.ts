@@ -14,7 +14,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type CodeGraph from '../index';
-import { resolveServerRoot } from '../directory';
+import { isInitialized, resolveServerRoot } from '../directory';
 import { ToolHandler } from './tools';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
@@ -22,11 +22,12 @@ import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
 import {
   RebuildInProgressError,
   assertNoRebuild,
+  indexMovedTo,
   getWriterPidPath,
-  isRebuildInProgress,
+  isRebuildInProgressAt,
   isRebuildRunning,
-  readWriterLock,
-  releaseWriterLock,
+  readWriterLockAt,
+  releaseWriterLockAt,
   tryAcquireWriterLock,
   WriterLockTakenError,
 } from './writer-lock';
@@ -90,6 +91,8 @@ export interface MCPEngineOptions {
    * only lists the tools never starts a watchdog process (#3250).
    */
   onWorkBegins?: () => void;
+  /** Called before each use of the tool handler: the shared daemon's check that its index has not moved. */
+  beforeToolCall?: () => void;
   /**
    * Step aside when `codegraph index` rebuilds this engine's project, and come
    * back when it is done. For a server that is the MCP host's own process — a
@@ -97,15 +100,18 @@ export interface MCPEngineOptions {
    * must not stop the way it stops the shared daemon. `root` is the project
    * the server started on, watched before the project is open: direct mode
    * claims its writer slot before the engine exists, unless a rebuild was
-   * running by then. The default project is watched once it is open.
+   * running by then. The default project is watched once it is open. Such a
+   * server also steps aside, and back, when the default project's index has
+   * changed place ({@link indexMovedTo}).
    */
   rebuildHandover?: { root: string | null };
 }
 
 /**
  * How often an idle engine looks for a `codegraph index` rebuild of a project
- * it holds: one existence check of `rebuild.pid` per project, which does not
- * exist on the normal path (under a microsecond each, measured on macOS). A
+ * it holds, and for an index that changed place: two existence checks per
+ * project, of `rebuild.pid` beside the open database and of the folder of
+ * external index records, neither of which exists on the normal path. A
  * call that names a project checks at once, so this only sets how long a
  * rebuild waits, at most, before a server nobody is calling starts to step
  * aside: a second, against the rebuild's own minute. Five times a second bought
@@ -119,6 +125,8 @@ const REBUILD_POLL_MS = 200;
 /** Where an engine is in stepping aside for a rebuild of `root` (see {@link MCPEngineOptions.rebuildHandover}). */
 interface RebuildHandover {
   root: string;
+  /** Where the index is now, when that is why, not a rebuild. */
+  movedTo?: string;
   /** `closing` until every handle is closed, `away` while the rebuild runs, `returning` while the project reopens. */
   phase: 'closing' | 'away' | 'returning';
   /** Settles once every handle on the project is closed and the writer slot released. */
@@ -149,19 +157,21 @@ export class MCPEngine {
   private watcherStarted = false;
   /** Set when this engine holds writer.pid (#1740). */
   private writerLockRoot: string | null = null;
+  /** The `writer.pid` taken for it; the index may change place while it is held. */
+  private writerLockPath: string | null = null;
   // Retained synchronization ownership for each cached explicit project.
   private explicitProjects = new Map<CodeGraph, ProjectLease>();
   private defaultLease: ProjectLease | null = null;
   /** The default project's catch-up after it opened, while it runs. */
   private catchingUp: Promise<void> | null = null;
-  private opts: Required<Omit<MCPEngineOptions, 'writerLockRoot' | 'queryPoolDefaultMax' | 'onWorkBegins' | 'rebuildHandover'>> & Pick<MCPEngineOptions, 'queryPoolDefaultMax' | 'rebuildHandover'>;
+  private opts: Required<Omit<MCPEngineOptions, 'writerLockRoot' | 'queryPoolDefaultMax' | 'onWorkBegins' | 'rebuildHandover' | 'beforeToolCall'>> & Pick<MCPEngineOptions, 'queryPoolDefaultMax' | 'rebuildHandover' | 'beforeToolCall'>;
   private closed = false;
   /** Looks for a `codegraph index` rebuild of the project; see {@link MCPEngineOptions.rebuildHandover}. */
   private rebuildMonitor: NodeJS.Timeout | null = null;
   /** Set from the moment this engine steps aside for a rebuild until it is back. */
   private handover: RebuildHandover | null = null;
-  /** The writer slot this engine took again after a rebuild; released on stop. */
-  private returnedWriterRoot: string | null = null;
+  /** The `writer.pid` this engine took again after a rebuild; released on stop. */
+  private returnedWriterPath: string | null = null;
   /**
    * The default project, when opening it met a rebuild: opened once that is
    * over, without waiting for a call, from the path it was searched from.
@@ -185,7 +195,7 @@ export class MCPEngine {
   constructor(opts: MCPEngineOptions = {}) {
     this.opts = {
       readOnly: opts.readOnly ?? false, watch: opts.watch ?? true, queryPool: opts.queryPool ?? false,
-      queryPoolDefaultMax: opts.queryPoolDefaultMax, rebuildHandover: opts.rebuildHandover,
+      queryPoolDefaultMax: opts.queryPoolDefaultMax, rebuildHandover: opts.rebuildHandover, beforeToolCall: opts.beforeToolCall,
     };
     this.onWorkBegins = opts.onWorkBegins ?? null;
     this.toolHandler = this.makeToolHandler();
@@ -196,6 +206,7 @@ export class MCPEngine {
         throw new WriterLockTakenError(writer.existing, writer.pidPath);
       }
       this.writerLockRoot = opts.writerLockRoot;
+      this.writerLockPath = writer.pidPath;
     }
     // Every engine, the shared daemon's included, steps aside for a rebuild of
     // a project it holds by `projectPath`; only a direct-mode or fallback one
@@ -299,6 +310,7 @@ export class MCPEngine {
    * so the call is answered by the handler that says so.
    */
   getToolHandler(): ToolHandler {
+    this.opts.beforeToolCall?.();
     this.checkForRebuild();
     return this.toolHandler;
   }
@@ -380,6 +392,7 @@ export class MCPEngine {
     }
     // An up-walk alone can't clear a refusal the throttled down-scan found.
     if (scanDue || res.refusal) this.noteRootRefusal(res.refusal);
+    if (scanDue || res.missing) this.toolHandler.setDefaultMissingIndex(res.missing ?? null);
     const resolvedRoot = res.root;
     if (!resolvedRoot) return;
     if (res.viaSubScan) this.logSubprojectAdoption(searchFrom, resolvedRoot);
@@ -432,8 +445,7 @@ export class MCPEngine {
     // nothing is closed twice. The way back sees `closed` and stops.
     const steppedAside = this.handover?.closed ?? Promise.resolve();
     if (!this.cg && !this.initPromise && this.explicitProjects.size === 0 && this.writerLockRoot) {
-      releaseWriterLock(this.writerLockRoot);
-      this.writerLockRoot = null;
+      this.releaseOwnWriterLock();
     }
 
     // Detach + terminate the worker pool first so no tool call routes to a
@@ -452,17 +464,16 @@ export class MCPEngine {
       if (this.defaultLease) {
         await this.defaultLease.release();
         this.defaultLease = null;
-        this.writerLockRoot = null;
+        // The lease released it, or still holds it for another holder.
+        this.writerLockRoot = this.writerLockPath = null;
       } else if (this.cg) {
         this.cg.unwatch();
         while (this.cg.isIndexing()) await new Promise((resolve) => setTimeout(resolve, 25));
         this.cg.close();
       }
       this.cg = null;
-      if (this.writerLockRoot) releaseWriterLock(this.writerLockRoot);
-      this.writerLockRoot = null;
-      if (this.returnedWriterRoot) releaseWriterLock(this.returnedWriterRoot);
-      this.returnedWriterRoot = null;
+      this.releaseOwnWriterLock();
+      this.releaseReturnedWriterLock();
     });
     return this.stopPromise;
   }
@@ -504,37 +515,43 @@ export class MCPEngine {
     }
     // The default project of a direct-mode or fallback engine.
     if (this.opts.rebuildHandover) {
-      const root = this.cg?.getProjectRoot() ?? this.opts.rebuildHandover.root ?? this.writerLockRoot;
-      if (root && this.rebuildStarted(root)) {
-        this.stepAside(root);
-        return;
+      const cg = this.cg;
+      const root = cg?.getProjectRoot() ?? this.opts.rebuildHandover.root ?? this.writerLockRoot;
+      if (root) {
+        const rebuilding = this.rebuildStarted(root, cg);
+        const movedTo = !rebuilding && cg ? indexMovedTo(root, cg.getDataDir()) : null;
+        if (rebuilding || movedTo) {
+          this.stepAside(root, movedTo ?? undefined);
+          return;
+        }
       }
     }
     // Every project held by `projectPath`, in any engine. One released (idle,
     // LRU, stop) is no longer in the list, so it is no longer looked at.
     const handler = this.toolHandler;
     handler.liftFinishedProjectFences();
-    for (const root of handler.heldProjectRoots()) {
-      if (this.rebuildStarted(root)) this.stepAsideProject(root);
+    for (const [root, cg] of handler.heldProjects()) {
+      if (this.rebuildStarted(root, cg)) {
+        this.stepAsideProject(root);
+        continue;
+      }
+      const movedTo = indexMovedTo(root, cg.getDataDir());
+      if (movedTo) this.stepAsideProject(root, movedTo);
     }
   }
 
-  /** Where each held project's rebuild lock would be, worked out once per project. */
-  private rebuildLockPaths = new Map<string, string>();
-
   /**
-   * Whether `codegraph index` has started rebuilding `root`. The normal path,
-   * no rebuild lock, is one existence check that throws nothing.
+   * Whether `codegraph index` or `codegraph move` has taken `root`. An open
+   * project is asked by the folder of its database, which takes no lookup: one
+   * existence check. A move away from it is caught by {@link indexMovedTo}.
    */
-  private rebuildStarted(root: string): boolean {
-    let lockPath = this.rebuildLockPaths.get(root);
-    if (lockPath === undefined) {
-      try { lockPath = getWriterPidPath(root, 'rebuild.pid'); } catch { return false; }
-      if (this.rebuildLockPaths.size >= 64) this.rebuildLockPaths.clear();
-      this.rebuildLockPaths.set(root, lockPath);
+  private rebuildStarted(root: string, cg: CodeGraph | null): boolean {
+    try {
+      const lock = cg ? path.join(cg.getDataDir(), 'rebuild.pid') : getWriterPidPath(root, 'rebuild.pid');
+      return fs.existsSync(lock) && isRebuildInProgressAt(lock);
+    } catch {
+      return false;
     }
-    if (!fs.existsSync(lockPath)) return false;
-    try { return isRebuildInProgress(root); } catch { return false; }
   }
 
   /** Projects held by `projectPath` this engine is closing for a rebuild of them. */
@@ -551,16 +568,19 @@ export class MCPEngine {
    * after ten idle minutes anyway), so the first call that names it after the
    * rebuild opens it again the usual way, with its catch-up sync and watcher.
    */
-  private stepAsideProject(root: string): void {
+  private stepAsideProject(root: string, movedTo?: string): void {
     if (this.closed || this.projectsAside.has(root)) return;
     this.projectsAside.add(root);
-    process.stderr.write(
-      `[CodeGraph MCP] \`codegraph index\` is rebuilding ${root}, a project this server opened by projectPath: ` +
-      'closing it until the rebuild finishes; other projects are still served.\n'
+    process.stderr.write(movedTo
+      ? `[CodeGraph MCP] The index of ${root} is now in ${movedTo}: closing the one that is open; ` +
+        'the next call that names the project opens it there.\n'
+      : `[CodeGraph MCP] \`codegraph index\` is rebuilding ${root}, a project this server opened by projectPath: ` +
+        'closing it until the rebuild finishes; other projects are still served.\n'
     );
-    void this.toolHandler.releaseProjectForRebuild(root)
+    void this.toolHandler.releaseProjectForRebuild(root, movedTo !== undefined)
       .then(() => endFreshnessMeasurement(root))
       .then(() => {
+        if (movedTo) return;
         process.stderr.write(
           `[CodeGraph MCP] Stepped aside for the rebuild of ${root}: no index handle or writer lock held; calls ` +
           'that name it answer that the index is being rebuilt, and the first one after the rebuild reopens it.\n'
@@ -583,26 +603,29 @@ export class MCPEngine {
    * its delete of the database fail. The engine comes back once the rebuild
    * is over ({@link returnAfterRebuild}).
    */
-  private stepAside(root: string): void {
+  private stepAside(root: string, movedTo?: string): void {
     const previous = this.toolHandler;
     const fenced = this.makeToolHandler();
-    fenced.setRebuildFence(root);
+    fenced.setRebuildFence(root, movedTo !== undefined);
     this.toolHandler = fenced;
     // Read before anything is released: the slot to take again on the way
     // back, in the mode this process held it (`direct` or `fallback`).
+    // By the open database's folder: the project may resolve to another by now.
+    const slot = this.cg ? path.join(this.cg.getDataDir(), 'writer.pid') : getWriterPidPath(root);
     let writerMode: string | null = null;
     try {
-      const held = readWriterLock(root);
+      const held = readWriterLockAt(slot);
       if (held && held.pid === process.pid) writerMode = held.mode;
     } catch { /* unreadable: hold none */ }
     const wasOpen = this.cg !== null || this.initPromise !== null;
-    process.stderr.write(
-      `[CodeGraph MCP] \`codegraph index\` is rebuilding ${root}: stepping aside (closing the index` +
-      `${writerMode ? ' and releasing the writer lock' : ''}) until it finishes.\n`
+    process.stderr.write(movedTo
+      ? `[CodeGraph MCP] The index of ${root} is now in ${movedTo}: closing the one that is open and opening that one.\n`
+      : `[CodeGraph MCP] \`codegraph index\` is rebuilding ${root}: stepping aside (closing the index` +
+        `${writerMode ? ' and releasing the writer lock' : ''}) until it finishes.\n`
     );
-    const handover: RebuildHandover = { root, phase: 'closing', closed: Promise.resolve() };
+    const handover: RebuildHandover = { root, movedTo, phase: 'closing', closed: Promise.resolve() };
     this.handover = handover;
-    handover.closed = this.closeForRebuild(previous, root).catch((err) => {
+    handover.closed = this.closeForRebuild(previous, root, slot).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[CodeGraph MCP] Stepping aside for the rebuild of ${root} did not close everything cleanly: ${msg}\n`);
     });
@@ -619,8 +642,19 @@ export class MCPEngine {
       });
   }
 
+  private releaseOwnWriterLock(): void {
+    if (this.writerLockPath) releaseWriterLockAt(this.writerLockPath);
+    this.writerLockPath = null;
+    this.writerLockRoot = null;
+  }
+
+  private releaseReturnedWriterLock(): void {
+    if (this.returnedWriterPath) releaseWriterLockAt(this.returnedWriterPath);
+    this.returnedWriterPath = null;
+  }
+
   /** Close every handle this engine holds on `root`'s index and release its writer slot. */
-  private async closeForRebuild(previous: ToolHandler, root: string): Promise<void> {
+  private async closeForRebuild(previous: ToolHandler, root: string, slot: string): Promise<void> {
     // An open still in flight finishes first (it closes what it opened if it
     // sees this step aside), so nothing opens behind the closing below.
     if (this.initPromise) await this.initPromise.catch(() => { /* logged by doInitialize */ });
@@ -649,9 +683,9 @@ export class MCPEngine {
     this.watcherStarted = false;
     // The lease released a slot it owned; this covers the one a direct-mode
     // server or a fallback engine took for itself. Only ever this process's.
-    releaseWriterLock(root);
-    if (this.returnedWriterRoot && this.returnedWriterRoot !== root) releaseWriterLock(this.returnedWriterRoot);
-    this.returnedWriterRoot = null;
+    releaseWriterLockAt(slot);
+    if (this.writerLockRoot === root && this.writerLockPath) releaseWriterLockAt(this.writerLockPath);
+    this.releaseReturnedWriterLock();
   }
 
   /**
@@ -672,25 +706,28 @@ export class MCPEngine {
     const sleep = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, REBUILD_POLL_MS).unref(); });
     if (this.closed || this.handover !== handover) return;
     handover.phase = 'away';
-    process.stderr.write(
-      `[CodeGraph MCP] Stepped aside for the rebuild of ${root}: no index handle or writer lock held; ` +
-      'calls for it answer that the index is being rebuilt.\n'
-    );
+    if (!handover.movedTo) {
+      process.stderr.write(
+        `[CodeGraph MCP] Stepped aside for the rebuild of ${root}: no index handle or writer lock held; ` +
+        'calls for it answer that the index is being rebuilt.\n'
+      );
+    }
     for (;;) {
       if (this.closed || this.handover !== handover) return;
       if (isRebuildRunning(root)) {
         await sleep();
         continue;
       }
-      if (writerMode) {
+      // An index `uninit` removed leaves no writer to be: taking the lock
+      // would make the data folder again.
+      if (writerMode && isInitialized(root)) {
         const writer = tryAcquireWriterLock(root, writerMode);
         if (writer.kind === 'acquired') {
-          this.returnedWriterRoot = root;
+          this.returnedWriterPath = writer.pidPath;
           // A rebuild that started between the check above and this claim
           // must not find its writer coming back: let the slot go again.
           if (isRebuildRunning(root)) {
-            releaseWriterLock(root);
-            this.returnedWriterRoot = null;
+            this.releaseReturnedWriterLock();
             await sleep();
             continue;
           }
@@ -718,8 +755,7 @@ export class MCPEngine {
       // aside again for that one, still meaning to reopen.
       if (wasOpen && !this.cg && isRebuildRunning(root)) {
         handover.phase = 'away';
-        releaseWriterLock(root);
-        this.returnedWriterRoot = null;
+        this.releaseReturnedWriterLock();
         await sleep();
         continue;
       }
@@ -729,7 +765,11 @@ export class MCPEngine {
     this.handover = null;
     let state: string | null = null;
     try { state = this.cg?.getIndexState() ?? null; } catch { state = null; }
-    if (!wasOpen) {
+    if (handover.movedTo) {
+      process.stderr.write(this.cg
+        ? `[CodeGraph MCP] Reopened the index of ${root} in ${this.cg.getDataDir()}.\n`
+        : `[CodeGraph MCP] The index of ${root} did not reopen; the next call tries again.\n`);
+    } else if (!wasOpen) {
       process.stderr.write(`[CodeGraph MCP] The rebuild of ${root} is over; serving it again.\n`);
     } else if (!this.cg) {
       process.stderr.write(`[CodeGraph MCP] The rebuild of ${root} is over, but its index did not reopen; the next call tries again.\n`);
@@ -818,6 +858,7 @@ export class MCPEngine {
     const res = resolveServerRoot(searchFrom);
     const resolvedRoot = res.root;
     this.noteRootRefusal(res.refusal);
+    this.toolHandler.setDefaultMissingIndex(res.missing ?? null);
     if (!resolvedRoot) {
       // Sessions may still discover a project later via roots/list, and the
       // per-call retry re-resolves — this state is recoverable, hence stderr
@@ -825,8 +866,9 @@ export class MCPEngine {
       this.projectPath = searchFrom;
       this.toolHandler.setKnownSubprojects(res.candidates, searchFrom);
       if (!res.refusal) {
+        const why = res.missing ? `${res.missing} So there is` : `No index at or above ${searchFrom}:`;
         process.stderr.write(
-          `[CodeGraph MCP] No .codegraph/ at or above ${searchFrom}: no default project, live sync disabled until an indexed project is accessed via projectPath.\n`
+          `[CodeGraph MCP] ${why} no default project, live sync disabled until an indexed project is accessed via projectPath.\n`
         );
       }
       if (res.candidates.length > 0) {

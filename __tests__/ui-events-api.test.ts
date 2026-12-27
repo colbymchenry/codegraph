@@ -15,12 +15,13 @@
  * indexed once for the whole suite.
  */
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import * as http from 'http';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
+import { moveIndex } from '../src/index-management';
 import { createGraphApi, startUiServer, type GraphApi, type UiServerHandle } from '../src/ui-server';
 import { HEARTBEAT_MS, MAX_EVENT_FILES } from '../src/ui-server/api/events';
 
@@ -87,15 +88,15 @@ class Stream {
   private req: http.ClientRequest | null = null;
   private res: http.IncomingMessage | null = null;
 
-  open(requestPath = '/api/events'): Promise<void> {
+  open(requestPath = '/api/events', port = server.port): Promise<void> {
     return new Promise((resolve, reject) => {
       const req = http.request(
         {
           host: '127.0.0.1',
-          port: server.port,
+          port,
           path: requestPath,
           method: 'GET',
-          headers: { Host: `127.0.0.1:${server.port}`, Accept: 'text/event-stream' },
+          headers: { Host: `127.0.0.1:${port}`, Accept: 'text/event-stream' },
           setHost: false,
         },
         (res) => {
@@ -399,6 +400,103 @@ ${ORIGINAL}`);
     own.close();
     await ended;
     await handle.close();
+  });
+});
+
+describe('a viewer open while the index is moved', () => {
+  let own: string;
+  let moving: string;
+  let graphApi: GraphApi;
+  let handle: UiServerHandle;
+
+  beforeEach(async () => {
+    own = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-ui-move-')));
+    moving = path.join(own, 'project');
+    fs.mkdirSync(path.join(moving, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(moving, 'src', 'a.ts'), 'export const a = 1;\n');
+    (await CodeGraph.init(moving, { index: true })).close();
+    graphApi = createGraphApi({ projectRoot: moving });
+    handle = await startUiServer({
+      projectRoot: moving,
+      viewerDir: path.join(tempDir, 'viewer'),
+      port: 0,
+      api: graphApi.handler,
+    });
+  });
+
+  afterEach(async () => {
+    graphApi.close();
+    await handle.close();
+    fs.rmSync(own, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  const stats = async (): Promise<{ status: number; body: string }> =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: handle.port,
+          path: '/api/stats',
+          headers: { Host: `127.0.0.1:${handle.port}` },
+          setHost: false,
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (c) => (body += c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  // Out of the project, back, out to another folder, and back.
+  it('keeps announcing the index moving', { timeout: 90_000 }, async () => {
+    const stream = new Stream();
+    await stream.open('/api/events', handle.port);
+    try {
+      await stream.waitFor('hello');
+      const announced = () => stream.events.filter((e) => e.event === 'index').length;
+      const targets = [
+        { external: true, indexDir: path.join(own, 'ix') },
+        { external: false },
+        { external: true, indexDir: path.join(own, 'iy') },
+        { external: false },
+      ];
+      for (const [step, target] of targets.entries()) {
+        moveIndex(moving, target);
+        // Past the settle window of the events the move itself raised.
+        await new Promise((r) => setTimeout(r, 1_000));
+        const seen = announced();
+
+        fs.writeFileSync(path.join(moving, 'src', `n${step}.ts`), `export const n${step} = 1;\n`);
+        const writer = CodeGraph.openSync(moving);
+        await writer.sync();
+        writer.close();
+
+        const deadline = Date.now() + 10_000;
+        while (announced() === seen) {
+          if (Date.now() > deadline) throw new Error(`No "index" event after move ${step + 1}`);
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('names the external folder that is missing instead of asking for init', async () => {
+    moveIndex(moving, { external: true, indexDir: path.join(own, 'ix') });
+    const [name] = fs.readdirSync(path.join(own, 'ix'));
+    const folder = path.join(own, 'ix', name!);
+    fs.rmSync(folder, { recursive: true });
+
+    const res = await stats();
+    expect(res.status).toBe(503);
+    const error = JSON.parse(res.body);
+    expect(error.code).toBe('no-index');
+    expect(error.error).toContain(folder);
+    expect(JSON.stringify(error)).not.toContain('No CodeGraph index found');
   });
 });
 

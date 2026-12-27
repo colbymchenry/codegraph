@@ -17,7 +17,8 @@ import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { readRegularFileSync } from '../file-limits';
-import { getCodeGraphDir } from '../directory';
+import { loadNodeSqlite } from '../db/node-sqlite';
+import { findIndexRecord, getCodeGraphDir, holdsDatabase, locateDataDir } from '../directory';
 import { FileLock, linkLockFile, releaseOwnedFileSync } from '../utils';
 
 /** Signal-0 liveness (EPERM ⇒ alive). Local copy to avoid a daemon↔writer cycle. */
@@ -77,16 +78,22 @@ export function decodeWriterLockInfo(raw: string): WriterLockInfo | null {
   }
 }
 
-/**
- * Atomically create `writer.pid` (link-into-place, O_EXCL fallback). If held
- * by a dead PID, clear and retry once. Does not steal from a live holder.
- */
+/** {@link tryAcquireWriterLockAt} the project's data folder. */
 export function tryAcquireWriterLock(
   projectRoot: string,
   mode: string,
   lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid',
 ): WriterAcquireResult {
-  const pidPath = getWriterPidPath(projectRoot, lockName);
+  return tryAcquireWriterLockAt(getWriterPidPath(projectRoot, lockName), mode);
+}
+
+/**
+ * Atomically create the lock at `pidPath` (link-into-place, O_EXCL fallback).
+ * If held by a dead PID, clear and retry once. Does not steal from a live
+ * holder. A writer slot is refused while the folder is claimed for removal.
+ */
+export function tryAcquireWriterLockAt(pidPath: string, mode: string): WriterAcquireResult {
+  const lockName = path.basename(pidPath);
   const directory = path.dirname(pidPath);
   const rebuildPath = path.join(directory, 'rebuild.pid');
   const databasePath = path.join(directory, 'codegraph.db');
@@ -241,9 +248,13 @@ const READY_RETRY_DELAYS_MS = [10, 15, 25, 45, 80];
  * the record is still this process's.
  */
 export function markWriterReady(projectRoot: string): boolean {
-  const pidPath = getWriterPidPath(projectRoot);
+  return markWriterReadyAt(getWriterPidPath(projectRoot));
+}
+
+/** {@link markWriterReady} on the file an acquire returned. */
+export function markWriterReadyAt(pidPath: string): boolean {
   try {
-    const info = readWriterLock(projectRoot);
+    const info = readWriterLockAt(pidPath);
     if (!info || info.pid !== process.pid) return false;
     return publishWriterRecord(pidPath, 'ready', { ...info, ready: true },
       () => matchesLease(readLockAt(pidPath), info));
@@ -263,7 +274,11 @@ const SWAP_RETRY_DELAYS_MS = [25, 50, 100, 200];
  * Returns whether the record was replaced. Never throws.
  */
 export function swapWriterLock(projectRoot: string, fromPid: number, next: WriterLockInfo): boolean {
-  const pidPath = getWriterPidPath(projectRoot);
+  return swapWriterLockAt(getWriterPidPath(projectRoot), fromPid, next);
+}
+
+/** {@link swapWriterLock} on the file an acquire returned, as {@link releaseWriterLockAt} is. */
+export function swapWriterLockAt(pidPath: string, fromPid: number, next: WriterLockInfo): boolean {
   try {
     const current = readLockAt(pidPath);
     if (!current || current.pid !== fromPid) return false;
@@ -530,8 +545,15 @@ function releaseWriterSlot(pidPath: string, expected?: WriterLockInfo): void {
 
 /** Release if we still own the lock (pid match). */
 export function releaseWriterLock(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): void {
-  const pidPath = getWriterPidPath(projectRoot, lockName);
-  if (lockName === 'writer.pid') releaseWriterSlot(pidPath);
+  releaseWriterLockAt(getWriterPidPath(projectRoot, lockName));
+}
+
+/**
+ * {@link releaseWriterLock} for the file an acquire returned: after `codegraph
+ * move` the project resolves to another folder than the one that was locked.
+ */
+export function releaseWriterLockAt(pidPath: string): void {
+  if (path.basename(pidPath) === 'writer.pid') releaseWriterSlot(pidPath);
   else releaseSlot(pidPath);
 }
 
@@ -563,9 +585,37 @@ export function holdIndexForRemoval(indexDir: string): () => void {
   }
 }
 
+/**
+ * Take a data folder for removal, in {@link holdIndexForRemoval}'s order: its
+ * claim, then the write lock. Held by the folder's real path, so that a link to
+ * it can be removed meanwhile. Returns what lets go; safe to call twice.
+ */
+export function holdForRemoval(dataDir: string): () => void {
+  const directory = fs.realpathSync(dataDir);
+  // A folder that takes no lock file would read as one that is in use.
+  fs.accessSync(directory, fs.constants.W_OK);
+  const release = holdIndexForRemoval(directory);
+  const lock = new FileLock(path.join(directory, 'codegraph.lock'));
+  try {
+    lock.acquire();
+  } catch (err) {
+    release();
+    throw err;
+  }
+  return () => {
+    lock.release();
+    release();
+  };
+}
+
 /** Read current lock without acquiring. */
 export function readWriterLock(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): WriterLockInfo | null {
   return readLockAt(getWriterPidPath(projectRoot, lockName));
+}
+
+/** {@link readWriterLock} on the file an acquire returned. */
+export function readWriterLockAt(pidPath: string): WriterLockInfo | null {
+  return readLockAt(pidPath);
 }
 
 const MAX_FRESHNESS_LOCK_BYTES = 4096;
@@ -601,7 +651,8 @@ function lockBlocksFreshness(directory: string, name: 'rebuild.pid' | 'writer.pi
 export function rebuildBlocksFreshness(root: string): boolean {
   try {
     const directory = path.dirname(getWriterPidPath(root));
-    return lockBlocksFreshness(directory, 'rebuild.pid') || lockBlocksFreshness(directory, 'writer.pid');
+    return lockBlocksFreshness(directory, 'rebuild.pid') || lockBlocksFreshness(directory, 'writer.pid') ||
+      hiddenIndexBeingBuilt(root);
   } catch {
     return true;
   }
@@ -643,18 +694,26 @@ export class WriterLockTakenError extends Error {
  * agent that has just run the rebuild often calls a tool right away.
  */
 export class RebuildInProgressError extends Error {
-  constructor() {
-    super(
-      "This project's CodeGraph index is being built right now (`codegraph init` or `codegraph index`), " +
-      'so this call was not answered. That takes seconds on a small project and can take minutes on a large ' +
-      'one. Ask again a little later: once the index is finished, calls are answered from it.'
-    );
+  constructor(message =
+    "This project's CodeGraph index is being built right now (`codegraph init` or `codegraph index`), " +
+    'so this call was not answered. That takes seconds on a small project and can take minutes on a large ' +
+    'one. Ask again a little later: once the index is finished, calls are answered from it.'
+  ) {
+    super(message);
     this.name = 'RebuildInProgressError';
   }
 }
 
+/** A server is closing an index that changed place; answered like a rebuild, but over at once. */
+export class IndexMovedError extends RebuildInProgressError {
+  constructor() {
+    super("This project's CodeGraph index just moved to another folder, so this call was not answered. Ask again now.");
+    this.name = 'IndexMovedError';
+  }
+}
+
 export function assertNoRebuild(root: string): void {
-  if (isRebuildInProgress(root)) throw new RebuildInProgressError();
+  if (isRebuildInProgress(root) || hiddenIndexBeingBuilt(root)) throw new RebuildInProgressError();
 }
 
 /**
@@ -679,7 +738,12 @@ export function writerBlockingRebuild(root: string): WriterLockInfo | null {
 
 /** Whether another live process holds the project's rebuild lock (`codegraph index`, or a first `codegraph init`). */
 export function isRebuildInProgress(root: string): boolean {
-  const lock = readWriterLock(root, 'rebuild.pid');
+  return isRebuildInProgressAt(getWriterPidPath(root, 'rebuild.pid'));
+}
+
+/** {@link isRebuildInProgress} by the path of a `rebuild.pid`. */
+export function isRebuildInProgressAt(pidPath: string): boolean {
+  const lock = readWriterLockAt(pidPath);
   return !!lock && lock.mode !== 'uninit' && lock.pid !== process.pid && isProcessAlive(lock.pid);
 }
 
@@ -693,7 +757,90 @@ export function isRebuildInProgress(root: string): boolean {
 export function isRebuildRunning(root: string): boolean {
   if (isRebuildInProgress(root)) return true;
   const writer = readWriterLock(root);
-  return !!writer && writer.mode === 'rebuild' && writer.pid !== process.pid && isProcessAlive(writer.pid);
+  if (writer && writer.mode === 'rebuild' && writer.pid !== process.pid && isProcessAlive(writer.pid)) return true;
+  return hiddenIndexBeingBuilt(root);
+}
+
+/**
+ * Another live process, named by the `codegraph.lock` in `dir`, that may be
+ * building the index. One that holds the writer slot as a server only syncs, and
+ * one that claimed the folder for removal only deletes; an `init` of an older
+ * release holds no writer slot.
+ */
+function builderHoldsIndexLock(dir: string): boolean {
+  try {
+    const pid = parseInt(readRegularFileSync(path.join(dir, 'codegraph.lock'), 'utf8', 4096), 10);
+    if (!(pid > 0 && pid !== process.pid && isProcessAlive(pid))) return false;
+    const claim = readWriterLockAt(path.join(dir, 'rebuild.pid'));
+    if (claim?.pid === pid && claim.mode === 'uninit') return false;
+    const writer = readWriterLockAt(path.join(dir, 'writer.pid'));
+    return writer?.pid !== pid || !['daemon', 'direct', 'fallback'].includes(writer.mode);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What the database in `dir` says about its index: `interrupted` while it is
+ * being indexed or was left that way, `empty` before anything was, `busy` while
+ * a writer keeps readers out.
+ */
+function databaseState(dir: string): 'finished' | 'interrupted' | 'empty' | 'busy' | 'unreadable' {
+  try {
+    // node:sqlite alone: the database layer is not loaded at server startup.
+    const { DatabaseSync } = loadNodeSqlite();
+    const db = new DatabaseSync(path.join(dir, 'codegraph.db'), { readOnly: true });
+    try {
+      const state = db.prepare("SELECT value FROM project_metadata WHERE key = 'index_state'").get();
+      if (state) return state.value === 'indexing' ? 'interrupted' : 'finished';
+      return db.prepare('SELECT MAX(indexed_at) AS last FROM files').get()?.last == null ? 'empty' : 'finished';
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    // SQLITE_BUSY and SQLITE_LOCKED.
+    const code = ((err as { errcode?: number }).errcode ?? 0) & 0xff;
+    return code === 5 || code === 6 ? 'busy' : 'unreadable';
+  }
+}
+
+/**
+ * Whether a server with another index of the project open may leave it for the
+ * one in `dir`. Not for a database nothing was indexed into yet: an `init` of an
+ * older release takes `codegraph.lock` only after it has made the schema.
+ */
+function indexReady(dir: string): boolean {
+  const state = databaseState(dir);
+  return state === 'finished' || (state === 'interrupted' && !builderHoldsIndexLock(dir));
+}
+
+/**
+ * The data folder `root` resolves to now, if that is not `held` and its index is
+ * ready to be opened (see {@link indexReady}): one that appeared inside the
+ * project, or a move nobody stopped this process for. The server then closes
+ * what it holds and opens it anew. Without a database (an unreadable record, a
+ * project that is away), or while the new one is being built, this answers null.
+ */
+export function indexMovedTo(root: string, held: string): string | null {
+  const dir = getCodeGraphDir(root);
+  return dir !== held && holdsDatabase(dir) && !isRebuildRunning(root) && indexReady(dir) ? dir : null;
+}
+
+/**
+ * An index inside a project that has an external one on record, being built by
+ * an `init` of an older release, which takes only `codegraph.lock`. It hides the
+ * external one before it can be opened, so no server opens either. An ordinary
+ * sync holds that lock too, on a finished index, and a server's catch-up on an
+ * unfinished one; one nobody works on is opened, for the catch-up sync to
+ * complete. A database that cannot
+ * be read is left for the open to report.
+ */
+function hiddenIndexBeingBuilt(root: string): boolean {
+  if (!findIndexRecord(root)?.record) return false;
+  const { dir, external } = locateDataDir(root);
+  if (external || !holdsDatabase(dir) || !builderHoldsIndexLock(dir)) return false;
+  const state = databaseState(dir);
+  return state !== 'finished' && state !== 'unreadable';
 }
 
 /**

@@ -16,7 +16,8 @@ Check that `node_modules` and other large directories are excluded (they are, if
 Current builds shouldn't: CodeGraph bundles its own Node runtime and uses Node's built-in `node:sqlite` in WAL mode, where concurrent reads never block on a writer. If you still see it:
 
 - **You're on an old (pre-0.9) install.** Reinstall to get the bundled runtime — `curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh` (macOS/Linux), `irm https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.ps1 | iex` (Windows), or `npm i -g @colbymchenry/codegraph@latest`.
-- **`codegraph status` shows `Journal:` other than `wal`** — WAL couldn't be enabled on this filesystem (common on network shares and WSL2 `/mnt`), so reads can block on writes. Move the project (with its `.codegraph/` folder) onto a local disk.
+- **`codegraph status` shows `Journal:` other than `wal`** — WAL couldn't be enabled on this filesystem (common on network shares and WSL2 `/mnt`), so reads can block on writes. Move the index onto a local disk with `codegraph move --external`, or, for a WSL2 `/mnt` project indexed in `.codegraph/`, build one there with `codegraph init --external` ([Keep the index outside the project](/codegraph/guides/indexing/#keep-the-index-outside-the-project)), or move the whole project there.
+- **A command says an index is registered in a folder it can't examine, or that an index record can't be read** — the project keeps its index outside, and CodeGraph won't answer from a project above instead. Mount the drive or restore access; or delete the record file the message names to drop the registration.
 
 ## MCP server not connecting
 

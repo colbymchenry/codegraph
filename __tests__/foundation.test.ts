@@ -12,6 +12,7 @@ import * as os from 'os';
 import { CodeGraph } from '../src';
 import { Node, Edge } from '../src/types';
 import { isInitialized, getCodeGraphDir, validateDirectory, codeGraphDirName, isCodeGraphDataDir } from '../src/directory';
+import { optInExternalIndex } from '../src/external-index';
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from '../src/db';
 import { CURRENT_SCHEMA_VERSION } from '../src/db/migrations';
 
@@ -628,6 +629,26 @@ describe('CODEGRAPH_DIR override (#636)', () => {
     } finally {
       cg.close();
     }
+  });
+
+  it('with a record of an external index, the named folder in the project wins only if it holds a database', () => {
+    delete process.env.CODEGRAPH_DIR;
+    const { folder } = optInExternalIndex(tempDir);
+    CodeGraph.initSync(tempDir).close();
+
+    process.env.CODEGRAPH_DIR = '.codegraph-win';
+    fs.mkdirSync(path.join(tempDir, '.codegraph-win'));
+    expect(getCodeGraphDir(tempDir)).toBe(folder);
+    expect(CodeGraph.isInitialized(tempDir)).toBe(true);
+
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-dirname-'));
+    try {
+      CodeGraph.initSync(other).close();
+      fs.copyFileSync(path.join(other, '.codegraph-win', 'codegraph.db'), path.join(tempDir, '.codegraph-win', 'codegraph.db'));
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+    expect(getCodeGraphDir(tempDir)).toBe(path.join(tempDir, '.codegraph-win'));
   });
 
   it('two index dirs coexist in one tree and the override side skips the sibling', async () => {

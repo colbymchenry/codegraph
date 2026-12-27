@@ -29,6 +29,6 @@ Extraction is **deterministic** — derived from the AST, never LLM-summarized.
 
 ## 100% local
 
-No data leaves your machine. No API keys, no external services — just a SQLite database in `.codegraph/`. And the MCP server never uses a sensitive folder such as `~/.ssh` as a project, however the path reaches it ([Sensitive folders](/codegraph/reference/mcp-server/#sensitive-folders)).
+No data leaves your machine. No API keys, no external services — just a SQLite database on your disk, in `.codegraph/` unless you [put it elsewhere](/codegraph/guides/indexing/#keep-the-index-outside-the-project). And the MCP server never uses a sensitive folder such as `~/.ssh` as a project, however the path reaches it ([Sensitive folders](/codegraph/reference/mcp-server/#sensitive-folders)).
 
 Ready to try it? Head to the [Quickstart](/codegraph/getting-started/quickstart/).

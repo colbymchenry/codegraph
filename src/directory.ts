@@ -10,6 +10,18 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { isWslWindowsDrive } from './sync/watch-policy';
+import {
+  INDEX_MARKER_FILENAME,
+  INDEX_MARKER_TMP,
+  indexRecordFile,
+  indexRecordsDir,
+  listIndexRecords,
+  makeIndexFolder,
+  markerText,
+  readIndexRecord,
+  type IndexRecordEntry,
+} from './index-records';
+import { readRegularFileSync } from './file-limits';
 import { loadNodeSqlite } from './db/node-sqlite';
 import { sensitiveDirectoryRefusal } from './utils';
 
@@ -119,10 +131,267 @@ export function codeGraphDirNameFor(projectRoot: string): string {
 }
 
 /**
+ * The folder inside the project that `codegraph move` takes an index to or
+ * clears its own leftovers from. On a Windows drive under WSL it is never
+ * `.codegraph`, whatever `CODEGRAPH_DIR` says: Windows CodeGraph uses that one
+ * (#995).
+ */
+export function insideIndexDir(projectRoot: string): string {
+  const name = codeGraphDirName();
+  return path.join(projectRoot, isWindowsSharedDir(projectRoot, name) ? WSL_CODEGRAPH_DIR : name);
+}
+
+/** Does `CODEGRAPH_DIR` (or an unusable value of it) name the folder Windows CodeGraph uses here? */
+export function choosesWindowsSharedDir(projectRoot: string): boolean {
+  return Boolean(process.env.CODEGRAPH_DIR?.trim()) && isWindowsSharedDir(projectRoot, codeGraphDirName());
+}
+
+/** How many folders, from the start folder up, the relink hint takes a name from. */
+const RELINK_HINT_DEPTH = 6;
+
+/**
+ * For a project with no index: the external indexes of a project of the same
+ * name whose root is gone, which is what a moved or renamed project leaves
+ * behind, each with the command that connects it. Null when there are none.
+ * From a subfolder the name is found on the way up, as far as the repository.
+ */
+export function relinkHint(projectRoot: string): string | null {
+  if (!fs.existsSync(indexRecordsDir())) return null;
+  const orphans = listIndexRecords().flatMap(({ record }) =>
+    record && !fs.existsSync(record.root) && fs.existsSync(path.join(record.folder, 'codegraph.db'))
+      ? [record]
+      : []
+  );
+  if (orphans.length === 0) return null;
+  let dir = path.resolve(projectRoot);
+  for (let depth = 0; depth < RELINK_HINT_DEPTH; depth++) {
+    const root = indexRecordRoot(dir);
+    const name = path.basename(root);
+    const lines = orphans
+      .filter((record) => record.root !== root && path.basename(record.root) === name)
+      .map(
+        (record) =>
+          `An external index of a project named "${name}" that is no longer at ${record.root} exists. ` +
+          `If that project is now this one, connect it with: codegraph relink "${record.root}" "${dir}"`
+      );
+    if (lines.length > 0) return lines.join('\n');
+    const parent = path.dirname(dir);
+    if (parent === dir || fs.existsSync(path.join(dir, '.git'))) break;
+    dir = parent;
+  }
+  return null;
+}
+
+/** `message`, followed by {@link relinkHint} when there is one. */
+export function withRelinkHint(message: string, projectRoot: string): string {
+  const hint = relinkHint(projectRoot);
+  return hint ? `${message}\n${hint}` : message;
+}
+
+/**
+ * The form of a project root that index records are kept under:
+ * {@link canonicalProjectRoot}, also lowercased on a Windows drive under WSL,
+ * where realpath keeps the caller's casing (#1057).
+ */
+export function indexRecordRoot(projectRoot: string): string {
+  const canonical = canonicalProjectRoot(projectRoot);
+  return isWslWindowsDrive(canonical) ? canonical.toLowerCase() : canonical;
+}
+
+/** {@link isWslWindowsDrive} of the folder itself, not of a link that leads to it. */
+function onWslWindowsDrive(projectRoot: string): boolean {
+  return isWslWindowsDrive(canonicalProjectRoot(projectRoot));
+}
+
+/**
+ * The project's record of an external index, if it has one. With no records
+ * folder on disk (nobody opted in) nothing is resolved or read.
+ */
+export function findIndexRecord(projectRoot: string): IndexRecordEntry | null {
+  const dir = indexRecordsDir();
+  if (!fs.existsSync(dir)) return null;
+  return readIndexRecord(indexRecordRoot(projectRoot), dir);
+}
+
+/** What `status` says about a record, or the records folder, that can't be used. */
+export function indexRecordProblemMessage(projectRoot: string): string | null {
+  const entry = findIndexRecord(projectRoot);
+  if (entry?.problem === undefined) return null;
+  return entry.file === indexRecordsDir()
+    ? entry.problem
+    : `Ignoring the unusable index record ${entry.file}: ${entry.problem}`;
+}
+
+/** A zero-byte `codegraph.db` is a stray file, not an index (#1895). */
+export function holdsDatabase(dir: string): boolean {
+  try {
+    return (fs.statSync(path.join(dir, 'codegraph.db'), { throwIfNoEntry: false })?.size ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isDirectory(p: string): boolean {
+  try {
+    return fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Does a record win over an index in the project's folder `name`? On a Windows
+ * drive under WSL it does over `.codegraph`, which Windows CodeGraph uses (#995).
+ */
+export function recordWinsOver(projectRoot: string, name: string): boolean {
+  return !process.env.CODEGRAPH_DIR?.trim() && isWindowsSharedDir(projectRoot, name);
+}
+
+/**
+ * Is the project's folder `name` the one CodeGraph on Windows uses, seen from
+ * WSL? However it was chosen; DrvFs ignores casing.
+ */
+export function isWindowsSharedDir(projectRoot: string, name: string): boolean {
+  return name.toLowerCase() === DEFAULT_CODEGRAPH_DIR && onWslWindowsDrive(projectRoot);
+}
+
+/** A folder a record names, as last looked at. `database`: it holds a non-empty `codegraph.db`. */
+export type FolderState =
+  | { kind: 'missing'; folder: string }
+  | { kind: 'file'; folder: string }
+  /** It can't be looked into: a dead mount, no permission. */
+  | { kind: 'unreachable'; folder: string; why: string }
+  /**
+   * `usable`: the marker names the project. `foreign`: a marker that does not,
+   * or a database without one. `empty`: neither marker nor database.
+   */
+  | { kind: 'usable' | 'foreign' | 'empty'; folder: string; database: boolean };
+
+/** What a project's record says, and what is in the folder it names. */
+export type RecordState = { kind: 'none' } | { kind: 'unreadable'; file: string; problem: string } | FolderState;
+
+/** Look into a folder recorded, or about to be, for the project. */
+export function classifyFolder(folder: string, projectRoot: string): FolderState {
+  try {
+    const stat = fs.statSync(folder, { throwIfNoEntry: false });
+    if (!stat) return { kind: 'missing', folder };
+    if (!stat.isDirectory()) return { kind: 'file', folder };
+    // A dead mount may still answer the `stat`.
+    fs.readdirSync(folder);
+    // Listing is not enough: the database and the marker say what it holds.
+    const database = (fs.statSync(path.join(folder, 'codegraph.db'), { throwIfNoEntry: false })?.size ?? 0) > 0;
+    const marker = path.join(folder, INDEX_MARKER_FILENAME);
+    const marked = fs.statSync(marker, { throwIfNoEntry: false });
+    if (marked?.isFile()) fs.accessSync(marker, fs.constants.R_OK);
+    const kind = markerNames(folder, indexRecordRoot(projectRoot)) ? 'usable' : marked || database ? 'foreign' : 'empty';
+    return { kind, folder, database };
+  } catch (err) {
+    return { kind: 'unreachable', folder, why: (err as NodeJS.ErrnoException).code ?? String(err) };
+  }
+}
+
+export function classifyRecord(projectRoot: string): RecordState {
+  const entry = findIndexRecord(projectRoot);
+  if (!entry) return { kind: 'none' };
+  return entry.record
+    ? classifyFolder(entry.record.folder, projectRoot)
+    : { kind: 'unreadable', file: entry.file, problem: entry.problem };
+}
+
+/** What to say about a record, or the records folder, that can't be read. */
+export function unreadableRecordMessage(projectRoot: string, { file, problem }: { file: string; problem: string }): string {
+  return file === indexRecordsDir()
+    ? problem
+    : `The index record ${file} of ${projectRoot} can't be read (${problem}), so CodeGraph can't tell where its index is.`;
+}
+
+/** Why a command that changes something stops at an unreadable record, and the way out. */
+export function unreadableRecordRefusal(
+  projectRoot: string,
+  record: { file: string; problem: string },
+  unchanged: string
+): string {
+  // The records folder holds every project's record: never say to delete it.
+  return record.file === indexRecordsDir()
+    ? `${record.problem}. ${unchanged} Restore access to it, then run the command again.`
+    : `${unreadableRecordMessage(projectRoot, record)} ${unchanged} Repair or delete it, then run the command again.`;
+}
+
+/** What to say about a recorded folder that can't be used, with the ways out. */
+export function folderProblemMessage(
+  projectRoot: string,
+  state: Extract<FolderState, { kind: 'file' | 'unreachable' }>
+): string {
+  const record = indexRecordFile(indexRecordRoot(projectRoot));
+  const [what, way] = state.kind === 'file'
+    ? ['is a file, not a folder', 'Move it away']
+    : [`can't be examined (${state.why}; its drive or share may not be reachable)`, 'Mount it or restore access to it'];
+  return `${projectRoot} is registered with an index in ${state.folder}, which ${what}. ` +
+    `${way}, or delete ${record} to drop the registration.`;
+}
+
+/** Where a project's data is, and its record when that can't be read. */
+interface DataLocation {
+  dir: string;
+  external: boolean;
+  unreadable?: { file: string; problem: string };
+}
+
+/**
+ * Where a project's data lives: the folder inside the project if it holds
+ * `codegraph.db`, else the folder its record names, else the folder inside.
+ * A record applies only while the project root is a folder: with the root gone,
+ * a `sync` of it would otherwise empty the external index.
+ * A record can also win over the folder inside: {@link recordWinsOver}.
+ */
+export function locateDataDir(projectRoot: string): DataLocation {
+  const name = codeGraphDirNameFor(projectRoot);
+  const inside = path.join(projectRoot, name);
+  const insideWins = (): boolean => holdsDatabase(inside) && !recordWinsOver(projectRoot, name);
+  // No records folder: nobody opted in, and the answer costs no other stat.
+  const entry = fs.existsSync(indexRecordsDir()) && !insideWins() ? findIndexRecord(projectRoot) : null;
+  if (!entry || !isDirectory(projectRoot)) return { dir: inside, external: false };
+  if (entry.record) return { dir: entry.record.folder, external: true };
+  // Where a record wins over `.codegraph`, one that can't be read does too.
+  const dir = entry.file === indexRecordsDir() ? inside : insideIndexDir(projectRoot);
+  return { dir, external: false, unreadable: entry };
+}
+
+/**
  * Get the .codegraph directory path for a project
  */
 export function getCodeGraphDir(projectRoot: string): string {
-  return path.join(projectRoot, codeGraphDirNameFor(projectRoot));
+  return locateDataDir(projectRoot).dir;
+}
+
+/**
+ * What to say when the project's record, or the external folder it names, keeps
+ * its index from being found: else null. Nothing falls back to the project or
+ * to one above: the index may be on a drive that is not mounted.
+ */
+export function missingIndexMessage(projectRoot: string): string | null {
+  const location = locateDataDir(projectRoot);
+  if (!location.external && !location.unreadable) return null;
+  return hasIndexIn(location.dir) ? null : unavailableMessage(projectRoot, location);
+}
+
+/** {@link missingIndexMessage} for a location already known to hold no index. */
+function unavailableMessage(projectRoot: string, { dir, external, unreadable }: DataLocation): string | null {
+  if (unreadable) {
+    // An unreadable records folder says nothing about this project in particular.
+    if (unreadable.file === indexRecordsDir()) return null;
+    return `${unreadableRecordMessage(projectRoot, unreadable)} Nothing is answered for it, ` +
+      'not even from a project above. Repair the file, or delete it to drop the registration.';
+  }
+  if (!external) return null;
+  const state = classifyFolder(dir, projectRoot);
+  if (state.kind === 'file' || state.kind === 'unreachable') return folderProblemMessage(projectRoot, state);
+  if (state.kind !== 'missing') return null;
+  return (
+    `The index of ${projectRoot} is registered in ${dir}, but that folder is missing. ` +
+    `Mount its drive if it is on one, or run "codegraph init" in ${projectRoot} to create it there again. ` +
+    `If it is gone for good, "codegraph uninit" in ${projectRoot} removes the registration.`
+  );
 }
 
 /**
@@ -135,15 +404,28 @@ export function getCodeGraphDir(projectRoot: string): string {
  * case: `$HOME`) captured the upward resolution of every project beneath it
  * and made their real indexes unreachable (#1895).
  *
- * The probe is cheap and gated so hot callers (the prompt hook, MCP root
- * resolution on every call) pay one `stat`: file size, then a read-only
- * SQLite open with a single `sqlite_master` lookup — memoized per path +
- * mtime + size so an unchanged db is never reopened. A database that cannot
- * be inspected counts as initialized (see probeSchema) — only a proven-absent
- * schema, or a file SQLite refuses as not a database, says no.
+ * The probe is cheap and gated, for hot callers (the prompt hook, MCP root
+ * resolution on every call). Where nothing is indexed it costs two existence
+ * checks, of the records folder and of the data folder. On an index it costs
+ * four, the last a `stat` of the database whose size and mtime memoize a
+ * read-only SQLite open with a single `sqlite_master` lookup, so an unchanged
+ * db is never reopened. A user with an external index also pays for resolving
+ * the record. A database that cannot be inspected counts as initialized (see
+ * probeSchema) — only a proven-absent schema, or a file SQLite refuses as not
+ * a database, says no.
  */
 export function isInitialized(projectRoot: string): boolean {
-  const codegraphDir = getCodeGraphDir(projectRoot);
+  return hasIndexIn(getCodeGraphDir(projectRoot));
+}
+
+/** One lookup of where the data is, for the walks that ask both questions. */
+function probeProject(projectRoot: string): { initialized: boolean; missing: string | null } {
+  const location = locateDataDir(projectRoot);
+  if (hasIndexIn(location.dir)) return { initialized: true, missing: null };
+  return { initialized: false, missing: unavailableMessage(projectRoot, location) };
+}
+
+function hasIndexIn(codegraphDir: string): boolean {
   if (!fs.existsSync(codegraphDir) || !fs.statSync(codegraphDir).isDirectory()) {
     return false;
   }
@@ -156,6 +438,15 @@ export function isInitialized(projectRoot: string): boolean {
     return false;
   }
   return hasCodeGraphSchema(dbPath, st);
+}
+
+/** Is `file` a database with the codegraph schema (see {@link isInitialized})? */
+export function isCodeGraphDatabase(file: string): boolean {
+  try {
+    return hasCodeGraphSchema(file, fs.statSync(file));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -397,24 +688,24 @@ export function isSameIndexRoot(a: string, b: string): boolean {
 }
 
 export function findNearestCodeGraphRoot(startPath: string): string | null {
-  let current = path.resolve(startPath);
-  const root = path.parse(current).root;
+  return findNearestIndex(startPath).root;
+}
 
-  while (current !== root) {
-    if (isInitialized(current)) {
-      return current;
-    }
+/**
+ * The nearest project at or above `startPath`: its root, or, when its index
+ * can't be found (see {@link missingIndexMessage}), `missing` with what to
+ * say. A project above that one never answers for it.
+ */
+export function findNearestIndex(startPath: string): { root: string | null; missing: string | null } {
+  let current = path.resolve(startPath);
+  for (;;) {
+    const { initialized, missing } = probeProject(current);
+    if (initialized) return { root: current, missing: null };
+    if (missing) return { root: null, missing };
     const parent = path.dirname(current);
-    if (parent === current) break; // Reached filesystem root
+    if (parent === current) return { root: null, missing: null };
     current = parent;
   }
-
-  // Check root as well
-  if (isInitialized(current)) {
-    return current;
-  }
-
-  return null;
 }
 
 /** Heavy/irrelevant directory names the sub-project scan never descends into. */
@@ -454,11 +745,26 @@ export function findIndexedSubprojectRoots(
   root: string,
   opts: { maxDepth?: number; max?: number } = {},
 ): string[] {
+  return scanSubprojects(root, opts).map((s) => s.root);
+}
+
+/** A project below the folder searched; `missing` when its index can't be found. */
+interface Subproject {
+  root: string;
+  missing: string | null;
+}
+
+/**
+ * {@link findIndexedSubprojectRoots} with the reason each unavailable project
+ * is one. Such a project is still there: it is neither skipped, which would
+ * hand its place to a sibling, nor descended into.
+ */
+function scanSubprojects(root: string, opts: { maxDepth?: number; max?: number } = {}): Subproject[] {
   // A stray workspace manifest must not enable scanning home or broader roots (#1454).
   if (unsafeIndexRootReason(root) !== null) return [];
   const maxDepth = opts.maxDepth ?? 4;
   const max = opts.max ?? 64;
-  const out: string[] = [];
+  const out: Subproject[] = [];
   const walk = (dir: string, depth: number): void => {
     if (out.length >= max || depth > maxDepth) return;
     let entries: fs.Dirent[];
@@ -468,7 +774,9 @@ export function findIndexedSubprojectRoots(
       if (!e.isDirectory()) continue;
       if (e.name.startsWith('.') || SUBPROJECT_SCAN_SKIP.has(e.name)) continue;
       const child = path.join(dir, e.name);
-      if (isInitialized(child)) { out.push(child); continue; } // don't descend into an indexed project
+      const { initialized, missing } = probeProject(child);
+      // Don't descend into an indexed project.
+      if (initialized || missing) { out.push({ root: child, missing }); continue; }
       walk(child, depth + 1);
     }
   };
@@ -495,6 +803,9 @@ export interface ServerRootResolution {
    * refused as a tool call's `projectPath` is. `root` is then null.
    */
   refusal: string | null;
+  /** What to say when the nearest project's index can't be found (see
+   *  {@link missingIndexMessage}): no other project is adopted in its place. */
+  missing?: string;
 }
 
 /**
@@ -549,12 +860,16 @@ export function resolveServerRoot(
 /** {@link resolveServerRoot} before the sensitive-folder refusal. */
 function findServerRoot(searchFrom: string, opts: { subprojectScan?: boolean }): ServerRootResolution {
   const none: ServerRootResolution = { root: null, viaSubScan: false, candidates: [], refusal: null };
-  const up = findNearestCodeGraphRoot(searchFrom);
-  if (up) return { root: up, viaSubScan: false, candidates: [], refusal: null };
+  const up = findNearestIndex(searchFrom);
+  if (up.root) return { root: up.root, viaSubScan: false, candidates: [], refusal: null };
+  if (up.missing) return { ...none, missing: up.missing };
   if (opts.subprojectScan === false) return none;
   const base = path.resolve(searchFrom);
   if (!eligibleForSubprojectScan(base)) return none;
-  const subs = findIndexedSubprojectRoots(base);
+  const found = scanSubprojects(base);
+  const subs = found.filter((s) => !s.missing).map((s) => s.root);
+  const missing = found.flatMap((s) => s.missing ?? []).join('\n');
+  if (missing) return { ...none, candidates: subs, missing };
   if (subs.length === 1) return { root: subs[0]!, viaSubScan: true, candidates: subs, refusal: null };
   return { ...none, candidates: subs };
 }
@@ -878,6 +1193,8 @@ export interface FrontloadPlan {
    *  is not under any index) — the monorepo case, where a follow-up
    *  `codegraph_explore` needs an explicit `projectPath`. */
   viaSubScan: boolean;
+  /** What to say instead when the nearest project's index can't be found. */
+  missing?: string;
 }
 
 /**
@@ -892,6 +1209,8 @@ export interface FrontloadPlan {
  *      and nudge about the rest; several with no match → nudge the full list so
  *      the agent passes `projectPath`, rather than guessing wrong.
  *   3. **nothing indexed reachable** → do nothing (the agent's own tools apply).
+ * A project on the way up whose external index folder is missing ends the walk:
+ * the plan carries `missing` and names no project to explore.
  */
 export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
   const none: FrontloadPlan = { exploreRoot: null, nudgeProjects: [], viaSubScan: false };
@@ -900,7 +1219,9 @@ export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
   //    single-project case without a down-scan.
   let dir = path.resolve(cwd);
   for (let i = 0; i < 6; i++) {
-    if (isInitialized(dir)) return { exploreRoot: dir, nudgeProjects: [], viaSubScan: false };
+    const { initialized, missing } = probeProject(dir);
+    if (initialized) return { exploreRoot: dir, nudgeProjects: [], viaSubScan: false };
+    if (missing) return { ...none, missing };
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -910,9 +1231,13 @@ export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
   //    non-project cwd (e.g. $HOME) is a cheap no-op, not a deep crawl.
   const base = path.resolve(cwd);
   if (!looksLikeProjectRoot(base)) return none;
-  const subs = findIndexedSubprojectRoots(base);
-  if (subs.length === 0) return none;
-  if (subs.length === 1) return { exploreRoot: subs[0]!, nudgeProjects: [], viaSubScan: true };
+  const found = scanSubprojects(base);
+  if (found.length === 0) return none;
+  const unavailable = found.flatMap((s) => s.missing ?? []).join('\n');
+  const subs = found.map((s) => s.root);
+  if (subs.length === 1) {
+    return unavailable ? { ...none, missing: unavailable } : { exploreRoot: subs[0]!, nudgeProjects: [], viaSubScan: true };
+  }
 
   // Several indexed sub-projects — pick the one the prompt points at, if any.
   const p = prompt.toLowerCase();
@@ -929,8 +1254,13 @@ export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
     }
   }
   if (best) {
-    return { exploreRoot: best.root, nudgeProjects: subs.filter((s) => s !== best!.root), viaSubScan: true };
+    const named = found.find((s) => s.root === best!.root)!;
+    if (named.missing) return { ...none, missing: named.missing };
+    const others = found.filter((s) => s !== named && !s.missing).map((s) => s.root);
+    return { exploreRoot: named.root, nudgeProjects: others, viaSubScan: true };
   }
+  // None is named: an unavailable one may be the project meant.
+  if (unavailable) return { ...none, missing: unavailable };
   // No clear match — nudge the full list rather than front-load a guess.
   return { exploreRoot: null, nudgeProjects: subs, viaSubScan: true };
 }
@@ -972,15 +1302,20 @@ function isStaleDefaultGitignore(content: string): boolean {
  * Write `.codegraph/.gitignore` if it's absent, or upgrade a stale
  * CodeGraph-generated default in place; a user-customized file is left alone.
  * Best effort. Report failure only if the file still could not be created.
+ * `text` is written in place of the default; `onCreated` is told of a file this
+ * call made.
  */
-function ensureGitignore(gitignorePath: string): boolean {
+export function ensureGitignore(gitignorePath: string, text?: string, onCreated?: () => void): boolean {
   let created = false;
   try {
     updateGitignore(
       gitignorePath,
-      GITIGNORE_CONTENT,
+      text === undefined || isStaleDefaultGitignore(text) ? GITIGNORE_CONTENT : text,
       (existing) => existing === undefined || isStaleDefaultGitignore(existing) ? undefined : 'unchanged',
-      () => { created = true; },
+      (complete) => {
+        if (!complete) created = true;
+        onCreated?.();
+      },
     );
     return true;
   } catch {
@@ -1041,8 +1376,9 @@ function createGitignoreExclusively(file: string, text: string, onCreated?: (fd:
  * On Windows an exclusive open can follow a dangling symlink. Publish a
  * complete file with a hard link, which fails if the destination entry exists.
  */
-function createGitignore(file: string, text: string, onCreated?: () => void): boolean {
-  if (process.platform !== 'win32') return createGitignoreExclusively(file, text, onCreated);
+function createGitignore(file: string, text: string, onCreated?: (complete: boolean) => void): boolean {
+  const opened = (): void => onCreated?.(false);
+  if (process.platform !== 'win32') return createGitignoreExclusively(file, text, opened);
 
   const staged = path.join(path.dirname(file), '.gitignore-new-' + randomBytes(16).toString('hex'));
   let owned: fs.BigIntStats | undefined;
@@ -1066,16 +1402,18 @@ function createGitignore(file: string, text: string, onCreated?: () => void): bo
     } catch (error) {
       const { code } = error as NodeJS.ErrnoException;
       if (code === 'EEXIST') return false;
-      if (code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS') throw error;
+      // libuv reports a FAT or exFAT drive as EISDIR.
+      if (code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS' && code !== 'EISDIR') throw error;
       if (fs.lstatSync(file, { throwIfNoEntry: false })) return false;
       // On filesystems without hard links, Windows has no no-follow exclusive
       // open. This fallback requires fresh absence but cannot rule out a link
       // arriving between that check and the open.
-      return createGitignoreExclusively(file, text, onCreated);
+      return createGitignoreExclusively(file, text, opened);
     }
     // Publication is path-based. Refuse success if the source was swapped
     // between its identity check and linkSync.
     if (!matchesStaged(file)) throw new Error(`Cannot safely publish the ignore file: ${file}`);
+    onCreated?.(true);
     return true;
   } catch (error) {
     failed = true;
@@ -1102,7 +1440,7 @@ function updateGitignore(
   file: string,
   text: string,
   keep: (existing: string | undefined) => Exclude<LocalOnlyGitignoreResult, 'written'> | undefined,
-  onCreated?: () => void,
+  onCreated?: (complete: boolean) => void,
 ): LocalOnlyGitignoreResult {
   let entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   let appeared = false;
@@ -1192,8 +1530,6 @@ export function makeGitignoreLocalOnly(projectRoot: string): LocalOnlyGitignoreR
  * Note: Only throws if codegraph.db already exists, not just if .codegraph/ exists.
  */
 export function createDirectory(projectRoot: string): void {
-  const codegraphDir = getCodeGraphDir(projectRoot);
-
   // Only throw if CodeGraph is actually initialized (db with a schema).
   // .codegraph/ folder alone — or a schema-less codegraph.db left by an
   // interrupted init (#1895) — is fine: initialize() adds the schema to it.
@@ -1201,40 +1537,460 @@ export function createDirectory(projectRoot: string): void {
     throw new Error(`CodeGraph already initialized in ${projectRoot}`);
   }
 
-  // Create main directory (if it doesn't exist)
-  fs.mkdirSync(codegraphDir, { recursive: true });
-
-  // Write .gitignore inside .codegraph (create if absent, upgrade a stale
-  // pre-wildcard default left by an older version — issue #788).
-  ensureGitignore(path.join(codegraphDir, '.gitignore'));
+  prepareDataDirectory(projectRoot);
 }
 
 /**
- * Remove the .codegraph directory
+ * Make the project's data folder and its `.gitignore`, indexed or not.
  */
-export function removeDirectory(projectRoot: string): void {
-  const codegraphDir = getCodeGraphDir(projectRoot);
+export function prepareDataDirectory(projectRoot: string): void {
+  const { dir, external } = locateDataDir(projectRoot);
 
-  if (!fs.existsSync(codegraphDir)) {
-    return;
+  // Create main directory (if it doesn't exist)
+  if (external) makeRecordedFolder(projectRoot, dir);
+  else fs.mkdirSync(dir, { recursive: true });
+
+  // Write .gitignore inside .codegraph (create if absent, upgrade a stale
+  // pre-wildcard default left by an older version — issue #788).
+  ensureGitignore(path.join(dir, '.gitignore'));
+}
+
+/** {@link makeIndexFolder} for a folder on record: one that can't be looked into refuses with the way out. */
+export function makeRecordedFolder(projectRoot: string, folder: string): void {
+  const state = classifyFolder(folder, projectRoot);
+  if (state.kind === 'file' || state.kind === 'unreachable') {
+    throw new Error(`${folderProblemMessage(projectRoot, state)} Nothing was changed.`);
   }
+  makeIndexFolder(folder, indexRecordRoot(projectRoot));
+}
 
-  // Verify .codegraph is a real directory, not a symlink pointing elsewhere
-  const lstat = fs.lstatSync(codegraphDir);
-  if (lstat.isSymbolicLink()) {
-    // Only remove the symlink itself, never follow it for recursive delete
-    fs.unlinkSync(codegraphDir);
-    return;
+/**
+ * Every file CodeGraph creates in a data folder, as paths relative to it: exact
+ * names, and the shapes of its pid-named temp files. `uninit` removes these and
+ * nothing else, so a new file kind goes here or is left behind. Keep the
+ * patterns narrow: for a project at `$HOME` the data folder is `~/.codegraph`,
+ * which also holds `daemon.key`, `daemons/`, `indexes/` and the installs.
+ */
+export const CODEGRAPH_FILES: readonly (string | RegExp)[] = [
+  '.gitignore',
+  // What `createGitignore` stages on Windows, left if it is killed while doing so.
+  /^\.gitignore-new-[0-9a-f]{32}$/,
+  '.dirty',
+  'codegraph.db',
+  'codegraph.db-wal',
+  'codegraph.db-shm',
+  'codegraph.db-journal',
+  /^codegraph\.lock(\.break){0,3}(\.\d+\.\d+\.tmp)?$/,
+  /^(writer|rebuild)\.pid(\.\d+(\.ready|\.swap)?\.tmp)?$/,
+  /^(writer|rebuild)\.pid(\.break){1,4}(\.\d+\.\d+\.tmp)?$/,
+  /^daemon\.pid(\.\d+\.(tmp|bound))?$/,
+  'daemon.sock',
+  'daemon.log',
+  'errors.log',
+  INDEX_MARKER_FILENAME,
+  INDEX_MARKER_TMP,
+  // A copy `codegraph move` has not renamed into place yet.
+  /^(codegraph\.db|ui\/trails\/[a-z0-9][a-z0-9-]{0,79}\.json)\.move\.tmp$/,
+  /^ui\/trails\/[a-z0-9][a-z0-9-]{0,79}\.json(\.\d+\.[0-9a-f-]{36}\.tmp)?$/,
+];
+
+export function isCodeGraphFile(relativePath: string): boolean {
+  return CODEGRAPH_FILES.some((f) => (typeof f === 'string' ? f === relativePath : f.test(relativePath)));
+}
+
+/** What `uninit` did to a data folder. */
+export interface RemovedIndex {
+  /** The data folder. */
+  dir: string;
+  external: boolean;
+  /** It was a symlink: only the link is gone. */
+  link: boolean;
+  /** Entries CodeGraph did not create, which keep the folder. */
+  remaining: string[];
+  /** CodeGraph's per-user files, which share the folder of a project at `$HOME`. */
+  userState: string[];
+  /** The folder could not be found: only the record that named it is gone. */
+  missing?: boolean;
+  /** Why the folder was left as it is. */
+  notEmptied?: string;
+  /** Its record stays, though the folder is not provably this project's. */
+  stillRegistered?: boolean;
+  /** CodeGraph's files are gone, but the folder itself could not be removed. */
+  warning?: string;
+}
+
+/** What `uninit` has to remove: see {@link removalPlan}. */
+export interface RemovalPlan {
+  /** The data folder inside the project, when `uninit` removes from it. */
+  inside: string | null;
+  /** The external folder on record, whether or not an index inside hides it. */
+  external: FolderState | null;
+}
+
+/** Does the folder's marker say it holds the index of the project at `root`? */
+export function markerNames(folder: string, root: string): boolean {
+  try {
+    return readRegularFileSync(path.join(folder, INDEX_MARKER_FILENAME), 'utf-8').replace(/\r?\n$/, '') === root;
+  } catch {
+    return false;
   }
+}
 
-  if (!lstat.isDirectory()) {
-    // Not a directory - remove the single file
-    fs.unlinkSync(codegraphDir);
-    return;
+/**
+ * Has `uninit` anything to do here: an index, or what an interrupted run left
+ * of an external one, whose marker still proves it is this project's.
+ */
+export function hasRemovableIndex(projectRoot: string): boolean {
+  if (isInitialized(projectRoot)) return true;
+  const { dir, external } = locateDataDir(projectRoot);
+  return external && classifyFolder(dir, projectRoot).kind === 'usable';
+}
+
+/**
+ * The data folder inside a project whose index is outside it, when a move that
+ * did not finish left CodeGraph's files there, or the folder itself. A
+ * `.gitignore` alone is not one: it is meant to be committed. Nor is a folder
+ * with a database, which is an index. None is looked for while `CODEGRAPH_DIR`
+ * names the folder Windows CodeGraph uses here.
+ */
+export function hasMoveLeftovers(projectRoot: string, ignore: string[] = []): string | null {
+  if (choosesWindowsSharedDir(projectRoot)) return null;
+  const dir = insideIndexDir(projectRoot);
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return null;
+  // Unlike holdsDatabase, this throws when the database can't be looked at.
+  if (fs.statSync(path.join(dir, 'codegraph.db'), { throwIfNoEntry: false })?.size) return null;
+  // An empty folder is CodeGraph's only by its name.
+  const named = path.basename(dir).startsWith(DEFAULT_CODEGRAPH_DIR);
+  if (named && fs.readdirSync(dir).every((name) => ignore.includes(name))) return dir;
+  return scanDataFolder(dir, false).files.some((file) => file !== '.gitignore' && !ignore.includes(file)) ? dir : null;
+}
+
+/** Every folder `uninit` would act on, for asking before it does. */
+export function removalPlan(projectRoot: string): RemovalPlan {
+  const location = locateDataDir(projectRoot);
+  const record = isDirectory(projectRoot) ? classifyRecord(projectRoot) : null;
+  const external = record && 'folder' in record ? record : null;
+  let inside: string | null = null;
+  if (!location.external) inside = hasRemovableIndex(projectRoot) ? location.dir : null;
+  else if (external && 'database' in external) inside = hasMoveLeftovers(projectRoot);
+  return { inside, external };
+}
+
+/**
+ * Is there nothing of an index in the recorded folder to remove: it is gone, or
+ * holds neither this project's marker nor a database?
+ */
+export function holdsNothingOf(folder: string, projectRoot: string): boolean {
+  const state = classifyFolder(folder, projectRoot);
+  if (state.kind === 'unreachable') {
+    throw new Error(`${folderProblemMessage(projectRoot, state)} Nothing was removed.`);
   }
+  return state.kind === 'missing' || state.kind === 'file' || (state.kind !== 'usable' && !state.database);
+}
 
-  // Recursively remove directory
-  fs.rmSync(codegraphDir, { recursive: true, force: true });
+/**
+ * A folder `uninit` does not empty when an index inside the project hides it:
+ * not this project's, and not emptied by a move that was killed before its
+ * record went.
+ */
+export function isKeptFolder(state: FolderState): boolean {
+  return state.kind === 'foreign' || (state.kind === 'empty' && fs.readdirSync(state.folder).length > 0);
+}
+
+/**
+ * Remove just the record of an external index, touching nothing in its folder,
+ * and return that folder. Refused while the folder holds something of an index.
+ */
+export function removeLoneIndexRecord(projectRoot: string): string {
+  const { external } = locateDataDir(projectRoot);
+  const record = external ? findIndexRecord(projectRoot)?.record : undefined;
+  if (!record) {
+    throw new Error(`${projectRoot} has no external index on record to drop. Nothing was removed.`);
+  }
+  assertOwnRecord(projectRoot);
+  if (!holdsNothingOf(record.folder, projectRoot)) {
+    throw new Error(`${record.folder} holds an index, so its record stays. Nothing was removed.`);
+  }
+  removeIndexRecord(projectRoot, record.folder);
+  return record.folder;
+}
+
+/** Throws when the record filed for this project names another one. */
+function assertOwnRecord(projectRoot: string): void {
+  const record = findIndexRecord(projectRoot)?.record;
+  const root = indexRecordRoot(projectRoot);
+  if (record && record.root !== root) {
+    throw new Error(
+      `The index record ${indexRecordFile(root)} names another project, ${record.root}. Nothing was removed.`
+    );
+  }
+}
+
+/** Why `uninit` and `move` must not empty an external folder whose marker does not name the project. */
+export function foreignFolderReason(folder: string, projectRoot: string): string {
+  const root = indexRecordRoot(projectRoot);
+  return `The ${INDEX_MARKER_FILENAME} file in ${folder} is missing or does not name ${root}, so it may not be ` +
+    `this project's index. If it is, ${markerText(folder, root)}. ` +
+    `If it is not, delete ${indexRecordFile(root)} to drop the registration.`;
+}
+
+/** A database that has a `nodes` table without being CodeGraph's: nothing of it is removed. */
+export class UninitVerificationError extends Error {}
+
+/**
+ * Throws when the database in `dir`, about to be removed, is another program's
+ * or cannot be read to tell. A folder without one passes.
+ */
+export function assertVerifiedDatabase(dir: string): void {
+  const database = path.join(dir, 'codegraph.db');
+  const stat = fs.statSync(database, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return;
+  const schema = inspectCodeGraphRemovalSchema(database, stat);
+  if (schema === 'unknown') throw new Error(`Could not inspect ${database}. Check access and retry.`);
+  if (schema === 'unverified') {
+    throw new UninitVerificationError(`Could not verify ${database} as a CodeGraph index. Removal cancelled.`);
+  }
+}
+
+/**
+ * Throws unless the project has an index `uninit` may remove. A data folder
+ * path that is a file, or a folder without CodeGraph's database, is the user's.
+ * An external folder is removed from only when its marker names this project,
+ * with or without the database. A record that can't be read stops it too,
+ * whatever is inside the project.
+ */
+export function assertRemovableIndex(projectRoot: string): void {
+  const { dir, external } = locateDataDir(projectRoot);
+  const record: RecordState = isDirectory(projectRoot) ? classifyRecord(projectRoot) : { kind: 'none' };
+  if (record.kind === 'unreadable') {
+    throw new Error(unreadableRecordRefusal(projectRoot, record, 'Nothing was removed.'));
+  }
+  // A file where the folder should be stops it behind an index inside as well.
+  if (record.kind === 'file' || (external && record.kind === 'unreachable')) {
+    throw new Error(`${folderProblemMessage(projectRoot, record)} Nothing was removed.`);
+  }
+  if (fs.statSync(dir, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`${dir} is a file, not a CodeGraph data folder. Nothing was removed.`);
+  }
+  if (isDirectory(projectRoot)) assertOwnRecord(projectRoot);
+  if (external && isDirectory(dir)) {
+    if (record.kind !== 'usable') throw new Error(`${foreignFolderReason(dir, projectRoot)} Nothing was removed.`);
+  } else if (!isInitialized(projectRoot)) {
+    throw new Error(missingIndexMessage(projectRoot) ?? `No CodeGraph index in ${dir}. Nothing was removed.`);
+  }
+  assertVerifiedDatabase(dir);
+}
+
+/** Is this `.gitignore` one CodeGraph writes? Anything else is the user's. */
+export function isCodeGraphGitignore(file: string): boolean {
+  const content = readRegularFileSync(file, 'utf-8').replace(/\r\n/g, '\n');
+  return content === GITIGNORE_CONTENT || content === LOCAL_ONLY_GITIGNORE_CONTENT || isStaleDefaultGitignore(content);
+}
+
+/**
+ * The database goes first, then the locks that keep others off, and the marker
+ * last: it proves an external folder is ours to a run after an interrupted one.
+ */
+function removalRank(relativePath: string): number {
+  if (relativePath === 'codegraph.db') return 0;
+  if (relativePath.startsWith('codegraph.lock')) return 2;
+  if (relativePath.startsWith('writer.pid')) return 3;
+  if (relativePath.startsWith('rebuild.pid')) return 4;
+  if (relativePath === INDEX_MARKER_FILENAME) return 5;
+  return 1;
+}
+
+/** Remove a file or a link; `rmSync` asks what a link points to first. */
+function unlinkIfThere(file: string): void {
+  try {
+    fs.unlinkSync(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
+/** Names that any program might give a file of its own. */
+const GENERIC_NAMES = /^(\.dirty|daemon\.log|errors\.log)$/;
+
+/** Is this trail file one the viewer wrote? The shape `writeStoredTrail` gives it. */
+function isWrittenTrail(file: string, id: string): boolean {
+  try {
+    const trail = JSON.parse(readRegularFileSync(file, 'utf-8'));
+    return trail?.version === 1 && trail.id === id && typeof trail.name === 'string' && Array.isArray(trail.hops);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Is the file at `relative` CodeGraph's to delete? A folder CodeGraph owns is
+ * an external one (it has the marker) or one named `.codegraph*`. Any other is
+ * a `CODEGRAPH_DIR` that may have held the user's files before: there a name is
+ * not enough, so saved trails are read and generically named files stay.
+ */
+export function mayRemove(dir: string, relative: string, entry: fs.Dirent, external: boolean): boolean {
+  if (!isCodeGraphFile(relative)) return false;
+  // Only an external folder gets a marker from CodeGraph.
+  if (relative === INDEX_MARKER_FILENAME || INDEX_MARKER_TMP.test(relative)) return external;
+  if (relative === '.gitignore') {
+    try {
+      return entry.isFile() && isCodeGraphGitignore(path.join(dir, relative));
+    } catch {
+      return false;
+    }
+  }
+  if (external || path.basename(dir).startsWith(DEFAULT_CODEGRAPH_DIR)) return true;
+  if (GENERIC_NAMES.test(relative)) return false;
+  const trail = /^ui\/trails\/([^/]+)\.json$/.exec(relative);
+  return !trail || isWrittenTrail(path.join(dir, relative), trail[1]!);
+}
+
+/** `rmdir` that leaves a folder with something in it. True once it is gone. */
+export function removeFolderIfEmpty(dir: string): boolean {
+  try {
+    fs.rmdirSync(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOTEMPTY' || code === 'EEXIST') return false;
+    if (code !== 'ENOENT') throw err;
+  }
+  return true;
+}
+
+/** What is in a data folder: CodeGraph's files and own folders, and what else. */
+function scanDataFolder(
+  dir: string,
+  external: boolean,
+  keepLinked = false
+): { files: string[]; folders: string[]; remaining: string[] } {
+  const files: string[] = [];
+  const folders: string[] = [];
+  const remaining: string[] = [];
+
+  const scan = (prefix: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(path.join(dir, prefix), { withFileTypes: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw err;
+    }
+    for (const entry of entries) {
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      // The folders CodeGraph makes inside a data folder.
+      if (entry.isDirectory() && (relative === 'ui' || relative === 'ui/trails')) {
+        folders.push(relative);
+        scan(relative);
+      } else if (
+        !entry.isDirectory() && mayRemove(dir, relative, entry, external) &&
+        !(keepLinked && relative === '.gitignore' &&
+          (fs.lstatSync(path.join(dir, relative), { throwIfNoEntry: false })?.nlink ?? 0) > 1)
+      ) {
+        files.push(relative);
+      } else {
+        remaining.push(relative);
+      }
+    }
+  };
+  scan('');
+  return { files, folders, remaining };
+}
+
+/**
+ * Remove CodeGraph's files under `dir`, then each folder of its own that ends
+ * up empty. Symlinks are never followed, and a file another process already
+ * removed is not an error. `beforeMarker` runs once the rest is gone and the
+ * locks and marker are still there. With `keepLinked` a `.gitignore` that has
+ * another hard link stays, as a symlink does. With `held` the lock files of a
+ * removal are left to their holder. Returns what stays.
+ */
+export function removeCodeGraphFiles(
+  dir: string,
+  external: boolean,
+  beforeMarker?: () => void,
+  keepLinked?: boolean,
+  held?: boolean
+): string[] {
+  const scanned = scanDataFolder(dir, external, keepLinked);
+  const { folders, remaining } = scanned;
+  // On a case-insensitive filesystem a lock may be listed under another casing.
+  const files = held
+    ? scanned.files.filter((file) => !/^(codegraph\.lock|rebuild\.pid)$/i.test(file))
+    : scanned.files;
+  files.sort((a, b) => removalRank(a) - removalRank(b));
+  const later = files.findIndex((file) => removalRank(file) >= 2);
+  const first = later === -1 ? files.length : later;
+  for (const file of files.slice(0, first)) unlinkIfThere(path.join(dir, file));
+  beforeMarker?.();
+  for (const file of files.slice(first)) unlinkIfThere(path.join(dir, file));
+
+  // Deepest first. A kept folder is named only when nothing under it already is.
+  for (const folder of folders.reverse()) {
+    try {
+      if (!removeFolderIfEmpty(path.join(dir, folder)) && !remaining.some((r) => r.startsWith(`${folder}/`))) {
+        remaining.push(folder);
+      }
+    } catch {
+      // Empty but stuck: it keeps the data folder, whose removal reports it.
+    }
+  }
+  return remaining.sort();
+}
+
+/** Remove the project's record, if it still is its own and still names `folder`. */
+export function removeIndexRecord(projectRoot: string, folder: string): void {
+  const entry = findIndexRecord(projectRoot);
+  if (entry?.record?.folder === folder && entry.record.root === indexRecordRoot(projectRoot)) {
+    fs.rmSync(entry.file, { force: true });
+  }
+}
+
+/** What CodeGraph keeps per user in `~/.codegraph`: see CODEGRAPH_FILES. */
+const PER_USER_STATE =
+  /^(beta-signup\.json|current|daemon\.key|daemons|indexes|telemetry\.json|telemetry-queue(\.sending\.\d+)?\.jsonl|update-check\.json|versions)$/;
+
+export function isPerUserDir(dir: string): boolean {
+  // `indexRecordsDir` answers without a home too, unlike `os.homedir()`.
+  return canonicalProjectRoot(dir) === canonicalProjectRoot(path.dirname(indexRecordsDir()));
+}
+
+/**
+ * Remove the project's data folder: CodeGraph's own files, the record of an
+ * external index while the project is still held, then the folder if that
+ * emptied it. `location` is what {@link locateDataDir} said while the database
+ * was still there. The caller has checked {@link assertRemovableIndex} and
+ * holds the folder; `release` lets go, keeping its lock files until then, before
+ * the folder is removed: what a new `init` puts there by then keeps the folder.
+ */
+export function removeDirectory(
+  projectRoot: string,
+  location: { dir: string; external: boolean },
+  release: () => void
+): RemovedIndex {
+  const { dir, external } = location;
+  const link = fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+  const dropRecord = external ? () => removeIndexRecord(projectRoot, dir) : undefined;
+  let kept: string[] = [];
+  let warning: string | undefined;
+  if (link) {
+    dropRecord?.();
+    // The target may be shared, and is the user's to remove.
+    unlinkIfThere(dir);
+    release();
+  } else {
+    kept = removeCodeGraphFiles(dir, external, dropRecord, false, true);
+    release();
+    // The index is gone by now, so a folder that stays is no failure of the removal.
+    try {
+      if (!removeFolderIfEmpty(dir) && kept.length === 0) warning = `Could not remove the folder ${dir}: it is not empty`;
+    } catch (err) {
+      warning = `Could not remove the folder ${dir}: ${(err as Error).message}`;
+    }
+  }
+  const perUser = kept.length > 0 && isPerUserDir(dir);
+  const userState = perUser ? kept.filter((name) => PER_USER_STATE.test(name)) : [];
+  const remaining = kept.filter((name) => !userState.includes(name));
+  return { dir, external, link, remaining, userState, ...(warning ? { warning } : {}) };
 }
 
 /**
@@ -1272,40 +2028,28 @@ export function listDirectoryContents(projectRoot: string): string[] {
   return files;
 }
 
+/** Total bytes of the files under `dir`, symlinks not followed. */
+export function folderSize(dir: string): number {
+  let total = 0;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    try {
+      if (entry.isDirectory()) total += folderSize(full);
+      else if (!entry.isSymbolicLink()) total += fs.statSync(full).size;
+    } catch {
+      // A lock or temp file that went since the listing, or a folder that
+      // can't be read: not counted.
+    }
+  }
+  return total;
+}
+
 /**
  * Get the total size of the .codegraph directory in bytes
  */
 export function getDirectorySize(projectRoot: string): number {
   const codegraphDir = getCodeGraphDir(projectRoot);
-
-  if (!fs.existsSync(codegraphDir)) {
-    return 0;
-  }
-
-  let totalSize = 0;
-
-  function walkDir(dir: string): void {
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-
-    for (const entry of entries) {
-      // Skip symlinks to prevent following links outside .codegraph
-      if (entry.isSymbolicLink()) {
-        continue;
-      }
-
-      const fullPath = path.join(dir, entry.name);
-
-      if (entry.isDirectory()) {
-        walkDir(fullPath);
-      } else {
-        const stats = fs.statSync(fullPath);
-        totalSize += stats.size;
-      }
-    }
-  }
-
-  walkDir(codegraphDir);
-  return totalSize;
+  return fs.existsSync(codegraphDir) ? folderSize(codegraphDir) : 0;
 }
 
 /**

@@ -1000,6 +1000,45 @@ describe('FileWatcher', () => {
     });
   });
 
+  describe('a project folder that holds no files while the index lists some', () => {
+    it('backs off, reports once, never degrades, and syncs when the files are back', async () => {
+      const empty = Object.assign(new Error('the project folder is empty'), { code: 'PROJECT_EMPTY' });
+      let back = false;
+      const syncFn = vi.fn(async () => {
+        if (!back) throw empty;
+        return { filesChanged: 1, durationMs: 1 };
+      });
+      const onSyncError = vi.fn();
+      const onDegraded = vi.fn();
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const watcher = newWatcher(syncFn, { debounceMs: 100, onSyncError, onDegraded });
+      watcher.start();
+      await watcher.waitUntilReady();
+      vi.useFakeTimers();
+      try {
+        __emitWatchEventForTests(testDir, 'src/gone.ts');
+
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        const tries = syncFn.mock.calls.length;
+        // Well past the budget of a failing sync, and far from once a debounce.
+        expect(tries).toBeGreaterThan(8);
+        expect(tries).toBeLessThan(60);
+        expect(onSyncError).toHaveBeenCalledTimes(1);
+        expect(onDegraded).not.toHaveBeenCalled();
+        expect(watcher.isActive()).toBe(true);
+        expect(watcher.getPendingFiles().map((p) => p.path)).toEqual(['src/gone.ts']);
+
+        back = true;
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(watcher.getPendingFiles()).toEqual([]);
+        expect(syncFn.mock.calls.length).toBe(tries + 1);
+      } finally {
+        watcher.stop();
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe('callbacks', () => {
     it('should call onSyncComplete after successful sync', async () => {
       const syncFn = vi.fn().mockResolvedValue({ filesChanged: 2, durationMs: 50 });
