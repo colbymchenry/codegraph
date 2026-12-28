@@ -399,6 +399,26 @@ describe('a sync gives what a fresh index gives', () => {
     expect(edges(graph)).toContain('calls game/menu.tscn:Panel -> game/menu.gd:_on_pressed');
     await expectSameAsFresh(graph, dir);
   });
+
+  it('follows a scene whose root gets another script, for what its instance calls', async () => {
+    const point = 'extends Control\nfunc initiate():\n\tpass';
+    const { graph, dir } = await index({
+      'project.godot': '[application]',
+      'point.tscn': scene('Point', 'a.gd'),
+      'a.gd': point,
+      'b.gd': point,
+      'caller.gd': 'extends Node\nconst POINT = preload("res://point.tscn")\nfunc run():\n\tPOINT.instantiate().initiate()',
+    });
+    const initiates = () => edges(graph, `'calls'`).filter((e) => e.endsWith(':initiate'));
+    expect(initiates()).toEqual(['calls caller.gd:run -> a.gd:initiate']);
+    write(dir, { 'point.tscn': scene('Point', 'b.gd') });
+    await graph.sync();
+    expect(initiates()).toEqual(['calls caller.gd:run -> b.gd:initiate']);
+    write(dir, { 'point.tscn': scene('Point', null) });
+    await graph.sync();
+    expect(initiates()).toEqual([]);
+    await expectSameAsFresh(graph, dir);
+  });
 });
 
 describe('line endings', () => {

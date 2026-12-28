@@ -72,6 +72,52 @@ function castType(node: SyntaxNode | null | undefined, ctx: ExtractorContext): s
   return named ? text(type!, ctx) : null;
 }
 
+/**
+ * What a bare call of these names runs whatever the class declares: Godot 4's
+ * Variant types, whose call constructs one, the `@GlobalScope` utility functions
+ * and the `@GDScript` functions. A method of the same name is reached only as
+ * `self.f()`, so `Vector2().normalized()` is no call on self.
+ */
+const GDSCRIPT_BUILTIN_CALLS: ReadonlySet<string> = new Set([
+  // Variant types.
+  'bool', 'int', 'float', 'String', 'StringName', 'NodePath', 'RID', 'Object', 'Callable', 'Signal',
+  'Dictionary', 'Array', 'Vector2', 'Vector2i', 'Vector3', 'Vector3i', 'Vector4', 'Vector4i', 'Rect2',
+  'Rect2i', 'Transform2D', 'Transform3D', 'Basis', 'Quaternion', 'AABB', 'Plane', 'Projection', 'Color',
+  'PackedByteArray', 'PackedInt32Array', 'PackedInt64Array', 'PackedFloat32Array', 'PackedFloat64Array',
+  'PackedStringArray', 'PackedVector2Array', 'PackedVector3Array', 'PackedVector4Array', 'PackedColorArray',
+  // @GlobalScope.
+  'abs', 'absf', 'absi', 'acos', 'acosh', 'angle_difference', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
+  'bezier_derivative', 'bezier_interpolate', 'bytes_to_var', 'bytes_to_var_with_objects', 'ceil', 'ceilf',
+  'ceili', 'clamp', 'clampf', 'clampi', 'cos', 'cosh', 'cubic_interpolate', 'cubic_interpolate_angle',
+  'cubic_interpolate_angle_in_time', 'cubic_interpolate_in_time', 'db_to_linear', 'deg_to_rad', 'ease',
+  'error_string', 'exp', 'floor', 'floorf', 'floori', 'fmod', 'fposmod', 'hash', 'instance_from_id',
+  'inverse_lerp', 'is_equal_approx', 'is_finite', 'is_inf', 'is_instance_id_valid', 'is_instance_valid',
+  'is_nan', 'is_same', 'is_zero_approx', 'lerp', 'lerp_angle', 'lerpf', 'linear_to_db', 'log', 'max', 'maxf',
+  'maxi', 'min', 'minf', 'mini', 'move_toward', 'nearest_po2', 'pingpong', 'posmod', 'pow', 'print',
+  'print_rich', 'print_verbose', 'printerr', 'printraw', 'prints', 'printt', 'push_error', 'push_warning',
+  'rad_to_deg', 'rand_from_seed', 'randf', 'randf_range', 'randfn', 'randi', 'randi_range', 'randomize',
+  'remap', 'rid_allocate_id', 'rid_from_int64', 'rotate_toward', 'round', 'roundf', 'roundi', 'seed', 'sign',
+  'signf', 'signi', 'sin', 'sinh', 'smoothstep', 'snapped', 'snappedf', 'snappedi', 'sqrt', 'step_decimals',
+  'str', 'str_to_var', 'tan', 'tanh', 'type_convert', 'type_string', 'typeof', 'var_to_bytes',
+  'var_to_bytes_with_objects', 'var_to_str', 'weakref', 'wrap', 'wrapf', 'wrapi',
+  // @GDScript.
+  'Color8', 'assert', 'char', 'convert', 'dict_to_inst', 'get_stack', 'inst_to_dict', 'is_instance_of', 'len',
+  'load', 'ord', 'preload', 'print_debug', 'print_stack', 'range', 'type_exists',
+]);
+
+/**
+ * A method held as a Callable: `m.bind(x)` refers to `m`, and `m.call()`,
+ * `m.call_deferred()` and `m.callv(args)` run it. `object.call("m")` names
+ * another method, and so does `object.callv(name, args)`: a Callable's `callv`
+ * takes the arguments alone.
+ */
+function callableUse(name: string, call: SyntaxNode, ctx: ExtractorContext): 'function_ref' | 'calls' | null {
+  const args = argumentsOf(call);
+  if (name === 'bind') return 'function_ref';
+  if (name === 'callv') return args.length === 1 && stringValue(args[0], ctx) === null ? 'calls' : null;
+  return (name === 'call' || name === 'call_deferred') && stringValue(args[0], ctx) === null ? 'calls' : null;
+}
+
 /** A chain longer than this, in links after its head, is left without a receiver. */
 const MAX_CHAIN_LINKS = 3;
 
@@ -96,15 +142,17 @@ function chainType(children: SyntaxNode[], end: number, at: SyntaxNode, ctx: Ext
   return type;
 }
 
-/** What a receiver expression is: a binding, a cast, a call on self, or a chain of those. */
+/** What a receiver expression is: a binding, a cast, a loaded file, a call on self, or a chain of those. */
 function expressionType(node: SyntaxNode | undefined, at: SyntaxNode, ctx: ExtractorContext): string | null {
   if (!node) return null;
   if (node.type === 'identifier') return receiverName(node, at, ctx);
   if (node.type === 'call') {
+    const loaded = loadedPath(node, ctx);
+    if (loaded) return loaded;
     const callee = node.namedChild(0);
     if (callee?.type !== 'identifier') return null;
     const name = text(callee, ctx);
-    return name === 'preload' || name === 'load' || name === 'super' ? null : `self.${name}()`;
+    return name === 'super' || GDSCRIPT_BUILTIN_CALLS.has(name) ? null : `self.${name}()`;
   }
   if (node.type === 'attribute') {
     const children = node.namedChildren;
@@ -301,6 +349,14 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
       if (method?.type !== 'identifier') continue;
       const name = text(method, ctx);
       const receiver = children[0]!;
+      const held = callableUse(name, call, ctx);
+      // `a.b.m.bind(x)`: the method is the last member read, on what the links before it make.
+      // Only resolution tells a method from a field, and a field's Callable leads nowhere.
+      if (held && i >= 2 && children[i - 1]!.type === 'identifier') {
+        const type = chainType(children, i - 1, node, ctx);
+        if (type) addRef(ctx, call, `${type}.${text(children[i - 1]!, ctx)}`, held);
+        continue;
+      }
       const owner = receiverName(receiver, node, ctx);
       // An unknown receiver or a long chain hides which signal this is, but not its handler.
       if (!owner || i > 2) {
@@ -308,9 +364,11 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
         else if (name !== 'emit') addChainCall(ctx, call, name, chainType(children, i, node, ctx));
         continue;
       }
-      // A method held as a callable: `_changed.call_deferred()`. `object.call("m")` names another.
-      if (i === 1 && (name === 'call' || name === 'call_deferred') && stringValue(argumentsOf(call)[0], ctx) === null) {
-        addRef(ctx, call, text(receiver, ctx), 'calls');
+      // A method held as a callable: `_changed.call_deferred()`, `_on_pick.bind(i)`. A
+      // binding of that name holds a Callable or an object, whose `call` is its own.
+      const head = text(receiver, ctx);
+      if (i === 1 && held && owner === head && head !== 'self' && head !== 'super') {
+        addRef(ctx, call, head, held);
         continue;
       }
       // Godot 4's named RPC callable executes that method on remote peers.
@@ -349,9 +407,11 @@ export const gdscriptExtractor: LanguageExtractor = {
   // The generic walk is off: `expression` below files every call, since the
   // generic one would lose the receiver and read `emit` and `connect` as calls.
   // It covers `f()`, `super()`, `a.b()`, `Type.new()`, `sig.emit()`, the two forms
-  // of connect, `rpc` / `rpc_id`, `preload` / `load` and node paths. A call on a
-  // cast, on a call's result or through fields (`_make().b()`, `a.b.c()`) is
-  // filed with the receiver as a chain the resolver walks. Left out on purpose,
+  // of connect, `rpc` / `rpc_id`, `preload` / `load`, node paths and a method held
+  // as a Callable (`a.m.bind(x)`, `a.m.call()`). A call on a cast, on a call's
+  // result, on a loaded file or through fields (`_make().b()`, `a.b.c()`,
+  // `preload("x.tscn").instantiate().b()`) is filed with the receiver as a chain
+  // the resolver walks. Left out on purpose,
   // as there's no receiver type to go by: a call on a subscript (`a[0].b()`).
   // A connect's handler is filed from any of those: it's in the arguments.
   importTypes: [], callTypes: [], variableTypes: [],

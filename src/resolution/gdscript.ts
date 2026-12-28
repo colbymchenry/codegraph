@@ -256,18 +256,31 @@ function memberClass(cls: Node, name: string, ref: UnresolvedRef, ctx: Resolutio
 const MAX_RECEIVER_LINKS = 8;
 
 /**
+ * What `instantiate()` on a scene makes: its root node, an instance of the script
+ * on it, through any scene the root instances. Nothing when the root has no script.
+ */
+function sceneInstanceClass(scene: string, ref: UnresolvedRef, ctx: ResolutionContext): Node | undefined {
+  const script = scriptAt(scene, ref.filePath, ctx);
+  return script ? scriptClass(script, ctx) : undefined;
+}
+
+/**
  * The class a receiver as the extractor files it is: a head, then `.field` for
  * a member read and `.method()` for what a call returns (`Play.battle`,
- * `self._make()`, `res://a.gd.Inner`). A link that ends in an engine or
- * unknown type ends the walk with nothing.
+ * `self._make()`, `res://a.gd.Inner`, `res://a.tscn.instantiate()`). A link
+ * that ends in an engine or unknown type ends the walk with nothing.
  */
 function receiverClass(receiver: string, ref: UnresolvedRef, ctx: ResolutionContext): Node | undefined {
-  const scriptPath = /^(.*\.gd)((?:\.\w+(?:\(\))?)*)$/.exec(receiver);
-  if (!scriptPath && receiver.includes('/')) return classNamed(receiver, ref, ctx);
-  const [head, ...links] = scriptPath ? [scriptPath[1]!, ...scriptPath[2]!.split('.').slice(1)] : receiver.split('.');
+  const filePath = /^(.*\.(?:gd|tscn))((?:\.\w+(?:\(\))?)*)$/.exec(receiver);
+  if (!filePath && receiver.includes('/')) return classNamed(receiver, ref, ctx);
+  const [head, ...links] = filePath ? [filePath[1]!, ...filePath[2]!.split('.').slice(1)] : receiver.split('.');
   if (links.length > MAX_RECEIVER_LINKS) return undefined;
   const own = ownerOf(ref, ctx);
-  let cls = head === 'self' ? own : head === 'super' ? own && parentOf(own, ref, ctx) : classNamed(head!, ref, ctx);
+  // A scene itself is a PackedScene, which has no members of the project's.
+  const scene = head!.endsWith('.tscn');
+  if (scene && links.shift() !== 'instantiate()') return undefined;
+  let cls = head === 'self' ? own : head === 'super' ? own && parentOf(own, ref, ctx)
+    : scene ? sceneInstanceClass(head!, ref, ctx) : classNamed(head!, ref, ctx);
   for (const link of links) {
     if (!cls) return undefined;
     if (!link.endsWith('()')) cls = memberClass(cls, link, ref, ctx);

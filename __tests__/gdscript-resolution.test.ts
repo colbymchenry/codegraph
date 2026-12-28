@@ -573,3 +573,211 @@ describe('receivers a call infers, casts or reaches through a field', () => {
     expect(callers(graph, 'other.gd', 'plan')).toEqual([]);
   });
 });
+
+describe('what a bare call of a builtin is', () => {
+  const unresolved = (graph: CodeGraph) => ((graph as any).db.db.prepare(
+    `SELECT reference_name n FROM unresolved_refs ORDER BY 1`).all() as Array<{ n: string }>).map((r) => r.n);
+  const callers = (graph: CodeGraph, file: string, method: string) => {
+    const target = graph.getNodesInFile(file).find((n) => n.name === method && n.kind === 'method')!;
+    return graph.getCallers(target.id).filter((c) => c.edge.kind === 'calls').map((c) => c.node.name).sort();
+  };
+
+  it('takes a constructor or a global function for no method of self', async () => {
+    const graph = await index({
+      'caller.gd': [
+        'extends Node',
+        'func run() -> void:',
+        '\tVector2().normalized()',
+        '\tPackedByteArray().resize(4)',
+        '\tstr(1).strip_edges()',
+        '\trange(3).size()',
+        '\tvar v := Vector2i()',
+        '\tv.abs()',
+        '\t_make().go()',
+      ].join('\n'),
+    });
+    const names = unresolved(graph);
+    expect(names.filter((n) => n.startsWith('self.'))).toEqual(['self._make().go']);
+  });
+
+  // Godot 4 runs the builtin for a bare `range()` even where the class has a
+  // `func range()`; the method is reached only through `self.`.
+  it('keeps a project method named like a builtin to `self.range()`', async () => {
+    const graph = await index({
+      'battle.gd': 'class_name Battle\nextends RefCounted\nfunc plan() -> int:\n\treturn 1',
+      'caller.gd': [
+        'extends Node',
+        'func range(n: int) -> Battle:',
+        '\treturn Battle.new()',
+        'func bare() -> void:',
+        '\trange(3).plan()',
+        'func on_self() -> void:',
+        '\tself.range(3).plan()',
+      ].join('\n'),
+    });
+    expect(callers(graph, 'battle.gd', 'plan')).toEqual(['on_self']);
+  });
+});
+
+describe('a method held as a Callable', () => {
+  const targets = (graph: CodeGraph, from: string, kind: 'calls' | 'references') => {
+    const run = graph.getNodesInFile('caller.gd').find((n) => n.name === from)!;
+    return graph.getOutgoingEdges(run.id).filter((e) => e.kind === kind)
+      .map((e) => graph.getNode(e.target)!).map((n) => `${n.filePath}:${n.name}`).sort();
+  };
+  const service = [
+    'class_name Service',
+    'extends Node',
+    'var redo: Callable',
+    'var child: Service',
+    'func undo(flag: bool) -> void:',
+    '\tpass',
+  ].join('\n');
+  const other = 'class_name Other\nextends Node\nfunc undo(flag: bool) -> void:\n\tpass';
+
+  it('refers to the method `bind` is called on, through any receiver', async () => {
+    const graph = await index({
+      'service.gd': service,
+      'other.gd': other,
+      'caller.gd': [
+        'extends Node',
+        'var service: Service',
+        'func undo(flag: bool) -> void:',
+        '\tpass',
+        'func bare(u: UndoRedo) -> void:',
+        '\tu.add_do_method(undo.bind(true))',
+        'func on_self(u: UndoRedo) -> void:',
+        '\tu.add_do_method(self.undo.bind(true))',
+        'func on_field(u: UndoRedo) -> void:',
+        '\tu.add_do_method(service.undo.bind(true))',
+        'func on_chain(u: UndoRedo) -> void:',
+        '\tu.add_do_method(service.child.undo.bind(true))',
+        'func on_class(u: UndoRedo, s: Service) -> void:',
+        '\tu.add_do_method(s.undo.bind(false))',
+      ].join('\n'),
+    });
+    expect(targets(graph, 'bare', 'references')).toEqual(['caller.gd:undo']);
+    expect(targets(graph, 'on_self', 'references')).toEqual(['caller.gd:undo']);
+    for (const from of ['on_field', 'on_chain', 'on_class']) expect(targets(graph, from, 'references')).toEqual(['service.gd:undo']);
+    for (const from of ['bare', 'on_self', 'on_field', 'on_chain', 'on_class']) expect(targets(graph, from, 'calls')).toEqual([]);
+  });
+
+  it('calls the method `call`, `call_deferred` or `callv` is called on, and not one an object\'s call names', async () => {
+    const graph = await index({
+      'service.gd': service,
+      'other.gd': other,
+      'caller.gd': [
+        'extends Node',
+        'var service: Service',
+        'func run() -> void:',
+        '\tservice.undo.call(true)',
+        '\tself.service.undo.call_deferred(true)',
+        '\tservice.child.undo.callv([true])',
+        'func by_string(method: StringName) -> void:',
+        '\tservice.child.call("undo", true)',
+        '\tservice.child.callv("undo", [true])',
+        '\tservice.child.callv(method, [true])',
+        '\tundo.callv(method, [true])',
+        'func undo(flag: bool) -> void:',
+        '\tpass',
+      ].join('\n'),
+    });
+    expect(targets(graph, 'run', 'calls')).toEqual(['service.gd:undo', 'service.gd:undo', 'service.gd:undo']);
+    expect(targets(graph, 'by_string', 'calls')).toEqual([]);
+  });
+
+  it('makes no edge for a field holding a Callable, or a binding that shadows a method', async () => {
+    const graph = await index({
+      'service.gd': service,
+      'caller.gd': [
+        'extends Node',
+        'var service: Service',
+        'var done: Callable',
+        'func undo(flag: bool) -> void:',
+        '\tpass',
+        'func redo() -> void:',
+        '\tpass',
+        'func run(u: UndoRedo, redo: Callable) -> void:',
+        '\tu.add_do_method(service.redo.bind(1))',
+        '\tservice.redo.call()',
+        '\tu.add_do_method(redo.bind(1))',
+        '\tredo.call()',
+        '\tredo.callv([1])',
+        '\tu.add_do_method(done.bind(1))',
+        '\tvar undo := done',
+        '\tu.add_do_method(undo.bind(1))',
+      ].join('\n'),
+    });
+    expect(targets(graph, 'run', 'references')).toEqual([]);
+    expect(targets(graph, 'run', 'calls')).toEqual([]);
+  });
+});
+
+describe('a scene\'s instance', () => {
+  const callers = (graph: CodeGraph, file: string, method: string) => {
+    const target = graph.getNodesInFile(file).find((n) => n.name === method && n.kind === 'method')!;
+    return graph.getCallers(target.id).filter((c) => c.edge.kind === 'calls').map((c) => c.node.name).sort();
+  };
+  const point = 'extends Control\nfunc initiate() -> void:\n\tpass';
+  const scene = (root: string | null, extra: string[] = []) => [
+    '[gd_scene format=3]',
+    ...(root ? [`[ext_resource type="Script" path="res://${root}" id="1"]`] : []),
+    '[ext_resource type="Script" path="res://child.gd" id="2"]',
+    '[node name="Point" type="Control"]',
+    ...(root ? ['script = ExtResource("1")'] : []),
+    '[node name="Child" type="Control" parent="."]',
+    'script = ExtResource("2")',
+    ...extra,
+  ].join('\n');
+  const caller = [
+    'extends Node',
+    'const POINT = preload("res://point.tscn")',
+    'func from_constant() -> void:',
+    '\tPOINT.instantiate().initiate()',
+    'func from_preload() -> void:',
+    '\tpreload("res://point.tscn").instantiate().initiate()',
+    'func from_local() -> void:',
+    '\tvar p := POINT.instantiate()',
+    '\tp.initiate()',
+    'func on_scene() -> void:',
+    '\tPOINT.initiate()',
+  ].join('\n');
+
+  it('is an instance of the script on its root node', async () => {
+    const graph = await index({
+      'project.godot': '[application]',
+      'point.tscn': scene('point.gd'),
+      'point.gd': point,
+      'child.gd': point,
+      'caller.gd': caller,
+    });
+    expect(callers(graph, 'point.gd', 'initiate')).toEqual(['from_constant', 'from_local', 'from_preload']);
+    expect(callers(graph, 'child.gd', 'initiate')).toEqual([]);
+  });
+
+  it('reaches the root script of a scene its root instances', async () => {
+    const graph = await index({
+      'project.godot': '[application]',
+      'base.tscn': scene('point.gd'),
+      'point.tscn': [
+        '[gd_scene format=3]',
+        '[ext_resource type="PackedScene" path="res://base.tscn" id="1"]',
+        '[node name="Point" instance=ExtResource("1")]',
+      ].join('\n'),
+      'point.gd': point,
+      'child.gd': point,
+      'caller.gd': caller,
+    });
+    expect(callers(graph, 'point.gd', 'initiate')).toEqual(['from_constant', 'from_local', 'from_preload']);
+  });
+
+  it('has no edge when the root has no script, whatever a child runs', async () => {
+    const graph = await index({
+      'project.godot': '[application]',
+      'point.tscn': scene(null),
+      'child.gd': point,
+      'caller.gd': caller,
+    });
+    expect(callers(graph, 'child.gd', 'initiate')).toEqual([]);
+  });
+});
