@@ -19,6 +19,30 @@ afterAll(() => {
 });
 
 describe('Lua locals', () => {
+  it.each(['callback', 'value, callback, ...', '\n  callback\n'])(
+    'does not resolve a call through a function parameter (%s) to an unrelated global (#3927)', async (parameters) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-param-'));
+      roots.push(root);
+      fs.writeFileSync(path.join(root, 'caller.lua'), `function run_task(${parameters}) return callback() end
+function run_global(other_callback) return callback() end
+`);
+      fs.writeFileSync(path.join(root, 'other.lua'), 'function callback() return 42 end\n');
+      const cg = await CodeGraph.init(root, { index: true });
+      try {
+        const nodes = cg.getNodesInFile('caller.lua');
+        const runTask = nodes.find((n) => n.name === 'run_task')!;
+        const runGlobal = nodes.find((n) => n.name === 'run_global')!;
+        const callback = cg.getNodesInFile('other.lua').find((n) => n.name === 'callback')!;
+        expect(runTask).toBeDefined();
+        expect(runGlobal).toBeDefined();
+        expect(callback).toBeDefined();
+        expect(cg.getOutgoingEdgesFrom([runTask.id], ['calls'])).toEqual([]);
+        expect(cg.getOutgoingEdgesFrom([runGlobal.id], ['calls']).map((e) => e.target)).toEqual([callback.id]);
+      } finally {
+        cg.close();
+      }
+    });
+
   it('are invisible outside their file; globals are not', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-local-'));
     roots.push(root);

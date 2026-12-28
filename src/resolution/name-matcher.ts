@@ -39656,6 +39656,12 @@ function matchReferenceInner(
 
   // A bare Lua call through a `local` alias reaches what the alias names.
   if ((ref.language === 'lua' || ref.language === 'luau') && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*$/.test(ref.referenceName)) {
+    // A function parameter shadows both file-local aliases and globals of its
+    // name. Lua signatures contain only the parameter list, including for a
+    // function whose declaration and call are on the same line (#3927).
+    const caller = context.getNodeById?.(ref.fromNodeId);
+    if (ref.language === 'lua' && (caller?.kind === 'function' || caller?.kind === 'method') &&
+        caller.signature?.slice(1, -1).split(',').some((p) => p.trim() === ref.referenceName)) return null;
     const aliased = luaAliasTarget(ref, context);
     if (aliased !== undefined) return aliased;
     // `ipairs(t)` is Lua's, unless the file defines its own: telescope's 122
