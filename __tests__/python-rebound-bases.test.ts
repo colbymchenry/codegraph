@@ -225,6 +225,57 @@ const LOOKED_UP: Record<string, Record<string, string>> = {
   },
 };
 
+const SUB = '\n\nclass Sub(Base):\n    pass\n\n\ndef use():\n    Sub.make()\n';
+const MAKES = '    @classmethod\n    def make(cls):\n        return cls()\n';
+
+/** A base imported from a module of the project that has it from outside, in a project with a `Base` of its own. */
+const PASSED_ON: Record<string, Record<string, string>> = {
+  'by one module': { 'app/db.py': 'from acme import Base\n', 'app/sub.py': `from app.db import Base${SUB}` },
+  'by two modules': { 'app/db.py': 'from acme import Base\n', 'app/api.py': 'from .db import Base\n', 'app/sub.py': `from .api import Base${SUB}` },
+  'by a package': { 'app/db/__init__.py': 'from .core import Base\n', 'app/db/core.py': 'from acme.orm import Base\n', 'app/sub.py': `from app.db import Base${SUB}` },
+  'under another name': { 'app/db.py': 'from acme import Model as Base\n', 'app/sub.py': `from app.db import Base${SUB}` },
+  'from either of two packages': { 'app/db.py': 'try:\n    from acme import Base\nexcept ImportError:\n    from acme_old import Base\n', 'app/sub.py': `from app.db import Base${SUB}` },
+  'to a class in a function': { 'app/db.py': 'from acme import Base\n', 'app/sub.py': 'def use():\n    from app.db import Base\n    class Sub(Base):\n        pass\n    Sub.make()\n' },
+};
+
+/** The same where a module on the way, or the file, could mean the project's class: the link stays. */
+const NOT_PASSED_ON: Record<string, Record<string, string>> = {
+  'the module has it from the project': { 'app/db.py': 'from lib.storage import Base\n', 'app/sub.py': `from app.db import Base${SUB}` },
+  'the module falls back on it': { 'app/db.py': 'try:\n    from acme import Base\nexcept ImportError:\n    from lib.storage import Base\n', 'app/sub.py': `from app.db import Base${SUB}` },
+  'the file falls back on it': { 'app/db.py': 'from acme import Base\n', 'app/sub.py': `try:\n    from app.db import Base\nexcept ImportError:\n    from lib.storage import Base${SUB}` },
+  'the module star-imports it after': { 'app/db.py': 'from acme import Base\nfrom lib.storage import *\n', 'app/sub.py': `from app.db import Base${SUB}` },
+  'the file star-imports it after': { 'app/db.py': 'from acme import Base\n', 'app/sub.py': `from app.db import Base\nfrom lib.storage import *${SUB}` },
+};
+
+describe('a Python base a module of the project passes on', () => {
+  const read = async (files: Record<string, string>) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-py-passed-on-'));
+    let graph: CodeGraph | undefined;
+    try {
+      for (const [rel, text] of Object.entries({ 'app/__init__.py': '', 'lib/storage.py': `class Base:\n${MAKES}`, 'lib/other.py': `class Other:\n${MAKES}`, ...files })) {
+        fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+        fs.writeFileSync(path.join(dir, rel), text);
+      }
+      graph = await CodeGraph.init(dir, { index: true });
+      const to = (id: string, kind: string) => graph!.getOutgoingEdges(id).filter((e) => e.kind === kind)
+        .map((e) => graph!.getNode(e.target)!).filter((n) => n.kind !== 'function').map((n) => `${n.filePath}:${n.name}`);
+      const own = graph.getNodesInFile('app/sub.py');
+      return { bases: to(own.find((n) => n.name === 'Sub' && n.kind === 'class')!.id, 'extends'), calls: to(own.find((n) => n.name === 'use')!.id, 'calls') };
+    } finally {
+      graph?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it.each(Object.keys(PASSED_ON))('is no class of another file when it comes from outside: %s', async (name) => {
+    expect(await read(PASSED_ON[name]!)).toEqual({ bases: [], calls: [] });
+  });
+
+  it.each(Object.keys(NOT_PASSED_ON))('keeps its class: %s', async (name) => {
+    expect(await read(NOT_PASSED_ON[name]!)).toEqual({ bases: ['lib/storage.py:Base'], calls: ['lib/storage.py:make'] });
+  });
+});
+
 describe('a Python base looked up while the file runs', () => {
   it.each(Object.keys(LOOKED_UP))('keeps its class: %s', async (name) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-py-looked-up-'));
