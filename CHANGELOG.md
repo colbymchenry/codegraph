@@ -123,6 +123,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Luau function signatures no longer show a comment as the return type (re-index such projects to pick it up).
 - Indexing PHP no longer fails with “Maximum call stack size exceeded” when classes in one file use different capitalization for the same method name and a call targets a class without that method.
 - Indexing no longer fails on calls inside Kotlin types or their extensions when the type name matches a built-in JavaScript property (re-index such projects to pick it up).
+- In TypeScript, a call through a class field typed with `Pick`, `Omit`, `Partial`, `Required` or `Readonly` of a class, written in place or through a type alias, now counts as a caller of that class's method; re-index a project to pick these up.
 - A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
 - Looking up a function again right after an edit no longer shows another function’s code under its name.
 - Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
