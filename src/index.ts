@@ -1928,10 +1928,9 @@ export class CodeGraph {
         }
         this.resolver.clearStagedCallerSources();
 
-        // Types read from OTHER files — a Python factory's return, a base
-        // class's `__init__`, the type a TS/JS callee's signature gives its
-        // callback's parameter — change with a body-only edit the definition
-        // delta above cannot see. Re-open the edges whose answer was read from a
+        // Edits can change a Python factory's return type, a base class's
+        // `__init__`, a TS/JS callback parameter type or Lua module() exports
+        // without changing definitions. Re-open the edges read from a
         // touched file, and retry the failed Python attribute calls in files
         // that import one; both resolve right here. After the orphan sweep, so
         // the import edges this sync created (a caller whose `from f import
