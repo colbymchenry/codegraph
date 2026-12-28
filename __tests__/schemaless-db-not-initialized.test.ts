@@ -14,10 +14,11 @@ import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { DatabaseSync } = require('node:sqlite');
+import { DatabaseSync } from 'node:sqlite';
 import { CodeGraph } from '../src';
-import { isInitialized, findNearestCodeGraphRoot, resolveServerRoot, planFrontload, hasSchemalessDb, hasForeignDbFile } from '../src/directory';
+import { removeDatabaseFiles } from '../src/db';
+import { isInitialized, findNearestCodeGraphRoot, resolveServerRoot, planFrontload, hasSchemalessDb, hasForeignDbFile, getCodeGraphDir } from '../src/directory';
+import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { ToolHandler } from '../src/mcp/tools';
 
 // A configurable `fs`, so a test can watch which files the probe opens.
@@ -26,11 +27,21 @@ vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
 function run(cwd: string, args: string[]) {
-  const r = spawnSync(process.execPath, [BIN, ...args], {
+  const r = spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, BIN, ...args], {
     cwd,
     encoding: 'utf-8',
-    env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_WASM_RELAUNCHED: '1', NO_COLOR: '1' },
+    timeout: 45_000,
+    killSignal: 'SIGKILL',
+    windowsHide: true,
+    env: {
+      ...process.env,
+      CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_QUERY_POOL_SIZE: '0',
+      CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_UPDATE_CHECK: '1', CODEGRAPH_NO_WATCHDOG: '1', NO_COLOR: '1',
+      CODEGRAPH_PARALLEL_RESOLVE_MIN: '0', CODEGRAPH_NO_PARALLEL_RESOLVE: '1',
+    },
   });
+  if (r.error) throw r.error;
+  if (r.signal) throw new Error(`CodeGraph exited with ${r.signal}\n${r.stdout ?? ''}${r.stderr ?? ''}`);
   return { status: r.status, out: (r.stdout ?? '') + (r.stderr ?? '') };
 }
 
@@ -56,8 +67,11 @@ async function indexProject(dir: string): Promise<void> {
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'src', 'a.py'), 'def alpha(x):\n    return beta(x) + 1\n\ndef beta(x):\n    return x * 2\n');
   const cg = CodeGraph.initSync(dir);
-  await cg.indexAll();
-  cg.close();
+  try {
+    await cg.indexAll();
+  } finally {
+    cg.close();
+  }
 }
 
 describe('a schema-less codegraph.db is not an initialized project (#1895)', () => {
@@ -234,4 +248,245 @@ describe('a schema-less codegraph.db is not an initialized project (#1895)', () 
       }
     }
   });
+});
+
+describe('codegraph index with an explicit project path', () => {
+  const timeout = 60_000;
+  const graphNames = 'SELECT name FROM nodes WHERE kind = \'function\' ORDER BY name';
+  const originalGraph = [{ name: 'alpha' }, { name: 'beta' }];
+  let root: string;
+  let project: string;
+  let indexDir: string;
+  let dbPath: string;
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-index-inspection-')));
+    project = path.join(root, process.platform === 'win32' ? 'project % #' : 'project % # ?');
+    indexDir = getCodeGraphDir(project);
+    dbPath = path.join(indexDir, 'codegraph.db');
+    fs.mkdirSync(project);
+  });
+
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  async function prepareGraph() {
+    await indexProject(project);
+    fs.writeFileSync(path.join(project, 'src', 'a.py'), 'def replacement():\n    return 42\n');
+  }
+
+  function readRows(sql: string) {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db.prepare(sql).all();
+    } finally {
+      db.close();
+    }
+  }
+
+  function databaseIdentity() {
+    const stat = fs.statSync(dbPath, { bigint: true, throwIfNoEntry: false });
+    return stat && { dev: stat.dev, ino: stat.ino };
+  }
+
+  function expectReleasedLocks() {
+    expect.soft(fs.readdirSync(indexDir).filter(name => /^(?:writer\.pid|rebuild\.pid|codegraph\.lock)(?:\.|$)/i.test(name))).toEqual([]);
+  }
+
+  function expectRefusal(result: ReturnType<typeof run>, identity: ReturnType<typeof databaseIdentity>) {
+    expect.soft(result.status, result.out).toBe(1);
+    expect.soft(result.out).not.toMatch(/\bDone\b/);
+    expect.soft(result.out).toMatch(/could not rebuild the index/i);
+    expect.soft(result.out).toMatch(/check access and retry/i);
+    expect.soft(result.out).toMatch(/stop all writers.*move .* aside.*codegraph init/i);
+    expect.soft(result.out).toContain(indexDir);
+    expect.soft(result.out).not.toMatch(/(?:delete|remove) the .*directory|--force/i);
+    expect.soft(databaseIdentity()).toEqual(identity);
+    expectReleasedLocks();
+  }
+
+  it.each([
+    ['rollback journal', 'delete', 'EXCLUSIVE'],
+    ['WAL', 'wal', 'IMMEDIATE'],
+  ] as const)('preserves a committed graph while a %s write transaction is active', async (_label, mode, lock) => {
+    await prepareGraph();
+    expect(readRows(graphNames)).toEqual(originalGraph);
+    const db = new DatabaseSync(dbPath);
+    let result: ReturnType<typeof run>;
+    const identity = databaseIdentity();
+    let committedName = 'alpha';
+    try {
+      expect(db.prepare(`PRAGMA journal_mode = ${mode}`).get()).toEqual({ journal_mode: mode });
+      if (mode === 'wal') {
+        db.exec('PRAGMA wal_autocheckpoint = 0');
+        committedName = 'committedWal';
+        expect(db.prepare("UPDATE nodes SET name = ? WHERE name = 'alpha'").run(committedName).changes).toBe(1);
+        expect(fs.statSync(dbPath + '-wal').size).toBeGreaterThan(32);
+      }
+      db.exec(`BEGIN ${lock}`);
+      try {
+        expect(db.prepare("UPDATE nodes SET name = 'uncommitted' WHERE name = ?").run(committedName).changes).toBe(1);
+        result = run(root, ['index', project]);
+      } finally {
+        expect.soft(() => db.exec('ROLLBACK')).not.toThrow();
+      }
+    } finally {
+      db.close();
+    }
+    expectRefusal(result, identity);
+    expect.soft(readRows(graphNames)).toEqual(mode === 'wal'
+      ? [{ name: 'beta' }, { name: committedName }]
+      : originalGraph);
+  }, timeout);
+
+  const canDenyAccess = process.platform !== 'win32' && process.getuid?.() !== 0;
+  it.runIf(canDenyAccess).each([
+    ['unreadable', 0o000],
+    ['unwritable', 0o444],
+  ] as const)('preserves an %s graph in a writable index directory', async (label, deniedMode) => {
+    await prepareGraph();
+    expect(readRows(graphNames)).toEqual(originalGraph);
+    fs.accessSync(indexDir, fs.constants.W_OK);
+    const identity = databaseIdentity();
+    const mode = fs.statSync(dbPath).mode & 0o777;
+    fs.chmodSync(dbPath, deniedMode);
+    let result: ReturnType<typeof run>;
+    try {
+      if (label === 'unwritable') fs.accessSync(dbPath, fs.constants.R_OK);
+      const deniedAccess = label === 'unreadable' ? fs.constants.R_OK : fs.constants.W_OK;
+      expect(() => fs.accessSync(dbPath, deniedAccess)).toThrow();
+      result = run(root, ['index', project]);
+    } finally {
+      if (fs.existsSync(dbPath)) fs.chmodSync(dbPath, mode);
+    }
+    expectRefusal(result, identity);
+    expect.soft(readRows(graphNames)).toEqual(originalGraph);
+  }, timeout);
+
+  it('preserves an independent SQLite database with a nodes table', () => {
+    fs.mkdirSync(indexDir);
+    fs.writeFileSync(path.join(project, 'a.py'), 'def replacement():\n    return 42\n');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("CREATE TABLE nodes (name TEXT); INSERT INTO nodes VALUES ('independent data')");
+    } finally {
+      db.close();
+    }
+    const identity = databaseIdentity();
+    const result = run(root, ['index', project]);
+    expectRefusal(result, identity);
+    expect.soft(readRows('SELECT name FROM nodes')).toEqual([{ name: 'independent data' }]);
+  }, timeout);
+
+  it.each(['missing', 'replaced'] as const)('refuses a database that is %s after schema inspection', async (change) => {
+    await prepareGraph();
+    const oldDb = path.join(indexDir, 'original.db');
+    const replacementDb = path.join(indexDir, 'replacement.db');
+    if (change === 'replaced') {
+      fs.copyFileSync(dbPath, replacementDb);
+      const db = new DatabaseSync(replacementDb);
+      try {
+        db.exec("UPDATE nodes SET name = 'differentGraph' WHERE name = 'alpha'");
+      } finally {
+        db.close();
+      }
+    }
+
+    let changed = false;
+    const close = DatabaseSync.prototype.close;
+    const probe = vi.spyOn(DatabaseSync.prototype, 'close').mockImplementation(function (this: DatabaseSync) {
+      close.call(this);
+      if (changed || !fs.existsSync(path.join(indexDir, 'codegraph.lock'))) return;
+      changed = true;
+      fs.renameSync(dbPath, oldDb);
+      if (change === 'replaced') fs.renameSync(replacementDb, dbPath);
+    });
+    try {
+      await expect(CodeGraph.recreate(project).then(cg => cg.close())).rejects.toThrow(/database .*changed/i);
+    } finally {
+      probe.mockRestore();
+    }
+    expect(changed).toBe(true);
+    expectReleasedLocks();
+    if (change === 'replaced') {
+      expect(readRows(graphNames)).toEqual([{ name: 'beta' }, { name: 'differentGraph' }]);
+      fs.rmSync(dbPath);
+    }
+    expect(fs.existsSync(dbPath)).toBe(false);
+    fs.renameSync(oldDb, dbPath);
+    expect(readRows(graphNames)).toEqual(originalGraph);
+  }, timeout);
+
+  it('rechecks the database after a Windows removal retry', async () => {
+    await prepareGraph();
+    const oldDb = path.join(indexDir, 'original.db');
+    const replacementDb = path.join(indexDir, 'replacement.db');
+    fs.copyFileSync(dbPath, replacementDb);
+    const replacement = fs.statSync(replacementDb, { bigint: true });
+    const remove = fs.rmSync;
+    let attempts = 0;
+    const unlink = vi.spyOn(fs, 'rmSync').mockImplementation((file, options) => {
+      if (file === dbPath && ++attempts === 1) {
+        fs.renameSync(dbPath, oldDb);
+        fs.renameSync(replacementDb, dbPath);
+        throw Object.assign(new Error('The database is in use'), { code: 'EBUSY' });
+      }
+      remove(file, options);
+    });
+
+    // Exercise the Windows retry logic without depending on file sharing
+    // behavior or scheduling a competing process.
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+      expect(() => removeDatabaseFiles(dbPath, { heldRetryMs: 1_000, verifyReplacement: true }))
+        .toThrow(/database .*changed/i);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      unlink.mockRestore();
+    }
+    expect(attempts).toBe(1);
+    expect(databaseIdentity()).toEqual({ dev: replacement.dev, ino: replacement.ino });
+    expect(readRows(graphNames)).toEqual(originalGraph);
+  }, timeout);
+
+  it('preserves committed WAL data when the main database cannot be removed', async () => {
+    await prepareGraph();
+    const identity = databaseIdentity();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("PRAGMA wal_autocheckpoint = 0; UPDATE nodes SET name = 'committedWal' WHERE name = 'alpha'");
+      const walSize = fs.statSync(dbPath + '-wal').size;
+      expect(walSize).toBeGreaterThan(32);
+
+      const remove = fs.rmSync;
+      const probe = vi.spyOn(fs, 'rmSync').mockImplementation((file, options) => {
+        if (file === dbPath) throw Object.assign(new Error('Could not remove database file'), { code: 'EIO' });
+        remove(file, options);
+      });
+      try {
+        await expect(CodeGraph.recreate(project).then(cg => cg.close())).rejects.toThrow(/check access and retry/i);
+        expect(probe.mock.calls.map(([file]) => file)).not.toContain(dbPath + '-wal');
+        expect(probe.mock.calls.map(([file]) => file)).not.toContain(dbPath + '-shm');
+      } finally {
+        probe.mockRestore();
+      }
+      expect(databaseIdentity()).toEqual(identity);
+      expect(fs.statSync(dbPath + '-wal').size).toBe(walSize);
+      expect(readRows(graphNames)).toEqual([{ name: 'beta' }, { name: 'committedWal' }]);
+      expectReleasedLocks();
+    } finally {
+      db.close();
+    }
+    expect(readRows(graphNames)).toEqual([{ name: 'beta' }, { name: 'committedWal' }]);
+  }, timeout);
+
+  it('rebuilds a healthy graph from the current source', async () => {
+    await prepareGraph();
+    expect(readRows(graphNames)).toEqual(originalGraph);
+    const result = run(root, ['index', project]);
+    expect(result.status, result.out).toBe(0);
+    expect(result.out).toMatch(/\bDone\b/);
+    expect(readRows(graphNames)).toEqual([{ name: 'replacement' }]);
+    expectReleasedLocks();
+  }, timeout);
 });

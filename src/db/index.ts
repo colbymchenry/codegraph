@@ -7,9 +7,11 @@
 import { SqliteDatabase, SqliteBackend, createDatabase } from './sqlite-adapter';
 import * as fs from 'fs';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
-import { getCodeGraphDir, statInode } from '../directory';
+import { getCodeGraphDir, inspectCodeGraphRemovalSchema, statInode } from '../directory';
+import { loadNodeSqlite } from './node-sqlite';
 import { toDatabaseOpenError } from './open-error';
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
@@ -1023,6 +1025,38 @@ export function getDatabasePath(projectRoot: string): string {
   return path.join(getCodeGraphDir(projectRoot), DATABASE_FILENAME);
 }
 
+function assertSameDatabase(dbPath: string, expected: fs.BigIntStats): void {
+  const current = fs.statSync(dbPath, { bigint: true, throwIfNoEntry: false });
+  if (!current?.isFile() || current.dev !== expected.dev || current.ino !== expected.ino ||
+      current.birthtimeNs !== expected.birthtimeNs) {
+    throw new Error(`The database at ${dbPath} changed during rebuild verification.`);
+  }
+}
+
+function assertDatabaseCanBeReplaced(dbPath: string, expected: fs.BigIntStats): void {
+  assertSameDatabase(dbPath, expected);
+  fs.accessSync(dbPath, fs.constants.R_OK | fs.constants.W_OK);
+  if (inspectCodeGraphRemovalSchema(dbPath, expected) !== 'schema') {
+    throw new Error(`Could not verify ${dbPath} as a CodeGraph database.`);
+  }
+  assertSameDatabase(dbPath, expected);
+
+  // Use SQLite's own locking on the existing file. A read-only connection
+  // can see a WAL database's schema even while another connection is writing.
+  const uri = pathToFileURL(dbPath);
+  uri.searchParams.set('mode', 'rw');
+  const { DatabaseSync } = loadNodeSqlite();
+  const db = new DatabaseSync(uri.href);
+  try {
+    db.exec('BEGIN IMMEDIATE; ROLLBACK');
+  } finally {
+    db.close();
+  }
+  // Close the SQLite handle before unlinking so it cannot block Windows.
+  assertSameDatabase(dbPath, expected);
+  fs.accessSync(dbPath, fs.constants.R_OK | fs.constants.W_OK);
+}
+
 /**
  * Delete a database file and its WAL sidecars (`-wal`/`-shm`).
  *
@@ -1047,14 +1081,21 @@ export function getDatabasePath(projectRoot: string): string {
  * passes it: a server that holds the project only to read it (another
  * session's in-process fallback) has no writer lock for the rebuild to wait
  * on, and closes the database within about a second of seeing the rebuild.
+ *
+ * With `verifyReplacement`, require the original CodeGraph database and a
+ * successful SQLite write-lock probe before each unlink attempt.
  */
-export function removeDatabaseFiles(dbPath: string, opts: { heldRetryMs?: number } = {}): void {
-  // The main DB file first — its removal is the operation that must succeed (or
-  // report why it couldn't). force:true treats an already-missing file as done.
+export function removeDatabaseFiles(
+  dbPath: string,
+  opts: { heldRetryMs?: number; verifyReplacement?: boolean } = {},
+): void {
+  // Remove the WAL sidecars only after the main DB's removal succeeds.
+  const expected = opts.verifyReplacement ? fs.statSync(dbPath, { bigint: true }) : undefined;
   const deadline = Date.now() + (process.platform === 'win32' ? opts.heldRetryMs ?? 0 : 0);
   for (;;) {
+    if (expected) assertDatabaseCanBeReplaced(dbPath, expected);
     try {
-      fs.rmSync(dbPath, { force: true });
+      fs.rmSync(dbPath, { force: !expected });
       break;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code ?? '';

@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- `codegraph index` preserves an existing database when it cannot verify the database or another process is writing to it.
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
 - Sync preserves existing symbols when it cannot inspect files or directories because of permissions and reports which paths need attention.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
