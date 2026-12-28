@@ -224,13 +224,15 @@ export class ResolverPool {
    * otherwise. `CODEGRAPH_RESOLVE_WORKERS` overrides the computed size
    * (0 disables the pool; values are capped at 16). `beforeStart` runs once the
    * pool is going to start, before any worker opens the database.
+   * `moduleConfigFiles` collects paths read by workers across the run.
    */
   static tryCreate(
     dbPath: string,
     projectRoot: string,
     frameworks?: readonly string[],
     worth?: number,
-    beforeStart?: () => void
+    beforeStart?: () => void,
+    moduleConfigFiles?: Set<string>
   ): ResolverPool | null {
     if (process.env.CODEGRAPH_NO_PARALLEL_RESOLVE === '1') return null;
     const workerScript = path.join(__dirname, 'resolver-worker.js');
@@ -258,13 +260,20 @@ export class ResolverPool {
     if (size === null) return null;
     beforeStart?.();
     try {
-      return new ResolverPool(workerScript, dbPath, projectRoot, size, frameworks);
+      return new ResolverPool(workerScript, dbPath, projectRoot, size, frameworks, moduleConfigFiles);
     } catch {
       return null;
     }
   }
 
-  private constructor(workerScript: string, dbPath: string, projectRoot: string, size: number, frameworks?: readonly string[]) {
+  private constructor(
+    workerScript: string,
+    dbPath: string,
+    projectRoot: string,
+    size: number,
+    frameworks?: readonly string[],
+    moduleConfigFiles?: Set<string>
+  ) {
     for (let i = 0; i < size; i++) {
       const worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
       const started = workerStarted(worker);
@@ -279,7 +288,19 @@ export class ResolverPool {
       ready.catch(() => undefined);
       this.failStarts.push(readyReject);
       const pw: PoolWorker = { worker, ready, started, busy: 0 };
-      worker.on('message', (msg: { type: string; id?: number; message?: string; edges?: Edge[]; ms?: number } & Partial<ChunkResult>) => {
+      worker.on('message', (msg: {
+        type: string;
+        id?: number;
+        message?: string;
+        edges?: Edge[];
+        ms?: number;
+        moduleConfigFiles?: string[];
+      } & Partial<ChunkResult>) => {
+        // Config reads belong to the whole run. A speculative chunk can be
+        // retried on warm workers, and synthesis passes can share their caches.
+        if (moduleConfigFiles && msg.moduleConfigFiles) {
+          for (const file of msg.moduleConfigFiles) moduleConfigFiles.add(file);
+        }
         if (msg.type === 'ready') {
           readyResolve();
         } else if (msg.type === 'result' && msg.id !== undefined) {

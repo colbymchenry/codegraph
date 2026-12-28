@@ -2965,6 +2965,13 @@ export class ReferenceResolver {
     };
   }
 
+  /** Drain the config paths read by a worker since its last successful result. */
+  takeModuleConfigFiles(): string[] {
+    const files = [...this.moduleConfigFiles];
+    this.moduleConfigFiles.clear();
+    return files;
+  }
+
   /**
    * The resolver's live ResolutionContext — resolver-pool workers use it to
    * run synthesis passes against their own read-only connection.
@@ -3080,6 +3087,7 @@ export class ReferenceResolver {
     // (two sequential batches of a Kotlin project of 142,000 refs). A pool
     // engaged mid-loop keeps the loop running while it boots as well.
     let pool: ResolverPool | null = null;
+    const workerModuleConfigFiles = new Set<string>();
     let poolReady = false;
     // True once pool creation has been attempted by EITHER engage site (the
     // start before the first batch, at or near the ref-count gate, or the
@@ -3096,7 +3104,8 @@ export class ReferenceResolver {
         this.projectRoot,
         parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
         worth,
-        parallel.beforePool
+        parallel.beforePool,
+        workerModuleConfigFiles
       );
       if (p && parallel.shareFrameworks) {
         const scans = this.projectScans();
@@ -3533,6 +3542,8 @@ export class ReferenceResolver {
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] callback-synthesis: ${Date.now() - tSynth}ms`);
     } finally {
       if (pool) await pool.destroy().catch(() => undefined);
+      // Workers can report in any order. Stamp their paths in a stable order.
+      for (const file of [...workerModuleConfigFiles].sort()) this.moduleConfigFiles.add(file);
     }
 
     if (loopProf) {
