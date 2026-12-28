@@ -35,6 +35,7 @@ Language support is automatic from the file extension — there's nothing to con
 | Lua | `.lua` | Full support (functions, methods, locals, `require` imports, call edges) |
 | R | `.R`, `.r` | Full support (functions, S4/R5/R6 classes with methods, `library`/`require` imports, `source()` file references, call edges) |
 | Luau | `.luau` | Full support (Lua, plus typed signatures, `type` aliases, Roblox `require`) |
+| Slint | `.slint` | Components, globals, interfaces, structs, enums, properties, callbacks, functions, imports, re-exports and call edges |
 | CFML | `.cfc`, `.cfm`, `.cfs` | Full support (tag-based `<cfcomponent>` / `<cffunction>` and script `component { ... }` styles, `extends` / `implements`, embedded `<cfscript>`, call edges) |
 | COBOL | `.cbl`, `.cob`, `.cpy` | Full support (programs, sections and paragraphs with PERFORM / GO TO calls, `CALL 'literal'` cross-program calls, COPY copybooks including standalone `.cpy` files, DATA DIVISION records and fields, EXEC CICS LINK / XCTL and EXEC SQL INCLUDE targets; fixed and free format) |
 | Visual Basic .NET | `.vb` | Full support (classes, Modules, interfaces, structures, enums, properties, events, `Declare` P/Invoke, `Handles` / `WithEvents`, `Inherits` / `Implements` edges, call edges, LINQ) |

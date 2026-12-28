@@ -2460,6 +2460,7 @@ export class TreeSitterExtractor {
       parentNode.kind === 'trait' ||
       parentNode.kind === 'enum' ||
       parentNode.kind === 'module' ||
+      (parentNode.kind === 'component' && parentNode.language === 'slint') ||
       // A Java / Kotlin enum constant with a body of its own (see extractEnum).
       parentNode.kind === 'enum_member'
     );
