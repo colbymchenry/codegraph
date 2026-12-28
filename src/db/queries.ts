@@ -6242,6 +6242,10 @@ export class QueryBuilder {
   // Statistics
   // ===========================================================================
 
+  getNodeCount(): number {
+    return (this.db.prepare('SELECT COUNT(*) AS nodes FROM nodes').get() as { nodes: number }).nodes;
+  }
+
   /**
    * Lightweight (nodes, edges) count snapshot. Used around an index/sync
    * run to compute true additions across extraction + resolution +

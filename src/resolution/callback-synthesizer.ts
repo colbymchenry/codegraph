@@ -5482,7 +5482,13 @@ export async function synthesizeCallbackEdges(
   // A live resolver pool to fan the independent passes across (structural type
   // so this file never imports the pool — resolver-worker imports THIS file).
   // Null/omitted → the sequential path, byte-identical to the pool path.
-  pool?: { runSynthPass(name: string): Promise<{ edges: Edge[]; ms: number }>; readonly size?: number } | null,
+  // `stage` is a sync's pool: `queries` is a private overlay the workers can't
+  // see, so they are handed the edges it holds before the first pass runs.
+  pool?: {
+    runSynthPass(name: string): Promise<{ edges: Edge[]; ms: number }>;
+    stage?(edges: Edge[]): void;
+    readonly size?: number;
+  } | null,
   // WAL-valve writer backstop (WalCheckpointValve.backpressure), called at
   // pool-idle points in the edge-insert loops below — the passes themselves
   // only read; every write in this function happens with the pool idle.
@@ -5580,6 +5586,7 @@ export async function synthesizeCallbackEdges(
     await foldIfOver();
   }
   await yieldToLoop(); __mark('goImplements');
+  pool?.stage?.([...goMethodContains, ...goImpl]);
 
   // Run the independent passes (see SYNTH_PASSES). Their results are merged in
   // REGISTRY ORDER below regardless of execution order, and none of their edges
@@ -5616,9 +5623,10 @@ export async function synthesizeCallbackEdges(
   // take the index with it (the #1212 failure class). Below it, a worker
   // failure is more likely a transient crash than a memory ceiling, and the
   // main-thread retry keeps coverage. Skipping loses only that pass's
-  // synthesized edges; the index still completes.
+  // synthesized edges; the index still completes. A sync always retries: with
+  // no pool it runs every pass on the main thread whatever the size, and a pass
+  // it skipped would take away edges the index has.
   const MAIN_RETRY_MAX_NODES = 1_500_000;
-  const graphNodes = queries.getNodeAndEdgeCount().nodes;
 
   // Files whose text could feed a pass (inputs that produce NO edges included,
   // e.g. an over-cap channel: deleting one may make the full pass viable). It
@@ -5646,6 +5654,9 @@ export async function synthesizeCallbackEdges(
   let inputs: string[] | null = null;
 
   if (pool && gatedIn.length > 1) {
+    // A worker's death fails every lane at once. Their passes then run here one
+    // after another, as with no pool, not with all their data in memory together.
+    let retries: Promise<void> = Promise.resolve();
     const runPooled = async (i: number): Promise<void> => {
       const pass = SYNTH_PASSES[i]!;
       try {
@@ -5653,6 +5664,7 @@ export async function synthesizeCallbackEdges(
         passEdges[i] = out.edges;
         markPass(pass.name, out.ms);
       } catch (err) {
+        const graphNodes = pool.stage ? 0 : queries.getNodeAndEdgeCount().nodes;
         if (graphNodes > MAIN_RETRY_MAX_NODES) {
           // Worker died at a scale where the main-thread retry is a process
           // OOM risk: skip the pass, keep the index alive, and say so.
@@ -5664,7 +5676,7 @@ export async function synthesizeCallbackEdges(
         }
         // Worker-side failure (crash, OOM, unknown pass after a version
         // mismatch): retry this one pass on the main thread.
-        await runPassOnMain(i);
+        await (retries = retries.then(() => runPassOnMain(i)));
       }
     };
     // One pass per worker at a time, heaviest first. Handing every pass out

@@ -53,7 +53,7 @@ import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpre
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
 import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
-import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
+import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively, syncPoolWorthStarting, type SyncResolverPool } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
@@ -2965,6 +2965,19 @@ export class ReferenceResolver {
     };
   }
 
+  /** Note the files this resolver cannot read from here on: `previous` are those an earlier synthesis could not. */
+  trackSynthesisReads(previous: ReadonlySet<string> | undefined): void {
+    this.synthesisReadRetry = { previous, failures: new Set() };
+  }
+
+  /** Drain what trackSynthesisReads noted. */
+  takeSynthesisReadFailures(): string[] {
+    const failures = this.synthesisReadRetry?.failures;
+    const files = [...(failures ?? [])];
+    failures?.clear();
+    return files;
+  }
+
   /** Drain the config paths read by a worker since its last successful result. */
   takeModuleConfigFiles(): string[] {
     const files = [...this.moduleConfigFiles];
@@ -3036,8 +3049,13 @@ export class ReferenceResolver {
        * never wait on this thread's commits, nor its commits on their reads.
        */
       beforePool?: () => void;
+      /** A sync's pool: used in place of one of this run's own, and left running for the sync's next phase. */
+      shared?: SyncResolverPool;
     },
-    synthesize: boolean = true
+    synthesize: boolean = true,
+    // The references to resolve, in this order, rather than every pending one:
+    // resolveAndPersistListYielding's job, for a list worth the pool.
+    refs?: readonly UnresolvedReference[]
   ): Promise<ResolutionResult> {
     // Resolution runs on the indexer's MAIN thread, and the #850 liveness
     // watchdog SIGKILLs a process whose event loop stalls past its window (60s
@@ -3063,7 +3081,7 @@ export class ReferenceResolver {
 
     await this.warmCachesYielding(maybeYield);
 
-    const total = this.queries.getUnresolvedReferencesCount();
+    const total = refs ? refs.length : this.queries.getUnresolvedReferencesCount();
     let processed = 0;
     const aggregateStats = {
       total: 0,
@@ -3096,10 +3114,11 @@ export class ReferenceResolver {
     // tryCreate's sizing probes shouldn't re-run every batch on hosts that
     // declined.
     let poolEngageTried = false;
+    const shared = parallel?.shared;
     const createPool = (t0: number, why: string, worth?: number): ResolverPool | null => {
       poolEngageTried = true;
       if (!parallel) return null;
-      const p = ResolverPool.tryCreate(
+      const p = shared ? shared.start(worth) : ResolverPool.tryCreate(
         parallel.dbPath,
         this.projectRoot,
         parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
@@ -3112,6 +3131,7 @@ export class ReferenceResolver {
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] project scans: ${scans.cpp ? 'shared' : 'none'}`);
         if (scans.cpp) p.shareScans(scans);
       }
+      shared?.beginList();
       p?.ready().then(
         () => {
           poolReady = true;
@@ -3124,10 +3144,22 @@ export class ReferenceResolver {
       );
       return p;
     };
+    // The sync's pool with its workers up, or none: one that isn't by now stays down.
+    const adoptShared = async (from: SyncResolverPool): Promise<void> => {
+      pool = await from.settled();
+      poolReady = pool !== null;
+    };
     const startBeforeFirstBatch = parallel ? poolStartBeforeFirstBatch(total, parallel.shareFrameworks === true) : null;
     if (startBeforeFirstBatch) {
       pool = createPool(Date.now(), startBeforeFirstBatch === 'up-front' ? 'ref-count' : 'near-gate');
-      if (pool && startBeforeFirstBatch === 'up-front') await poolStartSettled(pool.ready());
+      if (pool && startBeforeFirstBatch === 'up-front') {
+        if (shared) await adoptShared(shared);
+        else await poolStartSettled(pool.ready());
+      }
+    } else if (shared?.started && shared.takesList(total)) {
+      // Running already: taken at once when its workers are up, and as soon as they are when not.
+      pool = createPool(Date.now(), 'shared');
+      if (shared.booted) await adoptShared(shared);
     }
     // Adaptive engagement bar (see the batch-loop hook): projected remaining
     // sequential settle above this boots the pool mid-loop. Boot is async and
@@ -3248,7 +3280,25 @@ export class ReferenceResolver {
     let afterRowId = 0;
     // Was the batch read last past the prerequisites?
     let readDependents = false;
+    // A list is taken in its own order, its prerequisites in one batch: none of
+    // them sees the edges of another, as when one thread resolves the list.
+    const lists = refs && {
+      prerequisites: refs.filter(ReferenceResolver.isPrerequisite),
+      rest: refs.filter((ref) => !ReferenceResolver.isPrerequisite(ref)),
+      at: 0,
+    };
+    const readNextListed = (list: NonNullable<typeof lists>): UnresolvedReference[] => {
+      if (prerequisites) {
+        prerequisites = false;
+        if (list.prerequisites.length > 0) return list.prerequisites;
+      }
+      readDependents = true;
+      const next = list.rest.slice(list.at, list.at + batchSize);
+      list.at += next.length;
+      return next;
+    };
     const readNextBatch = (): UnresolvedReference[] => {
+      if (lists) return readNextListed(lists);
       let next = this.queries.getUnresolvedReferencesBatchAfter(afterRowId, batchSize, prerequisites);
       if (next.length === 0 && prerequisites) {
         prerequisites = false;
@@ -3386,6 +3436,9 @@ export class ReferenceResolver {
         this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
         await maybeYield();
       }
+      // The workers advance their own at each chunk; this thread's next reader
+      // of supertypes may be a pass between two phases of a sync.
+      if (readEdge) this.advanceSupertypeGeneration();
       lp('insertEdges', tLp);
 
       // NOW fan the next batch out (if not already) — workers see exactly the
@@ -3541,9 +3594,9 @@ export class ReferenceResolver {
     buildDeferredIndexes();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] callback-synthesis: ${Date.now() - tSynth}ms`);
     } finally {
-      if (pool) await pool.destroy().catch(() => undefined);
+      if (pool && !shared) await pool.destroy().catch(() => undefined);
       // Workers can report in any order. Stamp their paths in a stable order.
-      for (const file of [...workerModuleConfigFiles].sort()) this.moduleConfigFiles.add(file);
+      for (const file of [...(shared?.moduleConfigFiles ?? workerModuleConfigFiles)].sort()) this.moduleConfigFiles.add(file);
     }
 
     if (loopProf) {
@@ -3614,20 +3667,48 @@ export class ReferenceResolver {
       : undefined;
   }
 
-  /** Replace synthesis only after every base-resolution pass has finished. */
+  /**
+   * Replace synthesis only after every base-resolution pass has finished. The
+   * passes run on `shared`, the caller's pool, when it is up or the graph is
+   * large enough to start it; it is closed before anything is published.
+   */
   async refreshSynthesis(
     dbPath: string,
     onProgress?: (done: number, total: number) => void,
-    backpressure?: () => Promise<void> | null
+    backpressure?: () => Promise<void> | null,
+    shared?: SyncResolverPool
   ): Promise<number> {
     this.clearCaches();
     const stage = new SynthesisStage(dbPath);
     let fresh: ReferenceResolver | undefined;
     try {
       fresh = new ReferenceResolver(this.projectRoot, stage.queries);
+      const previous = this.getSynthesisReadRetries();
+      fresh.trackSynthesisReads(previous);
       const failures = new Set<string>();
-      fresh.synthesisReadRetry = { previous: this.getSynthesisReadRetries(), failures };
-      const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, null, backpressure);
+      // Under the size worth starting one for, only a pool whose workers are up already.
+      const worthPool = shared !== undefined && (shared.booted || syncPoolWorthStarting(this.queries.getNodeCount()));
+      if (worthPool) shared.start();
+      const pool = worthPool ? await shared.settled() : null;
+      if (pool && process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] synthesis on the pool: ${pool.size} workers`);
+      const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, pool && {
+        size: pool.size,
+        stage: (edges) => pool.stageSynthesis(edges, [...(previous ?? [])]),
+        runSynthPass: async (name) => {
+          try {
+            const result = await pool.runSynthPass(name);
+            for (const file of result.readFailures ?? []) failures.add(file);
+            return result;
+          } finally {
+            // One worker's death ends the pool: the others would hold their memory
+            // while this thread runs the passes left.
+            if (!pool.usable) void shared?.close();
+          }
+        },
+      }, backpressure);
+      for (const file of fresh.takeSynthesisReadFailures()) failures.add(file);
+      // The workers' connections would hold the WAL back while the edges are replaced.
+      await shared?.close();
       await stage.publish(backpressure);
       // The caller still holds the writer lock and keeps synthesis pending
       // until the published edges and their read retries are both recorded.

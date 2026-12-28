@@ -20,5 +20,6 @@ export {
   reopenReferencesThroughObjectMembers,
   reopenReferencesThroughRetargetedModules,
 } from './resolution/module-importers';
+export { SyncResolverPool, syncPoolWorthStarting } from './resolution/resolver-pool';
 export { manifestStamp, parseManifestStamp, trustedManifestList } from './resolution/workspace-packages';
 export { FileWatcher } from './sync/watcher';

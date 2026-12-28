@@ -20,13 +20,14 @@ import '../compile-cache';
 import { parentPort, threadId } from 'worker_threads';
 import { createDatabase, SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
+import { createSynthesisOverlay } from '../db/synthesis-stage';
 import { ReferenceResolver } from './index';
 import { SYNTH_PASSES } from './callback-synthesizer';
 import { createYielder } from './cooperative-yield';
 import { collectBeforeExit } from '../worker-teardown';
 import type { ProjectScans } from './project-scans';
 import { flushKernelRouteCounts } from './kernel-route';
-import type { UnresolvedReference } from '../types';
+import type { Edge, UnresolvedReference } from '../types';
 
 if (!parentPort) {
   throw new Error('resolver-worker must be run as a worker thread');
@@ -41,11 +42,27 @@ type InMessage =
   | { type: 'open'; dbPath: string; projectRoot: string; frameworks?: string[] }
   | { type: 'scans'; scans: ProjectScans }
   | { type: 'recycle'; id: number }
+  | { type: 'refresh' }
+  | { type: 'stage'; edges: Edge[]; readRetries: string[] }
   | { type: 'resolve'; id: number; refs: UnresolvedReference[] }
   | { type: 'synth'; id: number; pass: string }
   | { type: 'close' };
 
 let dbPath: string | null = null;
+let projectRoot = '';
+
+function openReadOnly(file: string): SqliteDatabase {
+  const opened = createDatabase(file, { readOnly: true }).db;
+  opened.pragma('busy_timeout = 5000');
+  opened.pragma('cache_size = -32000');
+  return opened;
+}
+
+function closeDatabase(): void {
+  try {
+    db?.close();
+  } catch { /* already closed */ }
+}
 
 port.on('message', (msg: InMessage) => {
   try {
@@ -53,10 +70,8 @@ port.on('message', (msg: InMessage) => {
       case 'open': {
         const tOpen = Date.now();
         dbPath = msg.dbPath;
-        const created = createDatabase(msg.dbPath, { readOnly: true });
-        db = created.db;
-        db.pragma('busy_timeout = 5000');
-        db.pragma('cache_size = -32000');
+        projectRoot = msg.projectRoot;
+        db = openReadOnly(dbPath);
         const tDb = Date.now();
         queries = new QueryBuilder(db);
         resolver?.endKernelSession();
@@ -78,15 +93,29 @@ port.on('message', (msg: InMessage) => {
         // lazily. Runs only at the pool-idle boundary, so no query is in
         // flight on this connection.
         if (!queries || !dbPath) throw new Error('resolver-worker: recycle before open');
-        try {
-          db?.close();
-        } catch { /* already closed */ }
-        const reopened = createDatabase(dbPath, { readOnly: true });
-        db = reopened.db;
-        db.pragma('busy_timeout = 5000');
-        db.pragma('cache_size = -32000');
+        closeDatabase();
+        db = openReadOnly(dbPath);
         queries.rebind(db);
         port.postMessage({ type: 'recycled', id: msg.id });
+        break;
+      }
+      case 'refresh': {
+        resolver?.clearCaches();
+        break;
+      }
+      case 'stage': {
+        // What SynthesisStage and refreshSynthesis set up on the main thread: a
+        // connection of its own under the overlay, and a new resolver over it
+        // that no framework was detected for.
+        if (!dbPath) throw new Error('resolver-worker: stage before open');
+        closeDatabase();
+        db = openReadOnly(dbPath);
+        createSynthesisOverlay(db);
+        queries = new QueryBuilder(db);
+        queries.insertEdges(msg.edges);
+        resolver?.endKernelSession();
+        resolver = new ReferenceResolver(projectRoot, queries);
+        resolver.trackSynthesisReads(new Set(msg.readRetries));
         break;
       }
       case 'resolve': {
@@ -114,6 +143,7 @@ port.on('message', (msg: InMessage) => {
             const edges = await pass.run(q, r.getResolutionContext(), createYielder());
             port.postMessage({
               type: 'synth-result', id: msg.id, edges, ms: Date.now() - t0,
+              readFailures: r.takeSynthesisReadFailures(),
               moduleConfigFiles: r.takeModuleConfigFiles(),
             });
           } catch (err) {
@@ -134,11 +164,7 @@ port.on('message', (msg: InMessage) => {
           // And what the native kernel kept for this thread's resolver, freed now.
           resolver?.endKernelSession();
         } catch { /* diagnostics never block shutdown */ }
-        try {
-          db?.close();
-        } catch {
-          /* already closed */
-        }
+        closeDatabase();
         // No GC marking in flight when the thread ends (worker-teardown.ts).
         collectBeforeExit();
         process.exit(0);
