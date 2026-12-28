@@ -593,8 +593,8 @@ function pythonBaseList(cls: Node, context: ResolutionContext): string | undefin
 interface PythonBindScope {
   kind: 'module' | 'function' | 'class';
   parent: number;
-  /** Each name it binds other than by an import, by the lines that do. A nested `def` or `class` `declares` it; `get_user_model()` gives the project's `userModel`. */
-  names: Map<string, Array<{ line: number; declares?: boolean; userModel?: boolean }>>;
+  /** Each name it binds other than by an import, by the lines that do. A nested `def` or `class` `declares` it. */
+  names: Map<string, Array<{ line: number; declares?: boolean }>>;
   imports: Set<string>;
   star: boolean;
   /** Names a `global` or `nonlocal` statement hands to another scope. */
@@ -627,8 +627,12 @@ interface PythonBindings {
   classes: Map<number, number>;
   /** Every module its imports may name, wherever they stand: `from a import b` names `a` and `a.b`. */
   modules: Map<string, string[]>;
-  /** The strings that could name a module or a class: `"lib.storage.Base"`. */
+  /** The strings that could name a module or a class, `"lib.storage.Base"`, a relative one with one dot before it. */
   strings: Set<string>;
+  /** The strings that name a Python file: `"lib/storage.py"`. */
+  paths: Set<string>;
+  /** Whether it asks Django for the project's user class. */
+  userModel: boolean;
 }
 
 /**
@@ -650,8 +654,9 @@ function pythonBindScopes(filePath: string, context: ResolutionContext): PythonB
     const classes = new Map<number, number>();
     const modules = new Map<string, string[]>();
     const strings = new Set<string>();
+    const paths = new Set<string>();
     const open: Array<{ indent: number; scope: number }> = [{ indent: -1, scope: 0 }];
-    const bind = (at: number, name: string, by: { line: number; declares?: boolean; userModel?: boolean }) => {
+    const bind = (at: number, name: string, by: { line: number; declares?: boolean }) => {
       const { names } = scopes[scopes[at]!.elsewhere.get(name) ?? at]!;
       const had = names.get(name);
       if (had) had.push(by);
@@ -669,7 +674,8 @@ function pythonBindScopes(filePath: string, context: ResolutionContext): PythonB
         const named = /^\s*([\w.]+)(?:\s+as\s+(\w+))?\s*$/.exec(item);
         if (!named) continue;
         if (from !== undefined) members.push(named[1]!);
-        else if (!modules.has(named[1]!)) modules.set(named[1]!, []);
+        // `import a.b` runs `a` as well, and binds it.
+        else for (let m = named[1]!; m; m = m.slice(0, Math.max(0, m.lastIndexOf('.')))) if (!modules.has(m)) modules.set(m, []);
         const name = named[2] ?? (from !== undefined ? named[1]! : named[1]!.split('.')[0]!);
         scopes[scopes[at]!.elsewhere.get(name) ?? at]!.imports.add(name);
       }
@@ -684,7 +690,8 @@ function pythonBindScopes(filePath: string, context: ResolutionContext): PythonB
       const at = open[open.length - 1]!.scope;
       const line = first + 1;
       const code = lines.slice(first, i).map((l) => {
-        for (const m of l.matchAll(/(["'])(\.*[A-Za-z_]\w*(?:[.:]\w+)*)\1/g)) strings.add(m[2]!.replace(':', '.'));
+        for (const m of l.matchAll(/(["'])(\.*[A-Za-z_]\w*(?:[.:]\w+)*)\1/g)) strings.add(m[2]!.replace(/^\.+/, '.').replace(':', '.'));
+        for (const m of l.matchAll(/(["'])([\w./\\-]*\w\.py)\1/g)) paths.add(m[2]!.replace(/\\+/g, '/').replace(/^(?:\.*\/)+/, ''));
         return pythonBlankStrings(l).replace(/\\\s*$/, ' ');
       }).join('\n');
 
@@ -723,50 +730,108 @@ function pythonBindScopes(filePath: string, context: ResolutionContext): PythonB
           for (const m of part.matchAll(/\bas\s+(\([^)]*\)|\[[^\]]*\]|[\w.]+)/g)) targets.push(m[1]!);
         }
         for (const m of part.matchAll(/(?<![.\w])(\w+)\s*:=/g)) targets.push(m[1]!);
-        if (targets.length === 0) continue;
-        const by = { line, userModel: /\bget_user_model\s*\(/.test(part) };
-        for (const target of targets) for (const name of pythonTargetNames(target)) bind(at, name, by);
+        for (const target of targets) for (const name of pythonTargetNames(target)) bind(at, name, { line });
       }
     }
-    return { scopes, classes, modules, strings };
+    return { scopes, classes, modules, strings, paths, userModel: lines.some((l) => /\bget_user_model\s*\(/.test(l)) };
   });
 }
 
-/** The project files the imports of a Python file name, those inside its functions included. */
-function pythonFilesItImports(filePath: string, context: ResolutionContext): Set<string> {
+const isPythonPackageFile = (file: string): boolean => /(?:^|\/)__init__\.pyi?$/.test(file);
+
+/** The project files the imports of a Python file name, those inside its functions included, and the imports that name none. */
+function pythonFilesItImports(filePath: string, context: ResolutionContext): { files: Set<string>; missing: string[] } {
   return pythonNameScan(context, `filesitimports\0${filePath}`, () => {
     const files = new Set<string>();
+    const missing: string[] = [];
+    const fileOf = (module: string) => context.resolveModuleFile?.(module, filePath, 'python');
     for (const [source, members] of pythonBindScopes(filePath, context).modules) {
-      const file = context.resolveModuleFile?.(source, filePath, 'python');
+      const file = fileOf(source);
       if (file) files.add(file);
       // What a plain module gives is no module of its own.
-      if (file && !/(?:^|\/)__init__\.pyi?$/.test(file)) continue;
+      if (file && !isPythonPackageFile(file)) continue;
+      let found = !!file;
       for (const member of members) {
-        const inner = context.resolveModuleFile?.(`${source}${source.endsWith('.') ? '' : '.'}${member}`, filePath, 'python');
-        if (inner) files.add(inner);
+        const inner = fileOf(`${source}${source.endsWith('.') ? '' : '.'}${member}`);
+        if (inner) { files.add(inner); found = true; }
       }
+      if (!found) missing.push(source, ...members.map((m) => `${source}.${m}`));
     }
-    return files;
+    return { files, missing };
   });
 }
 
 /**
- * Whether a Python file could get at class `decl` of another file: it imports
- * that file, or one that does, or names the module or the class in a string.
+ * The files a Python file can get a class of: those it imports and those they
+ * import, a package's `__init__.py` being no step of its own, and what pytest
+ * hands it from a `conftest.py` beside or above it.
  */
+function pythonFilesInReach(filePath: string, context: ResolutionContext): { files: Set<string>; packages: string[]; missing: Set<string>; unknown: boolean } {
+  return pythonNameScan(context, `filesinreach\0${filePath}`, () => {
+    const files = new Set<string>();
+    const add = (from: Iterable<string>) => {
+      const next = [...from];
+      for (let file = next.pop(); file !== undefined; file = next.pop()) {
+        if (files.has(file)) continue;
+        files.add(file);
+        if (isPythonPackageFile(file)) for (const f of pythonFilesItImports(file, context).files) next.push(f);
+      }
+    };
+    const own = pythonFilesItImports(filePath, context);
+    add(own.files);
+    for (let dir = path.posix.dirname(filePath); ; dir = path.posix.dirname(dir)) {
+      const conftest = path.posix.join(dir, 'conftest.py');
+      if (conftest !== filePath && context.fileExists(conftest)) add([conftest]);
+      if (dir === '.' || dir === '/') break;
+    }
+    const near = [...files];
+    const missing = [...own.missing];
+    for (const file of near) {
+      const theirs = pythonFilesItImports(file, context);
+      missing.push(...theirs.missing);
+      if (!isPythonPackageFile(file)) add(theirs.files);
+    }
+    // A module of the project that isn't there, or not yet, could give anything.
+    const unknown = own.missing.some((m) => {
+      const top = m.split('.')[0]!;
+      return top === '' || (m !== top && (!!context.resolveModuleFile?.(top, filePath, 'python') || context.fileExists(top)));
+    });
+    return { files, packages: near.filter(isPythonPackageFile), missing: new Set(missing), unknown };
+  });
+}
+
+/** The dotted names a Python file can go by, whichever folder is on the path: `src.lib.storage`, `lib.storage`, `storage`. */
+function pythonModuleNames(file: string): string[] {
+  const parts = file.replace(/(?:(?:^|\/)__init__)?\.pyi?$/, '').split('/');
+  return parts.map((_, i) => parts.slice(i).join('.'));
+}
+
+/** Whether a string in a Python file names class `decl` or the module it is in. */
+function pythonStringsName(filePath: string, decl: Node, context: ResolutionContext): boolean {
+  const { strings, paths } = pythonBindScopes(filePath, context);
+  if (strings.size === 0 && paths.size === 0) return false;
+  const named = strings.has(decl.name);
+  for (const module of pythonModuleNames(decl.filePath)) {
+    if (strings.has(`.${module}`) || (strings.has(module) && (named || module.includes('.')))) return true;
+    // By the module, or by a package that passes it on: `"lib.Base"`.
+    for (let m = module; m; m = m.slice(0, Math.max(0, m.lastIndexOf('.')))) if (strings.has(`${m}.${decl.name}`)) return true;
+  }
+  const folders = decl.filePath.split('/');
+  if (folders.some((_, i) => paths.has(folders.slice(i).join('/')))) return true;
+  // Django's `get_model("users", "User")`, for a class of users/models.py.
+  const app = /([^/]+)\/models(?:\.py$|\/)/.exec(decl.filePath)?.[1];
+  if (named && app && strings.has(app)) return true;
+  const leaf = folders[folders.length - 1] === '__init__.py' ? folders[folders.length - 2] : folders[folders.length - 1]!.replace(/\.pyi?$/, '');
+  return !!leaf && strings.has(leaf) && context.resolveModuleFile?.(leaf, filePath, 'python') === decl.filePath;
+}
+
+/** Whether a Python file could get at class `decl` of another file, by its imports or by name. */
 function pythonFileLeadsTo(filePath: string, decl: Node, context: ResolutionContext): boolean {
-  const imported = pythonNameScan(context, `leadsto\0${filePath}\0${decl.filePath}`, () => {
-    const files = pythonFilesItImports(filePath, context);
-    return files.has(decl.filePath) || [...files].some((file) => pythonFilesItImports(file, context).has(decl.filePath));
-  });
-  if (imported) return true;
-  const { strings } = pythonBindScopes(filePath, context);
-  const parts = decl.filePath.replace(/(?:\/__init__)?\.pyi?$/, '').split('/');
-  return parts.some((_, i) => {
-    const module = parts.slice(i).join('.');
-    return strings.has(`${module}.${decl.name}`) || strings.has(`.${module}`)
-      || ((module.includes('.') || parts.length === 1) && strings.has(module));
-  });
+  const { files, packages, missing, unknown } = pythonFilesInReach(filePath, context);
+  return unknown || files.has(decl.filePath)
+    || pythonModuleNames(decl.filePath).some((m) => missing.has(m))
+    || pythonStringsName(filePath, decl, context)
+    || packages.some((file) => pythonStringsName(file, decl, context));
 }
 
 /**
@@ -782,9 +847,10 @@ function pythonFileLeadsTo(filePath: string, decl: Node, context: ResolutionCont
  */
 export function isPythonBaseRebound(name: string, cls: Node, decl: Node, context: ResolutionContext): boolean {
   if (cls.language !== 'python' || decl.filePath === cls.filePath || !/^[A-Za-z_]\w*$/.test(name)) return false;
-  const { scopes, classes } = pythonBindScopes(cls.filePath, context);
+  const { scopes, classes, userModel } = pythonBindScopes(cls.filePath, context);
   const own = classes.get(cls.startLine);
-  if (own === undefined) return false;
+  // Django's `get_user_model()` is a class of the project no import leads to.
+  if (own === undefined || userModel) return false;
   for (let at = own; at >= 0; at = scopes[at]!.parent) {
     // A class body's names are read by its own statements only.
     if (at !== own && scopes[at]!.kind === 'class') continue;
@@ -795,20 +861,18 @@ export function isPythonBaseRebound(name: string, cls: Node, decl: Node, context
     if (!bound) continue;
     // Once per name, for however many classes extend it.
     const first = pythonNameScan(context, `basebound\0${cls.filePath}\0${at}\0${name}`, () => {
-      const lines = { bound: Infinity, declared: Infinity, userModel: Infinity };
+      const lines = { given: Infinity, declared: Infinity };
       for (const by of bound) {
-        lines.bound = Math.min(lines.bound, by.line);
         if (by.declares) lines.declared = Math.min(lines.declared, by.line);
-        if (by.userModel) lines.userModel = Math.min(lines.userModel, by.line);
+        else lines.given = Math.min(lines.given, by.line);
       }
       return lines;
     });
     // What stands below the class in its own scope isn't what it reads.
     const upTo = at === own ? cls.startLine : Infinity;
-    if (first.bound >= upTo) continue;
-    // Django's `get_user_model()` is the project's `User`.
-    if (first.userModel < upTo) return false;
-    return (first.declared < upTo && !star) || !pythonFileLeadsTo(cls.filePath, decl, context);
+    if (first.given >= upTo && first.declared >= upTo) continue;
+    // Only ever a class or function of the file's own, or something the file can't have from `decl`'s.
+    return (first.given >= upTo && !star) || !pythonFileLeadsTo(cls.filePath, decl, context);
   }
   return false;
 }

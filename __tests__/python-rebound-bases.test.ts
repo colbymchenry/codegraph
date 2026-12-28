@@ -40,6 +40,7 @@ const REBOUND: Record<string, string> = {
   attribute_of_self: 'class T:\n    def test(self):\n        Base = self.classes.Base\n        class Sub(Base):\n            pass\n',
   helper_from_outside: 'from django.db import models\n\ndef pick():\n    return models.Base\n\nBase = pick()\n\nclass Sub(Base):\n    pass\n',
   registered: 'registry["Base"] = Base = make()\n\nclass Sub(Base):\n    pass\n',
+  words_of_its_path: 'import lib\n\nKIND = "lib"\nBase = make(name="Base")\n\nclass Sub(Base):\n    pass\n',
   star_of_another_module: 'from lib.other import *\n\nBase = make()\n\nclass Sub(Base):\n    pass\n',
   second_variable: '_made = make()\nBase = _made\n\nclass Sub(Base):\n    pass\n',
   round_and_round: 'Other = make()\nBase = Other\nOther = Base\n\nclass Sub(Base):\n    pass\n',
@@ -110,6 +111,14 @@ const KEPT: Record<string, string> = {
   one_line_except: 'try:\n    Base = make()\nexcept ImportError: from lib.storage import Base\n\nclass Sub(Base):\n    pass\n',
   own_attribute: 'from lib import storage\n\nclass T:\n    target = storage.Base\n    def test(self):\n        Base = self.target\n        class Sub(Base):\n            pass\n',
   helper_with_a_local: 'def pick():\n    import lib.storage as s\n    B = s.Base\n    return B\n\nBase = pick()\n\nclass Sub(Base):\n    pass\n',
+  parent_package: 'import deep.other\n\nBase = deep.Base\n\nclass Sub(Base):\n    pass\n',
+  through_packages: 'import nn\n\nBase = nn.Base\n\nclass Sub(Base):\n    pass\n',
+  lazy_package: 'import lazy\n\nBase = lazy.Base\n\nclass Sub(Base):\n    pass\n',
+  script_import: 'import sys\n\nsys.path.insert(0, "lib")\nimport storage\n\nBase = storage.Base\n\nclass Sub(Base):\n    pass\n',
+  missing_module: 'from lib.soon import pick\n\nBase = pick()\n\nclass Sub(Base):\n    pass\n',
+  by_package_string: 'Base = import_string("lib.Base")\n\nclass Sub(Base):\n    pass\n',
+  by_path: 'mod = load_file("storage", "./lib/storage.py")\nBase = mod.Base\n\nclass Sub(Base):\n    pass\n',
+  by_parent_string: 'Base = import_module("..storage", __package__).Base\n\nclass Sub(Base):\n    pass\n',
   text_closed_at_the_margin: 'from lib.storage import *\n\nclass T:\n    Base = make()\n    def test(self):\n        sql = """\nselect\n""".strip()\n        class Sub(Base):\n            pass\n',
   qualified: 'import lib.storage\n\nBase = make()\n\nclass Sub(lib.storage.Base):\n    pass\n',
 };
@@ -119,6 +128,16 @@ const FILES: Record<string, string> = {
   'lib/storage.py': 'class Row:\n    pass\n\n\nclass Base:\n    @classmethod\n    def make(cls):\n        return cls()\n\n\ndef base_type() -> "type[Base]":\n    return build()\n',
   'lib/api.py': 'from .storage import Base, Row\n',
   'lib/other.py': 'class Other:\n    @classmethod\n    def make(cls):\n        return cls()\n',
+  'nn/__init__.py': 'from .modules import *\n',
+  'nn/modules/__init__.py': 'from .module import Base\n',
+  'nn/modules/module.py': 'from lib.storage import Base\n',
+  'deep/__init__.py': 'from lib.storage import Base\n',
+  'deep/other.py': 'X = 1\n',
+  'lazy/__init__.py': '_LAZY = {"Base": "lib.storage"}\n\n\ndef __getattr__(name):\n    return getattr(import_module(_LAZY[name]), name)\n',
+  'fixtures/conftest.py': 'import pytest\nfrom lib.storage import Base as _Base\n\n\n@pytest.fixture\ndef Base():\n    return _Base\n',
+  'fixtures/unit/test_sub.py': 'import pytest\n\n\ndef test_sub(Base):\n    class Sub(Base):\n        pass\n',
+  'accounts/second.py': 'from django.contrib.auth import get_user_model\n\nUserModel = get_user_model()\nUser = UserModel\n\n\nclass Second(User):\n    pass\n',
+  'accounts/proxy.py': 'User = apps.get_model("accounts", "User")\n\n\nclass Proxy(User):\n    pass\n',
   'accounts/models.py': 'class User:\n    pass\n',
   'accounts/staff.py': 'from django.contrib.auth import get_user_model\n\nUser = get_user_model()\n\n\nclass Staff(User):\n    pass\n',
   'app/rebound.py': 'from orm import declarative_base\n\nBase = declarative_base()\n\n\nclass Rebound(Base):\n    pass\n\n\ndef through_a_rebound():\n    Rebound.make()\n',
@@ -166,7 +185,10 @@ describe('a Python base the file binds itself', () => {
   // The file has a `Base` of its own, so in a project apart: elsewhere the name has one class.
   it('is no class of another file where another function declares one', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-py-rebound-own-'));
-    fs.writeFileSync(path.join(dir, 'storage.py'), 'class Base:\n    pass\n');
+    fs.writeFileSync(path.join(dir, 'storage.py'), 'class Base:\n    @classmethod\n    def make(cls):\n        return cls()\n');
+    fs.writeFileSync(path.join(dir, 'other.py'), 'class Other:\n    @classmethod\n    def make(cls):\n        return cls()\n');
+    fs.writeFileSync(path.join(dir, 'stand_in.py'),
+      'import storage\n\ntry:\n    Base = storage.Base\nexcept AttributeError:\n    class Base:\n        pass\n\n\nclass Either(Base):\n    pass\n\n\ndef through_either():\n    Either.make()\n');
     fs.writeFileSync(path.join(dir, 'nested.py'),
       'def one(make):\n    class Base:\n        pass\n    return make(cls=Base)\n\n\ndef two(make):\n    Base = make()\n    class Sub(Base):\n        pass\n');
     fs.writeFileSync(path.join(dir, 'shadowed.py'),
@@ -177,6 +199,9 @@ describe('a Python base the file binds itself', () => {
         .filter((e) => e.kind === 'extends').map((e) => own.getNode(e.target)!.filePath);
       expect(parents('nested.py', 'Sub')).not.toContain('storage.py');
       expect(parents('shadowed.py', 'Sub')).not.toContain('storage.py');
+      // A stand-in for the class is no reason to take its methods away.
+      const caller = own.getNodesInFile('stand_in.py').find((n) => n.name === 'through_either')!;
+      expect(own.getOutgoingEdges(caller.id).filter((e) => e.kind === 'calls').map((e) => own.getNode(e.target)!.filePath)).toContain('storage.py');
     } finally {
       own.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -197,6 +222,15 @@ describe('a Python base the file binds itself', () => {
 
   it("keeps the project's user class behind Django's get_user_model()", () => {
     expect(bases('accounts/staff.py', 'Staff')).toEqual(['accounts/models.py:User']);
+    expect(bases('accounts/second.py', 'Second')).toEqual(['accounts/models.py:User']);
+  });
+
+  it('keeps a Django model looked up by its app', () => {
+    expect(bases('accounts/proxy.py', 'Proxy')).toEqual(['accounts/models.py:User']);
+  });
+
+  it('keeps the class a fixture of conftest.py can hand over', () => {
+    expect(bases('fixtures/unit/test_sub.py', 'Sub')).toEqual([LINKED]);
   });
 
   // `make` is on two classes, so no lone candidate picks one.
