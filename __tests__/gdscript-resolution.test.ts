@@ -811,6 +811,116 @@ describe('what an edge is not', () => {
     return graph.getOutgoingEdges(source.id).filter((e) => e.kind === kind)
       .map((e) => graph.getNode(e.target)!).map((n) => `${n.filePath}:${n.name}`).sort();
   };
+  const callers = (graph: CodeGraph, file: string, method: string) => {
+    const target = graph.getNodesInFile(file).find((n) => n.name === method && n.kind === 'method')!;
+    return graph.getCallers(target.id).filter((c) => c.edge.kind === 'calls').map((c) => c.node.name).sort();
+  };
+  const battle = 'class_name Battle\nextends RefCounted\nfunc plan() -> void:\n\tpass';
+  const other = 'class_name Other\nextends RefCounted\nfunc plan() -> void:\n\tpass';
+
+  it('keeps what `X.new()` makes in a binding written with `=` only while nothing gives it another type', async () => {
+    const graph = await index({
+      'battle.gd': battle,
+      'other.gd': other,
+      'caller.gd': [
+        'class_name Caller',
+        'extends Node',
+        'var field = Battle.new()',
+        'var kept = Battle.new()',
+        'func reassigned_local() -> void:',
+        '\tvar b = Battle.new()',
+        '\tb = Other.new()',
+        '\tb.plan()',
+        'func same_type() -> void:',
+        '\tvar b = Battle.new()',
+        '\tb = Battle.new()',
+        '\tb = null',
+        '\tb.plan()',
+        'func inferred() -> void:',
+        '\tvar b := Battle.new()',
+        '\tb.plan()',
+        'func typed() -> void:',
+        '\tvar b: Battle = Battle.new()',
+        '\tb.plan()',
+        'func field_reassigned() -> void:',
+        '\tfield.plan()',
+        'func elsewhere() -> void:',
+        '\tself.field = Other.new()',
+        '\tkept.plan()',
+        'func shadowed() -> void:',
+        '\tvar kept = 1',
+        '\tkept = 2',
+        'func param(p = Battle.new()) -> void:',
+        '\tp = Other.new()',
+        '\tp.plan()',
+        'func param_kept(p = Battle.new()) -> void:',
+        '\tp.plan()',
+      ].join('\n'),
+      'user.gd': 'extends Node\nvar c: Caller\nfunc through() -> void:\n\tc.field.plan()\n\tc.kept.plan()',
+    });
+    expect(callers(graph, 'battle.gd', 'plan')).toEqual(['elsewhere', 'inferred', 'param_kept', 'same_type', 'through', 'typed']);
+    expect(edges(graph, 'user.gd', 'through', 'calls')).toEqual(['battle.gd:plan']);
+    expect(callers(graph, 'other.gd', 'plan')).toEqual([]);
+  });
+
+  it('reads a name a script\'s enum takes as no global class', async () => {
+    const graph = await index({
+      'battle.gd': 'class_name Battle\nextends RefCounted\nstatic func keys() -> Array:\n\treturn []',
+      'other.gd': 'class_name Other\nextends RefCounted\nstatic func keys() -> Array:\n\treturn []',
+      'by_enum.gd': 'extends Node\nenum Battle { A, B }\nfunc run() -> void:\n\tBattle.keys()',
+      'by_value.gd': 'extends Node\nenum { Battle }\nfunc run() -> void:\n\tBattle.keys()',
+      'by_inner.gd': 'extends Node\nclass Battle:\n\tstatic func keys() -> Array:\n\t\treturn []\nfunc run() -> void:\n\tBattle.keys()',
+      'by_constant.gd': 'extends Node\nconst Battle = preload("res://other.gd")\nfunc run() -> void:\n\tBattle.keys()',
+      'global.gd': 'extends Node\nfunc run() -> void:\n\tBattle.keys()',
+    });
+    expect(edges(graph, 'by_enum.gd', 'run', 'calls')).toEqual([]);
+    expect(edges(graph, 'by_value.gd', 'run', 'calls')).toEqual([]);
+    expect(edges(graph, 'by_inner.gd', 'run', 'calls')).toEqual(['by_inner.gd:keys']);
+    expect(edges(graph, 'by_constant.gd', 'run', 'calls')).toEqual(['other.gd:keys']);
+    expect(edges(graph, 'global.gd', 'run', 'calls')).toEqual(['battle.gd:keys']);
+  });
+
+  // Godot 4 lets a script declare `emit`, and Godot 3 also `emit_signal` and `connect`.
+  it('calls a project method named `emit`, `emit_signal` or `connect`, and reads no signal there', async () => {
+    const graph = await index({
+      'bus.gd': [
+        'class_name Bus',
+        'extends Node',
+        'signal fired',
+        'func emit(v) -> void:',
+        '\tpass',
+        'func relay() -> void:',
+        '\tself.emit(2)',
+        'func fire_bus() -> void:',
+        '\tfired.emit()',
+      ].join('\n'),
+      'caller.gd': [
+        'extends Node',
+        'signal fired',
+        'var out: Bus',
+        'func emit_signal(name, v = null) -> void:',
+        '\tpass',
+        'func connect(a, b, c = 0) -> int:',
+        '\treturn 0',
+        'func send() -> void:',
+        '\tout.emit(1)',
+        'func fire_self() -> void:',
+        '\temit_signal("fired")',
+        'func wire() -> void:',
+        '\tconnect("fired", _on_fired)',
+        '\tout.fired.connect(_on_fired)',
+        'func _on_fired() -> void:',
+        '\tpass',
+      ].join('\n'),
+    });
+    expect(edges(graph, 'caller.gd', 'fire_self', 'references')).toEqual([]);
+    expect(edges(graph, 'caller.gd', 'fire_self', 'calls')).toEqual(['caller.gd:emit_signal']);
+    expect(edges(graph, 'caller.gd', 'wire', 'calls')).toEqual(['caller.gd:connect']);
+    expect(edges(graph, 'caller.gd', 'send', 'calls')).toEqual(['bus.gd:emit']);
+    expect(edges(graph, 'bus.gd', 'relay', 'calls')).toEqual(['bus.gd:emit']);
+    // The signal a signal's own `connect` registers with is still read.
+    expect(edges(graph, 'bus.gd', 'fire_bus', 'calls')).toEqual(['caller.gd:_on_fired']);
+  });
 
   it('takes a parameter or a binding in view for the value it holds, not a method of its name', async () => {
     const graph = await index({

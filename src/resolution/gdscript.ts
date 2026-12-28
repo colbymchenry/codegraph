@@ -254,10 +254,11 @@ function typeNamed(name: string, ref: UnresolvedRef, ctx: ResolutionContext, inh
     if (inner) return { cls: inner };
     // A script without class_name has no name: its node's is only its file's.
     if (scope.name === name && (scope !== script || scope.isExported)) return { cls: scope };
-    // An enum of that name, the scope's own or an outer class's, is no class: `enum Door` hides `class_name Door`.
+    // An enum of that name, the scope's own or an outer class's, is no class: `enum Door` hides
+    // `class_name Door`, and so does a value of an unnamed enum, `enum { Door }`, which is the scope's.
     const binding = inFile.find((n) => n.qualifiedName === `${scope!.qualifiedName}::${name}` &&
-      (n.kind === 'constant' || n.kind === 'enum' || (isBinding(n) && scope === own)));
-    if (binding) return binding.kind === 'enum' ? undefined : bindingType(binding, ref, ctx);
+      (n.kind === 'constant' || n.kind === 'enum' || n.kind === 'enum_member' || (isBinding(n) && scope === own)));
+    if (binding) return isBinding(binding) ? bindingType(binding, ref, ctx) : undefined;
   }
   const config = ctx.readFile(path.posix.join(projectDir(ref.filePath, ctx), GODOT_PROJECT_FILE));
   for (const line of config ? godotAutoloadSection(config).split(/\r?\n/) : []) {
@@ -471,13 +472,29 @@ function matchScopedReference(ref: UnresolvedRef, ctx: ResolutionContext): Resol
   const dot = written.lastIndexOf('.');
   const receiver = dot < 0 ? 'self' : written.slice(0, dot);
   const name = written.slice(dot + 1);
+  if (use) return signalUse(ref, use, receiver, name, written, ctx);
   const target = memberOf(receiverClass(receiver, ref, ctx), name, ref, ctx);
-  if (target || !use) return resolved(ref, target ? [target] : []);
-  // `out.emit(v)` with no signal there: a method of the project's named `emit`
-  // or `connect` on what `out` is, which the call runs.
+  return resolved(ref, target ? [target] : []);
+}
+
+/**
+ * A signal's use, or the call of a project method the call site runs instead.
+ * `emit_signal("s")` and `connect("s", h)`, filed as `&s`, run a project method
+ * of that name on what they are called on, before any signal. `out.emit(v)`
+ * with no signal there runs the project's method named `emit` or `connect` on
+ * what `out` is.
+ */
+function signalUse(ref: UnresolvedRef, use: 'emit' | 'connect', receiver: string, name: string, written: string, ctx: ResolutionContext): ResolvedRef | null {
   const call = { ...ref, referenceKind: 'calls' as const };
-  const method = memberOf(receiverClass(written, call, ctx), use, call, ctx);
-  return method ? { ...resolved(ref, [method])!, edgeKind: 'calls' } : null;
+  const byString = name.startsWith('&');
+  const asCall = (method: Node | undefined): ResolvedRef | null => (method ? { ...resolved(ref, [method])!, edgeKind: 'calls' } : null);
+  if (byString) {
+    const method = asCall(memberOf(receiverClass(receiver, call, ctx), use === 'emit' ? 'emit_signal' : 'connect', call, ctx));
+    if (method) return method;
+  }
+  const signal = memberOf(receiverClass(receiver, ref, ctx), byString ? name.slice(1) : name, ref, ctx);
+  if (signal) return resolved(ref, [signal]);
+  return byString ? null : asCall(memberOf(receiverClass(written, call, ctx), use, call, ctx));
 }
 
 /** A scene's `[connection]` handler, a `res://` path, or a resource's `script_class`. */

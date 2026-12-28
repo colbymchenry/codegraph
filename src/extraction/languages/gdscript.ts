@@ -224,7 +224,8 @@ function enclosingClass(node: SyntaxNode): SyntaxNode | null {
  * Whether a binding is given a value of another type than `made`, its
  * initializer's: anything but `null` or what makes the same. A local's
  * assignments are the rest of its block, a parameter's its function's body; a
- * member's are anywhere in its class, as `x` or `self.x`.
+ * member's are anywhere in its class, as `self.x`, or as `x` where no local,
+ * parameter or `for` variable of that name is in view.
  */
 function isReassigned(binding: SyntaxNode, made: string, ctx: ExtractorContext): boolean {
   const parameter = binding.parent?.type === 'parameters';
@@ -233,10 +234,14 @@ function isReassigned(binding: SyntaxNode, made: string, ctx: ExtractorContext):
   const scope = member ? enclosingClass(binding) : parameter ? binding.parent!.parent : binding.parent;
   if (!id || !scope) return false;
   const from = member ? scope.startIndex : binding.endIndex;
-  return assignmentsTo(text(id, ctx), binding, ctx).some((assignment) => {
+  const name = text(id, ctx);
+  return assignmentsTo(name, binding, ctx).some((assignment) => {
     if (assignment.startIndex < from || assignment.endIndex > scope.endIndex) return false;
-    const self = getChildByField(assignment, 'left')?.type === 'attribute';
+    const left = getChildByField(assignment, 'left');
+    const self = left?.type === 'attribute';
     if ((self && !member) || (member && enclosingClass(assignment)?.id !== scope.id)) return false;
+    // `x = v` assigns what declares `x` there: a local or a parameter of that name, not the member.
+    if (!self && left && bindingOf(name, left, ctx)?.id !== binding.id) return false;
     const value = getChildByField(assignment, 'right');
     if (assignment.type === 'augmented_assignment') return true;
     return value?.type !== 'null' && expressionType(value ?? undefined, assignment, ctx) !== made;
@@ -391,6 +396,16 @@ function addSignalUse(ctx: ExtractorContext, site: SyntaxNode, signal: string, m
   addRef(ctx, site, `${signal}.${method === 'connect' ? 'connect' : 'emit'}`, 'references');
 }
 
+/**
+ * A signal a string names is `&name` after what the call is on, so that
+ * `obj.connect("s", h)` is `Obj.&s.connect` and `obj.s.connect(h)` stays
+ * `Obj.s.connect`: resolution tells by it what the call is on, and reads a
+ * project method of the called name there as that method's call.
+ */
+function addNamedSignalUse(ctx: ExtractorContext, site: SyntaxNode, owner: string, signal: string, method: string): void {
+  addSignalUse(ctx, site, owner === 'self' ? `&${signal}` : `${owner}.&${signal}`, method);
+}
+
 /** A call of `name` on what `receiver` is; `new` makes one of that class. */
 function addChainCall(ctx: ExtractorContext, call: SyntaxNode, name: string, receiver: string | null): void {
   if (!receiver) return;
@@ -427,7 +442,7 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
       if (nodePath) addNodePathRef(ctx, node, nodePath);
     } else if (name === 'emit_signal' || name === 'connect') {
       const signal = stringValue(args[0], ctx);
-      if (signal) addSignalUse(ctx, node, signal, name);
+      if (signal) addNamedSignalUse(ctx, node, 'self', signal, name);
       if (name === 'connect') addConnectHandlers(ctx, node, args);
     } else if (name === 'super') {
       const owner = ctx.nodes.find((n) => n.id === ctx.nodeStack[ctx.nodeStack.length - 1]);
@@ -497,7 +512,7 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
       const args = argumentsOf(call);
       const signalArgument = stringValue(args[0], ctx);
       if (i === 1 && (name === 'emit_signal' || name === 'connect') && signalArgument) {
-        addSignalUse(ctx, call, owner === 'self' ? signalArgument : `${owner}.${signalArgument}`, name);
+        addNamedSignalUse(ctx, call, owner, signalArgument, name);
         if (name === 'connect') addConnectHandlers(ctx, call, args);
       } else if (name === 'emit' || name === 'connect') {
         if (name === 'emit' || !isObjectConnect(args)) {
