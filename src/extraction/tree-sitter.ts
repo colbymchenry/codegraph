@@ -42,6 +42,7 @@ import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
 import { cfmlQueryExpressions, maskCfmlQueryCommentHashes } from './cfml-interpolation';
+import { PrismioExtractor } from './prismio-extractor';
 import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { kernelMintedCppMacroMethods } from './kernel';
@@ -11310,6 +11311,8 @@ export function extractFromSource(
     // native kernel where it routes (a document, kernel/index.ts), and by the
     // RazorExtractor otherwise, the reference and the fallback when it defers.
     result = tryKernelExtract(filePath, source, 'razor') ?? new RazorExtractor(filePath, source).extract();
+  } else if (detectedLanguage === 'prismio') {
+    result = new PrismioExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'xml') {
     // Custom extractor for MyBatis mapper XML. Non-mapper XML returns just a
     // file node so the watcher tracks it without emitting symbols. Read whole

@@ -91,7 +91,12 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   ruby: ['.rb'],
   objc: ['.h', '.m', '.mm'],
   nix: ['.nix', '/default.nix'],
+  prismio: ['.psm', '/mod.psm', '/package.psm'],
 };
+
+export function isPrismioImportRef(ref: UnresolvedRef): boolean {
+  return ref.language === 'prismio' && ref.referenceKind === 'imports';
+}
 
 export function isNixPathImportRef(ref: UnresolvedRef): boolean {
   return (
@@ -488,6 +493,14 @@ function resolveImportPathUncached(
     return resolveCobolCopybook(importPath, fromFile, context);
   }
 
+  // Prismio uses dotted module paths resolved against sibling dir, the
+  // importing file's top-level source dir (src/, lsp/, etc.), or repo roots.
+  // Must run before isExternalImport: dotted names like `std.mem` or
+  // `ir.bridge` have no leading `./` and would otherwise be treated as packages.
+  if (language === 'prismio') {
+    return resolvePrismioModule(importPath, fromFile, context);
+  }
+
   // Skip external/npm packages — but pass the context so the
   // bare-specifier heuristic can consult the project's tsconfig
   // alias map first (custom prefixes like `@components/*` would
@@ -522,6 +535,58 @@ function resolveImportPathUncached(
     return resolveCppIncludePath(importPath, language, context);
   }
 
+  return null;
+}
+
+function resolvePrismioModule(
+  importPath: string,
+  fromFile: string,
+  context: ResolutionContext
+): string | null {
+  const normalizedFrom = fromFile.replace(/\\/g, '/');
+  const fromDirRel = path.posix.dirname(normalizedFrom);
+  const topDir = normalizedFrom.includes('/') ? normalizedFrom.split('/')[0] ?? '' : '';
+
+  const rel = importPath.replace(/\./g, '/');
+  const parts = importPath.split('.');
+  const parentRel = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+
+  const bases: string[] = [];
+  const pushBase = (b: string) => {
+    const norm = b === '.' || b === '' ? '' : b.replace(/\/+$/, '') + '/';
+    if (!bases.includes(norm)) bases.push(norm);
+  };
+  pushBase(fromDirRel);
+  if (topDir) pushBase(topDir);
+  pushBase('');
+  pushBase('src');
+  pushBase('lsp');
+  pushBase('std');
+
+  const checkRel = (base: string, target: string): string | null => {
+    const candidates = [
+      `${base}${target}.psm`,
+      `${base}${target}/mod.psm`,
+      `${base}${target}/package.psm`,
+    ];
+    for (const relCandidate of candidates) {
+      if (context.fileExists(relCandidate)) {
+        return relCandidate;
+      }
+    }
+    return null;
+  };
+
+  for (const base of bases) {
+    const direct = checkRel(base, rel);
+    if (direct) return direct;
+  }
+  if (parentRel) {
+    for (const base of bases) {
+      const parent = checkRel(base, parentRel);
+      if (parent) return parent;
+    }
+  }
   return null;
 }
 
@@ -3803,6 +3868,28 @@ export function resolveViaImportReference(
   // angle-bracket channels, attribute expressions, variables, or other dynamic
   // expressions as project files.
   if (isNixPathImportRef(ref)) {
+    const resolvedPath = resolveImportPath(ref.referenceName, ref.filePath, ref.language, context);
+    if (!resolvedPath) return null;
+
+    const basename = resolvedPath.split('/').pop()!;
+    const fileNode = context
+      .getNodesByName(basename)
+      .find((n) => n.kind === 'file' && n.filePath === resolvedPath);
+
+    if (fileNode) {
+      return {
+        original: ref,
+        targetNodeId: fileNode.id,
+        confidence: 0.9,
+        resolvedBy: 'import',
+      };
+    }
+    return null;
+  }
+
+  // Prismio dotted module imports (`import ir.bridge`, `from std import {io}`,
+  // `import {ums_cli} from project`) resolve to `.psm` file nodes.
+  if (isPrismioImportRef(ref)) {
     const resolvedPath = resolveImportPath(ref.referenceName, ref.filePath, ref.language, context);
     if (!resolvedPath) return null;
 

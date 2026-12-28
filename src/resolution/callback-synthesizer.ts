@@ -5445,6 +5445,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'svelteKitPageEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitPageComponentEdges(c, y) },
   { name: 'svelteKitLinkEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLinkEdges(c, y) },
   { name: 'nixOptionEdges', gate: (has) => has('nix'), run: (q, _c, y) => nixOptionPathEdges(q, y) },
+  { name: 'prismioExternEdges', gate: (has) => has('prismio') && has('c', 'cpp'), run: (q, _c, y) => prismioExternBridgeEdges(q, y) },
 ];
 
 /**
@@ -5453,6 +5454,43 @@ export const SYNTH_PASSES: SynthPassDef[] = [
  * start before the short ones fill the workers; unlisted passes keep registry
  * order after these. A wrong hint costs wall time, never edges.
  */
+async function prismioExternBridgeEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
+  const externsByName = new Map<string, Node[]>();
+  let scanned = 0;
+  for (const node of queries.iterateNodesByKindIn('function', ['prismio'])) {
+    if ((++scanned & 0x3ff) === 0 && onYield) await onYield();
+    if (!node.signature || !/\bextern\s+fn\b/.test(node.signature)) continue;
+    const list = externsByName.get(node.name);
+    if (list) list.push(node);
+    else externsByName.set(node.name, [node]);
+  }
+  if (externsByName.size === 0) return [];
+
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  for (const cNode of queries.iterateNodesByKindIn('function', ['c', 'cpp'])) {
+    if ((++scanned & 0x3ff) === 0 && onYield) await onYield();
+    if (cNode.filePath.startsWith('benchmarks/') || cNode.filePath.startsWith('tests/')) continue;
+    const externs = externsByName.get(cNode.name);
+    if (!externs) continue;
+    for (const ext of externs) {
+      const key = `${ext.id}\0${cNode.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        source: ext.id,
+        target: cNode.id,
+        kind: 'calls',
+        line: ext.startLine,
+        column: ext.startColumn,
+        provenance: 'heuristic',
+        metadata: { synthesized: 'prismio_extern_bridge' },
+      });
+    }
+  }
+  return edges;
+}
+
 const SYNTH_PASS_COST_HINT: Readonly<Record<string, number>> = {
   cFnPtrEdges: 100, registryEdges: 60, tierEdges: 55, goFuncFieldEdges: 30, jsxEdges: 25, rnEventEdgesList: 24,
   ifaceEdges: 18, flutterEdges: 16, cppEdges: 15, emitterEdges: 12, fieldEdges: 11,
