@@ -274,11 +274,11 @@ function bindingType(node: SyntaxNode, ctx: ExtractorContext): string | null {
 
 /**
  * What declares the `name` read at `at`: a `for` variable, a parameter of a
- * function or lambda, or a binding in view. Parameters and preceding locals
- * shadow class members, and bindings in a sibling method or inner class are
- * never in view. Past a class, an inner class sees its outer classes'
- * constants, but not their instance fields. Null when no binding is in view:
- * a method, a signal, a class, or an unresolved dynamic name.
+ * function, `_init` or a lambda, or a binding in view. Parameters and
+ * preceding locals shadow class members, and bindings in a sibling method or
+ * inner class are never in view. Past a class, an inner class sees its outer
+ * classes' constants, but not their instance fields. Null when no binding is
+ * in view: a method, a signal, a class, or an unresolved dynamic name.
  */
 function bindingOf(name: string, at: SyntaxNode, ctx: ExtractorContext): SyntaxNode | null {
   let pastClass = false;
@@ -289,7 +289,7 @@ function bindingOf(name: string, at: SyntaxNode, ctx: ExtractorContext): SyntaxN
   };
   while (scope) {
     if (scope.type === 'for_statement' && named(scope, 'left')) return scope;
-    if (scope.type === 'function_definition' || scope.type === 'lambda') {
+    if (scope.type === 'function_definition' || scope.type === 'constructor_definition' || scope.type === 'lambda') {
       const params = getChildByField(scope, 'parameters');
       for (const param of params?.namedChildren ?? []) {
         const id = param.type === 'identifier' ? param : param.namedChildren.find((c) => c.type === 'identifier');

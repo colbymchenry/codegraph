@@ -962,6 +962,26 @@ describe('what an edge is not', () => {
     expect(go('by_method', 'calls')).toEqual(['caller.gd:_go']);
   });
 
+  it('takes a parameter of `_init` for a binding, as a parameter of any other function', async () => {
+    const graph = await index({
+      'wall.gd': 'class_name Wall\nextends RefCounted\nfunc knock() -> void:\n\tpass',
+      'door.gd': 'class_name Door\nextends RefCounted\nfunc knock() -> void:\n\tpass',
+      'caller.gd': [
+        'extends Node',
+        'signal done',
+        'var target: Door',
+        'func _go() -> void:',
+        '\tpass',
+        'func _init(_go: Callable, target: Wall) -> void:',
+        '\tdone.connect(_go)',
+        '\t_go.rpc()',
+        '\ttarget.knock()',
+      ].join('\n'),
+    });
+    expect(edges(graph, 'caller.gd', '_init', 'references')).toEqual(['caller.gd:done']);
+    expect(edges(graph, 'caller.gd', '_init', 'calls')).toEqual(['wall.gd:knock']);
+  });
+
   it('runs the builtin for a bare call of its name, and the project method only through `self.`', async () => {
     const graph = await index({
       'caller.gd': [
