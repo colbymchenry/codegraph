@@ -3053,6 +3053,7 @@ function luaParameterCall(ref: UnresolvedRef, scopes: Node[], context: Resolutio
     return byBinding;
   });
   let value: string | undefined;
+  let assignedIn: Node | undefined;
   for (const scope of scopes) {
     const list = writes.get(`${scope.id}\0${name}`);
     if (!list) continue;
@@ -3064,15 +3065,19 @@ function luaParameterCall(ref: UnresolvedRef, scopes: Node[], context: Resolutio
       else high = mid;
     }
     if (low) {
+      assignedIn = scope;
       value = list[low - 1]!.value;
       break;
     }
   }
-  if (!value) return null;
+  if (!value || !assignedIn) return null;
   const fallback = /^([A-Za-z_]\w*)\s+or\s+(.+)$/.exec(value);
   const rhs = fallback?.[1] === name ? fallback[2]! : value;
   const named = LUA_NAME_ALIAS.exec(rhs);
   if (!named || rhs === name) return null;
+  // Resolve the RHS in the scope of the assignment. A parameter can
+  // shadow either a bare function or the receiver of a dotted default.
+  if (luaParameterScopes({ ...ref, fromNodeId: assignedIn.id, referenceName: named[1]! }, context)) return null;
   const parts = [named[1]!, ...luaMembers(named[2]!)];
   const qualified = parts.join('::');
   const targets = nodesNamed(context, file, parts[parts.length - 1]!).filter((n) =>

@@ -66,11 +66,12 @@ end
     }
   });
 
-  it('does not use a later or superseded assignment as a parameter default', async () => {
+  it('rejects later or superseded assignments and defaults shadowed by parameters', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-order-'));
     roots.push(root);
     fs.writeFileSync(path.join(root, 'main.lua'), `local pump = {}
 function pump.step() end
+function other() end
 function early(step)
     step()
     step = step or pump.step
@@ -80,11 +81,15 @@ function changed(step, other)
     step = other
     return step()
 end
+function receiver(step, pump)
+    step = step or pump.step
+    return step()
+end
 `);
     const cg = await CodeGraph.init(root, { index: true });
     try {
-      const callers = cg.getNodesInFile('main.lua').filter((n) => n.name === 'early' || n.name === 'changed');
-      expect(callers).toHaveLength(2);
+      const callers = cg.getNodesInFile('main.lua').filter((n) => ['early', 'changed', 'receiver'].includes(n.name));
+      expect(callers).toHaveLength(3);
       expect(cg.getOutgoingEdgesFrom(callers.map((n) => n.id), ['calls'])).toEqual([]);
     } finally {
       cg.close();
