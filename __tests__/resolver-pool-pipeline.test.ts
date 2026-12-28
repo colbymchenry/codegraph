@@ -11,7 +11,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
-import { DatabaseConnection } from '../src/db';
+import { DatabaseConnection, getDatabasePath } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { createResolver } from '../src/resolution';
 import { POOL_START_WAIT_MS, ResolverPool, poolStartSettled } from '../src/resolution/resolver-pool';
@@ -85,6 +85,62 @@ describe('the resolver pool', () => {
     expect(pooled.graph === alone.graph).toBe(true);
   }, 120_000);
 });
+
+it('reports config files read by a successful synthesis pass', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-pool-synth-config-'));
+  const config = path.join(root, 'nested', 'go.mod');
+  let graph: CodeGraph | undefined;
+  let pool: ResolverPool | null = null;
+  try {
+    fs.mkdirSync(path.join(root, 'nested', 'app'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'nested', 'handlers'));
+    fs.writeFileSync(config, 'module example.test/nested\n\ngo 1.22\n');
+    fs.writeFileSync(path.join(root, 'nested', 'handlers', 'types.go'), 'package handlers\n\ntype Callback func()\n');
+    fs.writeFileSync(path.join(root, 'nested', 'app', 'app.go'), `package app
+
+import "example.test/nested/handlers"
+
+type Task struct {
+    RunAction handlers.Callback
+}
+
+func finish() {}
+
+func NewTask() *Task {
+    return &Task{RunAction: finish}
+}
+
+func (t *Task) Run() {
+    t.RunAction()
+}
+`);
+    vi.stubEnv('CODEGRAPH_NO_PARALLEL_RESOLVE', '1');
+    graph = await CodeGraph.init(root, { index: true });
+    const nodes = graph.getNodesInFile('nested/app/app.go');
+    const run = nodes.find((node) => node.name === 'Run');
+    const finish = nodes.find((node) => node.name === 'finish');
+    expect(run && finish).toBeTruthy();
+
+    // This pool has not resolved any references when Go synthesis looks up
+    // the callback type's imported package in the nested module.
+    const { ResolverPool: BuiltPool }: typeof import('../src/resolution/resolver-pool') = require('../dist/resolution/resolver-pool.js');
+    vi.stubEnv('CODEGRAPH_NO_PARALLEL_RESOLVE', '');
+    vi.stubEnv('CODEGRAPH_RESOLVE_WORKERS', '1');
+    const moduleConfigFiles = new Set<string>();
+    pool = BuiltPool.tryCreate(getDatabasePath(root), root, [], undefined, undefined, moduleConfigFiles);
+    expect(pool).not.toBeNull();
+    await pool!.ready();
+    expect(moduleConfigFiles.size).toBe(0);
+    const result = await pool!.runSynthPass('goFuncFieldEdges');
+    expect(result.edges).toEqual(expect.arrayContaining([expect.objectContaining({ source: run!.id, target: finish!.id })]));
+    expect(moduleConfigFiles).toContain(config);
+  } finally {
+    await pool?.destroy();
+    graph?.close();
+    vi.unstubAllEnvs();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 120_000);
 
 describe('the batch loop over a pool', () => {
   let dir: string;
@@ -171,6 +227,28 @@ describe('the batch loop over a pool', () => {
   }
 
   const resolve = (): Promise<unknown> => createResolver(dir, q).resolveAndPersistBatched(undefined, 4, undefined, { dbPath: path.join(dir, 'test.db') }, false);
+
+  it('keeps config reads from successful chunks when the batch retries on the main thread', async () => {
+    const config = 'config/tsconfig.shared.json';
+    fs.mkdirSync(path.join(dir, 'config'));
+    fs.writeFileSync(path.join(dir, config), '{}');
+    const { tryCreate, resolveBatch, destroy } = pendingWithPool(async () => undefined);
+    tryCreate.mockImplementation((_db, _root, _frameworks, _worth, _beforeStart, moduleConfigFiles) => {
+      resolveBatch.mockImplementation(async () => {
+        moduleConfigFiles!.add(path.join(dir, config));
+        throw new Error('another chunk failed');
+      });
+      return { ready: async () => undefined, resolveBatch, destroy, shareScans: () => undefined } as unknown as ResolverPool;
+    });
+
+    const resolver = createResolver(dir, q);
+    const result = await resolver.resolveAndPersistBatched(undefined, 4, undefined, { dbPath: path.join(dir, 'test.db') }, false);
+    expect(resolveBatch).toHaveBeenCalledTimes(2); // The current batch and its prefetched successor.
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(result.stats.unresolved).toBe(12);
+    expect(q.getUnresolvedReferencesCount()).toBe(0);
+    expect(resolver.getModuleConfigSnapshot(null)[config]).toMatch(/@/);
+  });
 
   it('resolves on its own thread when the pool fails to start', async () => {
     const { destroy, resolveBatch } = pendingWithPool(async () => { throw new Error('no workers'); });

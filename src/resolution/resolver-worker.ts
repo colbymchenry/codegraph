@@ -94,7 +94,7 @@ port.on('message', (msg: InMessage) => {
         const tRes = Date.now();
         const out = resolver.resolveListForAdmission(msg.refs);
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] worker resolve: ${msg.refs.length} refs in ${Date.now() - tRes}ms`);
-        port.postMessage({ type: 'result', id: msg.id, ...out });
+        port.postMessage({ type: 'result', id: msg.id, ...out, moduleConfigFiles: resolver.takeModuleConfigFiles() });
         break;
       }
       case 'synth': {
@@ -112,7 +112,10 @@ port.on('message', (msg: InMessage) => {
           const t0 = Date.now();
           try {
             const edges = await pass.run(q, r.getResolutionContext(), createYielder());
-            port.postMessage({ type: 'synth-result', id: msg.id, edges, ms: Date.now() - t0 });
+            port.postMessage({
+              type: 'synth-result', id: msg.id, edges, ms: Date.now() - t0,
+              moduleConfigFiles: r.takeModuleConfigFiles(),
+            });
           } catch (err) {
             port.postMessage({
               type: 'error',

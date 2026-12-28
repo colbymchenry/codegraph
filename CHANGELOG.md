@@ -66,10 +66,13 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Sync now refreshes links when configuration files used during parallel indexing change.
+- Suggestions for including ignored repositories treat question marks in folder names literally, so similarly named repositories stay excluded.
+- `codegraph index` preserves an existing database when it cannot verify the database or another process is writing to it.
 - Lua calls through function parameters no longer link to unrelated global functions with the same name (#3927).
-
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
 - Sync preserves existing symbols when it cannot inspect files or directories because of permissions and reports which paths need attention.
+- Sync keeps untracked files and their call links in the index when directory permissions prevent Git from listing them.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
 - Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
 - CodeGraph no longer overwrites or deletes existing files when an MCP session starts watching a project or hands it over to another session.

@@ -59,6 +59,24 @@ function pathAndFolders(rel: string): string[] {
   return [rel, ...parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/') + '/')];
 }
 
+function initWithHint(root: string): string {
+  return execFileSync(process.execPath, [BIN, 'init', '-y', root], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 120_000,
+    env: {
+      ...process.env,
+      CODEGRAPH_NO_DAEMON: '1',
+      CODEGRAPH_WASM_RELAUNCHED: '1',
+      CODEGRAPH_TELEMETRY: '0',
+      CODEGRAPH_NO_UPDATE_CHECK: '1',
+      DO_NOT_TRACK: '1',
+      NO_COLOR: '1',
+    },
+  });
+}
+
 const sorted = (files: Iterable<string>): string[] => [...files].sort();
 
 describe('folders git reports as ignored are scoped as literal paths (#2849)', () => {
@@ -218,6 +236,96 @@ describe('folders git reports as ignored are scoped as literal paths (#2849)', (
     expect(scanDirectory(root)).toEqual(['mtc-a/src/a.ts']);
     expect(findUnindexedIgnoredRepos(root)).toEqual(['archive/mtc-a/']);
   }, 120_000);
+
+  it.runIf(process.platform !== 'win32')('syncs only the ignored repo named by the init suggestion', async () => {
+    const selected = 'a?b/index.ts';
+    const sibling = 'axb/index.ts';
+    write(path.join(root, '.gitignore'), '/*/\n');
+    git(root, 'init', '-q');
+    write(path.join(root, selected), 'export function selectedBefore() { return 1; }\n');
+    git(path.join(root, 'a?b'), 'init', '-q');
+
+    const out = initWithHint(root);
+    const snippet = out.match(/\{ "includeIgnored": \[.*\] \}/)?.[0];
+    expect(snippet, out).toBeDefined();
+    const { includeIgnored } = JSON.parse(snippet!) as { includeIgnored: string[] };
+    expect(includeIgnored).toHaveLength(1);
+    write(path.join(root, 'codegraph.json'), snippet!);
+    clearProjectConfigCache();
+
+    // This sibling appears only after the opt-in for the first repo was saved.
+    write(path.join(root, sibling), 'export function unselectedRepo() { return 2; }\n');
+    git(path.join(root, 'axb'), 'init', '-q');
+
+    const cg = CodeGraph.openSync(root);
+    try {
+      await cg.sync();
+      expect(cg.getNodesByName('selectedBefore').map((node) => node.filePath)).toEqual([selected]);
+      expect(cg.getNodesByName('unselectedRepo')).toEqual([]);
+      expect(cg.getFiles().map((file) => file.path)).toEqual([selected]);
+      expect(findUnindexedIgnoredRepos(root)).toEqual(['axb/']);
+    } finally {
+      cg.close();
+    }
+  }, 120_000);
+
+  it.runIf(process.platform !== 'win32').each([
+    { repo: 'a\\?b', later: ['a[x]b', 'a[1]b'], kept: [] },
+    { repo: 'x?\\y', later: ['x?y'], kept: ['kept'] },
+  ])('omits the unrepresentable repo $repo from the init offer', async ({ repo, later, kept }) => {
+    write(path.join(root, '.gitignore'), '/*/\n');
+    git(root, 'init', '-q');
+    const initNested = (dir: string) => {
+      write(path.join(root, dir, 'index.ts'), 'export function nestedRepo() { return 1; }\n');
+      git(path.join(root, dir), 'init', '-q');
+    };
+    for (const dir of [repo, ...kept]) initNested(dir);
+
+    const out = initWithHint(root);
+    const snippet = out.match(/\{ "includeIgnored": \[.*\] \}/)?.[0];
+    if (snippet) write(path.join(root, 'codegraph.json'), snippet);
+    clearProjectConfigCache();
+    for (const dir of later) initNested(dir);
+
+    const cg = CodeGraph.openSync(root);
+    try {
+      await cg.sync();
+      expect.soft(sorted(cg.getFiles().map((file) => file.path))).toEqual(kept.map((dir) => `${dir}/index.ts`));
+      if (kept.length > 0) {
+        expect.soft(snippet && JSON.parse(snippet)).toEqual({ includeIgnored: ['/kept/'] });
+        expect(out).toContain('excludes a nested git repository here, so it was not indexed: kept.');
+      } else {
+        expect.soft(snippet).toBeUndefined();
+        expect(out).not.toContain('nested git repositor');
+      }
+    } finally {
+      cg.close();
+    }
+  }, 120_000);
+
+  it.runIf(process.platform !== 'win32').each([
+    ['/a?b/', ['A?b/index.ts', 'axb/index.ts']],
+    ['/a\\?b/', ['A?b/index.ts']],
+  ] as const)('keeps the handwritten includeIgnored pattern %s matching the same repos', (pattern, files) => {
+    write(path.join(root, '.gitignore'), '/*/\n');
+    git(root, 'init', '-q');
+    for (const dir of ['A?b', 'axb', 'a\\b']) {
+      write(path.join(root, dir, 'index.ts'), 'export function example() { return 1; }\n');
+      git(path.join(root, dir), 'init', '-q');
+    }
+    write(path.join(root, 'codegraph.json'), JSON.stringify({ includeIgnored: [pattern] }));
+
+    expect(sorted(scanDirectory(root))).toEqual(files);
+  });
+
+  it.each([
+    { repo: 'a??b/', misses: ['ax?b/', 'a?xb/', 'archive/a??b/'] },
+    { repo: 'a?*b/', misses: ['ax*b/', 'a?xb/'] },
+  ])('offers a literal pattern for $repo', ({ repo, misses }) => {
+    const matcher = ignore().add(includeIgnoredPatternFor(repo));
+    expect(matcher.ignores(repo)).toBe(true);
+    for (const dir of misses) expect(matcher.ignores(dir), dir).toBe(false);
+  });
 
   it('includeIgnoredPatternFor anchors the path and escapes glob characters', () => {
     const optsIn = (repo: string, dir: string) => ignore().add(includeIgnoredPatternFor(repo)).ignores(dir);
