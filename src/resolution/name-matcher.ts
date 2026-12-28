@@ -761,42 +761,75 @@ function pythonFilesItImports(filePath: string, context: ResolutionContext): { f
   });
 }
 
+/** What a set of Python files gives a class of: the files, what they import that names none, and the packages among them. */
+interface PythonReach { files: Set<string>; missing: Set<string>; packages: Set<string> }
+
+/** What a package gives through its `__init__.py` and those it imports, however many: `nn/__init__.py`, `nn/modules/__init__.py`, `nn/modules/module.py`. */
+function pythonPackageReach(init: string, context: ResolutionContext): PythonReach {
+  return pythonNameScan(context, `packagereach\0${init}`, () => {
+    const reach: PythonReach = { files: new Set(), missing: new Set(), packages: new Set() };
+    const next = [init];
+    for (let file = next.pop(); file !== undefined; file = next.pop()) {
+      if (reach.files.has(file)) continue;
+      reach.files.add(file);
+      if (!isPythonPackageFile(file)) continue;
+      reach.packages.add(file);
+      const { files, missing } = pythonFilesItImports(file, context);
+      for (const f of files) next.push(f);
+      for (const m of missing) reach.missing.add(m);
+    }
+    return reach;
+  });
+}
+
+/** {@link pythonPackageReach} and what the modules it comes to import in turn. One per package, however many files import it. */
+function pythonPackageReachOneOn(init: string, context: ResolutionContext): PythonReach {
+  return pythonNameScan(context, `packagereachoneon\0${init}`, () => {
+    const { files, missing, packages } = pythonPackageReach(init, context);
+    const reach: PythonReach = { files: new Set(files), missing: new Set(missing), packages };
+    const inner = new Set<string>();
+    for (const file of files) {
+      if (isPythonPackageFile(file)) continue;
+      const theirs = pythonFilesItImports(file, context);
+      for (const m of theirs.missing) reach.missing.add(m);
+      for (const f of theirs.files) if (isPythonPackageFile(f)) inner.add(f); else reach.files.add(f);
+    }
+    for (const p of inner) if (!packages.has(p)) for (const f of pythonPackageReach(p, context).files) reach.files.add(f);
+    return reach;
+  });
+}
+
 /**
- * The files a Python file can get a class of: those it imports and those they
+ * Where a Python file can get a class: the files it imports and those they
  * import, a package's `__init__.py` being no step of its own, and what pytest
- * hands it from a `conftest.py` beside or above it.
+ * hands it from a `conftest.py` beside or above it. A package's part is shared
+ * by the files that import it.
  */
-function pythonFilesInReach(filePath: string, context: ResolutionContext): { files: Set<string>; packages: string[]; missing: Set<string>; unknown: boolean } {
-  return pythonNameScan(context, `filesinreach\0${filePath}`, () => {
-    const files = new Set<string>();
-    const add = (from: Iterable<string>) => {
-      const next = [...from];
-      for (let file = next.pop(); file !== undefined; file = next.pop()) {
-        if (files.has(file)) continue;
-        files.add(file);
-        if (isPythonPackageFile(file)) for (const f of pythonFilesItImports(file, context).files) next.push(f);
-      }
-    };
+function pythonFileReach(filePath: string, context: ResolutionContext): { files: Set<string>; missing: Set<string>; packages: string[]; inner: string[]; unknown: boolean } {
+  return pythonNameScan(context, `filereach\0${filePath}`, () => {
     const own = pythonFilesItImports(filePath, context);
-    add(own.files);
+    const direct = new Set(own.files);
     for (let dir = path.posix.dirname(filePath); ; dir = path.posix.dirname(dir)) {
       const conftest = path.posix.join(dir, 'conftest.py');
-      if (conftest !== filePath && context.fileExists(conftest)) add([conftest]);
+      if (conftest !== filePath && context.fileExists(conftest)) direct.add(conftest);
       if (dir === '.' || dir === '/') break;
     }
-    const near = [...files];
-    const missing = [...own.missing];
-    for (const file of near) {
+    const files = new Set(direct);
+    const missing = new Set(own.missing);
+    const packages: string[] = [];
+    const inner = new Set<string>();
+    for (const file of direct) {
+      if (isPythonPackageFile(file)) { packages.push(file); continue; }
       const theirs = pythonFilesItImports(file, context);
-      missing.push(...theirs.missing);
-      if (!isPythonPackageFile(file)) add(theirs.files);
+      for (const m of theirs.missing) missing.add(m);
+      for (const f of theirs.files) if (isPythonPackageFile(f)) inner.add(f); else files.add(f);
     }
     // A module of the project that isn't there, or not yet, could give anything.
     const unknown = own.missing.some((m) => {
       const top = m.split('.')[0]!;
       return top === '' || (m !== top && (!!context.resolveModuleFile?.(top, filePath, 'python') || context.fileExists(top)));
     });
-    return { files, packages: near.filter(isPythonPackageFile), missing: new Set(missing), unknown };
+    return { files, missing, packages, inner: [...inner].filter((f) => !direct.has(f)), unknown };
   });
 }
 
@@ -827,11 +860,17 @@ function pythonStringsName(filePath: string, decl: Node, context: ResolutionCont
 
 /** Whether a Python file could get at class `decl` of another file, by its imports or by name. */
 function pythonFileLeadsTo(filePath: string, decl: Node, context: ResolutionContext): boolean {
-  const { files, packages, missing, unknown } = pythonFilesInReach(filePath, context);
-  return unknown || files.has(decl.filePath)
-    || pythonModuleNames(decl.filePath).some((m) => missing.has(m))
+  const { files, missing, packages, inner, unknown } = pythonFileReach(filePath, context);
+  const names = pythonModuleNames(decl.filePath);
+  return unknown || files.has(decl.filePath) || names.some((m) => missing.has(m))
     || pythonStringsName(filePath, decl, context)
-    || packages.some((file) => pythonStringsName(file, decl, context));
+    || inner.some((p) => pythonPackageReach(p, context).files.has(decl.filePath))
+    || packages.some((p) => {
+      const reach = pythonPackageReachOneOn(p, context);
+      return reach.files.has(decl.filePath) || names.some((m) => reach.missing.has(m))
+        // A lazy package: `_LAZY = {"Base": ".storage"}`.
+        || [...reach.packages].some((file) => pythonStringsName(file, decl, context));
+    });
 }
 
 /**
@@ -843,9 +882,10 @@ function pythonFileLeadsTo(filePath: string, decl: Node, context: ResolutionCont
  * that, then the module. What the name is given isn't read. It can be `decl`
  * in more ways than can be listed (`storage.Base`, `self._get_base()`, a
  * lookup by string), and each takes a file that can get at `decl`: one that
- * can't is the only one to lose the link.
+ * can't is the only one to lose the link. A name only ever bound by a `class`
+ * or `def` of the file's own is `declared`'s to say.
  */
-export function isPythonBaseRebound(name: string, cls: Node, decl: Node, context: ResolutionContext): boolean {
+export function isPythonBaseRebound(name: string, cls: Node, decl: Node, context: ResolutionContext, declared = true): boolean {
   if (cls.language !== 'python' || decl.filePath === cls.filePath || !/^[A-Za-z_]\w*$/.test(name)) return false;
   const { scopes, classes, userModel } = pythonBindScopes(cls.filePath, context);
   const own = classes.get(cls.startLine);
@@ -871,8 +911,8 @@ export function isPythonBaseRebound(name: string, cls: Node, decl: Node, context
     // What stands below the class in its own scope isn't what it reads.
     const upTo = at === own ? cls.startLine : Infinity;
     if (first.given >= upTo && first.declared >= upTo) continue;
-    // Only ever a class or function of the file's own, or something the file can't have from `decl`'s.
-    return (first.given >= upTo && !star) || !pythonFileLeadsTo(cls.filePath, decl, context);
+    if (first.given >= upTo && (!declared || !star)) return declared;
+    return !pythonFileLeadsTo(cls.filePath, decl, context);
   }
   return false;
 }
@@ -889,7 +929,8 @@ function isPythonBaseFromOutside(cls: Node, sup: string, decl: Node, context: Re
   while (/\[[^[\]]*\]/.test(list)) list = list.replace(/\[[^[\]]*\]/g, '');
   const written = [...list.matchAll(new RegExp(`(?<![\\w.])([\\w.]*\\.)?${escapeRegExp(sup)}\\b`, 'g'))].map((m) => m[1]);
   return (written.length > 0 ? written : [undefined]).every((through) =>
-    (!through && isPythonBaseRebound(sup, cls, decl, context))
+    // A class of the file's own is one of those the walk goes through, and rules out no other.
+    (!through && isPythonBaseRebound(sup, cls, decl, context, false))
     || isPythonNameFromOutside(through?.split('.')[0] ?? sup, cls.filePath, decl, context));
 }
 
