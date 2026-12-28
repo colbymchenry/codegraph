@@ -804,3 +804,71 @@ describe('a constructor', () => {
     expect(edges).toEqual(['calls Cel::count', 'instantiates Img', 'instantiates Img::_init']);
   });
 });
+
+describe('what an edge is not', () => {
+  const edges = (graph: CodeGraph, file: string, from: string, kind: 'calls' | 'references') => {
+    const source = graph.getNodesInFile(file).find((n) => n.name === from && n.kind === 'method')!;
+    return graph.getOutgoingEdges(source.id).filter((e) => e.kind === kind)
+      .map((e) => graph.getNode(e.target)!).map((n) => `${n.filePath}:${n.name}`).sort();
+  };
+
+  it('takes a parameter or a binding in view for the value it holds, not a method of its name', async () => {
+    const graph = await index({
+      'caller.gd': [
+        'extends Node',
+        'signal done',
+        'func _go() -> void:',
+        '\tpass',
+        'func by_param(_go: Callable) -> void:',
+        '\tdone.connect(_go)',
+        '\tdone.connect(_go.bind(1))',
+        '\t_go.call()',
+        '\t_go.rpc()',
+        'func by_local() -> void:',
+        '\tvar _go := func(): pass',
+        '\tdone.connect(_go)',
+        'func by_lambda() -> void:',
+        '\tvar l := func(_go: Callable): done.connect(_go)',
+        'func by_for(list: Array) -> void:',
+        '\tfor _go in list:',
+        '\t\tdone.connect(_go)',
+        // A bare call runs the method whatever a binding of its name holds.
+        'func on_self(_go: Callable) -> void:',
+        '\tdone.connect(self._go)',
+        '\t_go()',
+        'func by_method() -> void:',
+        '\tdone.connect(_go)',
+        '\t_go.rpc()',
+      ].join('\n'),
+    });
+    const go = (from: string, kind: 'calls' | 'references') => edges(graph, 'caller.gd', from, kind).filter((t) => t === 'caller.gd:_go');
+    for (const from of ['by_param', 'by_local', 'by_lambda', 'by_for']) {
+      expect(go(from, 'references')).toEqual([]);
+      expect(go(from, 'calls')).toEqual([]);
+    }
+    expect(go('on_self', 'references')).toEqual(['caller.gd:_go']);
+    expect(go('on_self', 'calls')).toEqual(['caller.gd:_go']);
+    expect(go('by_method', 'references')).toEqual(['caller.gd:_go']);
+    expect(go('by_method', 'calls')).toEqual(['caller.gd:_go']);
+  });
+
+  it('runs the builtin for a bare call of its name, and the project method only through `self.`', async () => {
+    const graph = await index({
+      'caller.gd': [
+        'extends Node',
+        'func range(n: int) -> Array:',
+        '\treturn []',
+        'func print(v) -> void:',
+        '\tpass',
+        'func bare() -> void:',
+        '\trange(3)',
+        '\tprint(1)',
+        'func on_self() -> void:',
+        '\tself.range(3)',
+        '\tself.print(1)',
+      ].join('\n'),
+    });
+    expect(edges(graph, 'caller.gd', 'bare', 'calls')).toEqual([]);
+    expect(edges(graph, 'caller.gd', 'on_self', 'calls')).toEqual(['caller.gd:print', 'caller.gd:range']);
+  });
+});

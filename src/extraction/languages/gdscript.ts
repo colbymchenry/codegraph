@@ -267,14 +267,15 @@ function bindingType(node: SyntaxNode, ctx: ExtractorContext): string | null {
   }
 }
 
-/** Keep receiver evidence rather than reducing every object call to a bare name. */
-function receiverName(receiver: SyntaxNode, at: SyntaxNode, ctx: ExtractorContext): string | null {
-  if (receiver.type !== 'identifier') return null;
-  const name = text(receiver, ctx);
-  if (name === 'self' || name === 'super') return name;
-  // Parameters and preceding locals shadow class members, and bindings in a
-  // sibling method or inner class are never in view. Past a class, an inner
-  // class sees its outer classes' constants, but not their instance fields.
+/**
+ * What declares the `name` read at `at`: a `for` variable, a parameter of a
+ * function or lambda, or a binding in view. Parameters and preceding locals
+ * shadow class members, and bindings in a sibling method or inner class are
+ * never in view. Past a class, an inner class sees its outer classes'
+ * constants, but not their instance fields. Null when no binding is in view:
+ * a method, a signal, a class, or an unresolved dynamic name.
+ */
+function bindingOf(name: string, at: SyntaxNode, ctx: ExtractorContext): SyntaxNode | null {
   let pastClass = false;
   let scope: SyntaxNode | null = at.parent;
   const named = (node: SyntaxNode, field: string): boolean => {
@@ -282,40 +283,51 @@ function receiverName(receiver: SyntaxNode, at: SyntaxNode, ctx: ExtractorContex
     return !!child && text(child, ctx) === name;
   };
   while (scope) {
-    if (scope.type === 'for_statement' && named(scope, 'left')) {
-      const explicit = getChildByField(scope, 'type');
-      if (explicit) return writtenType(explicit, ctx);
-      // `[*]`: what iterating gives, an Array's element or a Dictionary's key.
-      const collection = expressionType(getChildByField(scope, 'right') ?? undefined, scope, ctx);
-      return collection && `${collection}[*]`;
-    }
+    if (scope.type === 'for_statement' && named(scope, 'left')) return scope;
     if (scope.type === 'function_definition' || scope.type === 'lambda') {
       const params = getChildByField(scope, 'parameters');
       for (const param of params?.namedChildren ?? []) {
         const id = param.type === 'identifier' ? param : param.namedChildren.find((c) => c.type === 'identifier');
-        if (id && text(id, ctx) === name) return bindingType(param, ctx);
+        if (id && text(id, ctx) === name) return param;
       }
     }
     if (scope.type === 'body' || scope.type === 'class_body' || scope.type === 'source') {
       for (const child of [...scope.namedChildren].reverse()) {
         if (scope.type === 'body' && child.startIndex >= at.startIndex) continue;
         const inView = child.type === 'const_statement' || (child.type === 'variable_statement' && !pastClass);
-        if (inView && named(child, 'name')) return bindingType(child, ctx);
+        if (inView && named(child, 'name')) return child;
       }
     }
     if (scope.type === 'class_definition') pastClass = true;
     scope = scope.parent;
   }
-  return name; // a globally registered class, or an unresolved dynamic receiver
+  return null;
+}
+
+/** Keep receiver evidence rather than reducing every object call to a bare name. */
+function receiverName(receiver: SyntaxNode, at: SyntaxNode, ctx: ExtractorContext): string | null {
+  if (receiver.type !== 'identifier') return null;
+  const name = text(receiver, ctx);
+  if (name === 'self' || name === 'super') return name;
+  const binding = bindingOf(name, at, ctx);
+  if (!binding) return name; // a globally registered class, or an unresolved dynamic receiver
+  if (binding.type !== 'for_statement') return bindingType(binding, ctx);
+  const explicit = getChildByField(binding, 'type');
+  if (explicit) return writtenType(explicit, ctx);
+  // `[*]`: what iterating gives, an Array's element or a Dictionary's key.
+  const collection = expressionType(getChildByField(binding, 'right') ?? undefined, binding, ctx);
+  return collection && `${collection}[*]`;
 }
 
 /**
  * The method a callable names: `m`, `self.m` or `a.b.m`, each maybe with
  * `.bind(...)` or `.unbind(n)`, or `Callable(o, "m")`. A method on another
- * object is filed on what the links before it make, as a call is.
+ * object is filed on what the links before it make, as a call is. A bare `m`
+ * that a parameter, a `for` variable or a binding in view declares is the
+ * value it holds, not a method.
  */
 function callableMethod(node: SyntaxNode | undefined, ctx: ExtractorContext): string | null {
-  if (node?.type === 'identifier') return text(node, ctx);
+  if (node?.type === 'identifier') return bindingOf(text(node, ctx), node, ctx) ? null : text(node, ctx);
   if (node?.type === 'attribute') {
     const parts = node.namedChildren;
     const last = parts[parts.length - 1];
@@ -323,7 +335,7 @@ function callableMethod(node: SyntaxNode | undefined, ctx: ExtractorContext): st
     const end = bound && (text(bound, ctx) === 'bind' || text(bound, ctx) === 'unbind') ? parts.length - 1 : parts.length;
     const method = parts[end - 1];
     if (method?.type !== 'identifier') return null;
-    if (end === 1) return text(method, ctx);
+    if (end === 1) return callableMethod(method, ctx);
     const owner = chainType(parts, end - 1, node, ctx);
     return owner && `${owner}.${text(method, ctx)}`;
   }
@@ -426,7 +438,8 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
       if (method) addRef(ctx, node, method, 'function_ref');
     } else if (namedCall(name, node, ctx)) {
       addRef(ctx, node, namedCall(name, node, ctx)!, 'calls');
-    } else {
+    } else if (!GDSCRIPT_BUILTIN_CALLS.has(name)) {
+      // A bare call of a builtin's name runs the builtin, not a method of that name.
       addRef(ctx, node, name, 'calls');
     }
     return true;
@@ -474,10 +487,11 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
         continue;
       }
       // Godot 4's named RPC callable executes that method on remote peers.
-      // Keep its actual method name; an unknown callable resolves to nothing.
+      // Keep its actual method name; an unknown callable resolves to nothing,
+      // and so does a binding, which holds a Callable of its own.
       if (name === 'rpc' || name === 'rpc_id') {
-        const callable = i === 1 ? text(receiver, ctx) : `${owner}.${text(children[1]!, ctx)}`;
-        addRef(ctx, call, callable, 'calls');
+        if (i > 1) addRef(ctx, call, `${owner}.${text(children[1]!, ctx)}`, 'calls');
+        else if (!bindingOf(head, receiver, ctx)) addRef(ctx, call, head, 'calls');
         continue;
       }
       const args = argumentsOf(call);
