@@ -9,7 +9,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import {
   Language,
   FileRecord,
@@ -791,6 +791,7 @@ type DeniedDirectoryFilter = (filePath: string, checkSource: () => boolean) => b
 class ScanAccessDenials {
   private readonly files = new Set<string>();
   private readonly directories = new Map<string, DeniedDirectoryFilter[]>();
+  gitOmissions?: GitScanOmissions;
 
   constructor(private readonly reported: Set<string>) {}
 
@@ -983,18 +984,19 @@ const EMBEDDED_REPO_SEARCH_ENTRIES = 2000;
  *   (#945). A **submodule** checkout points into `.git/modules/<module>` (no
  *   `worktrees/` segment) and is distinct code, so index it as before.
  *
- * Returns `'none'` when there is no `.git` entry here.
+ * Callers reconciling an incomplete listing can distinguish a denied marker.
  */
-function classifyGitDir(absDir: string): 'embedded' | 'worktree' | 'none' {
+function classifyGitDir(absDir: string, onDenied?: () => void): 'embedded' | 'worktree' | 'none' {
   let st: fs.Stats;
   try {
     st = fs.statSync(path.join(absDir, '.git'));
-  } catch {
+  } catch (error) {
+    if (onDenied && isPermissionDenied(error)) onDenied();
     return 'none';
   }
   if (st.isDirectory()) return 'embedded';
   if (!st.isFile()) return 'none';
-  return gitFileNamesWorktree(path.join(absDir, '.git')) ? 'worktree' : 'embedded';
+  return gitFileNamesWorktree(path.join(absDir, '.git'), onDenied) ? 'worktree' : 'embedded';
 }
 
 /**
@@ -1002,7 +1004,7 @@ function classifyGitDir(absDir: string): 'embedded' | 'worktree' | 'none' {
  * An unreadable pointer, or a `.git` that is no file, is no worktree: the
  * folder is indexed, as before.
  */
-function gitFileNamesWorktree(gitFile: string): boolean {
+function gitFileNamesWorktree(gitFile: string, onDenied?: () => void): boolean {
   try {
     const gitdir = fs.readFileSync(gitFile, 'utf8').match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
     // A worktree's gitdir lives under some repo's `.git/worktrees/<name>` —
@@ -1011,7 +1013,8 @@ function gitFileNamesWorktree(gitFile: string): boolean {
     // The optional `modules/<module>` segment covers the submodule case (#945).
     // Match both separators so a Windows-style pointer is recognized too.
     return !!gitdir && /(^|[\\/])\.git[\\/](modules[\\/][^\\/]+[\\/])?worktrees[\\/]/.test(gitdir);
-  } catch {
+  } catch (error) {
+    if (onDenied && isPermissionDenied(error)) onDenied();
     return false;
   }
 }
@@ -1184,12 +1187,14 @@ export function preloadLanguagesForFiles(
   return languages;
 }
 
+type EmbeddedGitScope = { root: string; matcher: Ignore };
+
 export class ScopeIgnore {
-  private embedded: Array<{ root: string; matcher: Ignore }>;
+  private embedded: EmbeddedGitScope[];
   private defaults: Ignore = defaultsOnlyIgnore();
   constructor(
     private rootMatcher: Ignore,
-    embedded: Array<{ root: string; matcher: Ignore }>,
+    embedded: EmbeddedGitScope[],
     /**
      * Project `codegraph.json` `exclude` patterns (#999), matched against the
      * full root-relative path. Wins over everything else — an explicit user
@@ -1246,11 +1251,17 @@ export class ScopeIgnore {
     return false;
   }
 
-  ignores(rel: string): boolean {
+  includesFile(rel: string): boolean {
+    return this.include !== null && !this.defaults.ignores(rel) && this.include.ignores(rel);
+  }
+
+  ignores(rel: string, recoveredRepo?: EmbeddedGitScope | null): boolean {
     // User `exclude` (#999) is checked first and against the full root-relative
     // path: it must drop git-TRACKED paths (which `.gitignore` can't) and apply
     // everywhere, including ancestors of embedded repos.
     if (this.exclude && this.exclude.ignores(rel)) return true;
+    // An inaccessible Git boundary leaves only project exclusions certain.
+    if (recoveredRepo === null) return false;
     // User `include`: force first-party source in despite `.gitignore`. Never
     // resurfaces a built-in default-ignored dir (node_modules/dist/…), so an
     // include pattern can't accidentally pull in dependency/build trees.
@@ -1267,12 +1278,12 @@ export class ScopeIgnore {
     // leaves in scope: the rules cost no file call, so the churn under
     // `node_modules` or a build folder never reaches the disk. `exclude` and
     // `include` above are the user's own word and win over it.
-    return this.ignoredByRules(rel) || (this.linkedWorktrees !== null && this.linkedWorktrees.covers(rel));
+    return this.ignoredByRules(rel, recoveredRepo) || (this.linkedWorktrees !== null && this.linkedWorktrees.covers(rel));
   }
 
   /** The embedded repos' own rules, then the root's: everything `ignores` decides without touching the disk. */
-  private ignoredByRules(rel: string): boolean {
-    for (const { root, matcher } of this.embedded) {
+  private ignoredByRules(rel: string, recoveredRepo?: EmbeddedGitScope): boolean {
+    for (const { root, matcher } of recoveredRepo ? [recoveredRepo] : this.embedded) {
       if (rel.startsWith(root)) {
         const inner = rel.slice(root.length);
         if (inner === '') return false;
@@ -1287,6 +1298,153 @@ export class ScopeIgnore {
       return false;
     }
     return this.rootMatcher.ignores(rel) || this.inGitIgnoredDir(rel);
+  }
+}
+
+type GitDirectoryAccess = { denied: string | null; repo: string; ownerUnknown?: true; recoveredRepo?: EmbeddedGitScope };
+
+/** Git can exit successfully without enumerating all untracked files. */
+class GitScanOmissions {
+  private readonly directories = new Map<string, GitDirectoryAccess | null>();
+  private readonly candidates = new Map<string | null, string[]>();
+  private readonly unknownRootFiles = new Map<string, string>();
+  private readonly linkedWorktrees: LinkedWorktreeProbe;
+
+  constructor(
+    private readonly rootDir: string,
+    private readonly listed: ReadonlySet<string>,
+    private readonly scope: ScopeIgnore,
+    private readonly embeddedRoots: ReadonlySet<string>,
+    private readonly includeIgnored: Ignore | null,
+  ) {
+    this.linkedWorktrees = new LinkedWorktreeProbe(rootDir);
+  }
+
+  /** Inspect each ancestor at most once, and only for an omitted indexed path. */
+  private inspectDirectory(dir: string): GitDirectoryAccess | null {
+    const cached = this.directories.get(dir);
+    if (cached !== undefined) return cached;
+    const result = this.probeDirectory(dir);
+    this.directories.set(dir, result);
+    return result;
+  }
+
+  private probeDirectory(dir: string): GitDirectoryAccess | null {
+    const parentDir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
+    const parent = dir ? this.inspectDirectory(parentDir) : { denied: null, repo: '' };
+    if (!parent) return null;
+    let denied = parent.denied;
+    const fullPath = path.join(this.rootDir, dir);
+    try {
+      // Git does not descend through symlink replacements. The scan root
+      // itself may legitimately have been opened through a symlink.
+      if (dir && !fs.lstatSync(fullPath).isDirectory()) return null;
+      if (denied === null) {
+        // Reading entries and searching by name are separate permissions.
+        fs.accessSync(fullPath, fs.constants.R_OK | fs.constants.X_OK);
+        fs.opendirSync(fullPath).closeSync();
+      }
+    } catch (error) {
+      if (isMissingPathError(error)) return null;
+      if (isPermissionDenied(error)) denied ??= dir;
+    }
+    const repoRoot = dir + '/';
+    if (this.embeddedRoots.has(repoRoot)) return { denied, repo: dir };
+    if (dir && denied !== null) {
+      // A search-only ancestor can hide an embedded repo from enumeration
+      // while its .git marker and ignore files are still readable by name.
+      let markerDenied = false;
+      const kind = classifyGitDir(fullPath, () => { markerDenied = true; });
+      if (markerDenied) return { ...parent, denied, ownerUnknown: true };
+      if (kind === 'worktree') return null;
+      if (kind === 'embedded' && !parent.ownerUnknown) {
+        if (!this.includesOmittedRepo(repoRoot, parent.repo)) return null;
+        return { denied, repo: dir, recoveredRepo: { root: repoRoot, matcher: buildDefaultIgnore(fullPath) } };
+      }
+    }
+    return { ...parent, denied };
+  }
+
+  private includesOmittedRepo(repoRoot: string, parentRepo: string): boolean {
+    if (defaultsOnlyIgnore().ignores(repoRoot)) return false;
+    if (this.includeIgnored?.ignores(repoRoot)) return true;
+    // Confirm the boundary's scope in its parent, including rules in any
+    // readable nested .gitignore. This also checks unexpanded gitlinks.
+    const rel = parentRepo ? repoRoot.slice(parentRepo.length + 1) : repoRoot;
+    const { status } = spawnSync('git', ['check-ignore', '-q', '--no-index', '--', './' + rel], {
+      cwd: path.join(this.rootDir, parentRepo), timeout: 5000, stdio: 'ignore', windowsHide: true,
+    });
+    return status !== 0;
+  }
+
+  consider(filePath: string, checkSource: (filePath: string) => boolean, reported: Set<string>): void {
+    if (this.listed.has(filePath) || escapesRoot(filePath) || filePath.split('/').includes('..')) return;
+    const dir = filePath.slice(0, Math.max(0, filePath.lastIndexOf('/')));
+    const access = this.inspectDirectory(dir);
+    if (!access || access.denied === null) return;
+    const repoScope = access.ownerUnknown ? null : access.recoveredRepo;
+    if (this.scope.ignores(filePath, repoScope) || this.linkedWorktrees.covers(filePath)) return;
+    reported.add(access.denied || '.');
+    if (!checkSource(filePath)) return;
+    if (access.ownerUnknown && access.repo === '' && access.denied &&
+        !this.scope.includesFile(filePath) && !this.hasIncludedRepoAncestor(filePath)) {
+      this.unknownRootFiles.set(filePath, access.denied + '/');
+      return;
+    }
+    const repo = access.ownerUnknown ? null : access.repo;
+    const candidates = this.candidates.get(repo);
+    if (candidates) candidates.push(filePath);
+    else this.candidates.set(repo, [filePath]);
+  }
+
+  private gitIgnoredPaths(repo: string, paths: readonly string[], directories = false): Set<string> {
+    const args = ['check-ignore', '-z', '--stdin'];
+    if (directories) args.push('--no-index');
+    const input = paths.map((rel) => './' + rel).join('\0') + '\0';
+    const { stdout } = spawnSync('git', args, {
+      cwd: path.join(this.rootDir, repo), encoding: 'utf8', input, timeout: 5000,
+      maxBuffer: 50 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+    });
+    // Only a complete match is evidence for removal. An interrupted command
+    // may leave a partial path after the last NUL.
+    const matches = stdout?.split('\0') ?? [];
+    matches.pop();
+    return new Set(matches.map((rel) => rel.slice(2)));
+  }
+
+  private hasIncludedRepoAncestor(filePath: string): boolean {
+    if (!this.includeIgnored) return false;
+    for (let slash = filePath.indexOf('/'); slash !== -1; slash = filePath.indexOf('/', slash + 1)) {
+      if (this.includeIgnored.ignores(filePath.slice(0, slash + 1))) return true;
+    }
+    return false;
+  }
+
+  retained(): Set<string> {
+    const retained = new Set<string>();
+    if (this.unknownRootFiles.size > 0) {
+      // Ask Git about the denied directory itself. Files below that boundary
+      // may belong to an embedded repository that the listing could not see.
+      const boundaries = [...new Set(this.unknownRootFiles.values())];
+      const ignored = this.gitIgnoredPaths('', boundaries, true);
+      for (const [filePath, boundary] of this.unknownRootFiles) {
+        if (!ignored.has(boundary)) retained.add(filePath);
+      }
+    }
+    for (const [repo, candidates] of this.candidates) {
+      if (repo === null) {
+        for (const filePath of candidates) retained.add(filePath);
+        continue;
+      }
+      // A directly named path can still be checked against nested .gitignore
+      // files when Git cannot enumerate its directory. Ask once per repo.
+      const prefixLength = repo ? repo.length + 1 : 0;
+      const ignored = this.gitIgnoredPaths(repo, candidates.map((filePath) => filePath.slice(prefixLength)));
+      for (const filePath of candidates) {
+        if (!ignored.has(filePath.slice(prefixLength))) retained.add(filePath);
+      }
+    }
+    return retained;
   }
 }
 
@@ -1759,7 +1917,8 @@ function getGitVisibleFiles(
     const files = new Set<string>();
     const embeddedRoots = new Set<string>();
     const gitlinks: string[] = [];
-    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks);
+    const includeIgnored = loadIncludeIgnoredMatcher(rootDir);
+    collectGitFiles(rootDir, '', files, embeddedRoots, includeIgnored, gitlinks);
     // Apply built-in default ignores uniformly — to tracked files too, since
     // committing a dependency/build dir doesn't make it project code. A
     // `.gitignore` negation (e.g. `!vendor/`) is the explicit opt-in. (issue #407)
@@ -1783,6 +1942,7 @@ function getGitVisibleFiles(
     // common SVN+Git dual-VCS case: source committed to SVN, gitignored out of
     // Git, but still wanted in the graph.)
     for (const f of collectIncludedFilesForRoot(rootDir, isSource, denials)) visible.add(f);
+    if (denials) denials.gitOmissions = new GitScanOmissions(rootDir, files, ig, embeddedRoots, includeIgnored);
     return visible;
   } catch (error) {
     // Any failure here (git missing, a `git rev-parse`/`ls-files` timeout or
@@ -4392,7 +4552,7 @@ export class ExtractionOrchestrator {
       const fullPath = lexicalPathWithinRoot(this.rootDir, filePath);
       return !!fullPath && isSource(filePath, overrides) && probeSyncFile(fullPath) !== 'absent';
     };
-    const removed: FileRecord[] = [];
+    let removed: FileRecord[] = [];
     for (const tracked of trackedFiles) {
       if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -4416,8 +4576,14 @@ export class ExtractionOrchestrator {
       if (scanDenials.retains(filePath, checkOmittedSource)) {
         failedFilePaths.push(filePath);
       } else {
+        scanDenials.gitOmissions?.consider(filePath, checkOmittedSource, permissionDeniedPaths);
         removed.push(tracked);
       }
+    }
+    const retained = scanDenials?.gitOmissions?.retained();
+    if (retained?.size) {
+      for (const filePath of retained) failedFilePaths.push(filePath);
+      removed = removed.filter((tracked) => !retained.has(tracked.path));
     }
     // The references other files make THROUGH the removed ones to files that
     // stay (a package `__init__.py` or an `index.ts` re-exporting what it
