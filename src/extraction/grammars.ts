@@ -52,6 +52,7 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
+  rattle: 'tree-sitter-rattle.wasm',
 };
 
 /**
@@ -78,6 +79,10 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.pyw': 'python',
   '.go': 'go',
   '.rs': 'rust',
+  // Rattle: a Rust-like verified-systems language; its own grammar
+  // (vendored below) reads contracts, ghost items and `asm fn` that the
+  // Rust grammar cannot.
+  '.rt': 'rattle',
   '.java': 'java',
   '.c': 'c',
   '.h': 'c', // Could also be C++, defaulting to C
@@ -439,6 +444,10 @@ export async function initGrammars(): Promise<void> {
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
   'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix',
+  // Rattle: tree-sitter-wasms does not ship it; we vendor a wasm built from
+  // the tree-sitter-rattle grammar (MIT), which extends the Rust grammar
+  // with contract clauses, ghost items and `asm fn`.
+  'rattle',
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go',
   // R7a (C/C++ kernel port prep): tree-sitter-c v0.24.2 (b780e47) +
   // tree-sitter-cpp v0.23.4 (f41e1a0), parser.c/scanner.c sha-matched against
@@ -1232,6 +1241,7 @@ export function getLanguageDisplayName(language: Language): string {
     erlang: 'Erlang',
     terraform: 'Terraform',
     arkts: 'ArkTS',
+    rattle: 'Rattle',
     unknown: 'Unknown',
   };
   return names[language] || language;
