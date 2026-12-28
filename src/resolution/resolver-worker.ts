@@ -38,7 +38,7 @@ let queries: QueryBuilder | null = null;
 let resolver: ReferenceResolver | null = null;
 
 type InMessage =
-  | { type: 'open'; dbPath: string; projectRoot: string; frameworks?: string[] }
+  | { type: 'open'; dbPath: string; projectRoot: string; frameworks?: string[]; useIndexedShopifyOwners?: boolean }
   | { type: 'scans'; scans: ProjectScans }
   | { type: 'recycle'; id: number }
   | { type: 'resolve'; id: number; refs: UnresolvedReference[] }
@@ -63,6 +63,7 @@ port.on('message', (msg: InMessage) => {
         resolver = new ReferenceResolver(msg.projectRoot, queries);
         resolver.trackWorkerReadDenials();
         resolver.initialize(msg.frameworks);
+        if (msg.useIndexedShopifyOwners) resolver.useIndexedShopifyJsonOwners(true);
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] worker open: db=${tDb - tOpen}ms init=${Date.now() - tDb}ms`);
         port.postMessage({ type: 'ready' });
         break;

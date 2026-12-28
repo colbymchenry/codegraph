@@ -560,6 +560,9 @@ export class ReferenceResolver {
   private nodesByKindCache = new Map<Node['kind'], Node[]>();
   // Filesystem existence probes behind context.fileExists (paths not in knownFiles).
   private fileExistsMemo = new Map<string, boolean>();
+  private useIndexedShopifyOwners = false;
+  private shopifyOwners?: Map<string, string | null>;
+  private readonly shopifyOwnerContexts = new Map<string | null, ResolutionContext>();
   /** By file and needle, whether the file holds the needle (fileContains); dropped with the content cache. */
   private fileContainsMemo = new Map<string, boolean>();
   /** Set only on the resolver staging a sync's synthesis. */
@@ -1927,6 +1930,33 @@ export class ReferenceResolver {
     }
   }
 
+  useIndexedShopifyJsonOwners(enabled: boolean): void {
+    this.useIndexedShopifyOwners = enabled;
+    this.shopifyOwners = undefined;
+    if (this.shopifyOwnerContexts.size > 0) {
+      this.shopifyOwnerContexts.clear();
+      advanceKernelEpoch(this.kernelSession);
+    }
+  }
+
+  private shopifyContextFor(ref: UnresolvedRef): ResolutionContext {
+    if (!this.useIndexedShopifyOwners || ref.language !== 'liquid' || !/\.json$/i.test(ref.filePath)) return this.context;
+    this.shopifyOwners ??= this.queries.getShopifyJsonOwners();
+    const root = this.shopifyOwners.get(ref.filePath);
+    if (root === undefined) return this.context;
+    const cached = this.shopifyOwnerContexts.get(root);
+    if (cached) return cached;
+
+    // The matcher asks only about theme markers. Expose the confirmed owner
+    // from reconciliation to both resolvers, even for an indirect rebind
+    // outside the sync scope or while a marker is temporarily unreadable.
+    const marker = root === null ? null : root === '' ? 'layout/theme.liquid' : `${root}/layout/theme.liquid`;
+    const context = { ...this.context, fileExists: (file: string) => file === marker };
+    if (this.kernelSession) bindKernelContext(context, this.kernelSession);
+    this.shopifyOwnerContexts.set(root, context);
+    return context;
+  }
+
   private resolveOneIn(ref: UnresolvedRef): ResolvedRef | null {
     if (ref.referenceKind === 'function_ref' && ref.language === 'rust' && ref.referenceName.includes('::')) {
       return this.resolveRustPathValue(ref);
@@ -2118,7 +2148,7 @@ export class ReferenceResolver {
 
     // A section or snippet a Shopify theme's file names is that theme's own,
     // or nothing: Shopify never looks in another theme (see ./shopify-themes).
-    const themeFile = matchShopifyThemeFile(ref, this.context);
+    const themeFile = matchShopifyThemeFile(ref, this.shopifyContextFor(ref));
     if (themeFile !== undefined) return themeFile;
 
     // A TS/JS `super.run(…)` runs the method of the class's parent or a
@@ -2782,15 +2812,18 @@ export class ReferenceResolver {
    * liveness-watchdog thread (#850/#1091) and a retry set is unbounded when
    * a large edit lands many popular symbol names at once.
    */
-  async resolveAndPersistListYielding(refs: UnresolvedReference[]): Promise<ResolutionResult> {
+  async resolveAndPersistListYielding(
+    refs: UnresolvedReference[],
+    warmCaches = true,
+  ): Promise<ResolutionResult> {
     const prerequisites = refs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < refs.length) {
-      const first = await this.resolveAndPersistListYielding(prerequisites);
-      const rest = await this.resolveAndPersistListYielding(refs.filter((ref) => !ReferenceResolver.isPrerequisite(ref)));
+      const first = await this.resolveAndPersistListYielding(prerequisites, warmCaches);
+      const rest = await this.resolveAndPersistListYielding(refs.filter((ref) => !ReferenceResolver.isPrerequisite(ref)), warmCaches);
       return ReferenceResolver.mergeResults(first, rest);
     }
     const maybeYield = createYielder();
-    const result = await this.resolveBatchYielding(refs, maybeYield);
+    const result = await this.resolveBatchYielding(refs, maybeYield, warmCaches);
     await this.persistResolutionResult(result, maybeYield);
     return result;
   }
@@ -2923,9 +2956,10 @@ export class ReferenceResolver {
    */
   private async resolveBatchYielding(
     batch: UnresolvedReference[],
-    maybeYield: MaybeYield
+    maybeYield: MaybeYield,
+    warmCaches = true,
   ): Promise<ResolutionResult> {
-    this.warmCaches();
+    if (warmCaches) this.warmCaches();
     this.advanceSupertypeGeneration();
 
     const resolved: ResolvedRef[] = [];
@@ -3250,7 +3284,8 @@ export class ReferenceResolver {
         parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
         worth,
         parallel.beforePool,
-        workerModuleConfigFiles
+        workerModuleConfigFiles,
+        this.useIndexedShopifyOwners,
       );
       if (p && this.deferProbedCallerRebind) {
         p.reportReadDenials((files) => {
