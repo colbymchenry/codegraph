@@ -309,19 +309,22 @@ export function isShopifyLiquidJson(filePath: string, rootDir?: string): boolean
   return shopifyThemeRoot(filePath, exists, SHOPIFY_JSON_FOLDERS) !== undefined;
 }
 
-export type ShopifyJsonClassification = 'theme' | 'outside-theme' | 'unknown';
+export type ShopifyJsonClassification = 'theme' | 'outside-theme' | 'unknown' | 'denied';
 
 /** For one sync, share marker probes across all templates and section groups. */
 export function createShopifyJsonClassifier(rootDir: string): (filePath: string) => ShopifyJsonClassification | undefined {
-  const markers = new Map<string, 'present' | 'absent' | 'unknown'>();
-  function observeMarker(relativePath: string): 'present' | 'absent' | 'unknown' {
+  type MarkerStatus = 'present' | 'absent' | 'unknown' | 'denied';
+  const markers = new Map<string, MarkerStatus>();
+  function observeMarker(relativePath: string): MarkerStatus {
     const cached = markers.get(relativePath);
     if (cached !== undefined) return cached;
-    let observed: 'present' | 'absent' | 'unknown';
+    let observed: MarkerStatus;
     try {
       observed = fs.statSync(path.join(rootDir, relativePath), { throwIfNoEntry: false }) ? 'present' : 'absent';
     } catch (error) {
-      observed = isMissingPathError(error) ? 'absent' : 'unknown';
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'EACCES' || code === 'EPERM') observed = 'denied';
+      else observed = isMissingPathError(error) ? 'absent' : 'unknown';
     }
     markers.set(relativePath, observed);
     return observed;
@@ -330,12 +333,15 @@ export function createShopifyJsonClassifier(rootDir: string): (filePath: string)
   return (filePath) => {
     if (!SHOPIFY_JSON_PATH.test(filePath)) return undefined;
     let uncertain = false;
+    let denied = false;
     const theme = shopifyThemeRoot(filePath, (marker) => {
       const observed = observeMarker(marker);
+      if (observed === 'denied') denied = true;
       if (observed === 'unknown') uncertain = true;
       return observed === 'present';
     }, SHOPIFY_JSON_FOLDERS);
     if (theme !== undefined) return 'theme';
+    if (denied) return 'denied';
     return uncertain ? 'unknown' : 'outside-theme';
   };
 }
