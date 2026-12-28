@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Sync now refreshes links when configuration files used during parallel indexing change.
 - Suggestions for including ignored repositories treat question marks in folder names literally, so similarly named repositories stay excluded.
 - `codegraph index` preserves an existing database when it cannot verify the database or another process is writing to it.
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
