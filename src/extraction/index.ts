@@ -1455,6 +1455,9 @@ export function findUnindexedIgnoredRepos(rootDir: string): string[] {
     if (defaults.ignores(dir)) continue; // node_modules etc. — never project code
     if (includeIgnored?.ignores(normalizePath(dir))) continue; // already opted in — nothing to nag about
     for (const repo of findNestedGitRepos(path.join(rootDir, dir), dir)) {
+      // The index treats backslashes as separators. A POSIX name containing
+      // a literal backslash cannot be safely expressed by an opt-in hint.
+      if (process.platform !== 'win32' && repo.includes('\\')) continue;
       // Per-repo opt-in check, mirroring findIgnoredEmbeddedRepos: a child
       // pattern (`repos/a/`) doesn't match the parent dir above but DOES
       // cover this repo — it's indexed, so don't nag about it (#1295).
@@ -1471,11 +1474,11 @@ export function findUnindexedIgnoredRepos(rootDir: string): string[] {
  * at `repoDir`, a root-relative, trailing-slashed path from
  * {@link findUnindexedIgnoredRepos}. Patterns are gitignore syntax, so the
  * path is anchored to the root (a bare `child/` also matches every `child/`
- * below it) and its `*` and `[` are escaped (#2849). The `ignore` matcher has
- * no working escape for `?`, so a `?` stays a one-character wildcard.
+ * below it), its `*` and `[` are escaped (#2849), and `[?]` matches a literal
+ * question mark.
  */
 export function includeIgnoredPatternFor(repoDir: string): string {
-  return '/' + repoDir.replace(/[*[]/g, '\\$&');
+  return '/' + repoDir.replace(/[?*[]/g, (char) => char === '?' ? '[?]' : '\\' + char);
 }
 
 /**
