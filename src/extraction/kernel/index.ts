@@ -70,8 +70,8 @@
  * C's hook (`c`, listed too) can change the text's length: the kernel scales
  * the parse budget from the base this route passes by the length of the text
  * it wrote, as the reference does, and a timeout names that budget.
- * C++'s hook (`cpp`, listed too, the Metal and CUDA dialects by the path) can
- * change it the same way. An Objective-C++ file's C++ part, read one by one
+ * C++'s hook (`cpp`) keeps the length in Metal and CUDA too.
+ * An Objective-C++ file's C++ part, read one by one
  * through extractWithGrammar, is a `cpp` text like any other: handed over as
  * written, with the `.mm` file's path, which the hook reads as the reference
  * does.

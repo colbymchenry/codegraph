@@ -1286,6 +1286,11 @@ export function recoverMangledCppName(name: string): string {
   return candidate;
 }
 
+// restoreDirectiveLines pairs lines by index, so preserve line endings as well as length.
+function blankKeepingLineEndings(match: string): string {
+  return match.includes('\n') || match.includes('\r') ? match.replace(/[^\r\n]/g, ' ') : ' '.repeat(match.length);
+}
+
 /**
  * Blank Metal Shading Language `[[attribute]]` annotations before parsing.
  * MSL (≈ C++14) puts attributes AFTER the declarator — `float4 position
@@ -1311,7 +1316,7 @@ const METAL_ATTRIBUTE_RE =
   /\[\[\s*[A-Za-z_]\w*(?:\s*\([^()\n]*\))?(?:\s*,\s*[A-Za-z_]\w*(?:\s*\([^()\n]*\))?)*\s*\]\]/g;
 export function blankMetalAttributes(source: string): string {
   if (source.indexOf('[[') === -1) return source;
-  return source.replace(METAL_ATTRIBUTE_RE, (m) => ' '.repeat(m.length));
+  return source.replace(METAL_ATTRIBUTE_RE, blankKeepingLineEndings);
 }
 
 /**
@@ -1498,6 +1503,14 @@ function isCReturnTypeMacro(source: string, lineStart: number, open: number, end
 }
 
 /**
+ * A line's `//` comment, to the end of the line, for a line cut from the
+ * source at its `\n`. In a CRLF file such a line still ends in `\r`, which `.`
+ * does not match: with `$` right after the `.*` no comment matched there, and
+ * it was read as code.
+ */
+const LINE_COMMENT_RE = /\/\/.*\r?$/;
+
+/**
  * Whether the line right above `lineStart` leaves a declaration open: its
  * code ends in a type's last token (`unsigned long`, `char *`, `size_t
  * JEMALLOC_NOTHROW`). A blank line, a directive, or a comment closes none.
@@ -1505,7 +1518,7 @@ function isCReturnTypeMacro(source: string, lineStart: number, open: number, end
 function opensCDeclaration(source: string, lineStart: number): boolean {
   if (lineStart === 0) return false;
   const from = source.lastIndexOf('\n', lineStart - 2) + 1;
-  const line = source.slice(from, lineStart - 1).replace(/\/\/.*$/, '').trim();
+  const line = source.slice(from, lineStart - 1).replace(LINE_COMMENT_RE, '').trim();
   return line !== '' && !line.startsWith('#') && /[\w*]$/.test(line);
 }
 
@@ -1835,7 +1848,7 @@ export function blankCudaConstructs(source: string): string {
   let out = source;
   if (out.indexOf('__') !== -1) {
     out = out
-      .replace(CUDA_LAUNCH_BOUNDS_RE, (m) => ' '.repeat(m.length))
+      .replace(CUDA_LAUNCH_BOUNDS_RE, blankKeepingLineEndings)
       .replace(CUDA_SPECIFIER_RE, (m) => ' '.repeat(m.length));
   }
   if (out.indexOf('<<<') !== -1) {
@@ -1846,7 +1859,7 @@ export function blankCudaConstructs(source: string): string {
         if (ch === 0x7b /* { */) depth++;
         else if (ch === 0x7d /* } */ && --depth < 0) return m;
       }
-      return depth === 0 ? m.replace(/[^\n]/g, ' ') : m;
+      return depth === 0 ? blankKeepingLineEndings(m) : m;
     });
   }
   return out;
@@ -1964,7 +1977,7 @@ export function flattenMidStatementConditionals(source: string): string {
   if (!source.includes('#')) return source;
   const lines = source.split('\n');
   const directive = (i: number) => /^[ \t]*#[ \t]*(\w+)/.exec(lines[i] ?? '')?.[1] ?? null;
-  const code = (i: number) => (lines[i] ?? '').replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '').trim();
+  const code = (i: number) => (lines[i] ?? '').replace(LINE_COMMENT_RE, '').replace(/\/\*.*?\*\//g, '').trim();
   let changed = false;
   const blank = (i: number) => {
     lines[i] = (lines[i] ?? '').replace(/[^\r]/g, ' ');
@@ -2018,7 +2031,7 @@ export function flattenMidStatementConditionals(source: string): string {
       if (text.includes('*/')) inBlockComment = false;
       continue;
     }
-    if (/\/\*(?!.*\*\/)/.test(text.replace(/\/\/.*$/, ''))) {
+    if (/\/\*(?!.*\*\/)/.test(text.replace(LINE_COMMENT_RE, ''))) {
       inBlockComment = true;
       const before = trimmed.split('/*')[0]!.trim();
       if (before !== '') lastCode = before;

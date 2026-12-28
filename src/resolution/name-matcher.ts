@@ -641,7 +641,7 @@ function pythonMemberLines(filePath: string, context: ResolutionContext): string
   if (!files) { files = new Map(); PYTHON_MEMBER_LINES.set(context, files); }
   let lines = files.get(filePath);
   if (!lines) {
-    lines = stripCommentsForRegex(context.readFile(filePath) ?? '', 'python').split('\n');
+    lines = stripCommentsForRegex(context.readFile(filePath) ?? '', 'python').split(/\r?\n/);
     files.set(filePath, lines);
   }
   return lines;
@@ -8210,7 +8210,7 @@ function kotlinHierarchyAt(ref: UnresolvedRef, context: ResolutionContext): Set<
     const name = queue.shift()!;
     if (names.has(name)) continue;
     names.add(name);
-    queue.push(...(KOTLIN_PLATFORM_SUPERS[name] ?? []));
+    if (Object.hasOwn(KOTLIN_PLATFORM_SUPERS, name)) queue.push(...KOTLIN_PLATFORM_SUPERS[name]!);
     for (const decl of context.getNodesByName(name)) {
       if (decl.language === 'kotlin' && MEMBER_CLASS_KINDS.has(decl.kind)) queue.push(...classHeadSupertypes(decl, context));
     }
@@ -10177,7 +10177,13 @@ function rubyMethodsOfCallerKind(candidates: Node[], ref: UnresolvedRef, context
   return candidates.some(twinOfOtherKind) ? candidates.filter((n) => !twinOfOtherKind(n)) : candidates;
 }
 
-const RUBY_MIXINS = new WeakMap<ResolutionContext, Map<string, RubyMixins>>();
+interface RubyMixinFile {
+  byId: Map<string, RubyMixins>;
+  spans: { start: number; end: number; next: number }[];
+  fallbackLines?: string[];
+}
+
+const RUBY_MIXINS = new WeakMap<ResolutionContext, Map<string, RubyMixinFile>>();
 
 /** What one declaration of a Ruby class or module adds to its ancestors, each list in the order Ruby looks there. */
 interface RubyMixins {
@@ -10198,25 +10204,55 @@ interface RubyMixins {
 function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
   let memo = RUBY_MIXINS.get(context);
   if (!memo) RUBY_MIXINS.set(context, (memo = new Map()));
-  const hit = memo.get(decl.id);
+  let file = memo.get(decl.filePath);
+  if (!file) {
+    const spans = context.getNodesInFile(decl.filePath)
+      .filter(n => n.kind === 'class' || n.kind === 'module')
+      .map(n => ({ start: n.startLine, end: n.endLine, next: 0 }))
+      .sort((a, b) => a.start - b.start || b.end - a.end);
+    // After skipping a body, only a span ending farther on can hide
+    // another line. Link past its descendants once, from right to left.
+    for (let i = spans.length - 1; i >= 0; i--) {
+      const span = spans[i]!;
+      let next = i + 1;
+      while (next < spans.length && spans[next]!.end <= span.end) next = spans[next]!.next;
+      span.next = next;
+    }
+    memo.set(decl.filePath, (file = { byId: new Map(), spans }));
+  }
+  const hit = file.byId.get(decl.id);
   if (hit) return hit;
   const q = decl.qualifiedName;
   const found: RubyMixins = { prepended: [], included: [], extended: [], extendedWhenIncluded: [], superclass: null };
-  const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
+  const lines = context.getFileLines?.(decl.filePath) ?? (file.fallbackLines ??= context.readFile(decl.filePath)?.split(/\r?\n/) ?? []);
   const sup = /^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/.exec(lines[decl.startLine - 1] ?? '');
   if (sup) found.superclass = rubyConstantQn(sup[2]!, sup[1] || !q.includes('::') ? '' : q.slice(0, q.lastIndexOf('::')), context);
-  const nested = context.getNodesInFile(decl.filePath).filter((n) => (n.kind === 'class' || n.kind === 'module') && n.id !== decl.id &&
-    n.startLine > decl.startLine && n.endLine < decl.endLine);
-  const inNested = (i: number): boolean => nested.some((n) => n.startLine <= i + 1 && n.endLine >= i + 1);
+  // Only declarations strictly inside this one hide lines, including
+  // their opening and closing lines. Start just past the declaration head.
+  const { spans } = file;
+  let at = 0, hi = spans.length;
+  while (at < hi) {
+    const mid = (at + hi) >>> 1;
+    if (spans[mid]!.start <= decl.startLine) at = mid + 1;
+    else hi = mid;
+  }
   // The `end` of the `included do` block the loop is in, -1 outside one: a
   // concern's block runs in the class that includes it, so what it `extend`s
   // there gives that class class methods (ActiveModel's `Validations` brings
   // `validates_length_of` from `HelperMethods` so).
   let includedEnd = -1;
   for (let i = decl.startLine; i < decl.endLine && i < lines.length; i++) {
-    if (i === includedEnd) includedEnd = -1;
+    while (at < spans.length && spans[at]!.start <= i + 1) {
+      const span = spans[at]!;
+      if (span.end < decl.endLine) {
+        i = Math.max(i, span.end); // first zero-based line past this body
+        at = span.next;
+      } else at++;
+    }
+    if (i >= lines.length) break;
+    if (i >= includedEnd) includedEnd = -1;
     const opener = includedEnd < 0 ? /^(\s*)included\s+do\b/.exec(lines[i]!) : null;
-    if (opener && !inNested(i)) {
+    if (opener) {
       const close = new RegExp(`^${opener[1]}end\\b`);
       for (let j = i + 1; j < decl.endLine - 1 && j < lines.length; j++) {
         if (close.test(lines[j]!)) {
@@ -10229,13 +10265,13 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
     // A module a call returns (`include RouteSet.new.tap { … }.url_helpers`,
     // actionpack's tests) is no mixin of the constant the call starts at.
     const mix = /^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/.exec(lines[i]!);
-    if (!mix || inNested(i)) continue;
+    if (!mix) continue;
     const names = mix[2]!.split(/\s*,\s*/).map((name) => name.startsWith('::') ? rubyConstantQn(name.slice(2), '', context) : rubyConstantQn(name, q, context));
     const list = mix[1] === 'include' ? found.included : mix[1] === 'prepend' ? found.prepended : found.extended;
     list.unshift(...names);
     if (mix[1] === 'extend' && includedEnd > i) found.extendedWhenIncluded.unshift(...names);
   }
-  memo.set(decl.id, found);
+  file.byId.set(decl.id, found);
   return found;
 }
 
@@ -10645,7 +10681,7 @@ function rubyClassCallTarget(decls: Node[], name: string, ref: UnresolvedRef, co
   if (classes.length === 0) return null;
   let instance: Node | undefined;
   for (const decl of classes) {
-    const own = findOwnMethod(context.getNodesInFile(decl.filePath), decl, name, 'class');
+    const own = findOwnMethod(decl, name, context, 'class');
     if (own?.isStatic === true) return own;
     instance ??= own;
   }
@@ -11127,7 +11163,7 @@ function phpAncestorMethod(decl: Node, name: string, context: ResolutionContext,
     seen.add(qn);
     for (const up of context.getNodesByQualifiedName(qn)) {
       if (up.language !== 'php' || !PHP_TYPE_KINDS.has(up.kind)) continue;
-      const found = findOwnMethod(fileMethodsNamed(up.filePath, name, context), up, name) ?? phpAncestorMethod(up, name, context, seen);
+      const found = findOwnMethod(up, name, context) ?? phpAncestorMethod(up, name, context, seen);
       if (found) return found;
     }
   }
@@ -11217,7 +11253,7 @@ function phpFileNamesClass(candidate: Node, file: string, context: ResolutionCon
  * the one `Theme` extends, and BookStack's `$chapter->getShortName()` is `Entity`'s.
  */
 function phpUnnamedClassMethod(cls: Node, name: string, onlyOfName: boolean, context: ResolutionContext): Node | undefined {
-  const own = findOwnMethod(fileMethodsNamed(cls.filePath, name, context), cls, name);
+  const own = findOwnMethod(cls, name, context);
   return own ?? (onlyOfName ? phpAncestorMethod(cls, name, context) ?? undefined : undefined);
 }
 
@@ -11235,7 +11271,7 @@ function isPhpInheritedFromParent(method: Node, cls: Node, context: ResolutionCo
  */
 function phpFacadeMethod(facade: Node, name: string, context: ResolutionContext): Node | null {
   if (!phpSupertypeQns(facade, context).some((qn) => qn.endsWith('::Facade'))) return null;
-  const accessor = findOwnMethod(context.getNodesInFile(facade.filePath), facade, 'getFacadeAccessor');
+  const accessor = findOwnMethod(facade, 'getFacadeAccessor', context);
   if (!accessor) return null;
   const lines = context.getFileLines?.(facade.filePath) ?? context.readFile(facade.filePath)?.split(/\r?\n/) ?? [];
   const named = /\breturn\s+(\\?[A-Za-z_][\w\\]*)::class\s*;/.exec(lines.slice(accessor.startLine - 1, accessor.endLine).join('\n'))?.[1];
@@ -11251,7 +11287,7 @@ function phpTypeMethod(qn: string, name: string, context: ResolutionContext): { 
   const decls = context.getNodesByQualifiedName(qn).filter((n) => n.language === 'php' && PHP_TYPE_KINDS.has(n.kind));
   let found: { method: Node | null } | undefined = decls.length > 0 ? { method: null } : undefined;
   for (const decl of decls) {
-    const method = findOwnMethod(fileMethodsNamed(decl.filePath, name, context), decl, name) ?? phpAncestorMethod(decl, name, context);
+    const method = findOwnMethod(decl, name, context) ?? phpAncestorMethod(decl, name, context);
     if (method) {
       found = { method };
       break;
@@ -31087,7 +31123,7 @@ function matchMethodCallOn(
         let methodNode = ref.language === 'php' && !phpNamed.includes(classNode)
           ? phpUnnamedClassMethod(classNode, methodName!, fuzzyClassCandidates.filter((c) => c.language === 'php').length === 1, context)
           : ref.language === 'csharp' && isStdMethodName('csharp', methodName!)
-            ? findOwnMethod(context.getNodesInFile(classNode.filePath), classNode, methodName!)
+            ? findOwnMethod(classNode, methodName!, context)
             : classStrategyMethod(classNode, methodName!, context, undefined, ref.language === 'ruby' ? ref.filePath : undefined);
         // A TS/JS value named like a class is at best an instance of it, and
         // an instance reaches no static method (#3429): ky's `ky.create(…)`,
@@ -34227,7 +34263,7 @@ function pythonLines(context: ResolutionContext, filePath: string): string[] | n
   const memo = pyMemo(PY_LINES, context);
   if (memo.has(filePath)) return memo.get(filePath)!;
   const source = context.readFile(filePath);
-  const lines = source === null ? null : stripCommentsForRegex(source, 'python').split('\n');
+  const lines = source === null ? null : stripCommentsForRegex(source, 'python').split(/\r?\n/);
   if (memo.size >= PY_LINES_CAP) memo.delete(memo.keys().next().value!);
   memo.set(filePath, lines);
   return lines;
@@ -36074,14 +36110,14 @@ function matchGoFieldChainCall(
   if (declared.length > 0 || asserted) structs = declared;
   structs = preferCallSiteFile(structs, ref.filePath);
   for (const s of structs) {
-    const source = context.readFile(s.filePath);
-    if (!source) continue;
+    const lines = context.getFileLines?.(s.filePath) ?? context.readFile(s.filePath)?.split(/\r?\n/);
+    if (!lines) continue;
     // Only the struct's own declaration lines — a same-named identifier
     // elsewhere in the file can't donate a type. Matched LINE BY LINE with
     // comments stripped: chi's `Mux` has a doc comment reading "the tree
     // router" right above `tree *node`, and a whole-block match captured
     // `router` from the prose instead of `node` from the field.
-    const declLines = source.split('\n').slice(Math.max(0, s.startLine - 1), s.endLine);
+    const declLines = lines.slice(Math.max(0, s.startLine - 1), s.endLine);
     for (const rawLine of declLines) {
       const line = rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '');
       const m = line.match(fieldTypeRe);
@@ -36860,12 +36896,12 @@ function matchRustSelfFieldCall(
   // refuses anyway.
   const fieldRe = new RegExp(`\\b${fieldEsc}\\s*:\\s*([^,{}]+)`);
   for (const s of owners) {
-    const source = context.readFile(s.filePath);
-    if (!source) continue;
+    const lines = context.getFileLines?.(s.filePath) ?? context.readFile(s.filePath)?.split(/\r?\n/);
+    if (!lines) continue;
     // Only the struct's own declaration lines, comment-stripped line by line —
     // same discipline as the Go helper: prose or a same-named identifier
     // elsewhere in the file can never donate a type.
-    const declLines = source.split('\n').slice(Math.max(0, s.startLine - 1), s.endLine);
+    const declLines = lines.slice(Math.max(0, s.startLine - 1), s.endLine);
     for (const rawLine of declLines) {
       const line = rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '');
       const m = line.match(fieldRe);
@@ -36941,11 +36977,10 @@ function tsClassDecl(cls: Node, context: ResolutionContext): TsClassDecl | null 
   }
   const hit = cache.get(cls.id);
   if (hit !== undefined) return hit;
-  const source = context.readFile(cls.filePath);
-  const decl = source
+  const lines = context.getFileLines?.(cls.filePath) ?? context.readFile(cls.filePath)?.split(/\r?\n/);
+  const decl = lines
     ? {
-        lines: source
-          .split('\n')
+        lines: lines
           .slice(Math.max(0, cls.startLine - 1), cls.endLine)
           .map((rawLine) => rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '')),
         lookups: 0,
@@ -38005,23 +38040,26 @@ function tsFieldCall(
  * `kind` picks between a Ruby class's two methods of the name, `def self.m`
  * and `def m`, which share one qualified name (rubyMethodsOfKindFirst).
  */
-function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string, kind?: RubyMethodKind): Node | undefined {
-  const methods = rubyMethodsOfKindFirst(nodesInFile.filter((n) => n.kind === 'method' && n.name === methodName), kind);
-  const exact = `${classNode.qualifiedName}::${methodName}`;
-  const byName = `${classNode.name}::${methodName}`;
-  const found =
-    methods.find((n) => n.qualifiedName === exact) ??
-    methods.find((n) => n.qualifiedName === byName || n.qualifiedName.endsWith(`::${byName}`));
+function findOwnMethod(classNode: Node, methodName: string, context: ResolutionContext, kind?: RubyMethodKind): Node | undefined {
+  const bySpelling = fileMethodMap(classNode.filePath, context);
+  function own(spelling: string): Node | undefined {
+    const methods = rubyMethodsOfKindFirst(bySpelling.get(spelling) ?? [], kind);
+    const exact = `${classNode.qualifiedName}::${spelling}`;
+    const byName = `${classNode.name}::${spelling}`;
+    return methods.find((n) => n.qualifiedName === exact) ??
+      methods.find((n) => n.qualifiedName === byName || n.qualifiedName.endsWith(`::${byName}`));
+  }
+
+  const found = own(methodName);
   if (found || classNode.language !== 'php') return found;
   // PHP reads a method name without regard to case (#3297): `$c->GetRate()`
-  // calls `getRate()`. Try each spelling the file declares for it.
-  const lower = methodName.toLowerCase();
-  const spellings = new Set(nodesInFile
-    .filter((n) => n.kind === 'method' && n.language === 'php' && n.name !== methodName && n.name.toLowerCase() === lower)
-    .map((n) => n.name));
-  for (const declared of spellings) {
-    const own = findOwnMethod(nodesInFile, classNode, declared, kind);
-    if (own) return own;
+  // calls `getRate()`. Try each other spelling once, even if none belongs to this class.
+  const tried = new Set([methodName]);
+  for (const { name } of fileMethodsNamed(classNode.filePath, methodName, context)) {
+    if (tried.has(name)) continue;
+    tried.add(name);
+    const method = own(name);
+    if (method) return method;
   }
   return undefined;
 }
@@ -38035,7 +38073,7 @@ function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string,
  * class's ancestors are the declarations that file runs with.
  */
 function classStrategyMethod(classNode: Node, methodName: string, context: ResolutionContext, kind?: RubyMethodKind, from?: string): Node | undefined {
-  const own = findOwnMethod(context.getNodesInFile(classNode.filePath), classNode, methodName, kind);
+  const own = findOwnMethod(classNode, methodName, context, kind);
   if (own) return own;
   if (classNode.language === 'ruby') return rubyAncestorMethod(classNode.qualifiedName, methodName, context, kind, from) ?? undefined;
   if (classNode.language === 'php') return phpAncestorMethod(classNode, methodName, context) ?? undefined;

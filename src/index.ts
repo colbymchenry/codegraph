@@ -32,6 +32,7 @@ import {
 } from './types';
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
+import { leaveWalForFastInit } from './db/fast-init';
 import { logWarn } from './errors';
 import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
 import { importPathKeys, moduleReferenceKeys } from './db/reference-tail';
@@ -594,7 +595,10 @@ export class CodeGraph {
    * rebuilding them here (#1887): for a caller on a watched event loop, which
    * then awaits {@link recoverIndexes} before it relies on the project.
    */
-  static openSync(projectRoot: string, options: Pick<OpenOptions, 'readOnly'> & { deferIndexRecovery?: boolean } = {}): CodeGraph {
+  static openSync(
+    projectRoot: string,
+    options: Pick<OpenOptions, 'readOnly'> & { deferIndexRecovery?: boolean; repairGitignore?: boolean } = {},
+  ): CodeGraph {
     const resolvedRoot = path.resolve(projectRoot);
 
     // Check if initialized
@@ -603,7 +607,7 @@ export class CodeGraph {
     }
 
     // Validate directory structure
-    const validation = validateDirectory(resolvedRoot);
+    const validation = validateDirectory(resolvedRoot, options);
     if (!validation.valid) {
       throw new Error(`Invalid CodeGraph directory: ${validation.errors.join(', ')}`);
     }
@@ -706,13 +710,10 @@ export class CodeGraph {
       // (re-index/sync) never take this path. Kill switch:
       // CODEGRAPH_NO_FAST_INIT=1 (same pattern as CODEGRAPH_NO_WAL_DEFER).
       const freshDb = this.queries.getNodeAndEdgeCount().nodes === 0;
-      const fastInit = process.env.CODEGRAPH_NO_FAST_INIT !== '1' && freshDb;
-      if (fastInit) {
-        try {
-          this.db.getDb().pragma('journal_mode = MEMORY');
-          this.db.getDb().pragma('synchronous = OFF');
-        } catch { /* keep WAL */ }
-      }
+      // True only when the connection really left WAL. Refused, because another
+      // process had the file open, this is an ordinary bulk run in WAL: the
+      // valve below applies and the store worker is not told to switch.
+      const fastInit = process.env.CODEGRAPH_NO_FAST_INIT !== '1' && freshDb && leaveWalForFastInit(this.db.getDb());
       const deferWal = !fastInit && process.env.CODEGRAPH_NO_WAL_DEFER !== '1' && this.db.getJournalMode() === 'wal';
       let walValve: WalCheckpointValve | null = null;
       let priorAutocheckpoint = 1000;

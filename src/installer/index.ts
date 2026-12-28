@@ -25,6 +25,7 @@ import {
   resolveTargetFlag,
 } from './targets/registry';
 import type { AgentTarget, Location, TargetId, WriteResult } from './targets/types';
+import { ConfigNotEditableError } from './targets/in-place-config';
 // Import the lightweight submodules directly (not the ../sync barrel, which
 // re-exports FileWatcher and would transitively pull in ../extraction — the
 // installer must stay importable even when native modules can't load).
@@ -76,16 +77,21 @@ export interface RunInstallerOptions {
   yes?: boolean;
 }
 
+export interface InstallOutcome {
+  /** Display names of the chosen agents whose setup could not be completed. */
+  notInstalled: string[];
+}
+
 /**
  * Interactive entry point — preserves the historical UX (`codegraph
  * install` with no args goes through the prompts), but now starts
  * the targets multi-select pre-populated with detected agents.
  */
-export async function runInstaller(): Promise<void> {
+export async function runInstaller(): Promise<InstallOutcome> {
   return runInstallerWithOptions({});
 }
 
-export async function runInstallerWithOptions(opts: RunInstallerOptions): Promise<void> {
+export async function runInstallerWithOptions(opts: RunInstallerOptions): Promise<InstallOutcome> {
   const clack = await importESM('@clack/prompts');
 
   clack.intro(`CodeGraph v${getVersion()}`);
@@ -101,7 +107,7 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
   const targets = await resolveTargets(clack, opts, detectionLocation, useDefaults);
   if (targets.length === 0) {
     clack.outro('No agent targets selected — nothing to do.');
-    return;
+    return { notInstalled: [] };
   }
 
   // Step 2: install the codegraph npm package on PATH (always offered;
@@ -235,6 +241,20 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
 
   // Step 5: per-target install loop.
   const installedIds: TargetId[] = [];
+  const installed: string[] = [];
+  const notInstalled: string[] = [];
+  const partiallyInstalled: string[] = [];
+  const leftAlone: string[] = [];
+
+  function logInstalledFile(name: string, file: WriteResult['files'][number]): void {
+    const verb = file.action === 'unchanged'
+      ? 'Unchanged'
+      : file.action === 'created' ? 'Created'
+        : file.action === 'removed' ? 'Removed'
+          : 'Updated';
+    clack.log.success(`${name}: ${verb} ${tildify(file.path)}`);
+  }
+
   let sawCreated = false;
   let sawUpdated = false;
   for (const target of targets) {
@@ -244,17 +264,30 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
       );
       continue;
     }
-    const result = target.install(location, { autoAllow, promptHook });
+    let result: WriteResult;
+    try {
+      result = target.install(location, { autoAllow, promptHook });
+    } catch (err) {
+      // One agent's config that can't be edited must not cost the others their
+      // install. Any other failure still ends the run.
+      if (!(err instanceof ConfigNotEditableError)) throw err;
+      if (err.changedFiles?.length) {
+        for (const file of err.changedFiles) logInstalledFile(target.displayName, file);
+        clack.log.warn(`${target.displayName}: partially set up — ${err.message}`);
+        partiallyInstalled.push(target.displayName);
+      } else {
+        clack.log.warn(`${target.displayName}: not installed — ${err.message}`);
+        leftAlone.push(target.displayName);
+      }
+      notInstalled.push(target.displayName);
+      continue;
+    }
     installedIds.push(target.id);
+    installed.push(target.displayName);
     for (const file of result.files) {
       if (file.action === 'created') sawCreated = true;
       if (file.action === 'updated') sawUpdated = true;
-      const verb = file.action === 'unchanged'
-        ? 'Unchanged'
-        : file.action === 'created' ? 'Created'
-          : file.action === 'removed' ? 'Removed'
-            : 'Updated';
-      clack.log.success(`${target.displayName}: ${verb} ${tildify(file.path)}`);
+      logInstalledFile(target.displayName, file);
     }
     for (const note of result.notes ?? []) {
       clack.log.info(`${target.displayName}: ${note}`);
@@ -299,10 +332,24 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
   // command — bounded (~1.5s worst case), invisible after a multi-second install.
   await getTelemetry().flushNow();
 
+  if (notInstalled.length > 0) {
+    const summary: string[] = [];
+    if (installed.length > 0) {
+      summary.push(`Installed for ${installed.join(', ')}. Restart ${installed.length > 1 ? 'them' : 'it'} to use CodeGraph.`);
+    } else if (partiallyInstalled.length === 0) {
+      summary.push('No agent was set up.');
+    }
+    if (partiallyInstalled.length > 0) summary.push(`Partially set up: ${partiallyInstalled.join(', ')}.`);
+    if (leftAlone.length > 0) summary.push(`Left alone: ${leftAlone.join(', ')}.`);
+    clack.outro(summary.join(' '));
+    return { notInstalled };
+  }
+
   const finalNote = targets.length > 0
     ? `Done! Restart your agent${targets.length > 1 ? 's' : ''} to use CodeGraph.`
     : 'Done!';
   clack.outro(finalNote);
+  return { notInstalled };
 }
 
 export interface RunUninstallerOptions {
@@ -388,8 +435,9 @@ export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsu
 /**
  * Per-target outcome of a refresh sweep. `refreshed` means at least one
  * filesystem entry was created, updated, or removed; `unchanged` means the target was
- * already current (every write reported byte-identical); `failed` means a
- * write threw (`error` says why); the other two mirror `UninstallStatus`.
+ * already current (every write reported byte-identical). A `failed` report
+ * explains why detection or installation threw. The other two statuses
+ * mirror `UninstallStatus`.
  */
 export interface RefreshReport {
   id: TargetId;
@@ -453,16 +501,15 @@ export function refreshTargets(
     if (!target.supportsLocation(location)) {
       return { ...base, status: 'unsupported' as const, changedPaths: [] };
     }
-    if (noProjectHere || !target.detect(location).alreadyConfigured) {
-      return { ...base, status: 'not-configured' as const, changedPaths: [] };
-    }
     let result: WriteResult;
     try {
+      if (noProjectHere || !target.detect(location).alreadyConfigured) {
+        return { ...base, status: 'not-configured' as const, changedPaths: [] };
+      }
       result = target.install(location, { autoAllow: false, promptHook: undefined });
     } catch (err) {
-      // One agent's file that can't be written (a symbolic link to a
-      // read-only file, say: #2721) must not stop the rest of the sweep
-      // `codegraph upgrade` runs.
+      // An agent's file that can't be read or written must not stop the
+      // rest of the sweep `codegraph upgrade` runs.
       const error = err instanceof Error ? err.message : String(err);
       return { ...base, status: 'failed' as const, changedPaths: [], error };
     }
@@ -617,18 +664,34 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
   }
 
   // Step 5: summary.
+  clack.outro(uninstallSummary(reports, location, cliRemoved));
+}
+
+/**
+ * The closing line of an uninstall. An agent with a note is one whose config
+ * still has CodeGraph's server in it: the target couldn't take it out, and the
+ * note, printed above, says how to. So it doesn't count as removed, whatever
+ * else of its was (opencode's AGENTS.md block, say).
+ */
+export function uninstallSummary(
+  reports: readonly UninstallReport[],
+  location: Location,
+  cliRemoved: boolean,
+): string {
   const cliNote = cliRemoved ? ' The CLI is removed too — this was its last run.' : '';
-  if (removed.length > 0) {
-    const names = removed.map((r) => r.displayName).join(', ');
-    clack.outro(
-      `Removed CodeGraph from ${removed.length} agent${removed.length > 1 ? 's' : ''}: ${names}. ` +
-      `Restart ${removed.length > 1 ? 'them' : 'it'} to apply.` + cliNote,
-    );
-  } else if (cliRemoved) {
-    clack.outro(`No ${location} agent had CodeGraph configured.` + cliNote);
-  } else {
-    clack.outro(`CodeGraph was not configured in any ${location} agent — nothing to remove.`);
+  const names = (list: readonly UninstallReport[]) => list.map((r) => r.displayName).join(', ');
+  const done = reports.filter((r) => r.status === 'removed' && r.notes.length === 0);
+  const left = reports.filter((r) => r.status !== 'unsupported' && r.notes.length > 0);
+
+  const said: string[] = [];
+  if (done.length > 0) {
+    const [s, them] = done.length > 1 ? ['s', 'them'] : ['', 'it'];
+    said.push(`Removed CodeGraph from ${done.length} agent${s}: ${names(done)}. Restart ${them} to apply.`);
   }
+  if (left.length > 0) said.push(`CodeGraph is still in the config of ${names(left)}, see above.`);
+  if (said.length > 0) return said.join(' ') + cliNote;
+  if (cliRemoved) return `No ${location} agent had CodeGraph configured.${cliNote}`;
+  return `CodeGraph was not configured in any ${location} agent — nothing to remove.`;
 }
 
 /**

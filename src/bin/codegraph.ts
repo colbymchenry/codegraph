@@ -51,9 +51,10 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
-import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
+import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphRemovalSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
+import { isWslWindowsDrive } from '../sync/watch-policy';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
 import { getGlyphs } from '../ui/glyphs';
@@ -151,7 +152,9 @@ installFatalHandlers();
 if (process.argv.length === 2) {
   import('../installer').then(({ runInstaller }) =>
     runInstaller()
-  ).catch((err) => {
+  ).then(({ notInstalled }) => {
+    if (notInstalled.length > 0) process.exitCode = 1;
+  }).catch((err) => {
     console.error('Installation failed:', err instanceof Error ? err.message : String(err));
     process.exit(1);
   });
@@ -293,6 +296,173 @@ function resolveProjectPath(pathArg?: string): string {
 
   // Not found - return original path (will fail later with helpful error)
   return absolutePath;
+}
+
+type UninitTarget = {
+  projectPath: string;
+  indexDir: string;
+  projectIdentity: string;
+  entryIdentity: string;
+  entryIsLink: boolean;
+  directoryIdentity: string;
+  databaseIdentity: string;
+};
+
+function uninitFileIdentity(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+function uninitStat(file: string, allowNonDirectory = false): fs.BigIntStats | undefined {
+  try {
+    return fs.statSync(file, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || (allowNonDirectory && code === 'ENOTDIR')) return;
+    throw new Error(`Could not inspect ${file}. Check access and retry.`, { cause: err });
+  }
+}
+
+class UninitVerificationError extends Error {}
+
+/**
+ * Destructive commands cannot use the read lookup's best-effort absence check.
+ * Keep skipped directories to check for rebuild markers only below the target.
+ * The second lookup is bounded by the original target.
+ */
+function findUninitTarget(startPath: string, stopPath = path.parse(startPath).root): UninitTarget | undefined {
+  const skipped: string[] = [];
+  for (let current = startPath; ; current = path.dirname(current)) {
+    const wslFallback = !process.env.CODEGRAPH_DIR?.trim() && isWslWindowsDrive(current);
+    const preferredDir = path.join(current, wslFallback ? WSL_CODEGRAPH_DIR : codeGraphDirName());
+    const preferredStat = uninitStat(preferredDir, true);
+    // A legacy WSL index may disappear from its usual lookup during rebuild.
+    const checkLegacy = wslFallback && !preferredStat?.isDirectory();
+    const indexDir = checkLegacy ? path.join(current, DEFAULT_CODEGRAPH_DIR) : preferredDir;
+    const directory = checkLegacy ? uninitStat(indexDir, true) : preferredStat;
+
+    if (directory?.isDirectory()) {
+      const project = uninitStat(current);
+      let entry: fs.BigIntStats | undefined;
+      try {
+        // Cleanup unlinks a directory link and recursively removes a real
+        // directory. Both can still point the schema probe at the same DB.
+        entry = fs.lstatSync(indexDir, { bigint: true, throwIfNoEntry: false });
+      } catch (err) {
+        throw new Error(`Could not inspect ${indexDir}. Check access and retry.`, { cause: err });
+      }
+      if (!project?.isDirectory() || !entry || (!entry.isSymbolicLink() && !entry.isDirectory())) {
+        throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+      }
+
+      const database = path.join(indexDir, 'codegraph.db');
+      const stat = uninitStat(database);
+      if (stat) {
+        const schema = inspectCodeGraphRemovalSchema(database, stat);
+        if (schema === 'unknown') throw new Error(`Could not inspect ${database}. Check access and retry.`);
+        if (schema === 'unverified') {
+          throw new UninitVerificationError(`Could not verify ${database} as a CodeGraph index. Removal cancelled.`);
+        }
+        if (schema === 'schema') {
+          for (const descendantDir of skipped) {
+            const marker = path.join(descendantDir, 'rebuild.pid');
+            try {
+              // Presence is enough to make fallback ambiguous. Never open a
+              // marker, which may be a link, pipe or device.
+              fs.lstatSync(marker);
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException).code;
+              if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+              throw new Error(`Could not inspect ${marker}. Check access and retry.`, { cause: err });
+            }
+            throw new Error(
+              `An index build may be in progress in ${path.dirname(descendantDir)}. ` +
+              'Retry when it finishes or run uninit from the intended project root.'
+            );
+          }
+          return {
+            projectPath: current, indexDir,
+            projectIdentity: uninitFileIdentity(project),
+            entryIdentity: uninitFileIdentity(entry), entryIsLink: entry.isSymbolicLink(),
+            directoryIdentity: uninitFileIdentity(directory), databaseIdentity: uninitFileIdentity(stat),
+          };
+        }
+      }
+    }
+
+    skipped.push(indexDir);
+    if (checkLegacy) skipped.push(preferredDir);
+    if (current === stopPath) return;
+  }
+}
+
+function assertUninitTarget(startPath: string, target: UninitTarget): void {
+  const current = findUninitTarget(startPath, target.projectPath);
+  if (!current || current.projectPath !== target.projectPath || current.indexDir !== target.indexDir ||
+    current.projectIdentity !== target.projectIdentity ||
+    current.entryIdentity !== target.entryIdentity || current.entryIsLink !== target.entryIsLink ||
+    current.directoryIdentity !== target.directoryIdentity || current.databaseIdentity !== target.databaseIdentity) {
+    throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+  }
+}
+
+class UninitCleanupError extends Error {}
+
+async function removeUninitTarget(startPath: string, target: UninitTarget): Promise<void> {
+  const { holdIndexForRemoval } = await import('../mcp/writer-lock');
+  const { FileLock } = await import('../utils');
+  assertUninitTarget(startPath, target);
+  const directory = fs.realpathSync(target.indexDir);
+  const stat = fs.statSync(directory, { bigint: true });
+  if (uninitFileIdentity(stat) !== target.directoryIdentity) {
+    throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+  }
+
+  const databaseName = 'codegraph.db';
+  const lockName = 'codegraph.lock';
+  const rebuildName = 'rebuild.pid';
+  let databaseRemoved = false;
+  try {
+    const release = holdIndexForRemoval(directory);
+    try {
+      const lock = new FileLock(path.join(directory, lockName));
+      lock.acquire();
+      try {
+        // Recheck identity and schema under both locks. A rebuild or schema
+        // change may have finished between confirmation and the claim.
+        assertUninitTarget(startPath, target);
+        if (target.entryIsLink) {
+          fs.unlinkSync(target.indexDir);
+          return;
+        }
+
+        const names = new Set(fs.readdirSync(directory));
+        // Unlink the selected database first. A failed unlink must leave all
+        // of SQLite's sidecars intact, including commits still only in WAL.
+        fs.unlinkSync(path.join(directory, databaseName));
+        databaseRemoved = true;
+        for (const name of names) {
+          const folded = name.toLowerCase();
+          // On case-insensitive filesystems the on-disk name may differ from
+          // the lookup name. Keep the held locks and skip the deleted DB. A
+          // separate case variant can exist only alongside the exact name.
+          if ((folded === databaseName || folded === lockName || folded === rebuildName) &&
+              (folded === name || !names.has(folded))) continue;
+          fs.rmSync(path.join(directory, name), { recursive: true, force: true });
+        }
+      } finally {
+        lock.release();
+      }
+    } finally {
+      release();
+    }
+    // A new init can start as soon as we release the slot. If it has already
+    // created anything, this fails without touching the new index.
+    fs.rmdirSync(directory);
+  } catch (err) {
+    if (!databaseRemoved) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new UninitCleanupError(`The selected CodeGraph index was removed, but its directory could not be cleared. ${detail}`);
+  }
 }
 
 /**
@@ -734,13 +904,23 @@ async function recordIndexTelemetry(
 // Commands
 // =============================================================================
 
+function gitignoreMetadata(projectPath: string): fs.BigIntStats | undefined {
+  try {
+    return fs.lstatSync(path.join(getCodeGraphDir(projectPath), '.gitignore'), { bigint: true, throwIfNoEntry: false });
+  } catch {
+    return undefined;
+  }
+}
+
 /** `init --local-only`: make the project's `.gitignore` ignore itself, and say what happened. */
 function applyLocalOnlyGitignore(
   clack: { log: { success(message: string): void; info(message: string): void; warn(message: string): void } },
   projectPath: string,
+  beforeRepair: fs.BigIntStats | undefined,
+  result = makeGitignoreLocalOnly(projectPath),
 ): void {
   const file = `${path.basename(getCodeGraphDir(projectPath))}/.gitignore`;
-  switch (makeGitignoreLocalOnly(projectPath)) {
+  switch (result) {
     case 'written':
       clack.log.success(`${file} now ignores itself, so nothing of CodeGraph's shows in git.`);
       break;
@@ -750,9 +930,22 @@ function applyLocalOnlyGitignore(
     case 'customized':
       clack.log.warn(`Left ${file} as it is because it has your own rules. A lone * in it would keep the whole folder out of git.`);
       break;
-    case 'tracked':
-      clack.log.warn(`Left ${file} as it is because it is committed to this repository, so changing it would show up in git.`);
+    case 'linked':
+      clack.log.warn(`Left ${file} as it is because it is a link. Index files may still appear in git status.`);
       break;
+    case 'tracked': {
+      // The normal init/open path still restores a missing or stale default.
+      const afterRepair = gitignoreMetadata(projectPath);
+      if (beforeRepair && afterRepair &&
+          beforeRepair.dev === afterRepair.dev && beforeRepair.ino === afterRepair.ino &&
+          beforeRepair.size === afterRepair.size &&
+          beforeRepair.mtimeNs === afterRepair.mtimeNs && beforeRepair.ctimeNs === afterRepair.ctimeNs) {
+        clack.log.warn(`Left ${file} as it is because it is committed to this repository, so changing it would show up in git.`);
+      } else {
+        clack.log.warn(`Skipped local-only conversion of ${file} because Git tracks it.`);
+      }
+      break;
+    }
   }
 }
 
@@ -813,6 +1006,7 @@ async function runInit(
 
   clack.intro('Initializing CodeGraph');
 
+  let release: (() => void) | null = null;
   try {
     // Refuse to index your home directory / a filesystem root — it pulls in
     // caches, other projects, and your whole tree (a multi-GB index + watcher
@@ -826,6 +1020,7 @@ async function runInit(
       return;
     }
 
+    const ignoreBeforeRepair = options.localOnly ? gitignoreMetadata(projectPath) : undefined;
     if (isInitialized(projectPath)) {
       // `.codegraph/` alone isn't a working index: a first run that was killed
       // or failed partway leaves it behind, and "Already initialized" then reads
@@ -841,7 +1036,7 @@ async function runInit(
           ? 'An index rebuild ("codegraph index") is running in another process.'
           : 'Use "codegraph index" to re-index or "codegraph sync" to update');
       }
-      if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath);
+      if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath, ignoreBeforeRepair);
       try {
         const { offerWatchFallback } = await import('../installer');
         await offerWatchFallback(clack, projectPath, { yes: options.yes });
@@ -862,9 +1057,18 @@ async function runInit(
       clack.log.warn(`Found a codegraph.db without the codegraph schema in ${getCodeGraphDir(projectPath)} (left by an interrupted init?) — rebuilding it.`);
     }
     const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
+    // The folder's .gitignore first, so the lock files below never show in git;
+    // with --local-only the one that hides itself too, from the start.
+    fs.mkdirSync(getCodeGraphDir(projectPath), { recursive: true });
+    const localOnly = options.localOnly ? makeGitignoreLocalOnly(projectPath) : undefined;
+    createDirectory(projectPath);
+    // Held from before the database exists until the index is whole: a server
+    // that opened it in between repaired the indexes this run drops for its
+    // bulk load, and the run failed with "database is locked".
+    release = await holdProjectForIndexing(projectPath);
     const cg = await CodeGraph.init(projectPath, { index: false });
     clack.log.success(`Initialized in ${projectPath}`);
-    if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath);
+    if (localOnly) applyLocalOnlyGitignore(clack, projectPath, ignoreBeforeRepair, localOnly);
     // A fresh index on a Windows drive under WSL gets its own directory (#995).
     // It isn't the documented name, so say where it went and why.
     const dataDir = path.basename(getCodeGraphDir(projectPath));
@@ -911,6 +1115,8 @@ async function runInit(
     if (result.nodesCreated === 0) {
       await offerIndexIgnoredRepos(clack, projectPath, runIndex, { interactive: !options.yes });
     }
+    cg.destroy();
+    release();
 
     try {
       const { offerWatchFallback } = await import('../installer');
@@ -918,8 +1124,8 @@ async function runInit(
     } catch { /* non-fatal */ }
 
     clack.outro('Done');
-    cg.destroy();
   } catch (err) {
+    release?.();
     clack.log.error(`Failed: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }
@@ -948,13 +1154,15 @@ program
   .description('Remove CodeGraph from a project (deletes .codegraph/ directory)')
   .option('-f, --force', 'Skip confirmation prompt')
   .action(async (pathArg: string | undefined, options: { force?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg);
+    const startPath = path.resolve(pathArg || process.cwd());
 
     try {
-      if (!isInitialized(projectPath)) {
-        warn(`CodeGraph is not initialized in ${projectPath}`);
+      const target = findUninitTarget(startPath);
+      if (!target) {
+        warn(`CodeGraph is not initialized in ${startPath}`);
         return;
       }
+      const { projectPath } = target;
 
       if (!options.force) {
         // Confirm with user
@@ -974,9 +1182,14 @@ program
         }
       }
 
-      const { default: CodeGraph } = await loadCodeGraph();
-      const cg = CodeGraph.openSync(projectPath);
-      cg.uninitialize();
+      try {
+        await removeUninitTarget(startPath, target);
+      } catch (err) {
+        if (err instanceof UninitCleanupError || err instanceof UninitVerificationError) throw err;
+        const reason = err instanceof Error ? err.message : String(err);
+        if (/\bretry\b/i.test(reason)) throw err;
+        throw new Error(`${reason} Retry after any other CodeGraph process finishes.`);
+      }
 
       // Clean up any git sync hooks we installed (no-op if none / not a repo).
       try {
@@ -996,7 +1209,8 @@ program
         await getTelemetry().flushNow();
       } catch { /* non-fatal */ }
     } catch (err) {
-      error(`Failed to uninitialize: ${err instanceof Error ? err.message : String(err)}`);
+      const message = err instanceof Error ? err.message : String(err);
+      error(err instanceof UninitCleanupError ? message : `Failed to uninitialize: ${message}`);
       process.exit(1);
     }
   });
@@ -1053,22 +1267,25 @@ program
   });
 
 /**
- * The full rebuild behind `codegraph index`, for an initialized project whose
- * root has already been checked: stop the project's daemon, recreate the
- * database and index every file, with the progress display and result lines.
- * `codegraph status` runs it too, when the user says yes to rebuilding an
- * out-of-date index, so both print the same thing. Exits 1 when the index
- * fails; throws when a lock or the daemon stands in the way. A server holding
- * the project without the daemon is waited for, a bounded time, while it steps
- * aside.
+ * Take the project for a full index, for `codegraph index` and for the first
+ * index of `codegraph init`: tell every server to keep off it (`rebuild.pid`),
+ * stop the project's daemon, and take the writer slot, waiting a bounded time
+ * for a server that holds it without the daemon to step aside. Returns what
+ * lets the project go again; throws, holding nothing, when a lock or the
+ * daemon stands in the way. A process that dies holding it leaves locks naming
+ * a dead process, which count as released.
  */
-async function rebuildIndex(projectPath: string, options: { quiet?: boolean; verbose?: boolean }): Promise<void> {
+async function holdProjectForIndexing(projectPath: string, quiet = false): Promise<() => void> {
   const {
     tryAcquireWriterLock, releaseWriterLock, writerLockHeldMessage,
     acquireWriterLockForRebuild, rebuildHandoverWaitMs, writerBlockingRebuild,
   } = await import('../mcp/writer-lock');
   const rebuild = tryAcquireWriterLock(projectPath, 'rebuild', 'rebuild.pid');
   if (rebuild.kind === 'taken') throw new Error('Another index rebuild is already in progress.');
+  const release = (): void => {
+    releaseWriterLock(projectPath);
+    releaseWriterLock(projectPath, 'rebuild.pid');
+  };
   try {
     // A live MCP daemon keeps SQLite handles open. Verify it by its socket
     // before stopping it so a stale pidfile can never signal another process.
@@ -1090,7 +1307,7 @@ async function rebuildIndex(projectPath: string, options: { quiet?: boolean; ver
     // bounded time for it.
     const waitMs = rebuildHandoverWaitMs();
     const writer = await acquireWriterLockForRebuild(projectPath, waitMs, (holder) => {
-      if (!options.quiet) {
+      if (!quiet) {
         info(`Waiting up to ${Math.round(waitMs / 1000)}s for the CodeGraph server with PID ${holder.pid} (${holder.mode} mode) to step aside for the rebuild...`);
       }
     });
@@ -1102,75 +1319,91 @@ async function rebuildIndex(projectPath: string, options: { quiet?: boolean; ver
           'older than this one, which never steps aside, or one still finishing a long tool call or sync.'
         : held);
     }
+    return release;
+  } catch (err) {
+    release();
+    throw err;
+  }
+}
+
+/**
+ * The full rebuild behind `codegraph index`, for an initialized project whose
+ * root has already been checked: stop the project's daemon, recreate the
+ * database and index every file, with the progress display and result lines.
+ * `codegraph status` runs it too, when the user says yes to rebuilding an
+ * out-of-date index, so both print the same thing. Exits 1 when the index
+ * fails; throws when a lock or the daemon stands in the way. A server holding
+ * the project without the daemon is waited for, a bounded time, while it steps
+ * aside.
+ */
+async function rebuildIndex(projectPath: string, options: { quiet?: boolean; verbose?: boolean }): Promise<void> {
+  const release = await holdProjectForIndexing(projectPath, options.quiet);
+  try {
+    const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
+    // `index` is a FULL re-index — identical to a fresh `init`. RECREATE the
+    // database from scratch (discard .codegraph/codegraph.db + its WAL) rather
+    // than opening the old graph and DELETE-ing every row. The clear-then-index
+    // approach reported "0 nodes" without the clear (#874); the recreate keeps
+    // that fixed AND avoids the failure mode where, on a large or pre-fix
+    // poisoned index, the per-row FTS delete churn wedged the main thread long
+    // enough to trip the liveness watchdog before scanning even began (#1067).
+    // recreate() hands back a fresh, empty instance — no clear() needed. For
+    // fast incremental updates use `sync`.
+    const cg = await CodeGraph.recreate(projectPath);
+
+    // Supervise the indexer: self-terminate if orphaned (parent shim killed)
+    // or if the main thread wedges — neither was guarded on this path (#999).
+    // The DB + WAL paths let the liveness watchdog tell a slow store on
+    // degraded storage from a true wedge (#1231).
+    const dbPath = getDatabasePath(projectPath);
+    const supervision = installCommandSupervision('index', { progressPaths: [dbPath, `${dbPath}-wal`] });
     try {
-      const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
-      // `index` is a FULL re-index — identical to a fresh `init`. RECREATE the
-      // database from scratch (discard .codegraph/codegraph.db + its WAL) rather
-      // than opening the old graph and DELETE-ing every row. The clear-then-index
-      // approach reported "0 nodes" without the clear (#874); the recreate keeps
-      // that fixed AND avoids the failure mode where, on a large or pre-fix
-      // poisoned index, the per-row FTS delete churn wedged the main thread long
-      // enough to trip the liveness watchdog before scanning even began (#1067).
-      // recreate() hands back a fresh, empty instance — no clear() needed. For
-      // fast incremental updates use `sync`.
-      const cg = await CodeGraph.recreate(projectPath);
-
-      // Supervise the indexer: self-terminate if orphaned (parent shim killed)
-      // or if the main thread wedges — neither was guarded on this path (#999).
-      // The DB + WAL paths let the liveness watchdog tell a slow store on
-      // degraded storage from a true wedge (#1231).
-      const dbPath = getDatabasePath(projectPath);
-      const supervision = installCommandSupervision('index', { progressPaths: [dbPath, `${dbPath}-wal`] });
-      try {
-        if (options.quiet) {
-          // Quiet mode: no UI, just run against the freshly-recreated graph.
-          const result = await cg.indexAll();
-          if (!result.success) process.exit(1);
-          return;
-        }
-
-        const clack = await importESM('@clack/prompts');
-        clack.intro('Indexing project');
-
-        // A closure so a re-index (after opting gitignored child repos in, #1156)
-        // renders identically. Supervision already wraps the whole command.
-        const renderIndex = async (): Promise<IndexResult> => {
-          if (options.verbose) {
-            return await cg.indexAll({ onProgress: createVerboseProgress(), verbose: true });
-          }
-          process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
-          const progress = createShimmerProgress();
-          const r = await cg.indexAll({ onProgress: progress.onProgress });
-          await progress.stop();
-          return r;
-        };
-
-        const result = await renderIndex();
-
-        printIndexResult(clack, result, projectPath);
-        await recordIndexTelemetry(cg, result);
-
-        // Empty graph at a git super-repo → likely `.gitignore`d child repos;
-        // name them and offer to opt in instead of a silent 0-node result (#1156).
-        let finalResult = result;
-        if (result.nodesCreated === 0) {
-          finalResult = (await offerIndexIgnoredRepos(clack, projectPath, renderIndex, { interactive: true })) ?? result;
-        }
-
-        if (!finalResult.success) {
-          process.exit(1);
-        }
-
-        clack.outro('Done');
-      } finally {
-        supervision.stop();
-        cg.destroy();
+      if (options.quiet) {
+        // Quiet mode: no UI, just run against the freshly-recreated graph.
+        const result = await cg.indexAll();
+        if (!result.success) process.exit(1);
+        return;
       }
+
+      const clack = await importESM('@clack/prompts');
+      clack.intro('Indexing project');
+
+      // A closure so a re-index (after opting gitignored child repos in, #1156)
+      // renders identically. Supervision already wraps the whole command.
+      const renderIndex = async (): Promise<IndexResult> => {
+        if (options.verbose) {
+          return await cg.indexAll({ onProgress: createVerboseProgress(), verbose: true });
+        }
+        process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
+        const progress = createShimmerProgress();
+        const r = await cg.indexAll({ onProgress: progress.onProgress });
+        await progress.stop();
+        return r;
+      };
+
+      const result = await renderIndex();
+
+      printIndexResult(clack, result, projectPath);
+      await recordIndexTelemetry(cg, result);
+
+      // Empty graph at a git super-repo → likely `.gitignore`d child repos;
+      // name them and offer to opt in instead of a silent 0-node result (#1156).
+      let finalResult = result;
+      if (result.nodesCreated === 0) {
+        finalResult = (await offerIndexIgnoredRepos(clack, projectPath, renderIndex, { interactive: true })) ?? result;
+      }
+
+      if (!finalResult.success) {
+        process.exit(1);
+      }
+
+      clack.outro('Done');
     } finally {
-      releaseWriterLock(projectPath);
+      supervision.stop();
+      cg.destroy();
     }
   } finally {
-    releaseWriterLock(projectPath, 'rebuild.pid');
+    release();
   }
 }
 
@@ -1190,6 +1423,18 @@ program
           error(`CodeGraph not initialized in ${projectPath}`);
         }
         process.exit(1);
+      }
+
+      // Before opening: opened to write, the index gets its open-time repairs,
+      // which recreate the indexes a full index has dropped for its bulk load,
+      // and that index then fails with "database is locked" (#2913). The git
+      // hooks run this command, so a commit was enough.
+      const { isRebuildInProgress } = await import('../mcp/writer-lock');
+      if (isRebuildInProgress(projectPath)) {
+        if (!options.quiet) {
+          info('A full index of this project ("codegraph init" or "codegraph index") is running in another process, so nothing was synced. Run "codegraph sync" once it finishes to pick up later changes.');
+        }
+        return;
       }
 
       const { default: CodeGraph } = await loadCodeGraph();
@@ -3417,12 +3662,14 @@ program
           ? true
           : undefined;
 
-      await runInstallerWithOptions({
+      const { notInstalled } = await runInstallerWithOptions({
         target: opts.target,
         location: opts.location as 'global' | 'local' | undefined,
         autoAllow,
         yes: opts.yes,
       });
+      // The other agents were installed, and --init below still runs.
+      if (notInstalled.length > 0) process.exitCode = 1;
     } catch (err) {
       error(err instanceof Error ? err.message : String(err));
       process.exit(1);

@@ -105,15 +105,97 @@ fn crt_errors_to_stderr() {
     unsafe { cg_crt_errors_to_stderr() }
 }
 
+/// Bytes handed to JavaScript as a Buffer whose memory V8 owns: a copy, made
+/// with `napi_create_buffer_copy`, where napi's `Buffer` made from a `Vec`
+/// lends the Vec to V8 as an external buffer.
+///
+/// An external buffer is freed through a deleter that V8 may run on one of
+/// its background threads (the concurrent ArrayBuffer sweeper), and Node's
+/// deleter then posts the free callback to the buffer's environment with
+/// `SetImmediateThreadsafe`. While a worker's environment is torn down,
+/// Node closes the async handle that call signals before it marks the handle
+/// unusable, so a buffer of the worker swept in between signals a closing
+/// handle, and libuv ends the process (`Assertion failed: !(handle->flags &
+/// UV_HANDLE_CLOSING)`, exit 0xC0000409 on Windows). The parse workers make
+/// five buffers a file and are ended on recycle and when the parse ends; a
+/// buffer V8 owns has no deleter, so none of them can take that path.
+pub struct OwnedBuffer(Vec<u8>);
+
+impl From<Vec<u8>> for OwnedBuffer {
+    fn from(bytes: Vec<u8>) -> Self {
+        OwnedBuffer(bytes)
+    }
+}
+
+impl std::ops::Deref for OwnedBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl TypeName for OwnedBuffer {
+    fn type_name() -> &'static str {
+        "Vec<u8>"
+    }
+    fn value_type() -> ValueType {
+        ValueType::Object
+    }
+}
+
+impl ToNapiValue for OwnedBuffer {
+    unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
+        let mut out = std::ptr::null_mut();
+        let status = if val.0.is_empty() {
+            unsafe { napi::sys::napi_create_buffer(env, 0, std::ptr::null_mut(), &mut out) }
+        } else {
+            unsafe {
+                napi::sys::napi_create_buffer_copy(env, val.0.len(), val.0.as_ptr().cast(), std::ptr::null_mut(), &mut out)
+            }
+        };
+        napi::check_status!(status, "Failed to create a Buffer")?;
+        Ok(out)
+    }
+}
+
+impl FromNapiValue for OwnedBuffer {
+    unsafe fn from_napi_value(env: napi::sys::napi_env, napi_val: napi::sys::napi_value) -> Result<Self> {
+        let mut data = std::ptr::null_mut();
+        let mut len = 0usize;
+        napi::check_status!(
+            unsafe { napi::sys::napi_get_buffer_info(env, napi_val, &mut data, &mut len) },
+            "Expected a Buffer value"
+        )?;
+        if len == 0 || data.is_null() {
+            return Ok(OwnedBuffer(Vec::new()));
+        }
+        Ok(OwnedBuffer(unsafe { std::slice::from_raw_parts(data as *const u8, len) }.to_vec()))
+    }
+}
+
+impl ValidateNapiValue for OwnedBuffer {
+    unsafe fn validate(env: napi::sys::napi_env, napi_val: napi::sys::napi_value) -> Result<napi::sys::napi_value> {
+        let mut is_buffer = false;
+        napi::check_status!(
+            unsafe { napi::sys::napi_is_buffer(env, napi_val, &mut is_buffer) },
+            "Failed to validate a Buffer"
+        )?;
+        if !is_buffer {
+            return Err(Error::new(Status::InvalidArg, "Expected a Buffer value".to_owned()));
+        }
+        Ok(std::ptr::null_mut())
+    }
+}
+
 /// The five flat tables for one file. See buffers.rs for the byte layout;
 /// `src/extraction/kernel/layout.ts` is the TS mirror.
 #[napi(object)]
 pub struct ExtractBuffers {
-    pub meta: Buffer,
-    pub nodes: Buffer,
-    pub edges: Buffer,
-    pub refs: Buffer,
-    pub arena: Buffer,
+    pub meta: OwnedBuffer,
+    pub nodes: OwnedBuffer,
+    pub edges: OwnedBuffer,
+    pub refs: OwnedBuffer,
+    pub arena: OwnedBuffer,
 }
 
 /// Wire-contract description — the TS loader verifies this against
@@ -910,7 +992,7 @@ pub fn resolve_run(
     presence: f64,
     id: u32,
     host: resolve::js_context::HostFn<'_>,
-) -> Result<Buffer> {
+) -> Result<OwnedBuffer> {
     if keeps {
         resolve::js_context::enter(session, epoch, generation);
     }
@@ -982,7 +1064,7 @@ pub fn resolve_run_strings(
     b: String,
     c: String,
     host: resolve::js_context::HostFn<'_>,
-) -> Result<Buffer> {
+) -> Result<OwnedBuffer> {
     if keeps {
         resolve::js_context::enter(session, epoch, generation);
     }
@@ -1040,7 +1122,7 @@ pub fn resolve_run_gate(
     confidence: f64,
     resolved_by: String,
     host: resolve::js_context::HostFn<'_>,
-) -> Result<Buffer> {
+) -> Result<OwnedBuffer> {
     use resolve::seam_gates::{encode_gate, GateInput, GateOutcome};
     if keeps {
         resolve::js_context::enter(session, epoch, generation);
@@ -1284,7 +1366,7 @@ pub fn resolve_run_json(
     id: u32,
     args: String,
     host: resolve::js_context::HostFn<'_>,
-) -> Result<Buffer> {
+) -> Result<OwnedBuffer> {
     if keeps {
         resolve::js_context::enter(session, epoch, generation);
     }
@@ -1801,14 +1883,14 @@ pub fn debug_resolve_session(session: u32) -> Vec<u32> {
 /// Test support: `RESOLVE[id]` run on a context given as data (`resolve::data_context`),
 /// with no callback: the reference and the context as JSON. The outcome's record.
 #[napi]
-pub fn debug_resolve_run_on_data(id: u32, reference: String, context: String) -> Result<Buffer> {
+pub fn debug_resolve_run_on_data(id: u32, reference: String, context: String) -> Result<OwnedBuffer> {
     let run = || -> std::result::Result<Vec<u8>, String> {
         let r = resolve::data_context::ref_from_json(&resolve::json::parse(&reference)?)?;
         let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
         let outcome = resolve::guarded_run(id, &r, &ctx)?;
         Ok(resolve::outcome::encode(&outcome, &[]))
     };
-    run().map(Buffer::from).map_err(Error::from_reason)
+    run().map(OwnedBuffer::from).map_err(Error::from_reason)
 }
 
 /// Test support: members of a context called by name through the callbacks

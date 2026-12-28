@@ -22,14 +22,14 @@ export const luauExtractor: LanguageExtractor = {
   // Only Luau `export type` is exported; the keyword leads the node.
   isExported: (node, source) => source.slice(node.startIndex, node.startIndex + 7) === 'export ',
 
-  // Params + Luau return type (the named child after `parameters`, before the body).
+  // The return type has no field name. Skip comments between the parameters and type or body.
   getSignature: (node, source) => {
     const params = getChildByField(node, 'parameters');
     if (!params) return undefined;
     let sig = getNodeText(params, source);
-    const kids = node.namedChildren;
-    const idx = kids.findIndex((c) => c.startIndex === params.startIndex);
-    const ret = idx >= 0 ? kids[idx + 1] : null;
+    const ret = node.namedChildren.find(
+      (c) => c.startIndex >= params.endIndex && c.type !== 'comment'
+    );
     if (ret && ret.type !== 'block') sig += `: ${getNodeText(ret, source)}`;
     return sig;
   },

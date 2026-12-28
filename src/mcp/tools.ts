@@ -2303,8 +2303,8 @@ export class ToolHandler {
   // Why the default project failed to open, when that is worth telling the
   // agent instead of "no project loaded": the Windows/WSL shared-index error
   // (#995), or an index that exists but could not be opened (SQLite's own
-  // failure, or no node:sqlite). Engine-maintained; cleared by a successful open.
-  private defaultOpenFailure: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | null = null;
+  // failure, or no node:sqlite, or a rebuild running). Engine-maintained; cleared by a successful open.
+  private defaultOpenFailure: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null = null;
   // Why the default project was refused: the folder it resolved to, or was
   // searched for from, is a sensitive one (the guard a `projectPath` gets).
   // Engine-maintained; cleared by a successful open.
@@ -2390,7 +2390,7 @@ export class ToolHandler {
    * call that needs it answers with that fix rather than "no project loaded".
    * `null` clears it.
    */
-  setDefaultOpenFailure(err: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | null): void {
+  setDefaultOpenFailure(err: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null): void {
     this.defaultOpenFailure = err;
   }
 
@@ -3145,8 +3145,6 @@ export class ToolHandler {
    * Cost when nothing is pending — the common case — is one boolean check.
    * No I/O, no parsing of markdown beyond a per-pending-file substring scan.
    */
-  private driftCache = new Map<string, { at: number; stale: boolean }>();
-  private static readonly DRIFT_TTL_MS = 2000;
   /**
    * On-disk drift check for a single indexed file (issue #1474). The code
    * renderers slice CURRENT bytes at INDEXED line ranges; when the file
@@ -3161,8 +3159,9 @@ export class ToolHandler {
    * comparison the sync fast path uses); only on a stat mismatch is the
    * content hashed (sha256, matching extraction's `hashContent`) so a
    * touch/checkout that rewrote identical bytes never false-positives.
-   * Results are memoized briefly so one response rendering the same file in
-   * several sections pays for the check once.
+   * Each answer owns its map for the one project it reads. Sections of the
+   * same answer share a check, but an edit or sync between calls takes
+   * effect immediately, even on a long-lived query worker.
    *
    * Returns true when the on-disk file differs from what was indexed —
    * i.e. indexed line ranges for it are NOT trustworthy. Any failure
@@ -3170,21 +3169,13 @@ export class ToolHandler {
    * are handled by the existing not-found paths, and a wrong "stale" flag
    * would needlessly push the agent back to Read.
    */
-  private isFileStaleOnDisk(cg: CodeGraph, relPath: string, content?: string): boolean {
-    let root: string;
-    try {
-      root = cg.getProjectRoot();
-    } catch {
-      return false;
-    }
-    const key = `${root}\0${relPath}`;
-    const now = Date.now();
-    const hit = this.driftCache.get(key);
-    if (hit && now - hit.at < ToolHandler.DRIFT_TTL_MS) return hit.stale;
+  private isFileStaleOnDisk(cg: CodeGraph, relPath: string, content?: string, driftCache?: Map<string, boolean>): boolean {
+    const hit = driftCache?.get(relPath);
+    if (hit !== undefined) return hit;
     // The check itself is shared with the CLI's read commands (#3260). A file
     // gone from disk isn't flagged here: the not-found paths answer for it.
     const stale = fileDrift(cg, relPath, content) === 'changed';
-    this.driftCache.set(key, { at: now, stale });
+    driftCache?.set(relPath, stale);
     return stale;
   }
 
@@ -4736,7 +4727,7 @@ export class ToolHandler {
     }
   }
 
-  private async handleExplore(args: Record<string, unknown>, namedSizing = true): Promise<ToolResult> {
+  private async handleExplore(args: Record<string, unknown>, namedSizing = true, driftCache = new Map<string, boolean>()): Promise<ToolResult> {
     const rawQuery = this.validateString(args.query, 'query');
     if (typeof rawQuery !== 'string') return rawQuery;
     // One normalization point so the flow-builder, relevance search, and
@@ -4818,7 +4809,7 @@ export class ToolHandler {
     // sized to the symbol rather than to the budget (#3407). A query that pins
     // a file, a line or a copybook keeps the general path, which owns those.
     if (pinnedFiles.length === 0 && unresolvedPathSpans.length === 0 && lineAnchors.length === 0) {
-      const oneSymbol = this.exploreOneSymbol(cg, matchQuery, query, projectRoot, budget, maxFiles, indexedFileCount);
+      const oneSymbol = this.exploreOneSymbol(cg, matchQuery, query, projectRoot, budget, maxFiles, indexedFileCount, driftCache);
       if (oneSymbol) return oneSymbol;
     }
 
@@ -6800,7 +6791,7 @@ export class ToolHandler {
       // Disk-drift gate (#1474): every render branch below except whole-file
       // slices fileContent (CURRENT bytes) at INDEXED line ranges. Content is
       // already in hand, so the check costs one stat (hash only on mismatch).
-      const fileStale = this.isFileStaleOnDisk(cg, filePath, fileContent);
+      const fileStale = this.isFileStaleOnDisk(cg, filePath, fileContent, driftCache);
 
       // Adaptive sizing (CODEGRAPH_ADAPTIVE_EXPLORE, default on): collapse a file
       // to a per-symbol view when it's a redundant member of a polymorphic family.
@@ -8535,7 +8526,7 @@ export class ToolHandler {
       const held = [...heldByFile].map(([path, ranges]) => ({ path, ranges }));
       const mine = namedSymbolsShown(shownDefs, [...emittedFiles, ...held]);
       if (mine.size < new Set(shownDefs.map((def) => def.name)).size) {
-        const general = await this.handleExplore(args, false);
+        const general = await this.handleExplore(args, false, driftCache);
         const theirs = namedSymbolsShown(shownDefs, [...(general[EXPLORE_EMISSION_KEY]?.files ?? []), ...held]);
         const generalShowsMore = [...theirs].some((name) => !mine.has(name));
         if (generalShowsMore) return general;
@@ -8574,6 +8565,7 @@ export class ToolHandler {
     budget: ExploreOutputBudget,
     maxFiles: number,
     indexedFileCount: number,
+    driftCache: Map<string, boolean>,
   ): ToolResult | null {
     if (process.env.CODEGRAPH_EXPLORE_ONE_SYMBOL === '0') return null;
     const name = oneSymbolQueryName(matchQuery);
@@ -8597,7 +8589,7 @@ export class ToolHandler {
         const abs = validatePathWithinRoot(projectRoot, filePath);
         if (abs && existsSync(abs)) {
           const content = readFileSync(abs, 'utf-8');
-          if (!this.isFileStaleOnDisk(cg, filePath, content)) entry = { content, lines: content.split(/\r?\n/) };
+          if (!this.isFileStaleOnDisk(cg, filePath, content, driftCache)) entry = { content, lines: content.split(/\r?\n/) };
         }
       } catch {
         entry = null;
@@ -8768,13 +8760,14 @@ export class ToolHandler {
     // render in full rather than relegating the one the agent wanted to a
     // bodiless list. Only a set of many LARGE bodies hits the char budget first.
     const HARD_CAP = 16;
+    const driftCache = new Map<string, boolean>();
     type Body = { node: Node; section: string };
     let rendered: Body[] = [];
     let notRendered: Node[] = [];
     let used = 0;
     for (const n of matches) {
       if (rendered.length >= HARD_CAP) { notRendered.push(n); continue; }
-      const section = await this.renderNodeSection(cg, n, true);
+      const section = await this.renderNodeSection(cg, n, true, driftCache);
       // Always emit the first; emit the rest only while within the char budget.
       if (rendered.length === 0 || used + section.length <= BODY_BUDGET) {
         rendered.push({ node: n, section });
@@ -8817,7 +8810,7 @@ export class ToolHandler {
     for (const n of [...notRendered]) {
       if (languagesWithBody.has(n.language) || isGenerated(n.filePath)) continue;
       languagesWithBody.add(n.language);
-      const bodies = [...rendered, { node: n, section: await this.renderNodeSection(cg, n, true) }];
+      const bodies = [...rendered, { node: n, section: await this.renderNodeSection(cg, n, true, driftCache) }];
       const rest = notRendered.filter((m) => m !== n);
       if (compose(bodies, rest).length <= MAX_OUTPUT_LENGTH) {
         rendered = bodies;
@@ -9016,13 +9009,13 @@ export class ToolHandler {
   }
 
   /** Render one symbol: details + (optional) body/outline + its caller/callee trail. */
-  private async renderNodeSection(cg: CodeGraph, node: Node, includeCode: boolean): Promise<string> {
+  private async renderNodeSection(cg: CodeGraph, node: Node, includeCode: boolean, driftCache?: Map<string, boolean>): Promise<string> {
     // Disk-drift gate (issue #1474): the body below is CURRENT bytes sliced at
     // INDEXED line ranges. If the file changed since its last index sync, that
     // slice can be a DIFFERENT symbol's code served under this node's name —
     // confidently wrong, with no watcher banner to catch it on a `projectPath`
     // (cross-project) target. Never emit a slice from a drifted file.
-    if (this.isFileStaleOnDisk(cg, node.filePath)) {
+    if (this.isFileStaleOnDisk(cg, node.filePath, undefined, driftCache)) {
       return this.renderStaleNodeSection(cg, node, includeCode);
     }
     let code: string | null = null;
