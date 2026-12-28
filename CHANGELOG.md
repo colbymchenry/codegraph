@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- CodeGraph now lists only `codegraph_explore` when `CODEGRAPH_MCP_TOOLS` contains just commas and whitespace.
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
 - Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.

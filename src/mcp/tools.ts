@@ -2169,7 +2169,8 @@ export function getStaticTools(): ToolDefinition[] {
     return tools.filter(t => DEFAULT_MCP_TOOLS.has(t.name.replace(/^codegraph_/, '')));
   }
   const allow = new Set(raw.split(',').map(s => s.trim().replace(/^codegraph_/, '')).filter(Boolean));
-  return allow.size ? tools.filter(t => allow.has(t.name.replace(/^codegraph_/, ''))) : tools;
+  const visible = allow.size ? allow : DEFAULT_MCP_TOOLS;
+  return tools.filter(t => visible.has(t.name.replace(/^codegraph_/, '')));
 }
 
 /**

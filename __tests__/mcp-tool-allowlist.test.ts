@@ -7,7 +7,7 @@ import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { ToolHandler } from '../src/mcp/tools';
+import { getStaticTools, ToolHandler } from '../src/mcp/tools';
 import { CodeGraph } from '../src';
 
 const ENV = 'CODEGRAPH_MCP_TOOLS';
@@ -48,6 +48,12 @@ describe('CODEGRAPH_MCP_TOOLS allowlist', () => {
   it('treats an empty/whitespace value as unset (default surface)', () => {
     process.env[ENV] = '   ';
     expect(listed()).toEqual(['codegraph_explore']);
+  });
+
+  it.each([',', ' , , '])('lists only the default tool for %j on both surfaces', value => {
+    process.env[ENV] = value;
+    expect(listed()).toEqual(['codegraph_explore']);
+    expect(getStaticTools().map(t => t.name)).toEqual(['codegraph_explore']);
   });
 
   it('rejects a disabled tool on execute (defense in depth)', async () => {
