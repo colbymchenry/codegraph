@@ -482,6 +482,51 @@ function pythonRefClass(name: string, ref: UnresolvedRef, context: ResolutionCon
   return classes.length === 1 ? classes[0]! : null;
 }
 
+/** An assigned Python base names its value, never an unrelated class of the
+ * same name. Undefined leaves ordinary declarations and imports to their
+ * existing resolution paths; null stops lookup for an unknown binding. */
+export function matchPythonAssignedBase(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.language !== 'python' || ref.referenceKind !== 'extends' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return undefined;
+  const target = pythonAssignedBase(ref.referenceName, ref, context, new Set());
+  return target === undefined ? undefined : target ? {
+    original: ref, targetNodeId: target.id, confidence: 0.95, resolvedBy: 'exact-match',
+  } : null;
+}
+
+function pythonAssignedBase(name: string, ref: UnresolvedRef, context: ResolutionContext, seen: Set<string>): Node | null | undefined {
+  if (seen.has(name) || seen.size >= 8) return null;
+  seen.add(name);
+  const scope = pythonBindingScope(name, ref, context);
+  const local = scope && pythonScopeBindings(scope, name, context);
+  if (local && local.param !== undefined) return null;
+  // Ordinary class/import names need no scan of the module's assignments.
+  if (!local && !nodesNamed(context, ref.filePath, name).some(n => n.name === name && (n.kind === 'variable' || n.kind === 'constant'))) return undefined;
+  const bindings = local ? local.bindings : pythonGlobalBindings(name, ref.filePath, context);
+  // A try/import with an except fallback retains the import's project class.
+  if (bindings.some(b => b.kind === 'import')) return undefined;
+  if (!bindings.some(b => b.kind === 'assign')) return local ? null : undefined;
+  if (bindings.length !== 1) return null;
+  const binding = bindings[0]!;
+  if (binding.kind !== 'assign' || binding.line >= ref.line - 1) return null;
+  // A later class statement in the binding's lexical scope can replace the alias.
+  const declared = nodesNamed(context, ref.filePath, name).filter(n =>
+    n.name === name && n.kind === 'class' && n.id !== ref.fromNodeId &&
+    n.startLine > binding.line + 1 && n.startLine < ref.line &&
+    nodesAroundLine(context, ref.filePath, n.startLine)
+      .filter(outer => outer.startLine < n.startLine && outer.endLine >= n.startLine &&
+        (outer.kind === 'class' || outer.kind === 'function' || outer.kind === 'method'))
+      .sort((a, b) => b.startLine - a.startLine)[0]?.id === scope?.id);
+  if (declared.length > 0) return declared[declared.length - 1]!;
+  const value = binding.value.trim();
+  if (!/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(value)) return null;
+  const at = { ...ref, line: binding.line + 1 };
+  if (!value.includes('.')) {
+    const assigned = pythonAssignedBase(value, at, context, seen);
+    if (assigned !== undefined) return assigned;
+  }
+  return pythonRefClass(value, at, context);
+}
+
 /**
  * Whether a Python local the receiver patterns typed holds an instance of the
  * class they read (#2957). Built through its module, `client =
