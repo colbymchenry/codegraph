@@ -6102,6 +6102,41 @@ export class QueryBuilder {
     return out;
   }
 
+  /** Failed two-part calls with a preceding module-level receiver class, in the importer closure only. */
+  getFailedPythonExplicitParentCallIds(filePaths: string[], limit: number): number[] {
+    const ids: number[] = [];
+    for (let i = 0; i < filePaths.length && ids.length < limit; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const values = chunk.map(() => '(?)').join(', ');
+      // Look up each affected file through its index. Index the class names
+      // once per chunk rather than searching every class for each failed call.
+      const rows = this.db.prepare(
+        `WITH wanted(file_path) AS (VALUES ${values}),
+              classes AS MATERIALIZED (
+                SELECT n.file_path, n.name, min(n.start_line) AS first_line
+                  FROM wanted w
+                  CROSS JOIN nodes n INDEXED BY idx_nodes_kind
+                 WHERE n.kind = 'class' AND n.file_path = w.file_path AND n.language = 'python'
+                   AND n.qualified_name = n.name AND n.start_column = 0
+                 GROUP BY n.file_path, n.name
+              )
+         SELECT r.id
+           FROM wanted w
+           CROSS JOIN unresolved_refs r INDEXED BY idx_unresolved_file_path
+           CROSS JOIN classes c
+          WHERE r.file_path = w.file_path AND r.status = 'failed' AND r.language = 'python'
+            AND r.reference_kind = 'calls'
+            AND r.reference_name GLOB '[A-Za-z_]*.[A-Za-z_]*'
+            AND r.reference_name NOT GLOB '*.*.*'
+            AND c.file_path = r.file_path AND c.first_line < r.line
+            AND c.name = substr(r.reference_name, 1, instr(r.reference_name, '.') - 1)
+          LIMIT ?`
+      ).all(...chunk, limit - ids.length) as Array<{ id: number }>;
+      for (const row of rows) ids.push(row.id);
+    }
+    return ids;
+  }
+
   /** Unresolved refs by row id. */
   getUnresolvedReferencesByIds(ids: number[]): UnresolvedReference[] {
     const rows: UnresolvedRefRow[] = [];
