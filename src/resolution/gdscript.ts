@@ -252,7 +252,7 @@ function typeNamed(name: string, ref: UnresolvedRef, ctx: ResolutionContext, inh
   if (collection) return collection;
   const found = (cls: Node | undefined): Walked | undefined => cls && { cls };
   // `res://a.gd`, and `res://a.gd.Inner` for `extends "res://a.gd".Inner`.
-  const scriptPath = /^(.*\.gd)((?:\.[\p{L}\p{N}_]+)*)$/u.exec(name);
+  const scriptPath = /^(.*\.gd)((?:\.\p{ID_Continue}+)*)$/u.exec(name);
   if (scriptPath || name.includes('/')) {
     const file = gdscriptPath(scriptPath?.[1] ?? name, ref.filePath, ctx);
     return found(innerClass(file ? scriptClass(file, ctx) : undefined, scriptPath?.[2]?.slice(1), ctx));
@@ -404,7 +404,7 @@ function receiverClass(receiver: string, ref: UnresolvedRef, ctx: ResolutionCont
  * that ends in an engine or unknown type ends the walk with nothing.
  */
 function receiverType(receiver: string, ref: UnresolvedRef, ctx: ResolutionContext, inherited = true): Walked | undefined {
-  const filePath = /^(.*\.(?:gd|tscn))((?:\.[\p{L}\p{N}_]+(?:\(\))?(?:\[\*?\])*)*)$/u.exec(receiver);
+  const filePath = /^(.*\.(?:gd|tscn))((?:\.\p{ID_Continue}+(?:\(\))?(?:\[\*?\])*)*)$/u.exec(receiver);
   if (!filePath && receiver.includes('/') && !receiver.includes('[')) return typeNamed(receiver, ref, ctx, inherited);
   const [written, ...links] = filePath ? [filePath[1]!, ...splitOutsideBrackets(filePath[2]!, '.').slice(1)] : splitOutsideBrackets(receiver, '.');
   if (links.length > MAX_RECEIVER_LINKS) return undefined;
@@ -528,7 +528,7 @@ function engineRoot(cls: Node, ref: UnresolvedRef, ctx: ResolutionContext): stri
     last = base;
   }
   const written = /^extends\s+(.+)$/.exec(last.signature ?? '')?.[1]?.trim();
-  return written && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(written) ? written : 'RefCounted';
+  return written && /^[\p{ID_Start}_]\p{ID_Continue}*$/u.test(written) ? written : 'RefCounted';
 }
 
 /**
