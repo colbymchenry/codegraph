@@ -44,7 +44,7 @@ import {
 } from './directory';
 import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } from './extraction';
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
-import type { ReferenceResolver, ResolutionResult } from './resolution';
+import type { ModuleConfigSnapshot, ReferenceResolver, ResolutionResult } from './resolution';
 import { engine } from './lazy-engine';
 import { GraphTraverser, GraphQueryManager } from './graph';
 import type { CallSiteRow } from './graph';
@@ -1065,11 +1065,19 @@ export class CodeGraph {
     } catch { /* metadata is advisory */ }
   }
 
-  /** The same, only when the snapshot differs from the stored one: a config changed, or resolution read one the index had not recorded. */
-  private stampModuleConfigSnapshotIfMoved(): void {
+  /**
+   * The same, only when the snapshot differs from the stored one: a config
+   * changed, or resolution read one the index had not recorded. `decided` is what
+   * the sync chose by. A config that says something else by now was edited while
+   * the sync ran, which may have resolved by either text: it is recorded as
+   * settled by neither, so the next sync takes it for changed whatever it says.
+   */
+  private stampModuleConfigSnapshotIfMoved(decided: ModuleConfigSnapshot): void {
     try {
       const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
-      const now = JSON.stringify(this.resolver.getModuleConfigSnapshot(stored));
+      const snapshot = this.resolver.getModuleConfigSnapshot(stored);
+      for (const rel of engine().changedModuleConfigs(decided, snapshot)) if (rel in decided) snapshot[rel] = 'unsettled';
+      const now = JSON.stringify(snapshot);
       if (now !== stored) this.queries.setMetadata(MODULE_CONFIG_METADATA_KEY, now);
     } catch { /* metadata is advisory */ }
   }
@@ -1175,6 +1183,7 @@ export class CodeGraph {
   async sync(options: IndexOptions = {}): Promise<SyncResult> {
     const {
       ESM_IMPORT_LANGUAGES,
+      aliasConfigReach,
       aliasMayName,
       changedModuleConfigs,
       changedRoutes,
@@ -1394,20 +1403,35 @@ export class CodeGraph {
         // (`extends` chains included) plus the root's candidates; when one
         // differs, the maps are dropped and every import the file governs is
         // re-opened for the sweep below, as a moved workspace map re-opens
-        // the ES-module imports. Cargo manifests and a compile database count
-        // too. Looked at on every sync, read only when one's stamp moved.
+        // the ES-module imports. A nested tsconfig / jsconfig governs its own
+        // folder and the files importing from it (see `aliasConfigReach`).
+        // Cargo manifests and a compile database count too. Looked at on every
+        // sync, read only when one's stamp moved.
         // An index stamped by an older engine has no snapshot: record one.
+        let moduleConfigs: ModuleConfigSnapshot;
         {
           const tConfig = Date.now();
           const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
           const snapshot = this.resolver.getModuleConfigSnapshot(stored, result.filesAdded > 0 || result.filesRemoved > 0);
-          const changed = stored === null ? [] : changedModuleConfigs(parseModuleConfigSnapshot(stored), snapshot);
+          moduleConfigs = snapshot;
+          const was = parseModuleConfigSnapshot(stored);
+          const changed = stored === null ? [] : changedModuleConfigs(was, snapshot);
           if (changed.length > 0) {
+            const reach = aliasConfigReach(this.projectRoot, was, snapshot, changed);
+            const aliasDirs = reach === 'all' ? [] : reach.dirs;
+            const governed = reach === 'all' ? reach : await this.resolver.aliasGovernedFiles(aliasDirs, result.removedFilePaths);
             this.resolver.resetModuleConfig();
+            const languages = moduleConfigLanguages(changed);
+            if (governed === 'all') for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
             let reopened = 0;
-            for (const language of moduleConfigLanguages(changed)) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
-            refreshSynthesis = true;
-            this.queries.setMetadata('synthesis_pending', '1');
+            for (const language of languages) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            if (governed !== 'all' && governed.length > 0) {
+              reopened += this.orchestrator.resurrectResolutionEdgesInFiles(ESM_IMPORT_LANGUAGES, governed);
+            }
+            if (languages.size > 0 || governed.length > 0) {
+              refreshSynthesis = true;
+              this.queries.setMetadata('synthesis_pending', '1');
+            }
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(`[phase-timing] sync-module-config: ${Date.now() - tConfig}ms (${changed.join(', ')} changed, ${reopened} refs re-opened)`);
             }
@@ -1992,8 +2016,9 @@ export class CodeGraph {
 
         if (fullReconcile && result.filesChecked > 0) this.pendingFullReconcile = false;
         // The config files this sync's resolution read join the snapshot, and
-        // a changed one is recorded as it is now (#2977).
-        this.stampModuleConfigSnapshotIfMoved();
+        // a changed one is recorded as it is now (#2977), or as unsettled when
+        // it changed again while this ran.
+        this.stampModuleConfigSnapshotIfMoved(moduleConfigs);
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         syncComplete = true;

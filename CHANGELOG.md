@@ -66,6 +66,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Sync is much faster after a `tsconfig.json` or `jsconfig.json` in a subfolder changes or is removed, because it re-links only the code that configuration can affect.
+- An edit to a `tsconfig.json`, `go.mod` or other project configuration made while a sync is running is now picked up by the next sync.
 - Reinstalling or refreshing CodeGraph preserves your custom server settings, and uninstalling it leaves the surrounding JSON intact.
 - `codegraph init` can retry after an early interruption without failing on a duplicate database entry.
 - CodeGraph's fallback reader now indexes deeply nested expressions without dropping calls or later declarations in the file.

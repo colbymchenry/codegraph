@@ -18,6 +18,7 @@ import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
+import { aliasConfigReach, type ModuleConfigSnapshot } from '../src/resolution';
 import { ExtractionOrchestrator } from '../src/extraction';
 
 type Files = Record<string, string>;
@@ -568,5 +569,379 @@ describe('a sync follows a module-config change (#2977)', () => {
     }
     expect(stateOf(tsRoot, ts)).toEqual(tsBefore);
     expect(stateOf(goRoot, go)).toEqual(goBefore);
+  }, 120_000);
+});
+
+/** The config files the index's snapshot holds as present. */
+function recordedConfigs(root: string): string[] {
+  const db = DatabaseConnection.open(getDatabasePath(root));
+  try {
+    const stored = db.getDb().prepare("SELECT value FROM project_metadata WHERE key = 'module_config_snapshot'").get() as { value: string };
+    return Object.entries(JSON.parse(stored.value) as ModuleConfigSnapshot).filter(([, entry]) => entry !== 'absent').map(([rel]) => rel);
+  } finally {
+    db.close();
+  }
+}
+
+/** Index `before`, delete `removed`, sync; return the graph and what a full index of the final tree holds. */
+async function syncDelete(before: Files, removed: string): Promise<{ root: string; graph: CodeGraph; full: string[] }> {
+  const root = tempRoot();
+  write(root, before);
+  const graph = await index(root);
+  // A config the index never read can't be seen to change.
+  if (removed.endsWith('tsconfig.json')) expect(recordedConfigs(root)).toContain(removed);
+  fs.rmSync(path.join(root, removed));
+  await graph.sync();
+  const fullRoot = tempRoot();
+  const after = { ...before };
+  delete after[removed];
+  write(fullRoot, after);
+  return { root, graph, full: stateOf(fullRoot, await index(fullRoot)) };
+}
+
+/** What a sync re-opens: whole languages, and the files of the calls that name files. */
+function spyOnReopens() {
+  const languages = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
+  const inFiles = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesInFiles');
+  return {
+    languages,
+    inFiles,
+    files: (): string[] => inFiles.mock.calls.flatMap(([, files]) => files).sort(),
+    restore: (): void => {
+      languages.mockRestore();
+      inFiles.mockRestore();
+    },
+  };
+}
+
+/** A package's own config, aliasing `@p/*` to one of its folders. */
+const nestedPaths = (target: string): string =>
+  JSON.stringify({ compilerOptions: { paths: { '@p/*': [`./${target}/*`] } } });
+
+/** Files no config under test governs: enough that the governed ones are a minority. */
+const BYSTANDERS: Files = Object.fromEntries(
+  Array.from({ length: 8 }, (_, i) => [`other/f${i}.ts`, `export function other${i}() { return ${i}; }\n`])
+);
+
+const nestedPackage = (modules: Files): Files => ({
+  ...BYSTANDERS,
+  'pkg/tsconfig.json': nestedPaths('lib1'),
+  ...modules,
+});
+
+const TWO_LIBS: Files = {
+  'pkg/lib1/u.ts': 'export function foo() { return 1; }\n',
+  'pkg/lib2/u.ts': 'export function foo() { return 2; }\n',
+};
+
+describe('a nested alias config re-opens only what it governs', () => {
+  it('a nested config that mapped nothing is deleted: nothing is re-opened', async () => {
+    const reopen = spyOnReopens();
+    try {
+      const { root, graph, full } = await syncDelete({
+        ...BYSTANDERS,
+        'pkg/tsconfig.json': JSON.stringify({ compilerOptions: { strict: true } }),
+        'pkg/u.ts': 'export function foo() { return 1; }\n',
+        // Only a bare specifier has its folder's config read.
+        'pkg/c.ts': "import { foo } from './u';\nimport pad from 'leftpad';\nexport function bar() { return pad(foo()); }\n",
+      }, 'pkg/tsconfig.json');
+      expect(reopen.languages).not.toHaveBeenCalled();
+      expect(reopen.inFiles).not.toHaveBeenCalled();
+      expect(stateOf(root, graph)).toEqual(full);
+    } finally {
+      reopen.restore();
+    }
+  }, 120_000);
+
+  it("a nested config's paths retargeted: its folder and the folder's importers", async () => {
+    const reopen = spyOnReopens();
+    try {
+      const { root, graph, full } = await syncEdit(nestedPackage({
+        ...TWO_LIBS,
+        'pkg/c.ts': "import { foo } from '@p/u';\nexport function bar() { return foo(); }\n",
+        'app.ts': "import { bar } from './pkg/c';\nexport function go() { return bar(); }\n",
+      }), { 'pkg/tsconfig.json': nestedPaths('lib2') });
+      expect(callTargets(graph, 'bar')).toEqual(['pkg/lib2/u.ts::foo']);
+      expect(reopen.languages).not.toHaveBeenCalled();
+      expect(reopen.files()).toEqual(['app.ts', 'pkg/c.ts', 'pkg/lib1/u.ts', 'pkg/lib2/u.ts']);
+      expect(stateOf(root, graph)).toEqual(full);
+    } finally {
+      reopen.restore();
+    }
+  }, 120_000);
+
+  it("a file outside follows a barrel that re-exports by the folder's alias", async () => {
+    const { root, graph, full } = await syncEdit(nestedPackage({
+      ...TWO_LIBS,
+      'pkg/barrel.ts': "export * from '@p/u';\n",
+      'app.ts': "import { foo } from './pkg/barrel';\nexport function go() { return foo(); }\n",
+    }), { 'pkg/tsconfig.json': nestedPaths('lib2') });
+    expect(callTargets(graph, 'go')).toEqual(['pkg/lib2/u.ts::foo']);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('a file outside follows a method inherited from a base imported by the alias', async () => {
+    const { root, graph, full } = await syncEdit(nestedPackage({
+      'pkg/lib1/base.ts': 'export class Base { run() { return 1; } }\n',
+      'pkg/lib2/base.ts': 'export class Base { run() { return 2; } }\n',
+      'pkg/derived.ts': "import { Base } from '@p/base';\nexport class Derived extends Base {}\n",
+      'app.ts': "import { Derived } from './pkg/derived';\nexport function go() { const d = new Derived(); return d.run(); }\n",
+    }), { 'pkg/tsconfig.json': nestedPaths('lib2') });
+    expect(callTargets(graph, 'go')).toContain('pkg/lib2/base.ts::Base::run');
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('a file outside follows when the file between it and the folder is edited in the same sync', async () => {
+    const mid = (n: number): string => `import { Derived } from '../pkg/derived';\nexport class Mid extends Derived {}\nexport const n = ${n};\n`;
+    const { root, graph, full } = await syncEdit(nestedPackage({
+      'pkg/lib1/base.ts': 'export class Base { run() { return 1; } }\n',
+      'pkg/lib2/base.ts': 'export class Base { run() { return 2; } }\n',
+      'pkg/derived.ts': "import { Base } from '@p/base';\nexport class Derived extends Base {}\n",
+      'shared/mid.ts': mid(1),
+      'app.ts': "import { Mid } from './shared/mid';\nexport function go() { const d = new Mid(); return d.run(); }\n",
+    }), { 'pkg/tsconfig.json': nestedPaths('lib2'), 'shared/mid.ts': mid(2) });
+    expect(callTargets(graph, 'go')).toContain('pkg/lib2/base.ts::Base::run');
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('a shared config reopens the packages that extend it and no other', async () => {
+    const shared = (target: string): string =>
+      JSON.stringify({ compilerOptions: { paths: { '@shared/*': [`../${target}/*`] } } });
+    const member = (name: string): Files => ({
+      [`${name}/tsconfig.json`]: JSON.stringify({ extends: '../config/tsconfig.shared.json' }),
+      [`${name}/c.ts`]: `import { foo } from '@shared/u';\nexport function ${name}Bar() { return foo(); }\n`,
+    });
+    const reopen = spyOnReopens();
+    try {
+      const { root, graph, full } = await syncEdit({
+        ...BYSTANDERS,
+        'config/tsconfig.shared.json': shared('lib1'),
+        'lib1/u.ts': 'export function foo() { return 1; }\n',
+        'lib2/u.ts': 'export function foo() { return 2; }\n',
+        ...member('a'),
+        ...member('b'),
+        'c/tsconfig.json': JSON.stringify({ compilerOptions: { strict: true } }),
+        'c/c.ts': "import { foo } from '../lib1/u';\nexport function cBar() { return foo(); }\n",
+      }, { 'config/tsconfig.shared.json': shared('lib2') });
+      expect(callTargets(graph, 'aBar')).toEqual(['lib2/u.ts::foo']);
+      expect(callTargets(graph, 'bBar')).toEqual(['lib2/u.ts::foo']);
+      expect(reopen.languages).not.toHaveBeenCalled();
+      expect(reopen.files()).toEqual(['a/c.ts', 'b/c.ts']);
+      expect(stateOf(root, graph)).toEqual(full);
+    } finally {
+      reopen.restore();
+    }
+  }, 120_000);
+
+  it('a neutral tsconfig deleted beside a jsconfig with a baseUrl it was hiding', async () => {
+    const { root, graph, full } = await syncDelete({
+      ...BYSTANDERS,
+      'pkg/tsconfig.json': JSON.stringify({ compilerOptions: { strict: true } }),
+      'pkg/jsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.' } }),
+      'pkg/util/u.ts': 'export function foo() { return 1; }\n',
+      'other/util/u.ts': 'export function foo() { return 2; }\n',
+      'pkg/c.ts': "import { foo } from 'util/u';\nexport function bar() { return foo(); }\n",
+    }, 'pkg/tsconfig.json');
+    expect(callTargets(graph, 'bar')).toEqual(['pkg/util/u.ts::foo']);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('a lazy route follows a barrel that re-exports by the folder\'s alias', async () => {
+    const page = (n: number): string => `export default function Page() { return <p>${n}</p>; }\n`;
+    const { root, graph, full } = await syncEdit(nestedPackage({
+      'package.json': JSON.stringify({ name: 'app', dependencies: { react: '18', 'react-router-dom': '6' } }),
+      'pkg/lib1/Page.tsx': page(1),
+      'pkg/lib2/Page.tsx': page(2),
+      'pkg/pages/index.ts': "export { default } from '@p/Page';\n",
+      'app/routes.tsx': [
+        "import { lazy } from 'react';",
+        "import { createBrowserRouter } from 'react-router-dom';",
+        "const Page = lazy(() => import(/* webpackChunkName: \"page\" */ '../pkg/pages'));",
+        "export const router = createBrowserRouter([{ path: '/page', element: <Page /> }]);",
+        '',
+      ].join('\n'),
+    }), { 'pkg/tsconfig.json': nestedPaths('lib2') });
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it.each<[string, Files]>([
+    ['an import named like its package', { 'app.ts': "import { ui } from 'ui';\nexport function go() { return ui(); }\n" }],
+    ['a re-export from its package', {
+      'mid.ts': "export { ui as button } from 'ui';\n",
+      'app.ts': "import { button } from './mid';\nexport function go() { return button(); }\n",
+    }],
+  ])('a file outside follows %s', async (_what, users) => {
+    // The alias leads outside the folder, so only the package's entry ties the caller to it.
+    const alias = (target: string): string => JSON.stringify({ compilerOptions: { paths: { '@p/*': [`../${target}/*`] } } });
+    const { root, graph, full } = await syncEdit({
+      ...BYSTANDERS,
+      'package.json': JSON.stringify({ name: 'app', workspaces: ['packages/ui'] }),
+      'packages/ui/package.json': JSON.stringify({ name: 'ui', main: 'index.ts' }),
+      'packages/ui/tsconfig.json': alias('impl1'),
+      'packages/ui/index.ts': "export { impl as ui } from '@p/impl';\n",
+      'packages/impl1/impl.ts': 'export function impl() { return 1; }\n',
+      'packages/impl2/impl.ts': 'export function impl() { return 2; }\n',
+      ...users,
+    }, { 'packages/ui/tsconfig.json': alias('impl2') });
+    expect(callTargets(graph, 'go')).toEqual(['packages/impl2/impl.ts::impl']);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('a file outside follows a require() of a workspace package', async () => {
+    const { root, graph, full } = await syncEdit(nestedPackage({
+      ...TWO_LIBS,
+      'package.json': JSON.stringify({ name: 'app', workspaces: ['pkg'] }),
+      'pkg/package.json': JSON.stringify({ name: '@acme/pkg', main: 'index.ts' }),
+      'pkg/index.ts': "export * from '@p/u';\n",
+      'app.js': "const { foo } = require('@acme/pkg');\nfunction go() { return foo(); }\n",
+    }), { 'pkg/tsconfig.json': nestedPaths('lib2') });
+    expect(callTargets(graph, 'go')).toEqual(['pkg/lib2/u.ts::foo']);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it.each([
+    ['is left for the next one to see', 'lib3'],
+    ['and put back is resolved by what it says again', 'lib2'],
+  ])('a config edited while the sync runs %s', async (_what, last) => {
+    const root = tempRoot();
+    const before = nestedPackage({
+      ...TWO_LIBS,
+      'pkg/lib3/u.ts': 'export function foo() { return 3; }\n',
+      'pkg/c.ts': "import { foo } from '@p/u';\nexport function bar() { return foo(); }\n",
+    });
+    write(root, before);
+    const graph = await index(root);
+    write(root, { 'pkg/tsconfig.json': nestedPaths('lib2') });
+    // As a checkout does that is still writing files when the watcher syncs.
+    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesInFiles').mockImplementationOnce(function (this: ExtractionOrchestrator, languages, files) {
+      write(root, { 'pkg/tsconfig.json': nestedPaths('lib3') });
+      return this.resurrectResolutionEdgesInFiles(languages, files);
+    });
+    try {
+      await graph.sync();
+      write(root, { 'pkg/tsconfig.json': nestedPaths(last) });
+      await graph.sync();
+      expect(callTargets(graph, 'bar')).toEqual([`pkg/${last}/u.ts::foo`]);
+      const calls = reopen.mock.calls.length;
+      await graph.sync();
+      expect(reopen.mock.calls.length).toBe(calls);
+    } finally {
+      reopen.mockRestore();
+    }
+    const fullRoot = tempRoot();
+    write(fullRoot, { ...before, 'pkg/tsconfig.json': nestedPaths(last) });
+    expect(stateOf(root, graph)).toEqual(stateOf(fullRoot, await index(fullRoot)));
+  }, 120_000);
+
+  it('a second config edited while the sync runs is left for the next one to see', async () => {
+    const root = tempRoot();
+    const before = nestedPackage({
+      ...TWO_LIBS,
+      'pkg/c.ts': "import { foo } from '@p/u';\nexport function bar() { return foo(); }\n",
+      'two/tsconfig.json': nestedPaths('lib1'),
+      'two/lib1/u.ts': 'export function foo() { return 1; }\n',
+      'two/lib2/u.ts': 'export function foo() { return 2; }\n',
+      'two/c.ts': "import { foo } from '@p/u';\nexport function baz() { return foo(); }\n",
+    });
+    write(root, before);
+    const graph = await index(root);
+    write(root, { 'pkg/tsconfig.json': nestedPaths('lib2') });
+    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesInFiles').mockImplementationOnce(function (this: ExtractionOrchestrator, languages, files) {
+      write(root, { 'two/tsconfig.json': nestedPaths('lib2') });
+      return this.resurrectResolutionEdgesInFiles(languages, files);
+    });
+    try {
+      await graph.sync();
+      expect(callTargets(graph, 'baz')).toEqual(['two/lib1/u.ts::foo']);
+      await graph.sync();
+    } finally {
+      reopen.mockRestore();
+    }
+    expect(callTargets(graph, 'baz')).toEqual(['two/lib2/u.ts::foo']);
+  }, 120_000);
+
+  it('a governed file removed by the same sync leaves no importer behind', async () => {
+    const root = tempRoot();
+    const before = nestedPackage({
+      'pkg/lib1/base.ts': 'export class Base { run() { return 1; } }\n',
+      'pkg/lib2/base.ts': 'export class Base { run() { return 2; } }\n',
+      'pkg/derived.ts': "import { Base } from '@p/base';\nexport class Derived extends Base {}\n",
+      'shared/mid.ts': "export * from '../pkg/derived';\nimport { Base } from '../pkg/lib1/base';\nexport class Mid extends Base {}\n",
+      'app.ts': "import { Derived } from './shared/mid';\nexport function go() { const d = new Derived(); return d.run(); }\n",
+    });
+    write(root, before);
+    const graph = await index(root);
+    fs.rmSync(path.join(root, 'pkg/derived.ts'));
+    write(root, { 'pkg/tsconfig.json': nestedPaths('lib2') });
+    const reopen = spyOnReopens();
+    try {
+      await graph.sync();
+      expect(reopen.languages.mock.calls.map(([language]) => language)).toContain('typescript');
+    } finally {
+      reopen.restore();
+    }
+    const fullRoot = tempRoot();
+    const after: Files = { ...before, 'pkg/tsconfig.json': nestedPaths('lib2') };
+    delete after['pkg/derived.ts'];
+    write(fullRoot, after);
+    expect(stateOf(root, graph)).toEqual(stateOf(fullRoot, await index(fullRoot)));
+  }, 120_000);
+});
+
+describe('what an alias config change reaches', () => {
+  /** `files` on disk, a snapshot of its json files, and `changed` since: rewritten, or deleted. */
+  function reach(files: Files, changed: string, rewritten?: string): ReturnType<typeof aliasConfigReach> {
+    const root = tempRoot();
+    write(root, files);
+    const was: ModuleConfigSnapshot = Object.fromEntries(Object.keys(files).map((rel) => [rel, `before-${rel}@1:1`]));
+    const now = { ...was, [changed]: rewritten === undefined ? 'absent' : 'after@2:2' };
+    if (rewritten === undefined) fs.rmSync(path.join(root, changed));
+    return aliasConfigReach(root, was, now, [changed]);
+  }
+
+  const chain: Files = {
+    'configs/tsconfig.base.json': '{}',
+    'configs/mid.json': JSON.stringify({ extends: './tsconfig.base.json' }),
+    'pkg/tsconfig.json': JSON.stringify({ extends: '../configs/mid' }),
+  };
+
+  it('follows extends through other configs', () => {
+    expect(reach(chain, 'configs/tsconfig.base.json', '{}')).toEqual({ dirs: ['configs', 'pkg'] });
+  });
+
+  it('finds the extenders of a deleted config, extends being a list', () => {
+    expect(reach({
+      'config/shared.json': '{}',
+      'a/tsconfig.json': JSON.stringify({ extends: ['../config/shared.json'] }),
+      'b/jsconfig.json': JSON.stringify({ extends: ['./missing.json', '../config/shared'] }),
+    }, 'config/shared.json')).toEqual({ dirs: ['a', 'b'] });
+  });
+
+  it('is every reference for a config nothing names', () => {
+    expect(reach({ 'config/shared.json': '{}' }, 'config/shared.json', '{}')).toBe('all');
+  });
+
+  it('takes in a file that reaches the folder by an awaited import()', async () => {
+    const root = tempRoot();
+    write(root, {
+      ...BYSTANDERS,
+      'pkg/barrel.ts': 'export const one = 1;\n',
+      'app.ts': "export async function go() { const { one } = await import (\n  // why\n  './pkg/barrel'\n); return one; }\n",
+      'computed.ts': "export const load = (name: string) => import('./pkg/' + name);\n",
+    });
+    const resolver = (await index(root) as unknown as { resolver: { aliasGovernedFiles(dirs: string[]): Promise<string[] | 'all'> } }).resolver;
+    expect(await resolver.aliasGovernedFiles(['pkg'])).toEqual(['pkg/barrel.ts', 'app.ts']);
+  }, 120_000);
+
+  it('takes in a file that loads a folder\'s index.vue, and is all past half the files', async () => {
+    const root = tempRoot();
+    write(root, {
+      ...BYSTANDERS,
+      'pkg/layout/index.vue': '<script>\nexport default {};\n</script>\n',
+      'app.ts': "export const layout = () => import('./pkg/layout');\n",
+    });
+    const resolver = (await index(root) as unknown as { resolver: { aliasGovernedFiles(dirs: string[]): Promise<string[] | 'all'> } }).resolver;
+    expect(await resolver.aliasGovernedFiles(['pkg'])).toEqual(['pkg/layout/index.vue', 'app.ts']);
+    expect(await resolver.aliasGovernedFiles(['other'])).toBe('all');
   }, 120_000);
 });

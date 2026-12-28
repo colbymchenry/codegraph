@@ -69,7 +69,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
-import { aliasConfigFields, loadProjectAliases, type AliasMap } from './path-aliases';
+import { ALIAS_CONFIG_NAMES, aliasConfigExtends, aliasConfigFields, loadProjectAliases, type AliasMap } from './path-aliases';
 import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import { logDebug } from '../errors';
@@ -313,8 +313,10 @@ const MODULE_CONFIG_ROOT_FILES = ['tsconfig.json', 'jsconfig.json', 'tsconfig.ba
 /**
  * Project-relative config path → `<digest>@<stamp>`: a digest of what
  * resolution reads from it (see `moduleConfigDigest`) and the stamp of the file
- * it was read from (see `moduleConfigEntry`), 'absent' for one not there. An
- * older engine wrote the digest alone.
+ * it was read from (see `moduleConfigEntry`), 'absent' for one not there, or
+ * 'unsettled' for one that changed while the sync that stored it ran, which is
+ * no digest, so the next sync takes it for changed. An older engine wrote the
+ * digest alone.
  */
 export type ModuleConfigSnapshot = Record<string, string>;
 
@@ -359,6 +361,10 @@ function moduleConfigEntry(abs: string, previous: string | undefined, projectRoo
   return previous?.endsWith(`@${stamp}`) ? previous : `${moduleConfigDigest(abs, projectRoot)}@${stamp}`;
 }
 
+function shortDigest(text: string): string {
+  return createHash('sha256').update(text).digest('hex').slice(0, 16);
+}
+
 /**
  * A digest of what resolution reads from one config file: a go.mod's module
  * path, a tsconfig / jsconfig's `extends`, `baseUrl` and `paths`, what a Cargo
@@ -375,14 +381,14 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
   // from before it counted, re-opens nothing.
   if (file === PROJECT_CONFIG_FILENAME) {
     const webRoot = loadWebRoot(path.dirname(abs));
-    return webRoot === null ? 'absent' : createHash('sha256').update(`webRoot=${webRoot}`).digest('hex').slice(0, 16);
+    return webRoot === null ? 'absent' : shortDigest(`webRoot=${webRoot}`);
   }
   const read = file === 'go.mod' ? loadGoModule(path.dirname(abs))?.modulePath ?? ''
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
     : aliasConfigFields(abs) ?? '';
-  return createHash('sha256').update(read).digest('hex').slice(0, 16);
+  return shortDigest(read);
 }
 
 /**
@@ -432,9 +438,10 @@ export function changedModuleConfigs(was: ModuleConfigSnapshot, now: ModuleConfi
 }
 
 /**
- * The languages whose imports a changed config file governs: the ES-module
- * family for a tsconfig / jsconfig, Go for a go.mod, Rust for a Cargo manifest,
- * C and C++ for a compile database.
+ * The languages whose imports a changed config file governs as a whole: the
+ * ES-module family for a package.json, PHP for a codegraph.json, Go for a
+ * go.mod, Rust for a Cargo manifest, C and C++ for a compile database. What a
+ * tsconfig / jsconfig governs is narrower: see `aliasConfigReach`.
  */
 export function moduleConfigLanguages(changed: readonly string[]): Set<Language> {
   const languages = new Set<Language>();
@@ -443,9 +450,80 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else if (rel === PROJECT_CONFIG_FILENAME) languages.add('php');
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
-    else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
+    else if (/(?:^|\/)package\.json$/.test(rel)) for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
   return languages;
+}
+
+/** Every other config file in a snapshot is a tsconfig / jsconfig or something one of them extends. */
+const NOT_ALIAS_CONFIGS: ReadonlySet<string> = new Set(['go.mod', 'Cargo.toml', 'compile_commands.json', 'package.json', PROJECT_CONFIG_FILENAME]);
+
+/** The digests of an alias config that maps nothing: not there, unreadable, or without `extends`, `baseUrl` and `paths`. */
+const INERT_ALIAS_DIGESTS: ReadonlySet<string> = new Set(['absent', shortDigest(JSON.stringify([null, null, null])), shortDigest('')]);
+
+const isAliasConfig = (rel: string): boolean => !NOT_ALIAS_CONFIGS.has(path.posix.basename(rel));
+
+/**
+ * A literal `import('…')` or `require('…')`, comments allowed inside the
+ * parentheses (`import(/* webpackChunkName: "a" *\/ './a')`). One in a comment
+ * or a string matches too, which only adds an importer.
+ */
+const LOADED_SPECIFIER = (() => {
+  const gap = String.raw`(?:\s|/\*(?:[^*]|\*(?!/)){0,300}\*/|//[^\n]{0,300}\n)*`;
+  const literal = String.raw`(?:'([^'\n]+)'|"([^"\n]+)"|\x60([^\x60$\n]+)\x60)`;
+  return new RegExp(String.raw`(?<![\w$.])(?:import|require)\s*\(${gap}${literal}${gap}[),]`, 'g');
+})();
+const LOADS_MODULES = /(?:import|require)\s*\(/;
+
+/** What changed alias configs can move: the files under `dirs` and those importing them, or every ES-module reference. */
+export type AliasConfigReach = { dirs: string[] } | 'all';
+
+/**
+ * The folders whose imports the alias configs among `changed` can move. A
+ * folder's `tsconfig.json` / `jsconfig.json` answers for the files under it
+ * only, and a config others extend answers for theirs too. `'all'` when that
+ * takes in the project root or a folder outside it, or when a config is in no
+ * folder's reach by name and nothing is known to extend it.
+ */
+export function aliasConfigReach(projectRoot: string, was: ModuleConfigSnapshot, now: ModuleConfigSnapshot, changed: readonly string[]): AliasConfigReach {
+  const aliasChanged = changed.filter(isAliasConfig);
+  if (aliasChanged.length === 0) return { dirs: [] };
+
+  // Snapshot key → the configs that name it in their `extends`.
+  const extendedBy = new Map<string, string[]>();
+  for (const [rel, entry] of Object.entries(now)) {
+    if (entry === 'absent' || !isAliasConfig(rel)) continue;
+    for (const target of aliasConfigExtends(path.join(projectRoot, rel))) {
+      const key = path.relative(projectRoot, target).replace(/\\/g, '/');
+      const list = extendedBy.get(key);
+      if (list) list.push(rel);
+      else extendedBy.set(key, [rel]);
+    }
+  }
+
+  const isStandard = (rel: string): boolean => (ALIAS_CONFIG_NAMES as readonly string[]).includes(path.posix.basename(rel));
+  const digestOf = (entry: string | undefined): string => (entry ?? 'absent').split('@')[0]!;
+  // A neutral config still hides what a sibling sets, so it is inert only alone in its folder.
+  const hasSibling = (rel: string): boolean => ALIAS_CONFIG_NAMES.some((name) => {
+    const sibling = path.posix.join(path.posix.dirname(rel), name);
+    return sibling !== rel && (digestOf(was[sibling]) !== 'absent' || fs.existsSync(path.join(projectRoot, sibling)));
+  });
+
+  const dirs = new Set<string>();
+  for (const rel of aliasChanged) {
+    // Everything that extends this config, directly or through another.
+    const reached = new Set([rel]);
+    for (const config of reached) for (const extender of extendedBy.get(config) ?? []) reached.add(extender);
+    if (reached.size === 1 && isStandard(rel) && !hasSibling(rel) &&
+      INERT_ALIAS_DIGESTS.has(digestOf(was[rel])) && INERT_ALIAS_DIGESTS.has(digestOf(now[rel]))) continue;
+    const governed = [...reached].filter(isStandard).map((config) => path.posix.dirname(config));
+    if (governed.length === 0) return 'all';
+    for (const dir of governed) {
+      if (dir === '.' || dir === '..' || dir.startsWith('../') || path.isAbsolute(dir)) return 'all';
+      dirs.add(dir);
+    }
+  }
+  return { dirs: [...dirs] };
 }
 
 /**
@@ -3732,6 +3810,76 @@ export class ReferenceResolver {
     this.clearCaches();
     // Its manifests stay in the snapshot, whatever this sync resolves.
     this.readCargoCrates();
+  }
+
+  /**
+   * The files whose references a change to the alias configs of `dirs` can
+   * move: those under one of them, and every file that imports such a file,
+   * directly or through others, since it may read an alias through a barrel or
+   * a base class. `'all'` when that is most of the ES-module files, or when a
+   * file in `removed` lay under `dirs`, its importers' links gone with it.
+   *
+   * Reads the import edges, so it is called before any of them is re-opened.
+   * Three kinds of import may have no edge to the module and are resolved here:
+   * those of a file the sync re-extracted, still pending, one-word specifiers,
+   * and `import('…')` / `require('…')`. The
+   * alias maps that answer are the ones this process holds or reads now; no
+   * changed config governs a file outside `dirs`, so they answer as before.
+   */
+  async aliasGovernedFiles(dirs: readonly string[], removed: readonly string[] = []): Promise<string[] | 'all'> {
+    if (dirs.length === 0) return [];
+    const prefixes = dirs.map((dir) => `${dir}/`);
+    const under = (file: string): boolean => prefixes.some((prefix) => file.startsWith(prefix));
+    if (removed.some(under)) return 'all';
+    const files = this.queries.getAllFiles();
+    const governed = new Set<string>();
+    for (const file of files) if (under(file.path)) governed.add(file.path);
+    if (governed.size === 0) return [];
+    const importers = new Map<string, string[]>();
+    const link = (source: string, target: string): void => {
+      const list = importers.get(target);
+      if (list) list.push(source);
+      else importers.set(target, [source]);
+    };
+    const linkSpecifier = (source: string, specifier: string, language: Language): void => {
+      let target = this.resolveModuleFile(specifier, source, language);
+      // A Vue app's bundler also finds a folder's `index.vue` from a script.
+      if (target === null || !this.isIndexedFile(target)) target = this.resolveModuleFile(specifier, source, 'vue') ?? target;
+      if (target !== null) link(source, target);
+    };
+    for (const { source, target } of this.queries.getFileImportPairs()) link(source, target);
+    const unlinked = this.queries.getPendingImports(ESM_IMPORT_LANGUAGES);
+    // A one-word specifier has no edge to its module when a binding shares its
+    // name (`import { ui } from 'ui'`) or the statement binds none (`export * from 'ui'`).
+    for (const { name, filePath, language } of this.queries.iterateNodesByKindIn('import', [...ESM_IMPORT_LANGUAGES])) {
+      if (/^[^./][^/]*$/.test(name)) unlinked.push({ name, filePath, language });
+    }
+    const maybeYield = createYielder();
+    for (const { name, filePath, language } of unlinked) {
+      await maybeYield();
+      if (!under(filePath)) linkSpecifier(filePath, name, language);
+    }
+    const esm = files.filter((file) => ESM_IMPORT_LANGUAGES.has(file.language));
+    // A Set visits what is added while it is walked, so this runs to a fixed point.
+    const follow = (): boolean => {
+      for (const file of governed) for (const importer of importers.get(file) ?? []) governed.add(importer);
+      return esm.filter((file) => governed.has(file.path)).length * 2 > esm.length;
+    };
+    // Before every other file is read for what it loads.
+    if (follow()) return 'all';
+    for (const file of esm) {
+      await maybeYield();
+      if (governed.has(file.path)) continue;
+      // A cached text is UTF-8; one scanFile reads is latin1, a specifier's bytes to decode.
+      const cached = this.fileCache.has(file.path);
+      const source = this.scanFile(file.path);
+      if (source === null || !LOADS_MODULES.test(source)) continue;
+      for (const match of source.matchAll(LOADED_SPECIFIER)) {
+        const specifier = (match[1] ?? match[2] ?? match[3])!;
+        linkSpecifier(file.path, cached ? specifier : Buffer.from(specifier, 'latin1').toString('utf8'), file.language);
+      }
+    }
+    return follow() ? 'all' : [...governed];
   }
 
   /** The fingerprint of the workspace map this resolver resolves by (see `workspaceFingerprint`). */
