@@ -295,6 +295,7 @@ export class ResolverPool {
         edges?: Edge[];
         ms?: number;
         moduleConfigFiles?: string[];
+        deniedReadPaths?: string[];
       } & Partial<ChunkResult>) => {
         // Config reads belong to the whole run. A speculative chunk can be
         // retried on warm workers, and synthesis passes can share their caches.
@@ -304,6 +305,9 @@ export class ResolverPool {
         if (msg.type === 'ready') {
           readyResolve();
         } else if (msg.type === 'result' && msg.id !== undefined) {
+          // Keep the read evidence even if the writer discards this batch
+          // and a replay uses the worker's cached failed read.
+          if (msg.deniedReadPaths) this.onReadDenials?.(msg.deniedReadPaths);
           pw.busy--;
           const waiter = this.waiters.get(msg.id);
           this.waiters.delete(msg.id);
@@ -369,6 +373,12 @@ export class ResolverPool {
   /** Give every worker what the main thread read from the whole project, ahead of any reference it is sent. */
   shareScans(scans: ProjectScans): void {
     for (const pw of this.workers) pw.worker.postMessage({ type: 'scans', scans });
+  }
+
+  private onReadDenials?: (files: readonly string[]) => void;
+
+  reportReadDenials(handler: (files: readonly string[]) => void): void {
+    this.onReadDenials = handler;
   }
 
   /** Number of workers — how many passes the synthesis fan-out keeps in flight. */

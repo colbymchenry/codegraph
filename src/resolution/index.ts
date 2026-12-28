@@ -89,6 +89,10 @@ import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createK
 const NODE_BUILTINS = new Set(builtinModules);
 const SYNTHESIS_READ_RETRIES = 'synthesis_read_retries';
 
+function callerReferenceKey(ref: UnresolvedReference): string {
+  return JSON.stringify([ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column]);
+}
+
 /** Node kinds that can declare supertypes (extends/implements). */
 const SUPERTYPE_BEARING_KINDS = new Set<Node['kind']>([
   'class', 'struct', 'interface', 'trait', 'protocol', 'enum',
@@ -490,6 +494,13 @@ export class ReferenceResolver {
   // orphan sweep, including sweeps wider than the normal content cache.
   private stagedCallerSources = new Map<string, { stats: fs.Stats; bytes: Buffer }>();
   private stagedCallerCost = 0;
+  private priorCallerEdges = new Map<string, {
+    entries: Array<{ ref: UnresolvedReference; edge: Edge }>;
+    byReference?: Map<string, Edge[]>;
+  }>();
+  private deniedCallerRebinds = new Set<string>();
+  private deferProbedCallerRebind?: (filePath: string) => boolean;
+  private workerReadDenials?: Set<string>;
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
   private nameCache: LRUCache<string, Node[]>; // name → nodes cache
@@ -1001,6 +1012,60 @@ export class ReferenceResolver {
     this.stagedCallerCost = 0;
   }
 
+  rememberCallerEdge(filePath: string, ref: UnresolvedReference, edge: Edge): void {
+    let prior = this.priorCallerEdges.get(filePath);
+    if (!prior) this.priorCallerEdges.set(filePath, prior = { entries: [] });
+    prior.entries.push({ ref, edge });
+  }
+
+  private priorEdgesForDeniedRef(ref: UnresolvedRef): Edge[] | undefined {
+    const prior = this.priorCallerEdges.get(ref.filePath);
+    if (!prior) return undefined;
+    // Most callers stay readable. Index the old call sites only on failure.
+    if (!prior.byReference) {
+      prior.byReference = new Map();
+      for (const entry of prior.entries) {
+        const key = callerReferenceKey(entry.ref);
+        const edges = prior.byReference.get(key);
+        if (edges) edges.push(entry.edge);
+        else prior.byReference.set(key, [entry.edge]);
+      }
+    }
+    return prior.byReference.get(callerReferenceKey(ref));
+  }
+
+  /** Workers return read denials for the writer's caller-rebind decisions. */
+  trackWorkerReadDenials(): void {
+    this.workerReadDenials = new Set();
+  }
+
+  trackSyncCallerReadDenials(deferProbedCallerRebind: (filePath: string) => boolean): void {
+    this.deferProbedCallerRebind = deferProbedCallerRebind;
+  }
+
+  finishCallerRebinds(): Set<string> {
+    this.deferProbedCallerRebind = undefined;
+    const denied = this.deniedCallerRebinds;
+    this.deniedCallerRebinds = new Set();
+    this.priorCallerEdges.clear();
+    return denied;
+  }
+
+  private noteCallerReadFailure(filePath: string, error: unknown): void {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'EACCES' && code !== 'EPERM') return;
+    this.workerReadDenials?.add(filePath);
+    this.recordCallerReadDenial(filePath);
+  }
+
+  private recordCallerReadDenial(filePath: string): void {
+    // A failed-ref retry can lose access before the same-name pass saves
+    // any old edges. Defer it now so later passes keep those edges in place.
+    if (this.deferProbedCallerRebind?.(filePath) || this.priorCallerEdges.has(filePath)) {
+      this.deniedCallerRebinds.add(filePath);
+    }
+  }
+
   private readStagedCallerSource(filePath: string, fullPath: string): string | undefined {
     const staged = this.stagedCallerSources.get(filePath);
     if (!staged) return undefined;
@@ -1051,6 +1116,7 @@ export class ReferenceResolver {
       this.fileCache.set(filePath, content);
       return content;
     } catch (error) {
+      this.noteCallerReadFailure(filePath, error);
       this.noteSynthesisReadFailure(filePath, error);
       logDebug('Failed to read file for resolution', { filePath, error: String(error) });
       this.fileCache.set(filePath, null);
@@ -1083,6 +1149,7 @@ export class ReferenceResolver {
       if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
       return fs.readFileSync(fullPath).includes(needle);
     } catch (error) {
+      this.noteCallerReadFailure(filePath, error);
       this.noteSynthesisReadFailure(filePath, error);
       return false;
     }
@@ -1095,6 +1162,7 @@ export class ReferenceResolver {
       const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
       return source === null ? null : withoutLongRuns(source);
     } catch (error) {
+      this.noteCallerReadFailure(filePath, error);
       this.noteSynthesisReadFailure(filePath, error);
       return null;
     }
@@ -2432,8 +2500,8 @@ export class ReferenceResolver {
   /**
    * Create edges from resolved references
    */
-  createEdges(resolved: ResolvedRef[]): Edge[] {
-    return resolved.flatMap((ref) => {
+  createEdges(resolved: ResolvedRef[], unresolved?: UnresolvedRef[]): Edge[] {
+    const edges: Edge[] = resolved.flatMap((ref) => {
       // `function_ref` (#756) is internal-only: it persists as a `references`
       // edge (the registration site depends on the callback), distinguishable
       // by metadata.resolvedBy === 'function-ref'. callers/impact already
@@ -2527,6 +2595,19 @@ export class ReferenceResolver {
         },
       }));
     });
+    if (this.deniedCallerRebinds.size > 0 && unresolved) {
+      // Keep the last answer for any rebind whose caller could no longer be
+      // read. Its file will be re-extracted once it can be read again.
+      for (const ref of unresolved) {
+        if (this.deniedCallerRebinds.has(ref.filePath)) {
+          const previous = this.priorEdgesForDeniedRef(ref);
+          if (previous) {
+            for (const edge of previous) edges.push(edge);
+          }
+        }
+      }
+    }
+    return edges;
   }
 
   /**
@@ -2602,6 +2683,7 @@ export class ReferenceResolver {
   }
 
   private deferReference(ref: UnresolvedRef, queue: UnresolvedRef[]): void {
+    if (this.deniedCallerRebinds.size > 0 && this.deniedCallerRebinds.has(ref.filePath)) return;
     queue.push(ref);
     if (ref.rowId != null) this.deferredRowIds.add(ref.rowId);
   }
@@ -2625,7 +2707,8 @@ export class ReferenceResolver {
     const result = this.resolveAll(unresolvedRefs, onProgress);
 
     // Create edges from resolved references
-    const edges = this.createEdges(result.resolved);
+    this.rejectDeniedRebinds(result);
+    const edges = this.createEdges(result.resolved, result.unresolved);
 
     // Insert edges into database
     if (edges.length > 0) {
@@ -2681,7 +2764,8 @@ export class ReferenceResolver {
 
   private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield): Promise<number> {
     const PERSIST_CHUNK = 1000;
-    const edges = this.createEdges(result.resolved);
+    this.rejectDeniedRebinds(result);
+    const edges = this.createEdges(result.resolved, result.unresolved);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
       this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
@@ -2893,10 +2977,18 @@ export class ReferenceResolver {
     }
   }
 
+  private resolveReadableReference(ref: UnresolvedRef): ResolvedRef | null {
+    if (this.deniedCallerRebinds.size > 0 && this.deniedCallerRebinds.has(ref.filePath)) return null;
+    const resolved = this.resolveOne(ref);
+    return this.deniedCallerRebinds.size > 0 && this.deniedCallerRebinds.has(ref.filePath) ? null : resolved;
+  }
+
   private resolveOneTimed(ref: UnresolvedRef): ResolvedRef | null {
-    if (!this.resolveProfile) return this.resolveOne(ref);
+    if (!this.resolveProfile) {
+      return this.priorCallerEdges.size === 0 ? this.resolveOne(ref) : this.resolveReadableReference(ref);
+    }
     const t0 = process.hrtime.bigint();
-    const result = this.resolveOne(ref);
+    const result = this.resolveReadableReference(ref);
     const dt = process.hrtime.bigint() - t0;
     const key = result ? result.resolvedBy : `fail:${ref.referenceKind}`;
     const slot = this.resolveProfile.get(key);
@@ -2930,6 +3022,7 @@ export class ReferenceResolver {
     deferredChain: UnresolvedRef[];
     deferredThisMember: UnresolvedRef[];
     byMethod: Record<string, number>;
+    deniedReadPaths?: string[];
   } {
     this.warmCaches();
     this.advanceSupertypeGeneration();
@@ -2956,12 +3049,15 @@ export class ReferenceResolver {
       }
     }
     this.deferredRowIds.clear(); // the admission side now owns both queues
+    const deniedReadPaths = this.workerReadDenials?.size ? [...this.workerReadDenials] : undefined;
+    this.workerReadDenials?.clear();
     return {
       resolved,
       unresolved,
       deferredChain: this.deferredChainRefs.splice(0),
       deferredThisMember: this.deferredThisMemberRefs.splice(0),
       byMethod,
+      deniedReadPaths,
     };
   }
 
@@ -2970,6 +3066,23 @@ export class ReferenceResolver {
     const files = [...this.moduleConfigFiles];
     this.moduleConfigFiles.clear();
     return files;
+  }
+
+  private rejectDeniedRebinds(result: ResolutionResult): void {
+    if (this.deniedCallerRebinds.size === 0) return;
+
+    // A worker or a deferred pass can find a same-name fallback after a
+    // permission error. Preserve the old answer and let sync retry the caller.
+    result.resolved = result.resolved.filter((ref) => {
+      if (!this.deniedCallerRebinds.has(ref.original.filePath)) return true;
+      result.unresolved.push(ref.original);
+      const remaining = result.stats.byMethod[ref.resolvedBy]! - 1;
+      if (remaining > 0) result.stats.byMethod[ref.resolvedBy] = remaining;
+      else delete result.stats.byMethod[ref.resolvedBy];
+      return false;
+    });
+    result.stats.resolved = result.resolved.length;
+    result.stats.unresolved = result.unresolved.length;
   }
 
   /**
@@ -3107,6 +3220,11 @@ export class ReferenceResolver {
         parallel.beforePool,
         workerModuleConfigFiles
       );
+      if (p && this.deferProbedCallerRebind) {
+        p.reportReadDenials((files) => {
+          for (const file of files) this.recordCallerReadDenial(file);
+        });
+      }
       if (p && parallel.shareFrameworks) {
         const scans = this.projectScans();
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] project scans: ${scans.cpp ? 'shared' : 'none'}`);
@@ -3376,7 +3494,8 @@ export class ReferenceResolver {
       // next batch out now and inserts while it resolves: the same writes in
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
-      const edges = this.createEdges(result.resolved);
+      this.rejectDeniedRebinds(result);
+      const edges = this.createEdges(result.resolved, result.unresolved);
       lp('createEdges', tLp);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;

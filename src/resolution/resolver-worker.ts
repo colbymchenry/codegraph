@@ -61,6 +61,7 @@ port.on('message', (msg: InMessage) => {
         queries = new QueryBuilder(db);
         resolver?.endKernelSession();
         resolver = new ReferenceResolver(msg.projectRoot, queries);
+        resolver.trackWorkerReadDenials();
         resolver.initialize(msg.frameworks);
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] worker open: db=${tDb - tOpen}ms init=${Date.now() - tDb}ms`);
         port.postMessage({ type: 'ready' });
