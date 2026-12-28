@@ -8253,9 +8253,8 @@ export class TreeSitterExtractor {
   private visitFunctionBody(body: SyntaxNode, _functionId: string): void {
     if (!this.extractor) return;
 
-    // `parent` is handed down by the walk (absent at the body's root): reading
-    // `node.parent` walks down from the tree's root on every call.
-    const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): void => {
+    // Return children for the walk to visit when no structural handler owns them.
+    const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): SyntaxNode[] | undefined => {
       const nodeType = node.type;
 
       // A function-like macro defined inside a body is still a macro (#1838).
@@ -8476,7 +8475,7 @@ export class TreeSitterExtractor {
       // `new Listener() { … }` (extractKotlinObjectLiteral). Its header
       // (constructor arguments, a delegate) is still this body's code.
       if (this.language === 'kotlin' && nodeType === 'object_literal' &&
-        this.extractKotlinObjectLiteral(node, (header) => visitForCallsAndStructure(header, node))) {
+        this.extractKotlinObjectLiteral(node, (header) => walk(header, node))) {
         return;
       }
 
@@ -8567,14 +8566,25 @@ export class TreeSitterExtractor {
         return;
       }
 
-      for (const child of node.namedChildren) {
-        if (child) {
-          visitForCallsAndStructure(child, node);
+      return node.namedChildren;
+    };
+
+    const walk = (root: SyntaxNode, parent?: SyntaxNode): void => {
+      // Carry parents forward because reading node.parent walks from the tree root.
+      const pending: Array<{ node: SyntaxNode; parent?: SyntaxNode }> = [{ node: root, parent }];
+      while (pending.length > 0) {
+        const { node, parent } = pending.pop()!;
+        const children = visitForCallsAndStructure(node, parent);
+        if (!children) continue;
+        // Push in reverse so the depth-first walk visits siblings in source order.
+        for (let i = children.length - 1; i >= 0; i--) {
+          const child = children[i];
+          if (child) pending.push({ node: child, parent: node });
         }
       }
     };
 
-    visitForCallsAndStructure(body);
+    walk(body);
   }
 
   /**
