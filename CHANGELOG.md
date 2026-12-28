@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- `codegraph init` can retry after an early interruption without failing on a duplicate database entry.
 - CodeGraph's fallback reader now indexes deeply nested expressions without dropping calls or later declarations in the file.
 - Sync now refreshes links when configuration files used during parallel indexing change.
 - Suggestions for including ignored repositories treat question marks in folder names literally, so similarly named repositories stay excluded.

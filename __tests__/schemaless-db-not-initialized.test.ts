@@ -220,6 +220,92 @@ describe('a schema-less codegraph.db is not an initialized project (#1895)', () 
     expect(row.c).toBe(1);
   });
 
+  const originalVersionTable = `
+    CREATE TABLE schema_versions (
+      version INTEGER PRIMARY KEY,
+      applied_at INTEGER NOT NULL,
+      description TEXT
+    );
+    INSERT INTO schema_versions VALUES (1, 123456, 'Initial schema');
+  `;
+
+  function plantPartialSchema(sql: string): string {
+    const dbPath = plantBrokenDb(parent, 'no-tables');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+    return dbPath;
+  }
+
+  it('resumes init after an interruption immediately after SQLite recorded the first schema version', () => {
+    const dbPath = plantPartialSchema(originalVersionTable);
+    expect(isInitialized(parent)).toBe(false);
+    fs.writeFileSync(path.join(parent, 'a.py'), 'def alpha():\n    return 1\n');
+
+    const result = run(parent, ['init', '--yes']);
+
+    expect(result.status, result.out).toBe(0);
+    expect(isInitialized(parent)).toBe(true);
+    const recovered = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(recovered.prepare("SELECT name FROM nodes WHERE kind = 'function'").all()).toEqual([{ name: 'alpha' }]);
+      expect(recovered.prepare('SELECT applied_at FROM schema_versions WHERE version = 1').get()).toEqual({ applied_at: 123456 });
+    } finally {
+      recovered.close();
+    }
+  });
+
+  it('can retry init when a SQLite reader blocks the switch to WAL', async () => {
+    const dbPath = plantBrokenDb(parent, 'no-tables');
+    fs.writeFileSync(path.join(parent, 'a.py'), 'def alpha():\n    return 1\n');
+    let reader: DatabaseSync | undefined;
+    const exec = DatabaseSync.prototype.exec;
+    const spy = vi.spyOn(DatabaseSync.prototype, 'exec').mockImplementation(function (this: DatabaseSync, sql: string) {
+      if (!reader && sql === 'PRAGMA journal_mode = WAL') {
+        reader = new DatabaseSync(dbPath, { readOnly: true });
+        reader.exec('BEGIN; SELECT count(*) FROM sqlite_schema;');
+      }
+      return exec.call(this, sql);
+    });
+    try {
+      expect(() => CodeGraph.initSync(parent)).toThrow(/database is locked/i);
+    } finally {
+      spy.mockRestore();
+      reader?.close();
+    }
+
+    expect(isInitialized(parent)).toBe(false);
+    const result = run(parent, ['init', '--yes']);
+    expect(result.status, result.out).toBe(0);
+    const recovered = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(recovered.prepare("SELECT name FROM nodes WHERE kind = 'function'").all()).toEqual([{ name: 'alpha' }]);
+    } finally {
+      recovered.close();
+    }
+  });
+
+  it.each([
+    ['unrelated tables', `${originalVersionTable} CREATE TABLE other(value); INSERT INTO other VALUES ('keep me');`],
+    ['an unrecognized schema version', `${originalVersionTable} INSERT INTO schema_versions VALUES (999, 123456, 'Other application');`],
+    ['an unrelated version table', "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, text TEXT); INSERT INTO schema_versions VALUES (1, 'keep me');"],
+    ['a nullable column with a similar type name', originalVersionTable.replace('INTEGER NOT NULL', 'INTEGERNOTNULL')],
+    ['a fractional timestamp', `${originalVersionTable} UPDATE schema_versions SET applied_at = 123456.5;`],
+    ['a schema version beyond the safe integer range', `${originalVersionTable} UPDATE schema_versions SET version = 9223372036854775807;`],
+    ['an application ID', 'PRAGMA application_id = 12345;'],
+  ])('preserves a SQLite file containing %s', (_description, sql) => {
+    const dbPath = plantPartialSchema(sql);
+    const contents = fs.readFileSync(dbPath);
+    const result = run(parent, ['init', '--yes']);
+
+    expect(result.status, result.out).toBe(1);
+    expect(result.out).toMatch(/could not verify.*move it aside/i);
+    expect(fs.readFileSync(dbPath)).toEqual(contents);
+  });
+
   it('(d) an empty file is repaired too; a file that is not SQLite is refused with guidance and left alone', () => {
     plantBrokenDb(parent, 'empty');
     fs.writeFileSync(path.join(parent, 'a.py'), 'def alpha():\n    return 1\n');

@@ -8,9 +8,10 @@ CREATE TABLE IF NOT EXISTS schema_versions (
     description TEXT
 );
 
--- Insert initial version
+-- Keep the seed if an earlier init committed this row before the core tables.
 INSERT INTO schema_versions (version, applied_at, description)
-VALUES (1, strftime('%s', 'now') * 1000, 'Initial schema');
+VALUES (1, strftime('%s', 'now') * 1000, 'Initial schema')
+ON CONFLICT(version) DO NOTHING;
 
 -- =============================================================================
 -- Core Tables
