@@ -28,7 +28,7 @@ import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLangu
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
-import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot } from '../utils';
+import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot, safeJsonParse, lexicalPathWithinRoot } from '../utils';
 import ignore, { Ignore } from 'ignore';
 import { detectFrameworks, getFrameworkResolver } from '../resolution/frameworks';
 import { declaredDependencies } from '../resolution/frameworks/package-deps';
@@ -127,6 +127,7 @@ export interface IndexResult {
 
 /** The languages whose modules pass bindings on with `export … from` (#2978). */
 const RE_EXPORTING_LANGUAGES = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx']);
+const DEFERRED_CALLER_REBINDS = 'deferred_caller_rebinds';
 
 /**
  * Files a resolution answer's receiver type can be read from (`typeFrom`):
@@ -2333,6 +2334,12 @@ function pairReindexedNodes(
 export class ExtractionOrchestrator {
   private rootDir: string;
   private queries: QueryBuilder;
+  private callerRecovery?: {
+    deferred: Set<string>;
+    reconciled: Set<string>;
+    readable: Set<string>;
+    dirty: boolean;
+  };
   /**
    * Names of frameworks detected for this project, populated by indexAll().
    * Passed to extractFromSource so framework-specific extractors (route nodes,
@@ -3399,7 +3406,9 @@ export class ExtractionOrchestrator {
   /**
    * Index a single file
    */
-  async indexFile(relativePath: string, shopifyLiquidJson?: boolean): Promise<ExtractionResult> {
+  async indexFile(
+    relativePath: string, shopifyLiquidJson?: boolean, forceStore = false
+  ): Promise<ExtractionResult> {
     // Indexing read: follow in-root symlinks (the `../` guard still applies), #935.
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
 
@@ -3420,6 +3429,11 @@ export class ExtractionOrchestrator {
       // An oversize file is stored as skipped; its bytes are never needed (#1910).
       const read = await readBoundedSource(fullPath);
       stats = read.stats;
+      // An oversized file usually needs only a stat. Before clearing a
+      // deferred caller, also confirm the file can be opened.
+      if (forceStore && read.bytes === null) {
+        fs.closeSync(fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)));
+      }
       // An MPEG transport stream named `.ts` is not TypeScript (#1910).
       if (read.bytes !== null && isMpegTsBytes(relativePath, read.bytes)) {
         return { nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: 0 };
@@ -3446,7 +3460,7 @@ export class ExtractionOrchestrator {
       };
     }
 
-    return this.indexFileWithContent(relativePath, content, stats, shopifyLiquidJson);
+    return this.indexFileWithContent(relativePath, content, stats, shopifyLiquidJson, forceStore);
   }
 
   /**
@@ -3458,6 +3472,7 @@ export class ExtractionOrchestrator {
     content: string,
     stats: fs.Stats,
     shopifyLiquidJson?: boolean,
+    forceStore = false,
   ): Promise<ExtractionResult> {
     // Prevent `../` traversal; follow in-root symlinks like the directory walk (#935).
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
@@ -3490,7 +3505,7 @@ export class ExtractionOrchestrator {
         ],
         durationMs: 0,
       };
-      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined);
+      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined, forceStore);
       return result;
     }
 
@@ -3512,7 +3527,7 @@ export class ExtractionOrchestrator {
     const result = extractFromSource(relativePath, content, language, frameworkNames);
 
     // Store in database
-    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined);
+    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined, forceStore);
 
     return result;
   }
@@ -3556,6 +3571,7 @@ export class ExtractionOrchestrator {
     result: ExtractionResult,
     onYield?: MaybeYield,
     allowLanguageChange = false,
+    forceStore = false,
   ): Promise<void> {
     // The file was never parsed: its grammar failed to load (#2335). Storing
     // this would replace the file's symbols with an empty row under the new
@@ -3586,7 +3602,7 @@ export class ExtractionOrchestrator {
     // successful retry's symbols — a permanent empty file presented as
     // recovered (the #1541 wipe, reintroduced through the marker path).
     const existingFile = this.queries.getFileByPath(filePath);
-    if (existingFile && existingFile.contentHash === contentHash && (!allowLanguageChange || existingFile.language === language)) {
+    if (!forceStore && existingFile && existingFile.contentHash === contentHash && (!allowLanguageChange || existingFile.language === language)) {
       const existingIsMarker =
         existingFile.nodeCount === 0 && (existingFile.errors?.length ?? 0) > 0;
       const incomingHasContent = result.nodes.length > 0;
@@ -3816,7 +3832,7 @@ export class ExtractionOrchestrator {
         reinserted.push({ source: e.source, target: newTargetId, kind: e.kind, metadata: e.metadata, line: e.line, column: e.column, provenance: e.provenance });
       } else {
         const ref = resurrectRefFromDroppedEdge(e);
-        if (ref) resurrected.push(ref);
+        if (ref && this.canRebindCaller(e.sourceFilePath, e.sourceLanguage)) resurrected.push(ref);
       }
     }
     if (reinserted.length > 0) {
@@ -3824,6 +3840,60 @@ export class ExtractionOrchestrator {
     }
     if (resurrected.length > 0) {
       this.queries.insertUnresolvedRefsBatch(resurrected);
+    }
+  }
+
+  /**
+   * A name-based rebind needs the caller's imports. Probe only indexed
+   * candidates and remember the result for this sync. A deferred caller must
+   * go through in-scope extraction before any of its old references retry.
+   */
+  canRebindCaller(
+    filePath?: string,
+    language?: Language,
+    stageSource?: (filePath: string, fd: number, stats: fs.Stats) => void
+  ): boolean {
+    const recovery = this.callerRecovery;
+    if (!recovery || !filePath || !language || !RE_EXPORTING_LANGUAGES.has(language)) return true;
+    if (recovery.reconciled.has(filePath)) return true;
+    if (recovery.deferred.has(filePath)) return false;
+    if (recovery.readable.has(filePath)) return true;
+    // Follow in-root links as indexing does, and reject paths outside the
+    // project before opening anything.
+    const fullPath = lexicalPathWithinRoot(this.rootDir, filePath);
+    if (fullPath) {
+      try {
+        const fd = fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+        try {
+          const stats = fs.fstatSync(fd);
+          if (stats.isFile()) {
+            stageSource?.(filePath, fd, stats);
+            recovery.readable.add(filePath);
+            return true;
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        // A stat alone would accept a file whose contents we cannot open.
+      }
+    }
+    recovery.deferred.add(filePath);
+    recovery.dirty = true;
+    return false;
+  }
+
+  finishCallerRecovery(complete: boolean): void {
+    const recovery = this.callerRecovery;
+    this.callerRecovery = undefined;
+    if (!recovery) return;
+    if (complete) {
+      for (const file of recovery.reconciled) {
+        if (recovery.deferred.delete(file)) recovery.dirty = true;
+      }
+    }
+    if (recovery.dirty) {
+      this.queries.setMetadata(DEFERRED_CALLER_REBINDS, JSON.stringify([...recovery.deferred]));
     }
   }
 
@@ -3860,7 +3930,12 @@ export class ExtractionOrchestrator {
    *
    * Returns the number of references resurrected.
    */
-  resurrectStaleResolutionEdges(definitionDelta: string[], changedFilePaths: string[], countedUpToEdgeId?: number): number {
+  resurrectStaleResolutionEdges(
+    definitionDelta: string[],
+    changedFilePaths: string[],
+    countedUpToEdgeId?: number,
+    stageSource?: (filePath: string, fd: number, stats: fs.Stats) => void
+  ): number {
     if (definitionDelta.length === 0) return 0;
     const alreadyFresh = new Set(changedFilePaths);
     const candidates = this.queries.getResolutionEdgesByTargetName(definitionDelta, undefined, countedUpToEdgeId);
@@ -3870,7 +3945,9 @@ export class ExtractionOrchestrator {
     for (const e of candidates) {
       if (alreadyFresh.has(e.sourceFilePath)) continue;
       const ref = resurrectRefFromDroppedEdge(e);
-      if (!ref) continue; // no stamp — never delete what we cannot restore
+      if (!ref) continue;
+      const mayReadSource = ref.referenceKind === 'calls' || ref.referenceKind === 'instantiates';
+      if (!this.canRebindCaller(e.sourceFilePath, e.sourceLanguage, mayReadSource ? stageSource : undefined)) continue;
       edgeIds.push(e.edgeId);
       refs.push(ref);
     }
@@ -4040,6 +4117,15 @@ export class ExtractionOrchestrator {
     /** Inspect changed inputs before deletion/re-extraction cascades their edges. */
     onFileChange?: (filePath: string, content?: string) => void
   ): Promise<SyncResult> {
+    const metadata = this.queries.getMetadata(DEFERRED_CALLER_REBINDS);
+    const stored = metadata === null ? null : safeJsonParse<unknown>(metadata, null);
+    const recovery = {
+      deferred: new Set(Array.isArray(stored) ? stored.filter((file): file is string => typeof file === 'string') : []),
+      reconciled: new Set<string>(),
+      readable: new Set<string>(),
+      dirty: false,
+    };
+    this.callerRecovery = recovery;
     await initGrammars(); // Initialize WASM runtime (grammars loaded lazily below)
     const startTime = Date.now();
     let filesChecked = 0;
@@ -4169,15 +4255,17 @@ export class ExtractionOrchestrator {
       for (const pair of this.queries.getNodeNamePairsByFiles([tracked.path])) pairsBefore.add(pair);
       const incoming = this.queries.getCrossFileIncomingEdgesWithTarget(tracked.path);
       if (incoming.length > 0) {
-        const resurrected = incoming
-          .map((e) => resurrectRefFromDroppedEdge(e))
-          .filter((r): r is UnresolvedReference => r !== null);
+        const resurrected = incoming.flatMap((e) => {
+          const ref = resurrectRefFromDroppedEdge(e);
+          return ref && this.canRebindCaller(e.sourceFilePath, e.sourceLanguage) ? [ref] : [];
+        });
         if (resurrected.length > 0) {
           this.queries.insertUnresolvedRefsBatch(resurrected);
         }
       }
       onFileChange?.(tracked.path);
       this.queries.deleteFile(tracked.path);
+      if (recovery.deferred.delete(tracked.path)) recovery.dirty = true;
       removedFilePaths.push(tracked.path);
       filesRemoved++;
     };
@@ -4217,6 +4305,7 @@ export class ExtractionOrchestrator {
       }
       const fullPath = path.join(this.rootDir, filePath);
       const tracked = trackedMap.get(filePath);
+      const retryCaller = recovery.deferred.has(filePath);
       const shopifyClassification = shopifyJson.get(filePath);
       if (shopifyClassification === 'unknown' && !liquidOverride) {
         // A git listing can also name a file that was deleted on disk.
@@ -4236,7 +4325,7 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
-      if (tracked && !neverParsed && !shopifyLanguageChanged) {
+      if (tracked && !neverParsed && !shopifyLanguageChanged && !retryCaller) {
         try {
           const stat = fs.statSync(fullPath);
           if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
@@ -4276,7 +4365,7 @@ export class ExtractionOrchestrator {
         changedFilePaths.push(filePath);
         addedFilePaths.push(filePath);
         filesAdded++;
-      } else if (tracked.contentHash !== contentHash || neverParsed || shopifyLanguageChanged) {
+      } else if (tracked.contentHash !== contentHash || neverParsed || shopifyLanguageChanged || retryCaller) {
         onFileChange?.(filePath, content);
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
@@ -4321,8 +4410,12 @@ export class ExtractionOrchestrator {
         currentFile: filePath,
       });
 
-      const result = await this.indexFile(filePath, shopifyLiquidJson(filePath));
+      const retryCaller = recovery.deferred.has(filePath);
+      const result = await this.indexFile(filePath, shopifyLiquidJson(filePath), retryCaller);
       if (result.errors.some(e => e.severity === 'error')) failedFilePaths.push(filePath);
+      else if (retryCaller && (result.nodes.length > 0 || result.errors.some(e => e.code === 'size_exceeded'))) {
+        recovery.reconciled.add(filePath);
+      }
       if (!hasGrammarLoadFailure(result.errors)) nodesUpdated += result.nodes.length; // else nothing was stored (#2335)
 
       const pause = backpressure?.();

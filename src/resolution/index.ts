@@ -485,6 +485,10 @@ export class ReferenceResolver {
   /** How often each file outside nodeCache was asked for a name's nodes since the caches were cleared. */
   private namedLookups = new Map<string, number>();
   private fileCache: LRUCache<string, string | null>; // per-file content cache
+  // The readability check can supply small caller files to the same sync's
+  // orphan sweep, including sweeps wider than the normal content cache.
+  private stagedCallerSources = new Map<string, { stats: fs.Stats; bytes: Buffer }>();
+  private stagedCallerCost = 0;
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
   private nameCache: LRUCache<string, Node[]>; // name → nodes cache
@@ -870,6 +874,7 @@ export class ReferenceResolver {
     this.nodeCache.clear();
     this.namedLookups.clear();
     this.fileCache.clear();
+    this.clearStagedCallerSources();
     this.importMappingCache.clear();
     this.reExportCache.clear();
     this.nameCache.clear();
@@ -969,6 +974,50 @@ export class ReferenceResolver {
     return this.goModules;
   }
 
+  /** Retain small caller sources from descriptors the rebind already opened. */
+  stageCallerSource(filePath: string, fd: number, stats: fs.Stats): void {
+    // Count each entry as well as its source, and keep the read bounded even
+    // if the file grows after fstat. A larger file needs only the open probe.
+    const cost = stats.size + 512;
+    if (stats.size === 0 || stats.size > 64 * 1024 ||
+        this.stagedCallerCost + cost > 2 * MAX_SOURCE_FILE_SIZE_BYTES ||
+        this.fileCache.has(filePath)) return;
+    const bytes = Buffer.allocUnsafe(stats.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (count === 0) return;
+      offset += count;
+    }
+    this.stagedCallerSources.set(filePath, { stats, bytes });
+    this.stagedCallerCost += cost;
+  }
+
+  clearStagedCallerSources(): void {
+    this.stagedCallerSources.clear();
+    this.stagedCallerCost = 0;
+  }
+
+  private readStagedCallerSource(filePath: string, fullPath: string): string | undefined {
+    const staged = this.stagedCallerSources.get(filePath);
+    if (!staged) return undefined;
+    // The sweep can yield and revisit a caller evicted from the content LRU.
+    // Validate on each miss so an edit, replacement, or permission change
+    // drops the staged bytes and sends the read through the normal path.
+    try {
+      const now = fs.statSync(fullPath, { throwIfNoEntry: false });
+      const before = staged.stats;
+      if (now && now.dev === before.dev && now.ino === before.ino && now.size === before.size &&
+          now.mtimeMs === before.mtimeMs && now.ctimeMs === before.ctimeMs) {
+        return staged.bytes.toString('utf8');
+      }
+    } catch {
+      // The normal read below handles inaccessible paths as usual.
+    }
+    this.stagedCallerSources.delete(filePath);
+    return undefined;
+  }
+
   /** `readFile` through the LRU content cache (null = read failed, also cached). */
   private readFileCached(filePath: string): string | null {
     if (this.fileCache.has(filePath)) {
@@ -980,7 +1029,7 @@ export class ReferenceResolver {
       // for example). Reject anything extraction would not accept before UTF-8
       // decoding can multiply a large binary blob into gigabytes of V8 heap.
       // Read for names, never for a megabyte of hex (see withoutLongRuns).
-      const source = readSourceText(fullPath);
+      const source = this.readStagedCallerSource(filePath, fullPath) ?? readSourceText(fullPath);
       const content = source === null ? null : withoutLongRuns(source);
       this.fileCache.set(filePath, content);
       return content;
