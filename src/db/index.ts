@@ -4,15 +4,19 @@
  * Handles SQLite database initialization and connection management.
  */
 
-import { SqliteDatabase, SqliteBackend, createDatabase } from './sqlite-adapter';
+import { SqliteDatabase, SqliteBackend, createDatabase, WRITER_GUARD } from './sqlite-adapter';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
 import { SchemaVersion } from '../types';
-import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
+import { runMigrations, getCurrentVersion, CONVERSION_VERSION, CURRENT_SCHEMA_VERSION } from './migrations';
+import { convertIndexSync, disk } from './conversion';
 import { getCodeGraphDir, inspectCodeGraphRemovalSchema, statInode } from '../directory';
 import { loadNodeSqlite } from './node-sqlite';
 import { toDatabaseOpenError } from './open-error';
+import { logWarn } from '../errors';
+import type { Worker } from 'worker_threads';
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
 export { DatabaseOpenError } from './open-error';
@@ -120,6 +124,83 @@ export function resolveWalHealBytes(envVal: string | undefined): number {
   }
   return 64 * 1024 * 1024;
 }
+
+/** Share of a database's pages that must be free before it is compacted. */
+const COMPACT_FREE_SHARE = 0.25;
+
+/** How long after a failed compaction the next one is tried. */
+const COMPACT_RETRY_MS = 60 * 60 * 1000;
+
+/** Set once this process has said a disk is too full to compact. */
+let toldNoRoomToCompact = false;
+
+/**
+ * The folder SQLite writes temporary files to, or null when there is none to
+ * use: the first that can be written of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`,
+ * `/usr/tmp` and `/tmp`; on Windows the user's temporary folder. A build or
+ * program that moves it elsewhere is not seen.
+ */
+function sqliteTempDir(): string | null {
+  if (process.platform === 'win32') return os.tmpdir();
+  for (const dir of [process.env.SQLITE_TMPDIR, process.env.TMPDIR, '/var/tmp', '/usr/tmp', '/tmp']) {
+    if (!dir) continue;
+    try {
+      if (!fs.statSync(dir).isDirectory()) continue;
+      fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
+      return dir;
+    } catch { /* SQLite passes over it too */ }
+  }
+  return null;
+}
+
+/** What a worker's statements came to. */
+interface WorkerResult {
+  failed: { message: string; errcode: number } | null;
+  row?: Record<string, number>;
+}
+
+/** How to bring back one index a bulk load dropped. */
+interface IndexRestore {
+  name: string;
+  /** Returns a row once the index of schema.sql is there. */
+  done: string;
+  /** Replaces whatever is under its name with that index. */
+  sql: string;
+  /** An index of no rows that keeps the name on its table meanwhile. */
+  placeholder: string;
+}
+
+function readSchema(): string {
+  return fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf-8');
+}
+
+/**
+ * {@link IndexRestore} for each of `names`, their definitions taken from
+ * schema.sql so they cannot drift from it.
+ */
+function indexRestores(names: readonly string[]): IndexRestore[] {
+  const schema = readSchema();
+  return names.map((name) => {
+    const ddl = schema.match(new RegExp(`CREATE (?:UNIQUE )?INDEX IF NOT EXISTS ${name}\\s+ON (\\w+)\\b[^;]*;`));
+    if (!ddl) throw new Error(`schema.sql: index ${name} not found`);
+    // An index of no rows is its own definition, and nothing stands for it.
+    const empty = /WHERE 0;$/.test(ddl[0]);
+    return {
+      name,
+      done: `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = '${name}'${empty ? '' : " AND sql NOT LIKE '%WHERE 0'"}`,
+      sql: `DROP INDEX IF EXISTS ${name}; ${ddl[0]}`,
+      placeholder: `CREATE INDEX ${name} ON ${ddl[1]}(${PLACEHOLDER_COLUMNS[ddl[1]!]}) WHERE 0;`,
+    };
+  });
+}
+
+/** A column of each table a bulk load drops indexes from. */
+const PLACEHOLDER_COLUMNS: Record<string, string> = {
+  nodes: 'kind',
+  edge_rows: 'kind',
+  unresolved_ref_rows: 'line',
+  files: 'language',
+};
 
 /**
  * Database connection wrapper with lifecycle management
@@ -271,7 +352,11 @@ export class DatabaseConnection {
     if (options.readOnly) return conn;
     const currentVersion = getCurrentVersion(db);
 
-    if (currentVersion < CURRENT_SCHEMA_VERSION) {
+    if (currentVersion > 0 && currentVersion < CONVERSION_VERSION) {
+      // CodeGraph.open and the servers have converted it off this thread
+      // already; a synchronous open does it here, under the same rules.
+      convertIndexSync(dbPath, db);
+    } else if (currentVersion < CURRENT_SCHEMA_VERSION) {
       runMigrations(db, currentVersion);
     }
 
@@ -279,7 +364,8 @@ export class DatabaseConnection {
     // beginBulkNodeLoad and endBulkNodeLoad): the FTS triggers are missing and
     // nodes_fts is stale. Rebuild + recreate so search stays in sync.
     conn.healBulkNodeLoad();
-    if (options.deferIndexRecovery) conn.deferredIndexDdls = conn.missingBulkSecondaryIndexDdls();
+    conn.healMemberSearch();
+    if (options.deferIndexRecovery) conn.deferredIndexes = conn.missingBulkSecondaryIndexes();
     else conn.healBulkSecondaryIndexes();
 
     // Self-heal a killed session's leftover oversized WAL (#1431) — one
@@ -328,7 +414,7 @@ export class DatabaseConnection {
    * parse-loop wall is 94% store-writer busy, and the #1320 post-mortem showed
    * statement batching and sorted inserts are ~zero on this path because
    * B-TREE MAINTENANCE is the floor). A fresh init writes every row of
-   * nodes/unresolved_refs/files exactly once and reads none of them until
+   * nodes/unresolved_ref_rows/files exactly once and reads none of them until
    * resolution, so the parse window can drop all of these and rebuild each in
    * one table scan afterwards — the same measured trade as the resolution
    * phase's edge-index window (2.8s → 1.1s inserting, ~0.3s recreating).
@@ -341,12 +427,10 @@ export class DatabaseConnection {
     'idx_nodes_qualified_name',
     'idx_nodes_file_path',
     'idx_nodes_language',
-    'idx_nodes_file_line',
     'idx_nodes_lower_name',
     'idx_unresolved_from_node',
     'idx_unresolved_name',
     'idx_unresolved_file_path',
-    'idx_unresolved_from_name',
     'idx_unresolved_status',
     'idx_unresolved_failed_tail',
     'idx_files_language',
@@ -365,9 +449,7 @@ export class DatabaseConnection {
    * EXISTS).
    */
   beginBulkParseLoad(): void {
-    for (const idx of DatabaseConnection.BULK_PARSE_INDEX_NAMES) {
-      this.db.exec(`DROP INDEX IF EXISTS ${idx}`);
-    }
+    this.dropForBulkLoad(DatabaseConnection.BULK_PARSE_INDEX_NAMES);
     this.beginBulkEdgeLoad();
   }
 
@@ -381,19 +463,15 @@ export class DatabaseConnection {
    * beginBulkEdgeLoad simply re-drops them (DROP IF EXISTS — idempotent).
    */
   async endBulkParseLoad(): Promise<void> {
-    const schemaPath = path.join(__dirname, 'schema.sql');
-    const schema = fs.readFileSync(schemaPath, 'utf-8');
-    for (const idx of DatabaseConnection.BULK_PARSE_INDEX_NAMES) {
-      const m = schema.match(new RegExp(`CREATE INDEX IF NOT EXISTS ${idx}\\b[^;]*;`));
-      if (!m) throw new Error(`schema.sql: parse index ${idx} not found for bulk-load recreation`);
-      this.db.exec(m[0]);
+    for (const restore of indexRestores(DatabaseConnection.BULK_PARSE_INDEX_NAMES)) {
+      this.restoreIndex(restore);
       await new Promise((resolve) => setImmediate(resolve));
     }
     await this.endBulkEdgeLoad();
   }
 
   /**
-   * unresolved_refs secondary indexes NOT read by the batched resolution
+   * unresolved_ref_rows secondary indexes NOT read by the batched resolution
    * loop. The loop pages pending refs by keyset (`status='pending' AND id>?`
    * — the status index + PK), deletes resolved rows by id, and parks failures
    * with a status UPDATE; every other ref index serves SYNC-time paths
@@ -408,8 +486,18 @@ export class DatabaseConnection {
     'idx_unresolved_from_node',
     'idx_unresolved_name',
     'idx_unresolved_file_path',
-    'idx_unresolved_from_name',
     'idx_unresolved_failed_tail',
+  ] as const;
+
+  /**
+   * Indexes of no rows, kept for their names (see schema.sql). No bulk window
+   * drops one, but they are restored like the others: a version of the last
+   * release drops them by name for a bulk load, cannot create them again here,
+   * and fails to open an index without them.
+   */
+  private static readonly EMPTY_INDEX_NAMES = [
+    'idx_nodes_file_line',
+    'idx_unresolved_from_name',
   ] as const;
 
   /**
@@ -419,19 +507,13 @@ export class DatabaseConnection {
    * CREATE INDEX IF NOT EXISTS).
    */
   beginBulkRefLoad(): void {
-    for (const idx of DatabaseConnection.BULK_REF_INDEX_NAMES) {
-      this.db.exec(`DROP INDEX IF EXISTS ${idx}`);
-    }
+    this.dropForBulkLoad(DatabaseConnection.BULK_REF_INDEX_NAMES);
   }
 
   /** Leave bulk-ref mode: recreate each index in one scan (yield between). */
   async endBulkRefLoad(): Promise<void> {
-    const schemaPath = path.join(__dirname, 'schema.sql');
-    const schema = fs.readFileSync(schemaPath, 'utf-8');
-    for (const idx of DatabaseConnection.BULK_REF_INDEX_NAMES) {
-      const m = schema.match(new RegExp(`CREATE INDEX IF NOT EXISTS ${idx}\\b[^;]*;`));
-      if (!m) throw new Error(`schema.sql: ref index ${idx} not found for bulk-load recreation`);
-      this.db.exec(m[0]);
+    for (const restore of indexRestores(DatabaseConnection.BULK_REF_INDEX_NAMES)) {
+      this.restoreIndex(restore);
       await new Promise((resolve) => setImmediate(resolve));
     }
   }
@@ -462,9 +544,7 @@ export class DatabaseConnection {
    * re-applies CREATE INDEX IF NOT EXISTS).
    */
   beginBulkEdgeLoad(): void {
-    for (const idx of DatabaseConnection.BULK_EDGE_INDEX_NAMES) {
-      this.db.exec(`DROP INDEX IF EXISTS ${idx}`);
-    }
+    this.dropForBulkLoad(DatabaseConnection.BULK_EDGE_INDEX_NAMES);
   }
 
   /**
@@ -481,13 +561,10 @@ export class DatabaseConnection {
    * stays inside the window.
    */
   async endBulkEdgeLoad(options: { deferSynthesisSite?: boolean } = {}): Promise<void> {
-    const schemaPath = path.join(__dirname, 'schema.sql');
-    const schema = fs.readFileSync(schemaPath, 'utf-8');
-    for (const idx of DatabaseConnection.BULK_EDGE_INDEX_NAMES) {
-      if (options.deferSynthesisSite && idx === DatabaseConnection.SYNTHESIS_SITE_INDEX) continue;
-      const m = schema.match(new RegExp(`CREATE INDEX IF NOT EXISTS ${idx}\\b[^;]*;`));
-      if (!m) throw new Error(`schema.sql: edge index ${idx} not found for bulk-load recreation`);
-      this.db.exec(m[0]);
+    const names = DatabaseConnection.BULK_EDGE_INDEX_NAMES.filter(
+      (name) => !(options.deferSynthesisSite && name === DatabaseConnection.SYNTHESIS_SITE_INDEX));
+    for (const restore of indexRestores(names)) {
+      this.restoreIndex(restore);
       await new Promise((resolve) => setImmediate(resolve));
     }
   }
@@ -500,10 +577,7 @@ export class DatabaseConnection {
    * busy with synthesis rather than on the critical path. Idempotent.
    */
   createSynthesisSiteIndex(): void {
-    const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf-8');
-    const m = schema.match(new RegExp(`CREATE INDEX IF NOT EXISTS ${DatabaseConnection.SYNTHESIS_SITE_INDEX}\\b[^;]*;`));
-    if (!m) throw new Error(`schema.sql: edge index ${DatabaseConnection.SYNTHESIS_SITE_INDEX} not found`);
-    this.db.exec(m[0]);
+    for (const restore of indexRestores([DatabaseConnection.SYNTHESIS_SITE_INDEX])) this.restoreIndex(restore);
   }
 
   private static readonly SYNTHESIS_SITE_INDEX = 'idx_edges_synthesis_site';
@@ -520,43 +594,86 @@ export class DatabaseConnection {
     this.endBulkNodeLoad();
   }
 
-  /** Recreate every secondary index a killed bulk parse/ref/edge window may leave dropped. */
-  private healBulkSecondaryIndexes(): void {
-    for (const ddl of this.missingBulkSecondaryIndexDdls()) this.db.exec(ddl);
+  /**
+   * Drop the named indexes for a bulk load, leaving an index of no rows under
+   * each name. A version of the last release that opens the index for writing
+   * creates every index it misses, and fails on the names it knows on tables
+   * that are views here.
+   */
+  private dropForBulkLoad(names: readonly string[]): void {
+    this.db.transaction(() => {
+      for (const { name, placeholder } of indexRestores(names)) {
+        this.db.exec(`DROP INDEX IF EXISTS ${name}; ${placeholder}`);
+      }
+    }, { immediate: true })();
+  }
+
+  /** Put the index of `restore` in place of its placeholder, or create it if missing. */
+  private restoreIndex(restore: IndexRestore): void {
+    this.db.transaction(() => {
+      if (!this.db.prepare(restore.done).get()) this.db.exec(restore.sql);
+    }, { immediate: true })();
   }
 
   /**
-   * The DDL that recreates every secondary index a killed bulk parse/ref/edge
-   * window may leave dropped; empty, after one count, when none is missing.
+   * Restore the member lists' triggers where they are missing though the text
+   * index is there: a SQLite without FTS5 drops them to convert an index (see
+   * migrations.ts), and writes no search words meanwhile.
    */
-  private missingBulkSecondaryIndexDdls(): string[] {
+  private healMemberSearch(): void {
+    if (!this.fts5Available) return;
+    const found = this.db
+      .prepare(
+        `SELECT count(*) AS c FROM sqlite_master
+          WHERE name IN ('object_members_fts', 'object_members_ai', 'object_members_ad')`
+      )
+      .get() as { c: number };
+    // 0: an index built without FTS5 has no text index to keep.
+    if (found.c === 0 || found.c === 3) return;
+    const schema = readSchema();
+    this.db.transaction(() => {
+      this.db.exec(`INSERT INTO object_members_fts(object_members_fts) VALUES('rebuild')`);
+      for (const ddl of schema.match(/CREATE TRIGGER IF NOT EXISTS object_members_a[id]\b[\s\S]*?END;/g) ?? []) {
+        this.db.exec(ddl);
+      }
+    }, { immediate: true })();
+  }
+
+  /** Recreate every secondary index a killed bulk parse/ref/edge window may leave dropped. */
+  private healBulkSecondaryIndexes(): void {
+    for (const restore of this.missingBulkSecondaryIndexes()) this.restoreIndex(restore);
+  }
+
+  /**
+   * How to recreate every secondary index a killed bulk parse/ref/edge window
+   * may leave dropped; empty, after one count, when none is missing.
+   */
+  private missingBulkSecondaryIndexes(): IndexRestore[] {
     const names = [...new Set<string>([
       ...DatabaseConnection.BULK_PARSE_INDEX_NAMES,
       ...DatabaseConnection.BULK_REF_INDEX_NAMES,
       ...DatabaseConnection.BULK_EDGE_INDEX_NAMES,
+      ...DatabaseConnection.EMPTY_INDEX_NAMES,
     ])];
     const placeholders = names.map(() => '?').join(',');
+    // A name of no rows stands for a dropped index, but for those kept that way.
     const row = this.db
-      .prepare(`SELECT count(*) AS c FROM sqlite_master WHERE type = 'index' AND name IN (${placeholders})`)
-      .get(...names) as { c: number } | undefined;
+      .prepare(
+        `SELECT count(*) AS c FROM sqlite_master WHERE type = 'index' AND name IN (${placeholders})
+          AND (sql NOT LIKE '%WHERE 0' OR name IN (${DatabaseConnection.EMPTY_INDEX_NAMES.map(() => '?').join(',')}))`
+      )
+      .get(...names, ...DatabaseConnection.EMPTY_INDEX_NAMES) as { c: number } | undefined;
     if ((row?.c ?? 0) >= names.length) return [];
-
-    const schemaPath = path.join(__dirname, 'schema.sql');
-    const schema = fs.readFileSync(schemaPath, 'utf-8');
-    return names.map((idx) => {
-      const m = schema.match(new RegExp(`CREATE INDEX IF NOT EXISTS ${idx}\\b[^;]*;`));
-      if (!m) throw new Error(`schema.sql: index ${idx} not found for crash recovery`);
-      return m[0];
-    });
+    return indexRestores(names);
   }
 
-  /** Index DDL {@link open} left for {@link recoverIndexesOffThread}. */
-  private deferredIndexDdls: string[] = [];
+  /** Indexes {@link open} left for {@link recoverIndexesOffThread}. */
+  private deferredIndexes: IndexRestore[] = [];
   private indexRecovery: Promise<void> | null = null;
 
   /** Whether {@link open} left dropped secondary indexes for {@link recoverIndexesOffThread}. */
   hasDeferredIndexRecovery(): boolean {
-    return this.deferredIndexDdls.length > 0;
+    return this.deferredIndexes.length > 0;
   }
 
   /**
@@ -569,40 +686,65 @@ export class DatabaseConnection {
    * at once when nothing was deferred.
    */
   recoverIndexesOffThread(): Promise<void> {
-    if (this.deferredIndexDdls.length === 0) return Promise.resolve();
-    this.indexRecovery ??= this.runRecoveryOffThread(this.deferredIndexDdls)
-      .then(() => { this.deferredIndexDdls = []; })
+    if (this.deferredIndexes.length === 0) return Promise.resolve();
+    this.indexRecovery ??= this.runRecoveryOffThread(this.deferredIndexes)
+      .then(() => { this.deferredIndexes = []; })
       .finally(() => { this.indexRecovery = null; });
     return this.indexRecovery;
   }
 
-  private async runRecoveryOffThread(statements: string[]): Promise<void> {
+  private async runRecoveryOffThread(restores: IndexRestore[]): Promise<void> {
     let WorkerCtor: typeof import('node:worker_threads').Worker;
     try {
       WorkerCtor = (await import('node:worker_threads')).Worker;
     } catch {
       // No worker threads in this runtime: recover here, as open() would have.
-      for (const ddl of statements) this.db.exec(ddl);
+      for (const restore of restores) this.restoreIndex(restore);
       return;
     }
-    // SQLite's default temp storage, not this connection's MEMORY: the sort
-    // behind a big index spills to disk instead of growing the heap. The
-    // worker collects its garbage before it ends, so it exits with no marking
-    // in flight (worker-teardown.ts), and nothing terminates it.
+    const { failed } = await this.execOnWorker(WorkerCtor, ['PRAGMA busy_timeout = 30000', ...restores]);
+    if (failed) throw new Error(`Could not restore the indexes of ${this.dbPath}: ${failed.message}`);
+  }
+
+  /**
+   * Run `statements` in order on a worker thread with its own connection,
+   * stopping at the first that fails. A restore runs in a transaction of its
+   * own, and only while its index is still missing. `query` is read after
+   * them, and its first row handed back. SQLite's default temp storage there,
+   * not this connection's MEMORY: a big sort or copy spills to disk instead of
+   * growing the heap. The worker collects its garbage before it ends, so it
+   * exits with no marking in flight (worker-teardown.ts), and nothing
+   * terminates it.
+   */
+  private execOnWorker(
+    WorkerCtor: typeof Worker,
+    statements: Array<string | IndexRestore>,
+    query?: string,
+  ): Promise<WorkerResult> {
     const workerSource = `
       const { workerData, parentPort } = require('node:worker_threads');
-      let error = null;
+      let failed = null;
+      let row;
       try {
         const { DatabaseSync } = require('node:sqlite');
         const db = new DatabaseSync(workerData.dbPath);
         try {
-          db.exec('PRAGMA busy_timeout = 30000');
-          for (const sql of workerData.statements) db.exec(sql);
+          db.function(${JSON.stringify(WRITER_GUARD)}, () => null);
+          for (const statement of workerData.statements) {
+            if (typeof statement === 'string') {
+              db.exec(statement);
+              continue;
+            }
+            db.exec('BEGIN IMMEDIATE');
+            if (!db.prepare(statement.done).get()) db.exec(statement.sql);
+            db.exec('COMMIT');
+          }
+          if (workerData.query) row = db.prepare(workerData.query).get();
         } finally {
           db.close();
         }
       } catch (e) {
-        error = String((e && e.message) || e);
+        failed = { message: String((e && e.message) || e), errcode: (e && e.errcode) || 0 };
       }
       try {
         const v8 = require('v8');
@@ -611,15 +753,14 @@ export class DatabaseConnection {
         v8.setFlagsFromString('--no-expose-gc');
         gc();
       } catch {}
-      parentPort.postMessage({ error });
+      parentPort.postMessage({ failed, row });
     `;
-    await new Promise<void>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       let settled = false;
-      const worker = new WorkerCtor(workerSource, { eval: true, workerData: { dbPath: this.dbPath, statements } });
-      worker.once('message', (message: { error: string | null }) => {
+      const worker = new WorkerCtor(workerSource, { eval: true, workerData: { dbPath: this.dbPath, statements, query } });
+      worker.once('message', (result: WorkerResult) => {
         settled = true;
-        if (message.error) reject(new Error(`Could not restore the indexes of ${this.dbPath}: ${message.error}`));
-        else resolve();
+        resolve(result);
       });
       worker.once('error', (err) => {
         if (settled) return;
@@ -629,7 +770,7 @@ export class DatabaseConnection {
       worker.once('exit', (code) => {
         if (settled) return;
         settled = true;
-        reject(new Error(`Restoring the indexes of ${this.dbPath} stopped early (worker exit ${code}).`));
+        reject(new Error(`The worker on ${this.dbPath} stopped early (worker exit ${code}).`));
       });
     });
   }
@@ -916,6 +1057,91 @@ export class DatabaseConnection {
   optimize(): void {
     this.db.exec('VACUUM');
     this.db.exec('ANALYZE');
+  }
+
+  /** Bytes an unprivileged process can still write to the file system holding `dir`. Tests replace it. */
+  diskFreeBytes = (dir: string): number => disk.freeBytes(dir);
+
+  /** When a compaction that failed may be tried again (ms since the epoch). */
+  private compactionRetryAt = 0;
+
+  /**
+   * Give free pages back to the file system once more than
+   * {@link COMPACT_FREE_SHARE} of the file is free: `VACUUM`, then a truncating
+   * checkpoint, since in WAL mode the new image goes through the WAL and the
+   * file shrinks only when it is folded back. Call it where nothing else of
+   * this process writes.
+   *
+   * Runs on a worker with its own connection, so this thread keeps answering
+   * and the watchdog keeps hearing from it. Never waits for another writer and
+   * never rejects: a later call does what this one could not, and after a
+   * failure only once {@link COMPACT_RETRY_MS} has passed. Skipped outside WAL
+   * mode, where a `VACUUM` would lock readers out while it commits, and when
+   * the disk lacks the room ({@link lacksRoomToCompact}). Resolves to whether
+   * the file was compacted: false too when a reader kept the checkpoint from
+   * truncating it, which leaves that to a later checkpoint.
+   *
+   * On Windows a mapped file cannot be truncated. Only this connection's
+   * mapping is dropped here, so while query workers or other processes map the
+   * file it may keep its size. Not tried there.
+   */
+  async compactIfSparse(): Promise<boolean> {
+    try {
+      if (this.dbPath === ':memory:' || Date.now() < this.compactionRetryAt || this.getJournalMode() !== 'wal') return false;
+      const free = Number(this.db.pragma('freelist_count', { simple: true }));
+      const pages = Number(this.db.pragma('page_count', { simple: true }));
+      if (free <= pages * COMPACT_FREE_SHARE) return false;
+      if (this.lacksRoomToCompact((pages - free) * Number(this.db.pragma('page_size', { simple: true })))) return false;
+      const threads = await import('node:worker_threads');
+      this.db.pragma('mmap_size = 0');
+      try {
+        const { failed, row } = await this.execOnWorker(threads.Worker, [
+          'PRAGMA busy_timeout = 0',
+          'VACUUM',
+          // A reader still on the old pages gets a moment to finish.
+          'PRAGMA busy_timeout = 2000',
+        ], 'PRAGMA wal_checkpoint(TRUNCATE)');
+        if (!failed) return row?.busy === 0;
+        // SQLITE_BUSY: someone else is writing. That is a skip, not a failure.
+        if ((failed.errcode & 0xff) !== 5) this.compactionFailed(failed.message);
+        return false;
+      } finally {
+        if (this.db.open) this.db.pragma(`mmap_size = ${MMAP_SIZE_BYTES}`);
+      }
+    } catch (err) {
+      this.compactionFailed(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  private compactionFailed(message: string): void {
+    this.compactionRetryAt = Date.now() + COMPACT_RETRY_MS;
+    logWarn(`Could not compact ${this.dbPath}: ${message}`);
+  }
+
+  /**
+   * Whether the disk lacks room to `VACUUM` `live` bytes of pages, saying so
+   * the first time in this process. In WAL mode the new image is written twice,
+   * to a temporary database and then to the WAL: the database's file system
+   * needs twice the live pages, or once when the temporary folder is on
+   * another, which then needs them once too.
+   */
+  private lacksRoomToCompact(live: number): boolean {
+    const home = path.dirname(this.dbPath);
+    const temp = sqliteTempDir();
+    const needs: Array<[string, number]> = temp !== null && fs.statSync(temp).dev !== fs.statSync(home).dev
+      ? [[home, live], [temp, live]]
+      : [[home, 2 * live]];
+    for (const [dir, needed] of needs) {
+      const free = this.diskFreeBytes(dir);
+      if (free >= needed) continue;
+      if (!toldNoRoomToCompact) {
+        toldNoRoomToCompact = true;
+        logWarn(`Not compacting ${this.dbPath}: ${dir} needs ${needed} bytes free and has ${free}.`);
+      }
+      return true;
+    }
+    return false;
   }
 
   /**

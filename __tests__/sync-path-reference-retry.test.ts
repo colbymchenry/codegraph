@@ -74,7 +74,7 @@ describe('sync links a path reference whose file appears later', () => {
 
     // What a version before 13 left: the extension as the tail.
     db = DatabaseConnection.open(getDatabasePath(root));
-    db.getDb().exec(`UPDATE unresolved_refs SET name_tail = 'liquid' WHERE reference_kind = 'references';
+    db.getDb().exec(`UPDATE unresolved_ref_rows SET name_tail = 'liquid' WHERE reference_kind = 'references';
       DELETE FROM schema_versions WHERE version >= 13;
       INSERT OR IGNORE INTO schema_versions(version, applied_at, description) VALUES (12, 0, 'legacy fixture');`);
     db.close();
@@ -105,7 +105,7 @@ describe('schema v13', () => {
       ['lists::map/2', 'calls', 'failed', 'map'],
     ] as const) {
       queries.insertUnresolvedRef({ fromNodeId: 'a', referenceName, referenceKind, line: 1, column: 0, filePath: 'layout/theme.liquid', language: 'liquid' });
-      db.getDb().prepare('UPDATE unresolved_refs SET status = ?, name_tail = ? WHERE reference_name = ?').run(status, tail, referenceName);
+      db.getDb().prepare('UPDATE unresolved_ref_rows SET status = ?, name_tail = ? WHERE name_id = (SELECT id FROM ref_names WHERE reference_name = ?)').run(status, tail, referenceName);
     }
     return queries;
   }

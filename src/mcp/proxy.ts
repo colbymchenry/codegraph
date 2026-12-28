@@ -36,6 +36,7 @@ import { getStaticTools } from './tools';
 import { ErrorCodes } from './transport';
 import { ExploreSessionState } from './explore-session-state';
 import {
+  INDEX_NOT_UPGRADED_PREFIX,
   INDEX_VERSION_WARNING_PREFIX,
   IndexVersionWarningState,
 } from './index-version-warning';
@@ -322,7 +323,15 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     const result = response.result as { content?: Array<{ type?: unknown; text?: unknown }> } | undefined;
     const first = result?.content?.[0];
     if (first?.type !== 'text' || typeof first.text !== 'string') return;
-    if (!first.text.startsWith(INDEX_VERSION_WARNING_PREFIX)) return;
+    // The out-of-date note comes first; neither note has a blank line in it.
+    let text = first.text;
+    const said: Array<'out-of-date' | 'not-upgraded'> = [];
+    if (text.startsWith(INDEX_VERSION_WARNING_PREFIX)) {
+      said.push('out-of-date');
+      text = text.slice(text.indexOf('\n\n') + 2);
+    }
+    if (text.startsWith(INDEX_NOT_UPGRADED_PREFIX)) said.push('not-upgraded');
+    if (said.length === 0) return;
 
     let request: JsonRpc;
     try { request = JSON.parse(requestLine) as JsonRpc; } catch { return; }
@@ -336,7 +345,7 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       if (!resolved) return;
       root = resolved;
     }
-    indexVersionWarnings.claim(root);
+    for (const about of said) indexVersionWarnings.claim(root, about);
   };
   const trackInflight = (line: string): void => {
     try {

@@ -99,7 +99,7 @@ function edgeIndexes() {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     return db.prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edges' AND sql IS NOT NULL ORDER BY name"
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edge_rows' AND sql NOT LIKE '%WHERE 0' ORDER BY name"
     ).all();
   } finally {
     db.close();
@@ -203,7 +203,7 @@ it('preserves an index whose schema changes in place before the removal claim', 
 
   const sqlite = new DatabaseSync(database);
   try {
-    sqlite.exec('DROP TABLE unresolved_refs');
+    sqlite.exec('DROP TABLE unresolved_ref_rows');
   } finally {
     sqlite.close();
   }

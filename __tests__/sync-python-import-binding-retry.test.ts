@@ -407,7 +407,7 @@ describe('the retry ceiling', () => {
       line: i + 1, column: 0, filePath: 'app.py', language: 'python' as const,
     }));
     queries.insertUnresolvedRefsBatch(refs);
-    db.getDb().exec("UPDATE unresolved_refs SET status = 'failed', name_tail = CASE reference_name WHEN 'FastAPI' THEN 'module:fastapi' ELSE 'get' END");
+    db.getDb().exec("UPDATE unresolved_ref_rows SET status = 'failed', name_tail = CASE name_id WHEN (SELECT id FROM ref_names WHERE reference_name = 'FastAPI') THEN 'module:fastapi' ELSE 'get' END");
     return queries;
   }
 

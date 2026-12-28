@@ -28,6 +28,9 @@
 
 import * as fs from 'fs';
 import { CodeGraph } from '../../index';
+import { needsConversion, notUpgradedBecause, stillNotUpgradedBecause } from '../../db/conversion';
+import { IndexUpgradingError } from '../../errors';
+import { isRebuildInProgress } from '../../mcp/writer-lock';
 import { getDatabasePath } from '../../db';
 import { isInitialized } from '../../directory';
 import { ApiError } from './respond';
@@ -119,8 +122,10 @@ export class GraphSession {
   private readonly dbPath: string;
   private cg: CodeGraph | null = null;
   private identity: FileIdentity | null = null;
+  /** The handle reads an index of an earlier release as it is: during its rebuild, or when it cannot be upgraded. */
+  private oldLayout = false;
 
-  constructor(projectRoot: string) {
+  constructor(projectRoot: string, private readonly readOnly = false) {
     this.projectRoot = projectRoot;
     this.dbPath = getDatabasePath(projectRoot);
   }
@@ -135,7 +140,8 @@ export class GraphSession {
     const current = identify(this.dbPath);
 
     if (this.cg !== null) {
-      if (sameFile(this.identity, current)) {
+      // What was read as it is gets converted once nothing stands in the way.
+      if (sameFile(this.identity, current) && (!this.oldLayout || this.stillReadsAsItIs())) {
         // Same file, but somebody wrote to it. SQLite itself is fine — a WAL
         // reader sees the new commits — but our in-memory node cache is not,
         // so it goes. One `stat` already paid for; clearing a bounded Map is
@@ -147,27 +153,63 @@ export class GraphSession {
         return this.cg;
       }
       // The database was replaced (a re-index) or removed. Drop the stale
-      // handle; falling through re-opens against whatever is there now.
-      this.closeQuietly();
+      // handle; falling through re-opens against whatever is there now. One
+      // that only has the old layout stays until the new one is open.
+      if (!sameFile(this.identity, current)) this.closeQuietly();
     }
 
     if (!isInitialized(this.projectRoot)) throw noIndexError(this.projectRoot);
 
     try {
-      this.cg = CodeGraph.openSync(this.projectRoot);
+      const oldLayout = this.readsAsItIs();
+      const opened = CodeGraph.openSync(
+        this.projectRoot,
+        oldLayout ? { readOnly: true, readOldLayout: true } : undefined
+      );
+      this.closeQuietly();
+      this.cg = opened;
+      this.oldLayout = oldLayout;
     } catch (err) {
-      this.cg = null;
+      // The old-layout handle still answers; the next request tries again.
+      if (this.cg !== null) return this.cg;
       this.identity = null;
       throw new ApiError(
         'index-unusable',
         `The CodeGraph index for ${this.projectRoot} could not be opened: ` +
           (err instanceof Error ? err.message : String(err)),
-        'If another CodeGraph process is rebuilding it, wait for that to finish. ' +
-          'If the index is damaged, rebuild it with "codegraph init".'
+        err instanceof IndexUpgradingError
+          ? 'Reload once that is done.'
+          : 'If another CodeGraph process is rebuilding it, wait for that to finish. ' +
+            'If the index is damaged, rebuild it with "codegraph init".'
       );
     }
     this.identity = current ?? identify(this.dbPath);
     return this.cg;
+  }
+
+  /**
+   * Whether the index is of an earlier release and is to be read as it is.
+   *
+   * @throws {IndexUpgradingError} while it is being converted: the synchronous
+   *   open would convert, or wait, on the server's thread.
+   */
+  private readsAsItIs(meanwhile?: string): boolean {
+    if (!needsConversion(this.dbPath)) return false;
+    if (isRebuildInProgress(this.projectRoot)) return true;
+    const options = { readOnly: this.readOnly };
+    return (meanwhile === undefined
+      ? notUpgradedBecause(this.dbPath, options)
+      : stillNotUpgradedBecause(this.dbPath, meanwhile, options)) !== null;
+  }
+
+  /** {@link readsAsItIs} for the open handle; false replaces it, and the open then says why. */
+  private stillReadsAsItIs(): boolean {
+    try {
+      // The reason is not shown here, so any stands for it.
+      return this.readsAsItIs('');
+    } catch {
+      return false;
+    }
   }
 
   /** Release the handle. Idempotent — the CLI calls it on Ctrl-C. */

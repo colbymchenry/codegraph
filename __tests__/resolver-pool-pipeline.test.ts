@@ -19,6 +19,17 @@ import type { UnresolvedReference } from '../src/types';
 
 // Any run that reaches the check engages: a test can't rely on a measured rate.
 // The wait for a starting pool is watched, and does what it does.
+/** Stands in for synthesis in a test that sets it. */
+const synthesis = vi.hoisted(() => ({ instead: undefined as undefined | ((...args: unknown[]) => Promise<number>) }));
+vi.mock('../src/resolution/callback-synthesizer', async (original) => {
+  const real = await original<typeof import('../src/resolution/callback-synthesizer')>();
+  return {
+    ...real,
+    synthesizeCallbackEdges: (...args: Parameters<typeof real.synthesizeCallbackEdges>) =>
+      synthesis.instead?.(...args) ?? real.synthesizeCallbackEdges(...args),
+  };
+});
+
 vi.mock('../src/resolution/resolver-pool', async (original) => {
   const actual = await original<typeof import('../src/resolution/resolver-pool')>();
   return { ...actual, shouldEngageAdaptively: () => true, poolStartSettled: vi.fn(actual.poolStartSettled) };
@@ -305,6 +316,32 @@ describe('the batch loop over a pool', () => {
       bulkEdgeLoad: { begin: () => { events.push('edge indexes'); }, end: () => undefined },
       refIndexLoad: { begin: () => { events.push('ref indexes'); }, end: () => undefined },
     }, false);
+
+  it('builds a deferred index again when building it while synthesis runs failed', async () => {
+    vi.stubEnv('CODEGRAPH_PARALLEL_RESOLVE_MIN', '24');
+    recordStart(24);
+    // As SQLite refuses to drop the placeholder while a read is open on the connection.
+    const deferred = vi.fn().mockImplementationOnce(() => { throw new Error('database table is locked'); });
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    synthesis.instead = async (...args) => {
+      (args[5] as () => void)();
+      return 0;
+    };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const run = createResolver(dir, q).resolveAndPersistBatched(undefined, 4, undefined, {
+        dbPath: path.join(dir, 'test.db'),
+        bulkEdgeLoad: { begin: () => undefined, end: () => undefined, deferred },
+      });
+      await vi.advanceTimersByTimeAsync(POOL_START_WAIT_MS);
+      await run;
+    } finally {
+      vi.useRealTimers();
+      synthesis.instead = undefined;
+    }
+    expect(deferred).toHaveBeenCalledTimes(2);
+    expect(warned).toHaveBeenCalledWith(expect.stringContaining('Could not build a deferred index'), expect.anything());
+  });
 
   it('starts the pool of a full index near the gate before its first batch, and goes on while it boots', async () => {
     vi.stubEnv('CODEGRAPH_PARALLEL_RESOLVE_MIN', '30'); // near it from 20

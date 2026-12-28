@@ -90,6 +90,7 @@ if (parentPort) {
     cg = root ? openToRead(root) : null;
     handler = new (loadToolHandler())(cg);
     handler.setProjectLifecycle({
+      readOnly: true,
       open: (projectRoot) => openToRead(projectRoot),
       // No watcher and no catch-up here: the main thread ran both before the call.
       activate: async () => {},

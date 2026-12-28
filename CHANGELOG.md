@@ -63,6 +63,16 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- A project's index now takes about half the disk space or less, and your questions get the same answers.
+- An index built by an earlier version is converted to the smaller format when a command such as `codegraph sync`, `query`, `explore` or `status`, or your agent's CodeGraph server, first needs it, without reading your code again: the command line shows progress, and your agent is told to ask again shortly.
+- `codegraph index` rebuilds an index built by an earlier version instead of converting it.
+- When an index can't be converted right now, because the disk is too full, the conversion fails or another CodeGraph process is using the index, commands that only ask it questions and your agent's CodeGraph server still answer from it and say why, while commands that update it, `codegraph sync --quiet` included, stop with that reason.
+- Stopping a command or CodeGraph server during a conversion waits at most for the database step in progress, though it can also wait for the compaction that follows a finished conversion, and a conversion abandoned that way starts over the next time the index is used.
+- A failed or interrupted conversion leaves an index made by the previous release exactly as it was; an older index may be left partly upgraded, and `codegraph index` rebuilds it.
+- `codegraph unlock` clears the lock an interrupted conversion left behind, and leaves that of one still running.
+- The index file now gives disk space back on its own when an index or sync leaves much of it empty, such as after you delete a lot of code.
+- An older CodeGraph can still answer questions from a converted index but can no longer update it, and its error tells you to update CodeGraph or run `codegraph index`.
+- Using CodeGraph as a library or from source now needs Node 22.13 or newer, and an older Node gets a message that says so; the installed release bundles its own Node and is unaffected.
 
 ### Fixes
 
@@ -93,6 +103,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
 - Refreshing agent settings now continues with other agents when one configuration cannot be read.
 - The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
+- `codegraph status` no longer misses a deleted file when the index has lost its record of the last indexed commit, as after an older version failed to sync it.
 - The installer now reports a partial Claude Code setup when it changes some files but cannot finish configuring the agent.
 - Updating agent settings during installation now leaves existing neighboring files intact.
 - When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.

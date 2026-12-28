@@ -1,6 +1,6 @@
 /**
  * A database SQLite cannot open is reported as what went wrong, with the path
- * and a short hint, not as "CodeGraph requires node:sqlite (Node.js 22.5+)".
+ * and a short hint, not as "CodeGraph needs Node 22.13 or newer".
  *
  * Before, every failure inside the SQLite connection's constructor came out as
  * that Node-version hint, so a database another program held open, one in a
@@ -15,6 +15,7 @@ import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { createRequire } from 'module';
 import CodeGraph from '../src/index';
 import { DatabaseConnection, DatabaseOpenError, NodeSqliteUnavailableError, getDatabasePath } from '../src/db';
 import { toDatabaseOpenError } from '../src/db/open-error';
@@ -183,9 +184,22 @@ describe('naming a failed open', () => {
     expect(toDatabaseOpenError(err, '/mnt/c/app/.codegraph/codegraph.db')).toBe(err);
   });
 
+  it('gives the same explanation on a runtime whose node:sqlite cannot register SQL functions', () => {
+    // Node 22.5 to 22.12 under --experimental-sqlite.
+    const prototype = createRequire(import.meta.url)('node:sqlite').DatabaseSync.prototype;
+    const registered = prototype.function;
+    delete prototype.function;
+    try {
+      expect(() => DatabaseConnection.initialize(path.join(tempDir(), 'codegraph.db'))).toThrow(
+        /^CodeGraph needs Node 22\.13 or newer to open an index/);
+    } finally {
+      prototype.function = registered;
+    }
+  });
+
   it('keeps the node:sqlite explanation for a runtime that cannot load it', () => {
     const err = new NodeSqliteUnavailableError(new Error('No such built-in module: node:sqlite'));
-    expect(err.message).toContain('CodeGraph requires node:sqlite (Node.js 22.5+)');
+    expect(err.message).toContain('CodeGraph needs Node 22.13 or newer to open an index');
     expect(err.message).toContain('No such built-in module: node:sqlite');
   });
 });
@@ -278,7 +292,7 @@ describe('the CLI', () => {
       expect(status, output).not.toBe(0);
       expect(output).toContain(`Could not open the CodeGraph database at ${dbPath}`);
       expect(output).toContain('(SQLITE_CANTOPEN)');
-      expect(output).not.toContain('requires node:sqlite');
+      expect(output).not.toContain('needs Node 22.13');
     }
   }, 120_000);
 
@@ -287,7 +301,7 @@ describe('the CLI', () => {
     for (const args of [['status', root], ['sync', root]]) {
       const { status, output } = cli(args, ['--no-experimental-sqlite']);
       expect(status, output).not.toBe(0);
-      expect(output).toContain('CodeGraph requires node:sqlite (Node.js 22.5+)');
+      expect(output).toContain('CodeGraph needs Node 22.13 or newer to open an index');
       expect(output).not.toContain('Unhandled rejection');
     }
   }, 120_000);

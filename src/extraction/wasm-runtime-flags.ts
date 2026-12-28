@@ -63,7 +63,7 @@ export const WASM_RUNTIME_FLAGS: readonly string[] = ['--liftoff-only'];
 export function nodeRuntimeFlagsFor(nodeVersion: string): readonly string[] {
   // `--disable-warning` landed in Node 20.11 / 21.3; older nodes treat it as
   // a fatal "bad option" at spawn. Those runtimes can't run codegraph anyway
-  // (node:sqlite needs >= 22.5), but let them reach our own version messaging
+  // (an index needs >= 22.13), but let them reach our own version messaging
   // instead of a cryptic spawn failure.
   const [major = 0, minor = 0] = nodeVersion.split('.').map(Number);
   const supported = major > 21 || (major === 21 && minor >= 3) || (major === 20 && minor >= 11);

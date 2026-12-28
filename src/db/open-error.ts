@@ -1,8 +1,8 @@
 /**
  * Opening a CodeGraph database failed in SQLite itself: report what SQLite
  * said, with the database's path and a short hint at the usual cause. Before,
- * every such failure came out as "CodeGraph requires node:sqlite (Node.js
- * 22.5+)", which sent users after their Node version when the file was locked,
+ * every such failure came out as "CodeGraph requires node:sqlite", which sent
+ * users after their Node version when the file was locked,
  * unreadable, or on a network share. That hint is now only for a runtime that
  * cannot load `node:sqlite` at all (./node-sqlite.ts); an index Windows and WSL
  * share keeps its own guidance (./wsl-shared-index.ts).

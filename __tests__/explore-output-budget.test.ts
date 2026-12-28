@@ -206,11 +206,11 @@ describe('codegraph_explore output respects the adaptive budget', () => {
 
   it('emits advisory-only exploration guidance on medium projects — never quota wording', async () => {
     // Medium tier (500–4,999 files) turns the guidance note on. The synthetic
-    // project is tiny, so fake the stats to land in that tier — the note's
+    // project is tiny, so fake the counts to land in that tier — the note's
     // WORDING is what this test pins. Regression guard: quota phrasing
     // ("remaining calls" / "Synthesize once") must never come back — agents
     // read it as a hard cap, stop exploring early, and fall back to grep+Read.
-    const spy = vi.spyOn(cg, 'getStats').mockReturnValue({ fileCount: 1000 } as ReturnType<CodeGraph['getStats']>);
+    const spy = vi.spyOn(cg, 'getNodeAndFileCount').mockReturnValue({ files: 1000, nodes: 50 });
     try {
       const result = await handler.execute('codegraph_explore', { query: 'Session method helper' });
       const text = result.content?.[0]?.text ?? '';

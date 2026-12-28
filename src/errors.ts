@@ -233,9 +233,49 @@ export function setLogger(logger: Logger): void {
  * external indexer can hit this every debounce cycle.
  */
 export class LockUnavailableError extends Error {
-  constructor(message = 'CodeGraph file lock unavailable; another process is writing') {
-    super(message);
+  constructor(message = 'CodeGraph file lock unavailable; another process is writing', options?: ErrorOptions) {
+    super(message, options);
     this.name = 'LockUnavailableError';
+  }
+}
+
+/** An index of the last release is being converted, by this process or another. */
+export class IndexUpgradingError extends Error {
+  constructor(readonly dbPath: string, percent: number) {
+    super(
+      `The CodeGraph index is being upgraded to the current format, about ${percent}% done; ask again shortly. ` +
+      `(Index: ${dbPath})`
+    );
+    this.name = 'IndexUpgradingError';
+  }
+}
+
+/** An index of the last release could not be converted. */
+export class IndexConversionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IndexConversionError';
+  }
+}
+
+/** Not converted because of another process; trying again once that is over can succeed. */
+export class IndexBusyError extends IndexConversionError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IndexBusyError';
+  }
+}
+
+/** A read-only open of an index that is not converted yet, which it must not do itself. */
+export class IndexNotUpgradedError extends Error {
+  constructor(readonly dbPath: string, beingUpgraded = false) {
+    super(
+      beingUpgraded
+        ? `The index at ${dbPath} is being upgraded to the current format; open it once that is done.`
+        : `The index at ${dbPath} is from an earlier version of CodeGraph and has not been upgraded yet. ` +
+          'Run "codegraph status" once to upgrade it.'
+    );
+    this.name = 'IndexNotUpgradedError';
   }
 }
 

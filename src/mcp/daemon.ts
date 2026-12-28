@@ -44,6 +44,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import { MCPEngine } from './engine';
+import { isUpgrading } from '../db/conversion';
 import { MCPSession } from './session';
 import { SocketTransport } from './transport';
 import {
@@ -585,7 +586,7 @@ export class Daemon {
       // Last-second sanity check: if a connection landed between the timer
       // firing and now, don't exit. (setImmediate-ordering is the only way
       // this races; cheap to defend against.)
-      if (this.clients.size > 0) {
+      if (this.clients.size > 0 || isUpgrading()) {
         this.armIdleTimer();
         return;
       }

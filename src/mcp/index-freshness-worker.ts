@@ -15,8 +15,10 @@ if (parentPort) {
     const { root } = workerData as { root: string };
     if (!rebuildBlocksFreshness(root)) {
       // A rebuild can start after the lease check. Leave SQLite and the index
-      // directory alone even in that window.
-      const cg = CodeGraph.openSync(root, { readOnly: true, deferIndexRecovery: true, repairGitignore: false });
+      // directory alone even in that window. Never converted here: the owner
+      // may terminate this thread at any moment, so an index of an earlier
+      // release is read as it is.
+      const cg = CodeGraph.openSync(root, { readOnly: true, readOldLayout: true, deferIndexRecovery: true, repairGitignore: false });
       try {
         const changes = cg.getChangedFiles();
         counts = {

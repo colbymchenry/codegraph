@@ -1,21 +1,16 @@
 /**
- * A node's id begins with its kind, and a walk reads only the edges it can
- * keep by that.
+ * A walk makes no edge to the kinds it does not keep.
  *
- * `generateNodeId` makes every id as `kind:hash`, in both extractors, and no
- * node's kind is changed after its id is made. The breadth-first walk leans on
- * it: asked to keep only some kinds of node, it reads the edges of a node with
- * many of them by the stretches of the edge index their targets' ids fall in
- * (QueryBuilder.getOutgoingEdgesToKinds), and never the rest. A settings
- * object with ten thousand documented fields, or a generated model with as
- * many properties, cost 50 ms to walk out of, all of it reading members the
- * walk then dropped (#3408).
+ * Asked to keep only some kinds of node, the breadth-first walk is handed, for
+ * a node with many edges, only those to targets of these kinds
+ * (QueryBuilder.getOutgoingEdgesToKinds), told by the target node's own kind.
+ * A settings object with ten thousand documented fields, or a generated model
+ * with as many properties, cost 50 ms to walk out of, all of it reading
+ * members the walk then dropped (#3408).
  *
- * Two things are pinned here. The rule itself, on every fixture in every
- * language both extractors read, since an extractor that made a node of one
- * kind under another kind's id would have its edges skipped without a sign.
- * And that the walk returns what it returned when it read every edge, on a
- * real index with declarations wider than the bound.
+ * Pinned here: the walk returns what it returned when it read every edge, on a
+ * real index with declarations wider than the bound, also where a node's id
+ * begins with no kind's name.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -32,7 +27,7 @@ const kernelBuilt = fs.existsSync(path.join(__dirname, '../codegraph-kernel/preb
 
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 60_000 });
 
-describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kernelBuilt))('node ids and the walk (%s)', (backend) => {
+describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kernelBuilt))('node kinds and the walk (%s)', (backend) => {
   let dir: string;
   let cg: CodeGraph | undefined;
 
@@ -53,18 +48,6 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
   });
 
   const everyNode = (g: CodeGraph): Node[] => NODE_KINDS.flatMap((kind) => g.getNodesByKind(kind));
-
-  it('every node\'s id begins with its kind, in every language the fixtures hold', async () => {
-    fs.cpSync(path.join(__dirname, 'fixtures'), path.join(dir, 'fixtures'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"fixtures","private":true}\n');
-    cg = await CodeGraph.init(dir, { index: true });
-    const nodes = everyNode(cg);
-    expect(nodes.length).toBeGreaterThan(5000);
-    expect(new Set(nodes.map((n) => n.language)).size).toBeGreaterThanOrEqual(15);
-    expect(nodes.filter((n) => !n.id.startsWith(`${n.kind}:`)).map((n) => `${n.language} ${n.kind} ${n.id}`)).toEqual([]);
-    // No kind is the beginning of another followed by a colon, so a stretch of ids is one kind's.
-    for (const kind of NODE_KINDS) expect(kind).toMatch(/^[a-z_]+$/);
-  });
 
   it('a walk out of a declaration wider than the bound returns what reading every edge returned', async () => {
     const members = 700;
@@ -129,7 +112,7 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
     for (const owner of ['SETTINGS', 'Model', 'Kind']) {
       expect(g.getOutgoingEdges(one(owner).id).length, owner).toBeGreaterThan(256);
     }
-    // Past the bound, the edges to kinds not asked for are not read at all.
+    // Past the bound, the edges to kinds not asked for are not returned.
     const toKinds = (name: string, kinds: NodeKind[]): Edge[] =>
       (queries.getOutgoingEdgesToKinds as (id: string, edgeKinds: undefined, nodeKinds: NodeKind[]) => Edge[]).call(queries, one(name).id, undefined, kinds);
     expect(toKinds('SETTINGS', declarations)).toEqual([]);
@@ -141,7 +124,7 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
     expect(toKinds('build', ['field'])).toEqual(g.getOutgoingEdges(one('build').id));
     expect(g.getOutgoingEdges(one('build').id).length).toBeGreaterThan(0);
 
-    // And the walk out of the settings object keeps none of its fields, having read none.
+    // And the walk out of the settings object keeps none of its fields.
     const fromSettings = g.traverse(one('SETTINGS').id, optionSets[0]);
     expect([...fromSettings.nodes.values()].filter((n) => n.kind === 'field')).toEqual([]);
     expect(fromSettings.nodes.has(one('readSettings').id)).toBe(true);
@@ -151,9 +134,9 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
     // An Expo module of 300 functions, and one function that calls them all.
     // The bridge gives each function a node with an id of its own
     // (`expo-module:<file>:<module>:<name>:<line>`), kind `method`. A walk that
-    // read only the stretches of the edge index its kinds' names begin went
-    // to none of them: the release sweep found it, in a question that named
-    // one of them and was answered without the class that holds it.
+    // told a target's kind by its id went to none of them: the release sweep
+    // found it, in a question that named one of them and was answered without
+    // the class that holds it.
     const count = 300;
     fs.mkdirSync(path.join(dir, 'ios'));
     fs.mkdirSync(path.join(dir, 'src'));
@@ -168,11 +151,6 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
     const bridged = nodes.filter((n) => !n.id.startsWith(`${n.kind}:`));
     expect(bridged.length).toBeGreaterThanOrEqual(count);
     expect(new Set(bridged.map((n) => n.kind))).toEqual(new Set(['method']));
-    // The rule a bridge is held to: an id that begins with a kind's name is a node of that kind.
-    for (const n of nodes) {
-      const named = NODE_KINDS.find((kind) => n.id.startsWith(`${kind}:`));
-      if (named !== undefined) expect(n.kind, n.id).toBe(named);
-    }
 
     const use = nodes.filter((n) => n.name === 'use' && n.kind === 'function');
     expect(use).toHaveLength(1);
@@ -184,8 +162,9 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
     expect(toKinds(['method']).filter((e) => e.kind === 'calls')).toHaveLength(count);
     const kept: NodeKind[] = ['function', 'method', 'class', 'interface', 'type_alias', 'struct', 'trait', 'component', 'route', 'variable', 'constant', 'enum', 'module', 'namespace'];
     expect(toKinds(kept)).toEqual(g.getOutgoingEdges(use[0]!.id));
-    // Asked only for kinds it has no edge to, nothing; the caller is told nothing it would drop.
-    expect(toKinds(['field', 'property'])).toEqual(g.getOutgoingEdges(use[0]!.id).filter((e) => !g.getNode(e.target)!.id.startsWith('constant:') && !g.getNode(e.target)!.id.startsWith('function:') && !g.getNode(e.target)!.id.startsWith('class:')));
+    // Asked only for kinds it has no edge to, nothing: a bridged node is told by
+    // its kind, whatever its id begins with.
+    expect(toKinds(['field', 'property'])).toEqual([]);
 
     // And the walk itself: what it returned when it read every edge.
     const readingEveryEdge = new GraphTraverser(new Proxy(queries, {

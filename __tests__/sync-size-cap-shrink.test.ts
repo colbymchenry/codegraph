@@ -17,6 +17,7 @@ import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
+import { createDatabase } from '../src/db/sqlite-adapter';
 
 /** Every node and edge by natural key, so two indexes of the same files compare directly. */
 function graphOf(cg: CodeGraph): { nodes: string[]; edges: string[] } {
@@ -90,8 +91,7 @@ describe('sync links the importers of a file that shrinks under the size limit',
     // Recorded as a parse failure instead of an oversize skip: still no
     // nodes, so the same importers wait on it.
     cg.close();
-    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
-    const db = new DatabaseSync(path.join(dir, '.codegraph', 'codegraph.db'));
+    const { db } = createDatabase(path.join(dir, '.codegraph', 'codegraph.db'));
     db.prepare(`UPDATE files SET errors = ? WHERE path = 'big.ts'`)
       .run(JSON.stringify([{ message: 'parse failed', filePath: 'big.ts', severity: 'error', code: 'parse_error' }]));
     db.close();

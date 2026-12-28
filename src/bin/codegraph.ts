@@ -52,7 +52,8 @@ import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
 import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphRemovalSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
-import { LockUnavailableError } from '../errors';
+import { IndexConversionError, IndexNotUpgradedError, LockUnavailableError } from '../errors';
+import type { UpgradeProgress } from '../db/conversion';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { isWslWindowsDrive } from '../sync/watch-policy';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
@@ -425,6 +426,8 @@ async function removeUninitTarget(startPath: string, target: UninitTarget): Prom
     const release = holdIndexForRemoval(directory);
     try {
       const lock = new FileLock(path.join(directory, lockName));
+      // Refused while an index of an earlier release is being converted, which
+      // holds this lock too. Nothing here opens the index, so none is converted.
       lock.acquire();
       try {
         // Recheck identity and schema under both locks. A rebuild or schema
@@ -553,6 +556,59 @@ function warn(message: string): void {
   console.log(chalk.yellow(getGlyphs().warn) + ' ' + message);
 }
 
+/** Say on stderr how the conversion of an index of an earlier release goes. */
+function upgradeProgress(): (progress: UpgradeProgress) => void {
+  let said = '';
+  return ({ stage, percent, bytes }) => {
+    // A line when the stage changes and, where it has a figure, for every tenth of the way.
+    const key = stage === 'converting' || stage === 'waiting' ? `${stage} ${Math.floor(percent / 10)}` : stage;
+    if (key === said) return;
+    said = key;
+    const figure = `${percent}% done, ${(bytes / 1024 / 1024).toFixed(1)} MB written`;
+    console.error(
+      stage === 'compacting' ? 'Upgrading the index: compacting the file'
+        : stage === 'finishing' ? 'Waiting for another process that is compacting the upgraded index'
+        : stage === 'blocked' ? 'Waiting for another CodeGraph process to release the index'
+        : stage === 'waiting' ? `Waiting for another process that is upgrading the index: ${figure}`
+        : `Upgrading the index to the current format: ${figure}`
+    );
+  };
+}
+
+/** The one line a command that reads an index it did not upgrade writes on stderr. */
+function sayAnsweringAsItIs(why: string): void {
+  console.error(`${chalk.yellow(getGlyphs().warn)} Answering from the index as it is. ${why}`);
+}
+
+/**
+ * Open read-only, converting an index of an earlier release first, or waiting
+ * for the process that is converting it. An index that cannot be upgraded now
+ * is read as it is: stderr says why, and `upgradeError` returns it.
+ */
+async function openReadOnly(projectPath: string): Promise<{ cg: import('../index').CodeGraph; upgradeError?: string }> {
+  const { default: CodeGraph } = await loadCodeGraph();
+  try {
+    return { cg: await CodeGraph.open(projectPath, { readOnly: true }) };
+  } catch (err) {
+    if (!(err instanceof IndexNotUpgradedError)) throw err;
+    const { limits, upgradeIndex } = await import('../db/conversion');
+    const { RebuildInProgressError } = await import('../mcp/writer-lock');
+    try {
+      const say = upgradeProgress();
+      // The short wait for a blocker goes unsaid: one line then says why.
+      await upgradeIndex(err.dbPath, (progress) => { if (progress.stage !== 'blocked') say(progress); }, limits.readerMs);
+    } catch (failed) {
+      if (failed instanceof IndexConversionError) {
+        sayAnsweringAsItIs(failed.message);
+        return { cg: await CodeGraph.open(projectPath, { readOnly: true, readOldLayout: true }), upgradeError: failed.message };
+      }
+      // A rebuild that began meanwhile: the open below reads it as it is.
+      if (!(failed instanceof RebuildInProgressError)) throw failed;
+    }
+    return { cg: await CodeGraph.open(projectPath, { readOnly: true }) };
+  }
+}
+
 /**
  * Open a project's index for a command that only reads it: `query`,
  * `explore`, `node`, the prompt hook and the rest (#2913).
@@ -563,15 +619,14 @@ function warn(message: string): void {
  * another process, those repairs recreate the indexes its bulk load dropped,
  * and its next write fails with SQLITE_BUSY_SNAPSHOT, "database is locked".
  * Read-only, a command leaves all of that to the writer, as `status` does
- * since #2930; an index an older release built is read as it is (see
- * QueryBuilder.hasSchema).
+ * since #2930. The one exception is an index of an earlier release, which is
+ * converted first where it can be (see openReadOnly).
  *
  * During a rebuild the answer comes from a graph still being built, so the
  * command says so, on stderr to keep a `--json` answer parseable.
  */
 async function openIndexToRead(projectPath: string): Promise<import('../index').CodeGraph> {
-  const { default: CodeGraph } = await loadCodeGraph();
-  const cg = await CodeGraph.open(projectPath, { readOnly: true });
+  const { cg } = await openReadOnly(projectPath);
   const { isRebuildInProgress } = await import('../mcp/writer-lock');
   if (isRebuildInProgress(projectPath)) {
     console.error(`${chalk.yellow(getGlyphs().warn)} An index rebuild ("codegraph index") is running in another process — this answer comes from the part of the index it has rebuilt so far.`);
@@ -980,7 +1035,8 @@ async function readLastIndexRun(projectPath: string): Promise<{ unfinished: stri
   let indexState: string | null = null;
   try {
     const { default: CodeGraph } = await loadCodeGraph();
-    const cg = await CodeGraph.open(projectPath, { readOnly: true });
+    // As it is: `init` converts nothing, and cannot fail on a conversion.
+    const cg = await CodeGraph.open(projectPath, { readOnly: true, readOldLayout: true });
     try {
       indexState = cg.getIndexState();
     } finally {
@@ -1349,7 +1405,7 @@ async function rebuildIndex(projectPath: string, options: { quiet?: boolean; ver
     // enough to trip the liveness watchdog before scanning even began (#1067).
     // recreate() hands back a fresh, empty instance — no clear() needed. For
     // fast incremental updates use `sync`.
-    const cg = await CodeGraph.recreate(projectPath);
+    const cg = await CodeGraph.recreate(projectPath, { onUpgrade: options.quiet ? undefined : upgradeProgress() });
 
     // Supervise the indexer: self-terminate if orphaned (parent shim killed)
     // or if the main thread wedges — neither was guarded on this path (#999).
@@ -1438,7 +1494,10 @@ program
       }
 
       const { default: CodeGraph } = await loadCodeGraph();
-      const cg = await CodeGraph.open(projectPath);
+      const cg = await CodeGraph.open(projectPath, {
+        onUpgrade: options.quiet ? undefined : upgradeProgress(),
+        outwaitConversion: true,
+      });
 
       try {
         if (options.quiet) {
@@ -1499,7 +1558,10 @@ program
         cg.destroy();
       }
     } catch (err) {
-      if (!options.quiet) {
+      // `--quiet` says nothing about another process holding the lock, but an
+      // index that could not be upgraded stays unsynced until someone acts.
+      const cause = err instanceof LockUnavailableError ? err.cause : err;
+      if (!options.quiet || cause instanceof IndexConversionError) {
         error(`Failed to sync: ${err instanceof Error ? err.message : String(err)}`);
       }
       process.exit(1);
@@ -1598,14 +1660,14 @@ program
         return;
       }
 
-      const { default: CodeGraph } = await loadCodeGraph();
       // Status only reads. Opened read-write, it ran the open-time repairs
       // meant for the writer: during a rebuild's bulk load it recreated the
       // secondary indexes the indexer had dropped, and the indexer's next
       // edge write failed with SQLITE_BUSY_SNAPSHOT, "database is locked"
       // (#2913). Read-only, it leaves migrations, index repair and WAL
-      // maintenance to the writer.
-      const cg = await CodeGraph.open(projectPath, { readOnly: true });
+      // maintenance to the writer. An index of an earlier release is converted
+      // first where it can be.
+      const { cg, upgradeError } = await openReadOnly(projectPath);
       const { isRebuildInProgress } = await import('../mcp/writer-lock');
       // A `codegraph index` in another process owns the database: the
       // numbers below are a snapshot of a graph being rebuilt.
@@ -1638,6 +1700,7 @@ program
       // Parse errors are not: one bad fixture shouldn't fail a whole project.
       const totalChanges = changes.added.length + changes.modified.length + changes.removed.length;
       if (options.strict && (
+        upgradeError !== undefined ||
         rebuildInProgress ||
         indexState === 'indexing' || indexState === 'partial' || indexState === 'failed' ||
         totalChanges > 0 ||
@@ -1681,6 +1744,8 @@ program
           // True while another process runs `codegraph index` on this
           // project: the statistics are a snapshot of the rebuild (#2913).
           rebuildInProgress,
+          // Why an index of an earlier release was not upgraded; absent otherwise.
+          upgradeError,
           index: {
             builtWithVersion: buildInfo.version,
             builtWithExtractionVersion: buildInfo.extractionVersion,
@@ -2170,7 +2235,10 @@ program
         if (isRebuildInProgress(plan.exploreRoot)) { gate('noop-rebuild'); return; }
         // Claude Code runs this hook on its own, on every prompt: read-only, so
         // it never repairs what an index or sync is in the middle of writing.
-        const cg = await openIndexToRead(plan.exploreRoot);
+        // An index of an earlier release is not converted under the hook's time
+        // limit: the open refuses it and nothing is injected.
+        const { default: CodeGraph } = await loadCodeGraph();
+        const cg = await CodeGraph.open(plan.exploreRoot, { readOnly: true });
         try {
           const others = plan.nudgeProjects.length
             ? `\n${nudge(plan.nudgeProjects, 'Other indexed projects in this workspace — pass projectPath to query them:')}`
@@ -2777,6 +2845,23 @@ ${BROWSER_ENV}=none to never open one.
     // on the first request, so a slow first paint is the only cost of mounting
     // it here rather than after the browser connects.
     const readOnly = options.readOnly === true;
+    // The viewer's own open is synchronous; convert off the event loop first.
+    // An index it cannot upgrade it reads as it is, as during a rebuild.
+    const { getDatabasePath } = await loadCodeGraph();
+    const { needsConversion, upgradeIndex } = await import('../db/conversion');
+    const { isRebuildInProgress } = await import('../mcp/writer-lock');
+    if (needsConversion(getDatabasePath(projectPath)) && !isRebuildInProgress(projectPath)) {
+      try {
+        if (readOnly) throw new IndexNotUpgradedError(getDatabasePath(projectPath));
+        await upgradeIndex(getDatabasePath(projectPath), upgradeProgress());
+      } catch (err) {
+        if (!(err instanceof IndexConversionError || err instanceof IndexNotUpgradedError)) {
+          error(err instanceof Error ? err.message : String(err));
+          process.exit(1);
+        }
+        sayAnsweringAsItIs(err.message);
+      }
+    }
     const api = createGraphApi({
       projectRoot: projectPath,
       readOnly,
@@ -2938,6 +3023,16 @@ program
       }
 
       const lockPath = path.join(getCodeGraphDir(projectPath), 'codegraph.lock');
+      const { beatingConverter } = await import('../db/conversion');
+      const { getDatabasePath } = await loadCodeGraph();
+      const converter = await beatingConverter(getDatabasePath(projectPath));
+      if (converter !== null) {
+        error(
+          `Process ${converter} holds this index's lock to upgrade it and is running, so the lock was left in place. ` +
+          'Wait for it to finish, or end it first.'
+        );
+        process.exit(1);
+      }
       let removed = false;
       if (fs.existsSync(lockPath)) {
         fs.unlinkSync(lockPath);

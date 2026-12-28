@@ -21,6 +21,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import { createDatabase } from '../src/db/sqlite-adapter';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
@@ -128,8 +129,7 @@ describe('status reports files indexed without their symbols (#2336, #2335)', ()
 
     // A row v1.6.2 wrote with its grammar missing (#2335), and a #1541 wipe:
     // both carry the current content hash, so the hash check calls them current.
-    const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(path.join(dir, '.codegraph', 'codegraph.db'));
+    const { db } = createDatabase(path.join(dir, '.codegraph', 'codegraph.db'));
     db.prepare('DELETE FROM nodes WHERE file_path IN (?, ?)').run('src/constants/index.ts', 'src/types/database.ts');
     db.prepare('UPDATE files SET node_count = 0, errors = ? WHERE path = ?').run(
       JSON.stringify([{ message: 'Failed to get parser for language: typescript', severity: 'error', code: 'parser_error' }]),

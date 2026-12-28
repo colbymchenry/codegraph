@@ -5131,15 +5131,17 @@ export class ExtractionOrchestrator {
     // Find added and modified files
     for (const filePath of currentFiles) {
       const fullPath = path.join(this.rootDir, filePath);
+      const tracked = trackedMap.get(filePath);
       let content: string | null;
       try {
         content = readSourceOrStamp(fullPath);
       } catch (error) {
-        logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
+        // Git lists a tracked file whose deletion is not staged.
+        if (tracked && (error as NodeJS.ErrnoException).code === 'ENOENT') removed.push(filePath);
+        else logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
         continue;
       }
 
-      const tracked = trackedMap.get(filePath);
       // Directories and MPEG transport streams named `.ts` (#1910) are ineligible.
       if (content === null) {
         if (tracked) removed.push(filePath);

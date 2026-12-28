@@ -696,6 +696,13 @@ export function isRebuildRunning(root: string): boolean {
   return !!writer && writer.mode === 'rebuild' && writer.pid !== process.pid && isProcessAlive(writer.pid);
 }
 
+/** Whether a live process other than this one holds the project's writer or rebuild lock. */
+export function isAnotherProcessWriting(root: string): boolean {
+  if (isRebuildInProgress(root)) return true;
+  const writer = readWriterLock(root);
+  return !!writer && writer.pid > 0 && writer.pid !== process.pid && isProcessAlive(writer.pid);
+}
+
 /**
  * How long `codegraph index` waits for a server holding the project in
  * `direct` or `fallback` mode (a direct-mode or fallback server's own project,

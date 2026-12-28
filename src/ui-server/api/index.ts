@@ -240,7 +240,7 @@ const API_INDEX = {
 };
 
 export function createGraphApi(options: GraphApiOptions): GraphApi {
-  const session = new GraphSession(options.projectRoot);
+  const session = new GraphSession(options.projectRoot, options.readOnly === true);
   // Watches nothing until a browser subscribes, and stops again when the last
   // one goes away — mounting the API costs no watch descriptors.
   const events = new EventHub(options.projectRoot, session);

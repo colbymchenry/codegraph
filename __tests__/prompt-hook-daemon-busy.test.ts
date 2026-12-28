@@ -17,6 +17,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
+import { IndexUpgradingError } from '../src/errors';
 import { QueryPool, type PoolWorker } from '../src/mcp/query-pool';
 import { NOT_STARTED, ToolHandler, type ToolResult } from '../src/mcp/tools';
 import { MCPSession } from '../src/mcp/session';
@@ -127,6 +128,15 @@ describe('ToolHandler.execute with startNow (#3284)', () => {
     const plain = await handler.execute('codegraph_explore', { query: 'placeOrder' });
     expect(plain).not.toBe(NOT_STARTED);
     expect(plain.content[0]?.text).toMatch(/closing/i);
+  });
+
+  it('returns NOT_STARTED while the index is being upgraded, where a plain call says so', async () => {
+    const handler = new ToolHandler(null);
+    handler.setDefaultOpenFailure(new IndexUpgradingError(path.join(os.tmpdir(), 'codegraph.db'), 10));
+
+    expect(await handler.execute('codegraph_explore', { query: 'placeOrder' }, undefined, undefined, { startNow: true })).toBe(NOT_STARTED);
+    const plain = await handler.execute('codegraph_explore', { query: 'placeOrder' });
+    expect(plain.content[0]?.text).toContain('being upgraded');
   });
 
   it('returns NOT_STARTED at once while the post-open catch-up is still running', async () => {

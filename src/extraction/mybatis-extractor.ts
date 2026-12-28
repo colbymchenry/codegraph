@@ -209,8 +209,8 @@ export class MyBatisExtractor {
       // qualifiedName AND a start line — e.g. a vendor-split `databaseId` pair
       // (`<select id="x" databaseId="oracle">…</select><select id="x"
       // databaseId="mysql">…`) written on one line — would otherwise hash to
-      // the same node id, and `INSERT OR REPLACE INTO nodes` (id is the PRIMARY
-      // KEY) would silently drop one. qualifiedName and startLine are stored
+      // the same node id, and `INSERT OR REPLACE INTO nodes` (id is
+      // UNIQUE) would silently drop one. qualifiedName and startLine are stored
       // unchanged, so the Java↔XML suffix-match bridge is untouched.
       const nodeId = generateNodeId(this.filePath, 'method', qualified, absoluteIndex);
       const node: Node = {

@@ -6,7 +6,7 @@
 
 import type CodeGraph from '../index';
 import type { QueryPool } from './query-pool';
-import { findNearestCodeGraphRoot, isSameIndexRoot } from '../directory';
+import { findNearestCodeGraphRoot, getCodeGraphDir, isSameIndexRoot } from '../directory';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
@@ -71,12 +71,15 @@ import { measurePendingChanges } from './index-freshness';
 import { validateAnswerFiles, type AnswerFile } from './answer-freshness';
 import { ExploreDiagnostics } from './explore-diagnostics';
 import {
+  INDEX_NOT_UPGRADED_PREFIX,
   IndexVersionWarningState,
   formatIndexBuildVersion,
   formatIndexVersionWarning,
   formatRunningVersion,
 } from './index-version-warning';
-import { RebuildInProgressError, isRebuildInProgress, isRebuildRunning } from './writer-lock';
+import { RebuildInProgressError, assertNoRebuild, isRebuildInProgress, isRebuildRunning } from './writer-lock';
+import { assertUpgraded, conversionPercent, notUpgradedBecause, stillNotUpgradedBecause } from '../db/conversion';
+import { IndexConversionError, IndexUpgradingError } from '../errors';
 import {
   EXPLORE_EMISSION_KEY,
   EXPLORE_SESSION_VIEW_ARG,
@@ -118,6 +121,15 @@ import {
  * malfunctions.
  */
 export class NotIndexedError extends Error {}
+
+/** Why the default project did not open, for a tool call to say. */
+export type OpenFailure =
+  | WslSharedIndexError
+  | DatabaseOpenError
+  | NodeSqliteUnavailableError
+  | RebuildInProgressError
+  | IndexUpgradingError
+  | IndexConversionError;
 
 /**
  * `codegraph_status`'s re-index advice, worded like the one-time note. The
@@ -168,7 +180,7 @@ export { PathRefusalError } from '../errors';
 import { PathRefusalError } from '../errors';
 import { containedSourceDrift, fileDrift, sourceContentHash } from '../graph/file-drift';
 import { readSourceText } from '../file-limits';
-import { resolve as resolvePath, relative as relativePath, dirname } from 'path';
+import { resolve as resolvePath, relative as relativePath, dirname, join } from 'path';
 
 /** Maximum output length to prevent context bloat (characters) */
 const MAX_OUTPUT_LENGTH = 15000;
@@ -2261,6 +2273,10 @@ function resolveProjectIdleTimeoutMs(): number {
  * engine can release shared ownership safely on LRU eviction or shutdown.
  */
 export interface ProjectLifecycle {
+  /** This server only reads: it never converts an index of an earlier release. */
+  readOnly?: boolean;
+  /** Aborted once the server stops: it starts no conversion and gives up its own. */
+  signal?: AbortSignal;
   open(root: string, open: () => CodeGraph): CodeGraph;
   activate(cg: CodeGraph): Promise<void>;
   release(cg: CodeGraph): void | Promise<void>;
@@ -2348,7 +2364,7 @@ export class ToolHandler {
   // agent instead of "no project loaded": the Windows/WSL shared-index error
   // (#995), or an index that exists but could not be opened (SQLite's own
   // failure, or no node:sqlite, or a rebuild running). Engine-maintained; cleared by a successful open.
-  private defaultOpenFailure: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null = null;
+  private defaultOpenFailure: OpenFailure | null = null;
   // Why the default project was refused: the folder it resolved to, or was
   // searched for from, is a sensitive one (the guard a `projectPath` gets).
   // Engine-maintained; cleared by a successful open.
@@ -2390,7 +2406,26 @@ export class ToolHandler {
   // healthy, heavy reads leave the main loop free for the MCP transport.
   private queryPool: QueryPool | null = null;
 
+  // Projects served from an index of an earlier release that could not be
+  // upgraded, read-only and as it is, with why.
+  private asItIs: WeakMap<CodeGraph, string> = new WeakMap();
+
   constructor(private cg: CodeGraph | null) {}
+
+  /** Why `cg` is served from its index as it is; undefined when it is not. */
+  notUpgradedReason(cg: CodeGraph): string | undefined {
+    return this.asItIs.get(cg);
+  }
+
+  /** Engine-only: whether a call is reading `cg` now, which must not be closed under it. */
+  isReading(cg: CodeGraph): boolean {
+    return this.projectUsers.has(cg);
+  }
+
+  /** Engine-only: forget the default project, which the caller then closes. */
+  dropDefaultCodeGraph(): void {
+    this.cg = null;
+  }
 
   /**
    * Engine-only: attach (or detach with null) the worker-thread query pool. The
@@ -2413,8 +2448,9 @@ export class ToolHandler {
   /**
    * Update the default CodeGraph instance (e.g. after lazy initialization)
    */
-  setDefaultCodeGraph(cg: CodeGraph): void {
+  setDefaultCodeGraph(cg: CodeGraph, notUpgraded?: string): void {
     this.cg = cg;
+    if (notUpgraded !== undefined) this.asItIs.set(cg, notUpgraded);
     this.defaultOpenFailure = null;
     this.defaultRootRefusal = null;
   }
@@ -2434,7 +2470,7 @@ export class ToolHandler {
    * call that needs it answers with that fix rather than "no project loaded".
    * `null` clears it.
    */
-  setDefaultOpenFailure(err: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null): void {
+  setDefaultOpenFailure(err: OpenFailure | null): void {
     this.defaultOpenFailure = err;
   }
 
@@ -2680,8 +2716,8 @@ export class ToolHandler {
     if (!this.cg) return withRequiredProjectPath(visible);
 
     try {
-      const stats = this.cg.getStats();
-      const budget = getExploreBudget(stats.fileCount);
+      const fileCount = this.cg.getNodeAndFileCount().files;
+      const budget = getExploreBudget(fileCount);
 
       // Tiny-repo tool gating: on projects under TINY_REPO_FILE_THRESHOLD
       // files, only expose the core trio (search, node, explore) — one
@@ -2715,7 +2751,7 @@ export class ToolHandler {
       // The gate trims only the default surface. An explicit
       // CODEGRAPH_MCP_TOOLS allowlist is the operator's choice and wins on
       // any repo size, so every tool it names stays listed (#3462).
-      if (!allow && stats.fileCount < TINY_REPO_FILE_THRESHOLD) {
+      if (!allow && fileCount < TINY_REPO_FILE_THRESHOLD) {
         visible = visible.filter(t => TINY_REPO_CORE_TOOLS.has(t.name));
       }
 
@@ -2723,7 +2759,7 @@ export class ToolHandler {
         if (tool.name === 'codegraph_explore') {
           return {
             ...tool,
-            description: `${tool.description} Exploration guidance — advisory only, NOT a quota: ~${budget} focused calls usually cover this project (${stats.fileCount.toLocaleString()} files indexed), and extra calls are never rejected or rate-limited.`,
+            description: `${tool.description} Exploration guidance — advisory only, NOT a quota: ~${budget} focused calls usually cover this project (${fileCount.toLocaleString()} files indexed), and extra calls are never rejected or rate-limited.`,
           };
         }
         return tool;
@@ -2752,6 +2788,11 @@ export class ToolHandler {
     }
     if (!projectPath) {
       if (!this.cg) {
+        // How far the conversion is changes from call to call.
+        if (this.defaultOpenFailure instanceof IndexUpgradingError) {
+          const { dbPath } = this.defaultOpenFailure;
+          throw new IndexUpgradingError(dbPath, conversionPercent(dbPath));
+        }
         if (this.defaultOpenFailure) throw this.defaultOpenFailure;
         const searched = this.defaultProjectHint ?? process.cwd();
         // A refused default is the same "pass projectPath" state, success-shaped
@@ -2869,6 +2910,16 @@ export class ToolHandler {
       return this.freshen(this.cg);
     }
 
+    // One served as it is closes here once its index is converted: it is then
+    // opened as any other.
+    for (const [root, open] of this.projectCache) {
+      if (!this.asItIs.has(open) || this.projectUsers.has(open) || !isSameIndexRoot(root, resolvedRoot)) continue;
+      if (this.stillAsItIs(open, canonicalRoot)) break;
+      this.projectCache.delete(root);
+      this.projectUsedAt.delete(root);
+      open.close();
+    }
+
     // Cache the open DB connection by CANONICAL ROOT only — never by the input
     // path. One key per instance means closeAll() closes each exactly once, and
     // a changed resolution maps to a different entry instead of a stale hit.
@@ -2892,14 +2943,48 @@ export class ToolHandler {
       }
     }
 
+    // An index of the last release is converted off this thread; calls say so
+    // until it is done. A project being rebuilt says that instead. One that
+    // cannot be converted is read as it is, with no watcher and no sync.
+    assertNoRebuild(canonicalRoot);
+    const notUpgraded = notUpgradedBecause(...this.upgradeArgs(canonicalRoot));
+
     // Indexes an interrupted bulk load dropped are rebuilt off this thread,
     // before the project is served (awaitIndexRecovery, #1887).
     const open = () => loadCodeGraph().openSync(canonicalRoot, { deferIndexRecovery: true });
-    const cg = this.projectLifecycle?.open(canonicalRoot, open) ?? open();
+    const cg = notUpgraded === null
+      ? this.projectLifecycle?.open(canonicalRoot, open) ?? open()
+      : loadCodeGraph().openSync(canonicalRoot, { readOnly: true, readOldLayout: true });
+    if (notUpgraded !== null) this.asItIs.set(cg, notUpgraded);
     this.projectCache.set(canonicalRoot, cg);
     this.projectUsedAt.set(canonicalRoot, Date.now());
     this.trimProjects();
     return cg;
+  }
+
+  private upgradeArgs(root: string): [string, { readOnly?: boolean; signal?: AbortSignal }] {
+    return [
+      join(getCodeGraphDir(root), 'codegraph.db'),
+      { readOnly: this.projectLifecycle?.readOnly, signal: this.projectLifecycle?.signal },
+    ];
+  }
+
+  /**
+   * Whether `cg`, served as it is, still has to be: false once its index is
+   * converted. Looking starts a later attempt when one is due.
+   */
+  stillAsItIs(cg: CodeGraph, root: string): boolean {
+    let why: string | null;
+    try {
+      const [dbPath, options] = this.upgradeArgs(root);
+      why = stillNotUpgradedBecause(dbPath, this.asItIs.get(cg)!, options);
+    } catch {
+      return true; // being rebuilt
+    }
+    // A file that replaced the one held is read by a new handle.
+    if (why === null || cg.replacedByUnconvertedIndex()) return false;
+    this.asItIs.set(cg, why);
+    return true;
   }
 
   /**
@@ -3027,6 +3112,14 @@ export class ToolHandler {
    * tool call.
    */
   private freshen(cg: CodeGraph): CodeGraph {
+    // Replaced by an index of the last release: the handle in hand reads a file
+    // that is gone, so say the new one is being converted, or why it is not.
+    // One read as it is is looked at again by whoever holds it (stillAsItIs).
+    if (this.asItIs.has(cg)) return cg;
+    const unconverted = cg.replacedByUnconvertedIndex?.();
+    if (unconverted) {
+      assertUpgraded(unconverted, { readOnly: this.projectLifecycle?.readOnly, signal: this.projectLifecycle?.signal });
+    }
     try {
       if (cg.reopenIfReplaced()) {
         process.stderr.write(
@@ -3322,9 +3415,10 @@ export class ToolHandler {
   }
 
   /**
-   * Warn this MCP client once for each selected project whose persisted
-   * extraction version predates the running engine. The state belongs to the
-   * client session, never this shared handler: one daemon serves many clients.
+   * Warn this MCP client once for each selected project whose index could not
+   * be upgraded, or whose persisted extraction version predates the running
+   * engine. The state belongs to the client session, never this shared handler:
+   * one daemon serves many clients.
    */
   private withIndexVersionNotice(
     result: ToolResult,
@@ -3335,25 +3429,29 @@ export class ToolHandler {
     const [first, ...rest] = result.content;
     if (!first || first.type !== 'text') return result;
 
-    let cg: CodeGraph;
-    let root: string;
+    const warnings: string[] = [];
     try {
-      cg = this.getCodeGraph(projectPath);
-      if (!cg.isIndexStale()) return result;
-      root = cg.getProjectRoot();
+      const cg = this.getCodeGraph(projectPath);
+      const root = cg.getProjectRoot();
+      // The same whoever holds the project: a direct or in-process fallback
+      // server, this one included, steps aside for the rebuild the agent runs.
+      // First, where the proxy looks for it (recordDaemonWarning).
+      if (cg.isIndexStale() && state.claim(root)) {
+        warnings.push(formatIndexVersionWarning(cg.getIndexBuildInfo(), root));
+      }
+      const why = this.asItIs.get(cg);
+      if (why !== undefined && state.claim(root, 'not-upgraded')) {
+        warnings.push(`${INDEX_NOT_UPGRADED_PREFIX} nothing is synced into it, so recent changes may be missing. ${why}`);
+      }
     } catch {
       // No initialized project (or a project that cannot be opened) has no
       // trustworthy build metadata to report and must not consume a warning.
-      return result;
     }
-    if (!state.claim(root)) return result;
+    if (warnings.length === 0) return result;
 
-    // The same whoever holds the project: a direct or in-process fallback
-    // server, this one included, steps aside for the rebuild the agent runs.
-    const warning = formatIndexVersionWarning(cg.getIndexBuildInfo(), root);
     return {
       ...result,
-      content: [{ type: 'text', text: `${warning}\n\n${first.text}` }, ...rest],
+      content: [{ type: 'text', text: `${warnings.join('\n\n')}\n\n${first.text}` }, ...rest],
     };
   }
 
@@ -3486,7 +3584,8 @@ export class ToolHandler {
       // The default may have appeared after the workers started. Pass the
       // main thread's current root explicitly; with no root or projectPath,
       // keep the main handler's workspace-specific not-indexed guidance.
-      const pooled = !!(this.queryPool && this.queryPool.healthy && this.queryPool.ready);
+      // An index read as it is stays on this thread, which knows it is.
+      const pooled = !!(this.queryPool && this.queryPool.healthy && this.queryPool.ready) && !this.asItIs.has(project);
       const projectPath = pooled ? args.projectPath ?? this.cg?.getProjectRoot() : undefined;
       const wasDegraded = project.isWatcherDegraded?.();
       let raw: ToolResult;
@@ -3537,6 +3636,8 @@ export class ToolHandler {
         indexVersionWarnings,
       );
     } catch (err) {
+      // The prompt hook injects whatever text it gets: an upgrade notice is not context.
+      if (opts.startNow && err instanceof IndexUpgradingError) return NOT_STARTED;
       // Expected condition, not a malfunction: answer as a SUCCESS so the
       // agent keeps trusting the toolset for projects that ARE indexed.
       // (An isError here teaches session-long abandonment — see NotIndexedError.)
@@ -3545,6 +3646,10 @@ export class ToolHandler {
       // or by the fence of an engine that stepped aside for it.
       if (err instanceof NotIndexedError || err instanceof RebuildInProgressError) {
         return this.textResult((err as Error).message);
+      }
+      // A conversion under way, or one the user has to act on: not a malfunction.
+      if (err instanceof IndexUpgradingError || err instanceof IndexConversionError) {
+        return this.textResult(err.message);
       }
       // Windows and WSL sharing one index (#995): the user's fix, not a malfunction.
       if (err instanceof WslSharedIndexError) {
@@ -3642,7 +3747,7 @@ export class ToolHandler {
     try {
       return await this.dispatchTool(toolName, args);
     } catch (err) {
-      if (err instanceof NotIndexedError) {
+      if (err instanceof NotIndexedError || err instanceof IndexUpgradingError || err instanceof IndexConversionError) {
         return this.textResult(err.message);
       }
       if (err instanceof WslSharedIndexError) {
@@ -4784,9 +4889,9 @@ export class ToolHandler {
     let indexedFileCount = -1;
     let indexedNodeCount = -1;
     try {
-      const stats = cg.getStats();
-      indexedFileCount = stats.fileCount;
-      indexedNodeCount = stats.nodeCount;
+      const counts = cg.getNodeAndFileCount();
+      indexedFileCount = counts.files;
+      indexedNodeCount = counts.nodes;
       budget = getExploreOutputBudget(indexedFileCount);
     } catch {
       budget = getExploreOutputBudget(Infinity);
@@ -8417,9 +8522,9 @@ export class ToolHandler {
     let budgetBlock: string[] = [];
     if (budget.includeBudgetNote) {
       try {
-        const stats = cg.getStats();
-        const callBudget = getExploreBudget(stats.fileCount);
-        budgetBlock = ['', `> **Exploration guidance — advisory only, NOT a quota: this project (~${stats.fileCount.toLocaleString()} files indexed) is usually covered in ≈${callBudget} focused explore calls, and extra calls are never rejected or rate-limited.** If the response above does not fully cover your question, run another codegraph_explore on the uncovered symbols — it is cheaper and more complete than Read. Only stop exploring when the response actually covers the flow you asked about.`];
+        const fileCount = cg.getNodeAndFileCount().files;
+        const callBudget = getExploreBudget(fileCount);
+        budgetBlock = ['', `> **Exploration guidance — advisory only, NOT a quota: this project (~${fileCount.toLocaleString()} files indexed) is usually covered in ≈${callBudget} focused explore calls, and extra calls are never rejected or rate-limited.** If the response above does not fully cover your question, run another codegraph_explore on the uncovered symbols — it is cheaper and more complete than Read. Only stop exploring when the response actually covers the flow you asked about.`];
       } catch {
         // Stats unavailable — skip budget note
       }
