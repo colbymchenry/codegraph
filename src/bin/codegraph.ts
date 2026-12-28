@@ -1054,7 +1054,7 @@ async function runInit(
       return;
     }
     if (hasSchemalessDb(projectPath)) {
-      clack.log.warn(`Found a codegraph.db without the codegraph schema in ${getCodeGraphDir(projectPath)} (left by an interrupted init?) — rebuilding it.`);
+      clack.log.warn(`Found a codegraph.db without the codegraph schema in ${getCodeGraphDir(projectPath)} (left by an interrupted init?).`);
     }
     const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
     // The folder's .gitignore first, so the lock files below never show in git;

@@ -69,6 +69,37 @@ function withOpenFailures<T>(db: SqliteDatabase, dbPath: string, finish: () => T
 }
 
 /**
+ * Older builds could leave just the version table and its first row. Match
+ * that prefix before retrying so an unrelated SQLite database stays untouched.
+ */
+function assertInitializableSchema(db: SqliteDatabase, dbPath: string, schema: string): void {
+  const objects = db.prepare("SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 2").all();
+  const hasApplicationMetadata =
+    db.pragma('application_id', { simple: true }) !== 0 || db.pragma('user_version', { simple: true }) !== 0;
+  if (!hasApplicationMetadata) {
+    if (objects.length === 0) return;
+    const versionTable = schema.match(/CREATE TABLE IF NOT EXISTS schema_versions\s*\([^;]+\);/i)?.[0];
+    // A space between words is significant: INTEGERNOTNULL is a type
+    // name, not an INTEGER column with a NOT NULL constraint.
+    const normalize = (sql: string) => sql.replace(/[ \t\r\n\f]+/g, ' ')
+      .replace(/ IF NOT EXISTS /i, ' ').replace(/ ?([(),]) ?/g, '$1').replace(/;$/, '').toLowerCase();
+    if (objects.length === 1 && versionTable && typeof objects[0].sql === 'string' &&
+        normalize(objects[0].sql) === normalize(versionTable)) {
+      // Return only a flag so node:sqlite never has to convert an
+      // unrecognized 64-bit version or timestamp to a JavaScript number.
+      const versions = db.prepare(`
+        SELECT version IS 1 AND description IS 'Initial schema'
+          AND typeof(applied_at) = 'integer' AND applied_at BETWEEN 0 AND ? AS initial_seed
+        FROM schema_versions
+        LIMIT 2
+      `).all(8_640_000_000_000_000); // Largest timestamp JavaScript Date supports.
+      if (versions.length === 0 || (versions.length === 1 && versions[0].initial_seed === 1)) return;
+    }
+  }
+  throw new Error(`Could not verify "${dbPath}" as an empty or interrupted CodeGraph database. Move it aside and run "codegraph init" again.`);
+}
+
+/**
  * WAL size past which `healOversizedWal` (run at every `open`) checkpoints and
  * truncates the file, and to which `journal_size_limit` clips the WAL after any
  * resetting checkpoint. A SIGKILL'd process (the #850 liveness watchdog, OOM,
@@ -137,13 +168,24 @@ export class DatabaseConnection {
 
   /** The rest of {@link initialize}: configure the connection and create the schema. */
   private static initializeOn(db: SqliteDatabase, backend: SqliteBackend, dbPath: string): DatabaseConnection {
-    configureConnection(db);
-
-    // Run schema initialization, splitting FTS5 from the rest so
-    // codegraph still works when Node.js was built without FTS5 (#1532).
     const schemaPath = path.join(__dirname, 'schema.sql');
     const schema = fs.readFileSync(schemaPath, 'utf-8');
+    db.pragma('busy_timeout = 5000');
+    // Check before configuring WAL so an unrelated database keeps its journal
+    // mode, and a failed switch to WAL leaves no schema behind.
+    assertInitializableSchema(db, dbPath, schema);
+    configureConnection(db);
+    // Recheck under the write lock in case another connection changed the
+    // database while the connection was being configured.
+    const fts5Available = db.transaction(() => {
+      assertInitializableSchema(db, dbPath, schema);
+      return DatabaseConnection.applyInitialSchema(db, schema);
+    }, { immediate: true })();
+    return new DatabaseConnection(db, dbPath, backend, fts5Available);
+  }
 
+  private static applyInitialSchema(db: SqliteDatabase, schema: string): boolean {
+    // Split out FTS5 so CodeGraph still works on builds without it (#1532).
     const FTS5_MARKER = '-- Full-text search index on node names, docstrings, and signatures';
     const ftsIdx = schema.indexOf(FTS5_MARKER);
     let fts5Available = true;
@@ -183,7 +225,7 @@ export class DatabaseConnection {
       ).run(CURRENT_SCHEMA_VERSION, Date.now(), 'Initial schema includes all migrations');
     }
 
-    return new DatabaseConnection(db, dbPath, backend, fts5Available);
+    return fts5Available;
   }
 
   /**
