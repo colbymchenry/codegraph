@@ -3008,52 +3008,69 @@ const LUA_GLOBAL_FUNCTIONS: ReadonlySet<string> = new Set([
 const LUA_REQUIRE_ALIAS = /^(?:require|[A-Za-z_]\w*(?:[Rr]equire|_module|[Ii]mport))\s*\(?\s*(["'])([^"']+)\1\s*\)?((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
 const LUA_NAME_ALIAS = /^([A-Za-z_]\w*)((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
 
-/** A named closure sees the nearest enclosing parameter, unless it binds
- * the name itself. The enclosing-line index excludes a function's own
- * first line, so stepping outward always moves to an earlier declaration. */
-function luaParameterOwner(ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
+/** A closure can assign its captured parameter or introduce its own.
+ * Stop at the nearest binding. A qualified parent also covers nested
+ * declarations that start on the same line. */
+function luaParameterScopes(ref: UnresolvedRef, context: ResolutionContext): Node[] | undefined {
+  const scopes: Node[] = [];
   let fn = context.getNodeById?.(ref.fromNodeId);
-  if (fn?.kind !== 'function' && fn?.kind !== 'method') return undefined;
-  const { around } = luaFileLocals(ref.filePath, context);
-  while (fn) {
-    if (fn.signature?.slice(1, -1).split(',').some((p) => p.trim() === ref.referenceName)) return fn;
-    fn = around[fn.startLine];
+  while (fn?.kind === 'function' || fn?.kind === 'method') {
+    scopes.push(fn);
+    if (fn.signature?.slice(1, -1).split(',').some((p) => p.trim() === ref.referenceName)) return scopes;
+    const parent: Node | null = qualifiedParentOf(fn, context);
+    fn = parent ?? luaFileLocals(ref.filePath, context).around[fn.startLine];
   }
   return undefined;
 }
 
 /** An assignment can give a parameter a known callee, e.g. LuaSocket's
- * `step = step or pump.step`. Only consider writes in this function before
+ * `step = step or pump.step`. Only consider writes in the binding’s scope before
  * the call. An unknown later write supersedes a known default. */
-function luaParameterCall(ref: UnresolvedRef, fn: Node, context: ResolutionContext): ResolvedRef | null {
+function luaParameterCall(ref: UnresolvedRef, scopes: Node[], context: ResolutionContext): ResolvedRef | null {
   const { filePath: file, referenceName: name } = ref;
   const writes = fileScan(context, `lua-param-writes\0${file}`, () => {
-    const byBinding = new Map<string, { line: number; value: string }[]>();
+    const byBinding = new Map<string, { line: number; column: number; value: string }[]>();
     const lines = context.getFileLines?.(file) ?? linesOf(context.readFile(file) ?? '');
-    const { around } = luaFileLocals(file, context);
-    for (let i = 0; i < lines.length; i++) {
-      const owner = around[i + 1];
-      if (!owner) continue;
-      const m = /^\s*(?:local\s+)?([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$/.exec(lines[i]!);
-      if (!m) continue;
+    const { around, fns } = luaFileLocals(file, context);
+    function record(owner: Node, line: number, column: number, body: string): void {
+      const m = /^\s*(?:local\s+)?([A-Za-z_]\w*)\s*=(?!=)\s*([^;\n]+)/.exec(body);
+      if (!m) return;
       const key = `${owner.id}\0${m[1]}`;
       let list = byBinding.get(key);
       if (!list) byBinding.set(key, (list = []));
-      list.push({ line: i + 1, value: m[2]!.split('--', 1)[0]!.trim().replace(/;$/, '').trim() });
+      list.push({ line, column: column + m[0].length, value: m[2]!.split('--', 1)[0]!.trim() });
+    }
+    // Inline assignments can start immediately after a parameter list.
+    for (const scope of fns) {
+      const line = lines[scope.startLine - 1] ?? '';
+      const end = line.indexOf(')', scope.startColumn);
+      if (end >= 0) record(scope, scope.startLine, end + 1, line.slice(end + 1));
+    }
+    for (let i = 0; i < lines.length; i++) {
+      const owner = around[i + 1];
+      if (owner) record(owner, i + 1, 0, lines[i]!);
     }
     return byBinding;
-  }).get(`${fn.id}\0${name}`);
-  if (!writes) return null;
-  let low = 0, high = writes.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (writes[mid]!.line < ref.line) low = mid + 1;
-    else high = mid;
+  });
+  let value: string | undefined;
+  for (const scope of scopes) {
+    const list = writes.get(`${scope.id}\0${name}`);
+    if (!list) continue;
+    let low = 0, high = list.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      const at = list[mid]!;
+      if (at.line < ref.line || (at.line === ref.line && at.column < ref.column)) low = mid + 1;
+      else high = mid;
+    }
+    if (low) {
+      value = list[low - 1]!.value;
+      break;
+    }
   }
-  if (!low) return null;
-  const write = writes[low - 1]!;
-  const fallback = /^([A-Za-z_]\w*)\s+or\s+(.+)$/.exec(write.value);
-  const rhs = fallback?.[1] === name ? fallback[2]! : write.value;
+  if (!value) return null;
+  const fallback = /^([A-Za-z_]\w*)\s+or\s+(.+)$/.exec(value);
+  const rhs = fallback?.[1] === name ? fallback[2]! : value;
   const named = LUA_NAME_ALIAS.exec(rhs);
   if (!named || rhs === name) return null;
   const parts = [named[1]!, ...luaMembers(named[2]!)];
@@ -39712,8 +39729,8 @@ function matchReferenceInner(
 
   // A bare Lua call through a `local` alias reaches what the alias names.
   if ((ref.language === 'lua' || ref.language === 'luau') && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*$/.test(ref.referenceName)) {
-    const parameter = ref.language === 'lua' && luaParameterOwner(ref, context);
-    if (parameter) return luaParameterCall(ref, parameter, context);
+    const scopes = ref.language === 'lua' && luaParameterScopes(ref, context);
+    if (scopes) return luaParameterCall(ref, scopes, context);
     const aliased = luaAliasTarget(ref, context);
     if (aliased !== undefined) return aliased;
     // `ipairs(t)` is Lua's, unless the file defines its own: telescope's 122

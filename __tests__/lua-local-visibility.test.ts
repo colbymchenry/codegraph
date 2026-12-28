@@ -144,6 +144,34 @@ end
     }
   });
 
+  it('follows a default assigned inside the capturing closure and respects same-line scopes', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-inline-'));
+    roots.push(root);
+    fs.writeFileSync(path.join(root, 'main.lua'), `function callback() end
+function outer(callback) local function inner() callback() end inner() end
+local pump = {}
+function pump.step() end
+function pump.all(step) step = step or pump.step; return step() end
+function another(callback)
+    local function fallback()
+        callback = callback or pump.step
+        callback()
+    end
+end
+`);
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      const nodes = cg.getNodesInFile('main.lua');
+      const calls = (name: string) => cg.getOutgoingEdgesFrom([nodes.find((n) => n.name === name)!.id], ['calls'])
+        .map((e) => cg.getNode(e.target)!.qualifiedName);
+      expect(calls('inner')).toEqual([]);
+      expect(calls('all')).toEqual(['pump::step']);
+      expect(calls('fallback')).toEqual(['pump::step']);
+    } finally {
+      cg.close();
+    }
+  });
+
   it('are invisible outside their file; globals are not', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-local-'));
     roots.push(root);
