@@ -34,14 +34,10 @@ import {
 } from './types';
 import {
   getMcpServerConfig,
-  jsonDeepEqual,
-  mcpServersForWrite,
-  readJsonFile,
-  readJsonFileForWrite,
   removeMarkedSection,
-  writeJsonFile,
   upsertInstructionsEntry,
 } from './shared';
+import { hasCodegraphServer, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 import {
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
@@ -75,8 +71,7 @@ class GeminiTarget implements AgentTarget {
 
   detect(loc: Location): DetectionResult {
     const file = settingsJsonPath(loc);
-    const config = readJsonFile(file);
-    const alreadyConfigured = !!config.mcpServers?.codegraph;
+    const alreadyConfigured = hasCodegraphServer(file, true);
     const installed = loc === 'global'
       ? fs.existsSync(configDir('global')) || fs.existsSync(file)
       : fs.existsSync(file) || fs.existsSync(configDir('local'));
@@ -99,20 +94,7 @@ class GeminiTarget implements AgentTarget {
     const files: WriteResult['files'] = [];
 
     const file = settingsJsonPath(loc);
-    const config = readJsonFile(file);
-    if (config.mcpServers?.codegraph) {
-      delete config.mcpServers.codegraph;
-      if (Object.keys(config.mcpServers).length === 0) {
-        delete config.mcpServers;
-      }
-      // If the file is now an empty `{}` we still leave it — other
-      // (top-level) Gemini settings the user might add later can
-      // share the file; deleting it would be surprising.
-      writeJsonFile(file, config);
-      files.push({ path: file, action: 'removed' });
-    } else {
-      files.push({ path: file, action: 'not-found' });
-    }
+    files.push(removeStrictCodegraphServer(file));
 
     files.push(removeInstructionsEntry(loc));
 
@@ -132,18 +114,7 @@ class GeminiTarget implements AgentTarget {
 
 function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   const file = settingsJsonPath(loc);
-  const existing = readJsonFileForWrite(file);
-  const before = existing.mcpServers?.codegraph;
-  const after = getMcpServerConfig();
-
-  if (jsonDeepEqual(before, after)) {
-    return { path: file, action: 'unchanged' };
-  }
-  const action: 'created' | 'updated' =
-    before ? 'updated' : (fs.existsSync(file) ? 'updated' : 'created');
-  mcpServersForWrite(existing, file).codegraph = after;
-  writeJsonFile(file, existing);
-  return { path: file, action };
+  return upsertStrictCodegraphServer(file, getMcpServerConfig());
 }
 
 /**

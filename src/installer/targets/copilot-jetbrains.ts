@@ -54,7 +54,7 @@ import {
   getMcpServerConfig,
   jsonDeepEqual,
 } from './shared';
-import { assertEditable, hasSyntaxError, leftInPlaceNotes, removeInPlace, setInPlace } from './in-place-config';
+import { assertEditable, assertUniquePath, containsServerPath, fillServerDefaults, hasSyntaxError, leftInPlaceNotes, removeEmptyObject, removeInPlace } from './in-place-config';
 
 /**
  * The `github-copilot` config root, resolved the way the Copilot
@@ -137,8 +137,9 @@ class CopilotJetbrainsTarget implements AgentTarget {
       return { installed: false, alreadyConfigured: false };
     }
     const file = mcpJsonPath();
-    const config = parseConfig(readConfigText(file));
-    const alreadyConfigured = !!config.servers?.codegraph;
+    const text = readConfigText(file);
+    const config = parseConfig(text);
+    const alreadyConfigured = !!config.servers?.codegraph || containsServerPath(text, SERVER_PATH);
     // The `intellij/` subdir is created by the Copilot plugin itself;
     // fall back to "some JetBrains IDE is installed" for first-time
     // plugin users.
@@ -187,19 +188,16 @@ function writeMcpEntry(): WriteResult['files'][number] {
   if (!text.trim()) text = '{}\n';
 
   const config = parseConfig(text);
-  const before = config.servers?.codegraph;
-  const after = getMcpServerConfig();
-
-  if (jsonDeepEqual(before, after)) {
+  const current = config.servers?.codegraph;
+  const defaults = getMcpServerConfig();
+  if (hasSyntaxError(text) && jsonDeepEqual(current, defaults)) {
     return { path: file, action: 'unchanged' };
   }
-
   assertEditable(file, text, SERVER_PATH);
 
-  // Surgical edit — preserves comments, formatting, and sibling
-  // servers ("servers" is created when missing).
-  atomicWriteFileSync(file, setInPlace(text, SERVER_PATH, after));
-
+  const updated = fillServerDefaults(file, text, SERVER_PATH, current, defaults);
+  if (updated === text) return { path: file, action: 'unchanged' };
+  atomicWriteFileSync(file, updated);
   return { path: file, action: existed ? 'updated' : 'created' };
 }
 
@@ -208,18 +206,11 @@ function removeMcpEntry(): WriteResult['files'][number] {
   if (!fs.existsSync(file)) return { path: file, action: 'not-found' };
   const text = readConfigText(file);
   const config = parseConfig(text);
-  if (!config.servers?.codegraph) return { path: file, action: 'not-found' };
-  if (hasSyntaxError(text)) return { path: file, action: 'kept' };
-
-  let updated = removeInPlace(text, SERVER_PATH);
-
-  // Drop an emptied `servers` wrapper; the file itself is left in
-  // place — the plugin owns it and siblings may remain.
-  const afterParsed = parseConfig(updated);
-  if (afterParsed.servers && typeof afterParsed.servers === 'object' &&
-      Object.keys(afterParsed.servers).length === 0) {
-    updated = removeInPlace(updated, ['servers']);
-  }
+  if (hasSyntaxError(text)) return { path: file, action: config.servers?.codegraph ? 'kept' : 'not-found' };
+  assertUniquePath(file, text, SERVER_PATH, true);
+  const withoutServer = removeInPlace(text, SERVER_PATH);
+  if (withoutServer === text) return { path: file, action: 'not-found' };
+  const updated = removeEmptyObject(withoutServer, ['servers']);
 
   atomicWriteFileSync(file, updated);
   return { path: file, action: 'removed' };

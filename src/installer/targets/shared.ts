@@ -105,12 +105,6 @@ export function readJsonFile(filePath: string): Record<string, any> {
   }
 }
 
-/** Read before adding an entry, so an unreadable file is never treated as empty. */
-export function readJsonFileForWrite(filePath: string): Record<string, any> {
-  const text = readFileForWrite(filePath, () => fs.readFileSync(filePath, 'utf-8'));
-  return text === undefined ? {} : parseJsonObject(text);
-}
-
 interface JsonFileSnapshot {
   bytes: Buffer | undefined;
   data: Record<string, any>;
@@ -268,6 +262,23 @@ function linkTarget(link: string): string {
     }
     return current;
   }
+}
+
+/** Whether two config names resolve to the same destination, even through dangling links. */
+export function sameConfigDestination(first: string, second: string): boolean {
+  const resolve = (file: string) => {
+    const target = linkTarget(path.resolve(file));
+    try { return path.join(fs.realpathSync(path.dirname(target)), path.basename(target)); }
+    catch { return target; }
+  };
+  try {
+    // On a case-insensitive volume realpath can preserve different spellings
+    // of the same destination. A dangling link has no identity to compare yet.
+    const a = fs.statSync(first, { bigint: true, throwIfNoEntry: false });
+    const b = fs.statSync(second, { bigint: true, throwIfNoEntry: false });
+    if (a && b && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino) return true;
+    return resolve(first) === resolve(second);
+  } catch { return false; }
 }
 
 function linkWriteError(link: string, target: string, cause: unknown): Error {
