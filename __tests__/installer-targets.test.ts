@@ -1657,7 +1657,7 @@ describe('Installer targets — registry', () => {
     expect(getTarget('copilot-vscode')?.id).toBe('copilot-vscode');
     expect(getTarget('copilot-cli')?.id).toBe('copilot-cli');
     expect(getTarget('copilot-jetbrains')?.id).toBe('copilot-jetbrains');
-    for (const id of ['bob', 'droid', 'windsurf', 'qwen', 'dsh', 'grok', 'kimi', 'qoder', 'pi']) {
+    for (const id of ['bob', 'droid', 'windsurf', 'qwen', 'dsh', 'grok', 'kimi', 'qoder', 'pi', 'rovo']) {
       expect(getTarget(id)?.id).toBe(id);
     }
     expect(getTarget('not-a-real-target')).toBeUndefined();
@@ -2734,6 +2734,7 @@ describe('Installer — install --refresh keeps each agent\'s instructions file 
     ['dsh', (home) => path.join(home, '.dsh', 'AGENTS.md')],
     ['grok', (home) => path.join(home, '.grok', 'rules', 'codegraph.md')],
     ['kimi', (home) => path.join(home, '.kimi-code', 'AGENTS.md')],
+    ['rovo', (home) => path.join(home, '.rovo', 'AGENTS.md')],
     ['pi', (home) => path.join(home, '.pi', 'agent', 'AGENTS.md')],
   ];
   const USER = `${CODEGRAPH_SECTION_START}\n## CodeGraph\n\n# My notes\n\nAlways run the tests first.\n\n`;
@@ -4460,6 +4461,7 @@ const STDIO_ENTRY = { command: 'codegraph', args: ['serve', '--mcp'] };
 const JSON_TARGETS: JsonTargetCase[] = [
   { id: 'bob', global: ['.bob', 'settings', 'mcp.json'], local: ['.bob', 'mcp.json'], entry: STDIO_ENTRY, globalInstructions: null, localInstructions: null },
   { id: 'droid', global: ['.factory', 'mcp.json'], local: ['.factory', 'mcp.json'], entry: { type: 'stdio', ...STDIO_ENTRY }, globalInstructions: ['.factory', 'AGENTS.md'], localInstructions: ['AGENTS.md'] },
+  { id: 'rovo', global: ['.rovo', 'mcp.json'], local: null, entry: { transport: 'stdio', ...STDIO_ENTRY }, globalInstructions: ['.rovo', 'AGENTS.md'], localInstructions: null },
   { id: 'windsurf', global: ['.codeium', 'windsurf', 'mcp_config.json'], local: null, entry: STDIO_ENTRY, globalInstructions: null, localInstructions: null },
   { id: 'qwen', global: ['.qwen', 'settings.json'], local: ['.qwen', 'settings.json'], entry: STDIO_ENTRY, globalInstructions: ['.qwen', 'QWEN.md'], localInstructions: ['QWEN.md'] },
   { id: 'kimi', global: ['.kimi-code', 'mcp.json'], local: ['.kimi-code', 'mcp.json'], entry: STDIO_ENTRY, globalInstructions: ['.kimi-code', 'AGENTS.md'], localInstructions: ['AGENTS.md'] },
@@ -4695,16 +4697,16 @@ describe('Installer targets — agents with a JSON mcpServers file', () => {
     expect(droid.install('local', { autoAllow: false }).notes?.join(' ')).toMatch(/committed/);
   });
 
-  it('windsurf: global only, with a clear note', () => {
-    const windsurf = getTarget('windsurf')!;
-    expect(windsurf.supportsLocation('local')).toBe(false);
-    expect(windsurf.detect('local')).toEqual({ installed: false, alreadyConfigured: false });
-    expect(windsurf.describePaths('local')).toEqual([]);
-    const result = windsurf.install('local', { autoAllow: false });
+  it.each(['windsurf', 'rovo'])('%s: global only, with a clear note', (id) => {
+    const target = getTarget(id)!;
+    expect(target.supportsLocation('local')).toBe(false);
+    expect(target.detect('local')).toEqual({ installed: false, alreadyConfigured: false });
+    expect(target.describePaths('local')).toEqual([]);
+    const result = target.install('local', { autoAllow: false });
     expect(result.files).toEqual([]);
     expect(result.notes?.join(' ')).toMatch(/no project-local/);
-    expect(windsurf.uninstall('local').files).toEqual([]);
-    expect(windsurf.printConfig('local')).toMatch(/no project-local/);
+    expect(target.uninstall('local').files).toEqual([]);
+    expect(target.printConfig('local')).toMatch(/no project-local/);
   });
 
   it('kimi, pi, qoder: a local install says the folder has to be trusted first', () => {
