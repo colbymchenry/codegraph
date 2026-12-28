@@ -214,12 +214,13 @@ export function hashContent(content: string): string {
 /**
  * What change detection hashes for a file: its text when it is under the size
  * limit, the size stamp when it is over — an oversize file is never decoded.
- * `null` when the bytes show a `.ts` file is an MPEG transport stream, not
- * TypeScript (#1910): decided from the bytes already read, so it costs no I/O
- * and runs only for new, changed or retried files — never once per `.ts` file
- * at discovery, which on a slow disk is a random read per file per scan.
+ * Returns `null` for directories and MPEG transport streams named `.ts`
+ * (#1910). The stream check uses the bytes already read and runs only for new,
+ * changed or retried files, avoiding a read per `.ts` file at discovery.
  */
-function readSourceOrStamp(fullPath: string, initialStats?: fs.Stats): string | null {
+function readSourceOrStamp(fullPath: string, initialStats = fs.statSync(fullPath)): string | null {
+  // Git can still name a source file that has been replaced by a directory.
+  if (initialStats.isDirectory()) return null;
   const { stats, bytes } = readBoundedSourceSync(fullPath, initialStats);
   if (bytes === null) return oversizeStamp(stats.size);
   return isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8');
@@ -824,10 +825,10 @@ class ScanAccessDenials {
   }
 }
 
-function probeSyncFile(fullPath: string): fs.Stats | 'absent' | 'denied' | 'unknown' {
+function probeSyncFile(fullPath: string, includeDirectory = false): fs.Stats | 'absent' | 'denied' | 'unknown' {
   try {
     const stat = fs.statSync(fullPath, { throwIfNoEntry: false });
-    return stat?.isFile() ? stat : 'absent';
+    return stat && (stat.isFile() || (includeDirectory && stat.isDirectory())) ? stat : 'absent';
   } catch (error) {
     if (isPermissionDenied(error)) return 'denied';
     return isMissingPathError(error) ? 'absent' : 'unknown';
@@ -4662,6 +4663,7 @@ export class ExtractionOrchestrator {
       }
       onFileChange?.(tracked.path);
       this.queries.deleteFile(tracked.path);
+      trackedMap.delete(tracked.path);
       if (recovery.deferred.delete(tracked.path)) recovery.dirty = true;
       removedFilePaths.push(tracked.path);
       if (tracked.language === 'liquid' && /\.json$/i.test(tracked.path)) removedShopifyFiles.push(tracked.path);
@@ -4736,12 +4738,16 @@ export class ExtractionOrchestrator {
       const retryCaller = recovery.deferred.has(filePath);
       const retrySynthesisInput = tracked && synthesisRetry?.shouldRetry(filePath);
       const shopifyClassification = shopifyJson.get(filePath);
+      let initialStat = scopedFileStats?.get(filePath);
       if ((shopifyClassification === 'unknown' || shopifyClassification === 'denied') && !liquidOverride) {
-        // A git listing can also name a file that was deleted on disk.
-        const status = scopedFileStats?.get(filePath) ?? probeSyncFile(fullPath);
-        if (status === 'denied' || (typeof status !== 'string' && shopifyClassification === 'denied')) recordUnavailableFile(filePath, 'denied');
-        else if (typeof status !== 'string' || status === 'unknown') failedFilePaths.push(filePath);
-        continue;
+        // A directory replacing the template can be reconciled without its theme marker.
+        const status = initialStat ?? probeSyncFile(fullPath, true);
+        if (typeof status === 'string' || !status.isDirectory()) {
+          if (status === 'denied' || (typeof status !== 'string' && shopifyClassification === 'denied')) recordUnavailableFile(filePath, 'denied');
+          else if (typeof status !== 'string' || status === 'unknown') failedFilePaths.push(filePath);
+          continue;
+        }
+        initialStat = status;
       }
       let shopifyLanguageChanged = false;
       if (shopifyClassification !== undefined) {
@@ -4749,11 +4755,17 @@ export class ExtractionOrchestrator {
         if (useLiquid) {
           const owner = shopifyOwner(filePath);
           if ('failure' in owner) {
-            const status = scopedFileStats?.get(filePath) ?? probeSyncFile(fullPath);
-            if (status !== 'absent') recordUnavailableFile(filePath, status === 'denied' ? 'denied' : owner.failure);
-            continue;
+            // An explicit Liquid override still needs a confirmed owner for
+            // a regular file, but a directory has no template to resolve.
+            const status = initialStat ?? probeSyncFile(fullPath, true);
+            if (typeof status === 'string' || !status.isDirectory()) {
+              if (status !== 'absent') recordUnavailableFile(filePath, status === 'denied' ? 'denied' : owner.failure);
+              continue;
+            }
+            initialStat = status;
+          } else {
+            shopifyOwners.set(filePath, owner.root);
           }
-          shopifyOwners.set(filePath, owner.root);
         } else if (tracked?.language === 'liquid') {
           removedShopifyFiles.push(filePath);
         }
@@ -4770,14 +4782,13 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
-      let unchangedStat: fs.Stats | undefined;
+      let unchanged = false;
       if (tracked && !neverParsed && !shopifyLanguageChanged && !retryCaller) {
         try {
-          const stat = scopedFileStats?.get(filePath) ?? fs.statSync(fullPath);
-          if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
-            if (!retrySynthesisInput) continue;
-            unchangedStat = stat;
-          }
+          initialStat ??= fs.statSync(fullPath);
+          unchanged = !initialStat.isDirectory() && initialStat.size === tracked.size &&
+            Math.floor(initialStat.mtimeMs) === Math.floor(tracked.modifiedAt);
+          if (unchanged && !retrySynthesisInput) continue;
         } catch (error) {
           logDebug('Skipping unstattable file during sync', { filePath, error: String(error) });
           if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
@@ -4790,20 +4801,21 @@ export class ExtractionOrchestrator {
       // (An oversize file hashes as its size stamp, unread — #1910.)
       let content: string | null;
       try {
-        content = readSourceOrStamp(fullPath, unchangedStat);
+        content = readSourceOrStamp(fullPath, initialStat);
       } catch (error) {
         if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
         // An unchanged file probed for synthesis still needs no extraction.
-        if (!unchangedStat) {
+        if (!unchanged) {
           logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
           failedFilePaths.push(filePath);
         }
         continue;
       }
       if (retrySynthesisInput) synthesisRetry?.onReadable();
-      // Not source after all — an MPEG transport stream named `.ts` (#1910):
-      // a new one is ignored, a tracked file that became one is removed.
+      // A directory or an MPEG transport stream named `.ts` (#1910) can
+      // replace an indexed source file. Apply the normal graph removal.
       if (content === null) {
+        shopifyOwners.delete(filePath);
         if (tracked) {
           reopenReferencesThroughRemovedFiles(this.queries, importReader, [tracked]);
           removeTracked(tracked);
@@ -5082,8 +5094,8 @@ export class ExtractionOrchestrator {
           logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
           continue;
         }
-        // A `.ts` that is an MPEG transport stream is not source (#1910), so an
-        // untracked clip is never pending and a tracked file that became one is gone.
+        // A directory or an MPEG transport stream named `.ts` (#1910) can
+        // replace an indexed source file.
         if (content === null) {
           if (tracked) removed.push(filePath);
           continue;
@@ -5128,7 +5140,7 @@ export class ExtractionOrchestrator {
       }
 
       const tracked = trackedMap.get(filePath);
-      // An MPEG transport stream named `.ts` (#1910) is not source.
+      // Directories and MPEG transport streams named `.ts` (#1910) are ineligible.
       if (content === null) {
         if (tracked) removed.push(filePath);
         continue;
