@@ -91,6 +91,59 @@ end
     }
   });
 
+  it('keeps a captured parameter from linking to a global in a nested function (#3927)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-capture-'));
+    roots.push(root);
+    fs.writeFileSync(path.join(root, 'main.lua'), `function callback() end
+
+function outer(callback)
+    local function inner()
+        callback()
+    end
+    inner()
+end
+`);
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      const nodes = cg.getNodesInFile('main.lua');
+      const inner = nodes.find((n) => n.qualifiedName === 'outer::inner')!;
+      expect(cg.getOutgoingEdgesFrom([inner.id], ['calls'])).toEqual([]);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('uses the nearest parameter when a closure shadows an outer default', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-shadow-'));
+    roots.push(root);
+    fs.writeFileSync(path.join(root, 'main.lua'), `function fallback() end
+function callback() end
+function outer(callback)
+    callback = callback or fallback
+    local function captured()
+        callback()
+    end
+    local function shadow(callback)
+        callback()
+    end
+end
+function unrelated()
+    callback()
+end
+`);
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      const nodes = cg.getNodesInFile('main.lua');
+      const calls = (name: string) => cg.getOutgoingEdgesFrom([nodes.find((n) => n.name === name)!.id], ['calls'])
+        .map((e) => cg.getNode(e.target)!.name);
+      expect(calls('captured')).toEqual(['fallback']);
+      expect(calls('shadow')).toEqual([]);
+      expect(calls('unrelated')).toEqual(['callback']);
+    } finally {
+      cg.close();
+    }
+  });
+
   it('are invisible outside their file; globals are not', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-local-'));
     roots.push(root);

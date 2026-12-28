@@ -3008,6 +3008,20 @@ const LUA_GLOBAL_FUNCTIONS: ReadonlySet<string> = new Set([
 const LUA_REQUIRE_ALIAS = /^(?:require|[A-Za-z_]\w*(?:[Rr]equire|_module|[Ii]mport))\s*\(?\s*(["'])([^"']+)\1\s*\)?((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
 const LUA_NAME_ALIAS = /^([A-Za-z_]\w*)((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
 
+/** A named closure sees the nearest enclosing parameter, unless it binds
+ * the name itself. The enclosing-line index excludes a function's own
+ * first line, so stepping outward always moves to an earlier declaration. */
+function luaParameterOwner(ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
+  let fn = context.getNodeById?.(ref.fromNodeId);
+  if (fn?.kind !== 'function' && fn?.kind !== 'method') return undefined;
+  const { around } = luaFileLocals(ref.filePath, context);
+  while (fn) {
+    if (fn.signature?.slice(1, -1).split(',').some((p) => p.trim() === ref.referenceName)) return fn;
+    fn = around[fn.startLine];
+  }
+  return undefined;
+}
+
 /** An assignment can give a parameter a known callee, e.g. LuaSocket's
  * `step = step or pump.step`. Only consider writes in this function before
  * the call. An unknown later write supersedes a known default. */
@@ -39698,14 +39712,8 @@ function matchReferenceInner(
 
   // A bare Lua call through a `local` alias reaches what the alias names.
   if ((ref.language === 'lua' || ref.language === 'luau') && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*$/.test(ref.referenceName)) {
-    // A function parameter shadows both file-local aliases and globals of its
-    // name. Lua signatures contain only the parameter list, including for a
-    // function whose declaration and call are on the same line (#3927).
-    const caller = context.getNodeById?.(ref.fromNodeId);
-    if (ref.language === 'lua' && (caller?.kind === 'function' || caller?.kind === 'method') &&
-        caller.signature?.slice(1, -1).split(',').some((p) => p.trim() === ref.referenceName)) {
-      return luaParameterCall(ref, caller, context);
-    }
+    const parameter = ref.language === 'lua' && luaParameterOwner(ref, context);
+    if (parameter) return luaParameterCall(ref, parameter, context);
     const aliased = luaAliasTarget(ref, context);
     if (aliased !== undefined) return aliased;
     // `ipairs(t)` is Lua's, unless the file defines its own: telescope's 122
