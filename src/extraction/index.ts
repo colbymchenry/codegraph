@@ -212,11 +212,11 @@ export function hashContent(content: string): string {
  * limit, the size stamp when it is over — an oversize file is never decoded.
  * `null` when the bytes show a `.ts` file is an MPEG transport stream, not
  * TypeScript (#1910): decided from the bytes already read, so it costs no I/O
- * and runs only for a file that is new or changed — never once per `.ts` file
+ * and runs only for new, changed or retried files — never once per `.ts` file
  * at discovery, which on a slow disk is a random read per file per scan.
  */
-function readSourceOrStamp(fullPath: string): string | null {
-  const { stats, bytes } = readBoundedSourceSync(fullPath);
+function readSourceOrStamp(fullPath: string, initialStats?: fs.Stats): string | null {
+  const { stats, bytes } = readBoundedSourceSync(fullPath, initialStats);
   if (bytes === null) return oversizeStamp(stats.size);
   return isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8');
 }
@@ -4115,7 +4115,9 @@ export class ExtractionOrchestrator {
      */
     backpressure?: () => Promise<void> | null,
     /** Inspect changed inputs before deletion/re-extraction cascades their edges. */
-    onFileChange?: (filePath: string, content?: string) => void
+    onFileChange?: (filePath: string, content?: string) => void,
+    /** Recheck previously denied synthesis inputs if this sync encounters them. */
+    synthesisRetry?: { shouldRetry: (filePath: string) => boolean; onReadable: () => void }
   ): Promise<SyncResult> {
     const metadata = this.queries.getMetadata(DEFERRED_CALLER_REBINDS);
     const stored = metadata === null ? null : safeJsonParse<unknown>(metadata, null);
@@ -4306,6 +4308,7 @@ export class ExtractionOrchestrator {
       const fullPath = path.join(this.rootDir, filePath);
       const tracked = trackedMap.get(filePath);
       const retryCaller = recovery.deferred.has(filePath);
+      const retrySynthesisInput = tracked && synthesisRetry?.shouldRetry(filePath);
       const shopifyClassification = shopifyJson.get(filePath);
       if (shopifyClassification === 'unknown' && !liquidOverride) {
         // A git listing can also name a file that was deleted on disk.
@@ -4325,11 +4328,13 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
+      let unchangedStat: fs.Stats | undefined;
       if (tracked && !neverParsed && !shopifyLanguageChanged && !retryCaller) {
         try {
           const stat = fs.statSync(fullPath);
           if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
-            continue;
+            if (!retrySynthesisInput) continue;
+            unchangedStat = stat;
           }
         } catch (error) {
           logDebug('Skipping unstattable file during sync', { filePath, error: String(error) });
@@ -4338,16 +4343,20 @@ export class ExtractionOrchestrator {
         }
       }
 
-      // New, or size/mtime changed — read + hash to confirm a real content change.
+      // New, changed, or a retry — read + hash to confirm a real content change.
       // (An oversize file hashes as its size stamp, unread — #1910.)
       let content: string | null;
       try {
-        content = readSourceOrStamp(fullPath);
+        content = readSourceOrStamp(fullPath, unchangedStat);
       } catch (error) {
-        logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
-        failedFilePaths.push(filePath);
+        // An unchanged file probed for synthesis still needs no extraction.
+        if (!unchangedStat) {
+          logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
+          failedFilePaths.push(filePath);
+        }
         continue;
       }
+      if (retrySynthesisInput) synthesisRetry?.onReadable();
       // Not source after all — an MPEG transport stream named `.ts` (#1910):
       // a new one is ignored, a tracked file that became one is removed.
       if (content === null) {

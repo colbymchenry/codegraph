@@ -74,7 +74,7 @@ import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule 
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
-import { lexicalPathWithinRoot } from '../utils';
+import { lexicalPathWithinRoot, safeJsonParse } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
@@ -87,6 +87,7 @@ import { nodesNamed } from './nodes-around';
 import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createKernelSession, endKernelSession, markKernelModuleFileSelf, releaseKernelViews, withRouteMode, type KernelSession } from './kernel-route';
 
 const NODE_BUILTINS = new Set(builtinModules);
+const SYNTHESIS_READ_RETRIES = 'synthesis_read_retries';
 
 /** Node kinds that can declare supertypes (extends/implements). */
 const SUPERTYPE_BEARING_KINDS = new Set<Node['kind']>([
@@ -549,6 +550,8 @@ export class ReferenceResolver {
   private fileExistsMemo = new Map<string, boolean>();
   /** By file and needle, whether the file holds the needle (fileContains); dropped with the content cache. */
   private fileContainsMemo = new Map<string, boolean>();
+  /** Set only on the resolver staging a sync's synthesis. */
+  private synthesisReadRetry?: { previous?: ReadonlySet<string>; failures: Set<string> };
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private cachesWarmed = false;
@@ -1018,6 +1021,20 @@ export class ReferenceResolver {
     return undefined;
   }
 
+  private noteSynthesisReadFailure(filePath: string, error: unknown): void {
+    const retry = this.synthesisReadRetry;
+    if (!retry || retry.failures.has(filePath)) return;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    // An outstanding permission retry still matters if the next synthesis
+    // encounters a different read error, such as ENOENT during a rename.
+    if (code !== 'EACCES' && code !== 'EPERM' && !retry.previous?.has(filePath)) return;
+    if (!lexicalPathWithinRoot(this.projectRoot, filePath)) return;
+    // Oversized files have no source to recover. Sync can compute their size
+    // stamp even while their contents remain unreadable.
+    const file = this.queries.getFileByPath(filePath);
+    if (file && file.size <= MAX_SOURCE_FILE_SIZE_BYTES) retry.failures.add(filePath);
+  }
+
   /** `readFile` through the LRU content cache (null = read failed, also cached). */
   private readFileCached(filePath: string): string | null {
     if (this.fileCache.has(filePath)) {
@@ -1034,6 +1051,7 @@ export class ReferenceResolver {
       this.fileCache.set(filePath, content);
       return content;
     } catch (error) {
+      this.noteSynthesisReadFailure(filePath, error);
       logDebug('Failed to read file for resolution', { filePath, error: String(error) });
       this.fileCache.set(filePath, null);
       return null;
@@ -1064,7 +1082,8 @@ export class ReferenceResolver {
       const stats = fs.statSync(fullPath);
       if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
       return fs.readFileSync(fullPath).includes(needle);
-    } catch {
+    } catch (error) {
+      this.noteSynthesisReadFailure(filePath, error);
       return false;
     }
   }
@@ -1075,7 +1094,8 @@ export class ReferenceResolver {
     try {
       const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
       return source === null ? null : withoutLongRuns(source);
-    } catch {
+    } catch (error) {
+      this.noteSynthesisReadFailure(filePath, error);
       return null;
     }
   }
@@ -3573,6 +3593,16 @@ export class ReferenceResolver {
     return changed;
   }
 
+  /** A published synthesis may have skipped sources that could not be read. */
+  getSynthesisReadRetries(): ReadonlySet<string> | undefined {
+    const metadata = this.queries.getMetadata(SYNTHESIS_READ_RETRIES);
+    if (!metadata) return undefined;
+    const paths = safeJsonParse<unknown>(metadata, null);
+    return Array.isArray(paths)
+      ? new Set(paths.filter((file): file is string => typeof file === 'string'))
+      : undefined;
+  }
+
   /** Replace synthesis only after every base-resolution pass has finished. */
   async refreshSynthesis(
     dbPath: string,
@@ -3584,8 +3614,16 @@ export class ReferenceResolver {
     let fresh: ReferenceResolver | undefined;
     try {
       fresh = new ReferenceResolver(this.projectRoot, stage.queries);
+      const failures = new Set<string>();
+      fresh.synthesisReadRetry = { previous: this.getSynthesisReadRetries(), failures };
       const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, null, backpressure);
       await stage.publish(backpressure);
+      // The caller still holds the writer lock and keeps synthesis pending
+      // until the published edges and their read retries are both recorded.
+      const retries = failures.size > 0 ? JSON.stringify([...failures].sort()) : '';
+      if ((this.queries.getMetadata(SYNTHESIS_READ_RETRIES) ?? '') !== retries) {
+        this.queries.setMetadata(SYNTHESIS_READ_RETRIES, retries);
+      }
       return count;
     } finally {
       fresh?.endKernelSession();
