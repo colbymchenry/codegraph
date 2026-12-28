@@ -24,7 +24,7 @@ import { ParseWorkerPool, parseWindowSize, resolveParsePoolSize, resolveParseTim
 import { StoreWriter, StoreBundle, finalizeStoreBundle } from './store-writer';
 import { materializeKernelResult } from './kernel';
 import { detectGeneratedFile } from './generated-detection';
-import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure } from './grammars';
+import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure, createShopifyJsonClassifier, type ShopifyJsonClassification } from './grammars';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
@@ -795,6 +795,7 @@ function collectIncludedFiles(
   exclude: Ignore | null,
   roots: string[],
   overrides: Record<string, Language>,
+  isSource = isSourceFile,
 ): Set<string> {
   const out = new Set<string>();
   const defaults = defaultsOnlyIgnore();
@@ -813,7 +814,7 @@ function collectIncludedFiles(
       if (defaults.ignores(rel)) return;
       if (!include.ignores(rel)) return;
       if (exclude && exclude.ignores(rel)) return;
-      if (!isSourceFile(rel, overrides, rootDir)) return;
+      if (!isSource(rel, overrides, rootDir)) return;
       out.add(rel);
     }
   };
@@ -864,11 +865,11 @@ function collectIncludedFiles(
  * roots, exclude, and overrides so both enumeration paths (git and filesystem
  * walk) add the same files.
  */
-function collectIncludedFilesForRoot(rootDir: string): Set<string> {
+function collectIncludedFilesForRoot(rootDir: string, isSource = isSourceFile): Set<string> {
   const include = loadIncludeMatcher(rootDir);
   if (!include) return new Set();
   const roots = includeStaticRoots(loadIncludePatterns(rootDir));
-  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), roots, loadExtensionOverrides(rootDir));
+  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), roots, loadExtensionOverrides(rootDir), isSource);
 }
 
 /**
@@ -1100,9 +1101,10 @@ function findNestedGitRepos(absDir: string, relPrefix: string): string[] {
 export function preloadLanguagesForFiles(
   files: string[],
   overrides?: Record<string, Language>,
-  rootDir?: string
+  rootDir?: string,
+  shopifyLiquidJson?: (filePath: string) => boolean | undefined,
 ): Language[] {
-  const languages = [...new Set(files.map((f) => detectLanguage(f, undefined, overrides, rootDir)))];
+  const languages = [...new Set(files.map((f) => detectLanguage(f, undefined, overrides, rootDir, shopifyLiquidJson?.(f))))];
   // A Flow-typed `.js` is read with the TSX grammar (see detectLanguage).
   if ((languages.includes('javascript') || languages.includes('jsx')) && !languages.includes('tsx')) languages.push('tsx');
   if (languages.includes('c')) {
@@ -1668,7 +1670,11 @@ function gitRepoPrefix(dir: string): string {
  * embedded (nested, non-submodule) git repos. Returns null on failure
  * (non-git project) so callers can fall back to a filesystem walk.
  */
-function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: ManifestEvidence) => void): Set<string> | null {
+function getGitVisibleFiles(
+  rootDir: string,
+  onManifestEvidence?: (evidence: ManifestEvidence) => void,
+  isSource = isSourceFile,
+): Set<string> | null {
   try {
     // Check if the project directory is gitignored by a parent repo.
     // When rootDir lives inside a parent git repo that ignores it,
@@ -1714,7 +1720,7 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
     // listed them above — discover them directly off disk and add them. (The
     // common SVN+Git dual-VCS case: source committed to SVN, gitignored out of
     // Git, but still wanted in the graph.)
-    for (const f of collectIncludedFilesForRoot(rootDir)) visible.add(f);
+    for (const f of collectIncludedFilesForRoot(rootDir, isSource)) visible.add(f);
     return visible;
   } catch (error) {
     // Any failure here (git missing, a `git rev-parse`/`ls-files` timeout or
@@ -2061,17 +2067,18 @@ export async function scanDirectoryAsync(
   onProgress?: (current: number, file: string) => void,
   stats?: ScanSkipStats,
   /** Given what git's listings say about the package manifests (git repositories only; see ManifestEvidence). */
-  onManifestEvidence?: (evidence: ManifestEvidence) => void
+  onManifestEvidence?: (evidence: ManifestEvidence) => void,
+  isSource = isSourceFile,
 ): Promise<string[]> {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
-  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence);
+  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, isSource);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
     for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides, rootDir)) {
+      if (isSource(filePath, overrides, rootDir)) {
         files.push(filePath);
         count++;
         onProgress?.(count, filePath);
@@ -2086,7 +2093,7 @@ export async function scanDirectoryAsync(
     return files;
   }
 
-  return scanDirectoryWalk(rootDir, onProgress, stats);
+  return scanDirectoryWalk(rootDir, onProgress, stats, isSource);
 }
 
 /**
@@ -2095,7 +2102,8 @@ export async function scanDirectoryAsync(
 function scanDirectoryWalk(
   rootDir: string,
   onProgress?: (current: number, file: string) => void,
-  stats?: ScanSkipStats
+  stats?: ScanSkipStats,
+  isSource = isSourceFile,
 ): string[] {
   const files: string[] = [];
   let count = 0;
@@ -2195,7 +2203,7 @@ function scanDirectoryWalk(
             }
           } else if (stat.isFile()) {
             if (!isIgnored(fullPath, false, active)) {
-              if (isSourceFile(relativePath, overrides, rootDir)) {
+              if (isSource(relativePath, overrides, rootDir)) {
                 files.push(relativePath);
                 count++;
                 onProgress?.(count, relativePath);
@@ -2216,7 +2224,7 @@ function scanDirectoryWalk(
         }
       } else if (entry.isFile()) {
         if (!isIgnored(fullPath, false, active)) {
-          if (isSourceFile(relativePath, overrides, rootDir)) {
+          if (isSource(relativePath, overrides, rootDir)) {
             files.push(relativePath);
             count++;
             onProgress?.(count, relativePath);
@@ -2241,7 +2249,7 @@ function scanDirectoryWalk(
   // Force-include first-party source whitelisted in `codegraph.json` `include`
   // — the walk above honours `.gitignore`, so anything gitignored was dropped;
   // add it back here (deduped). Mirrors the git path's union.
-  const included = collectIncludedFilesForRoot(rootDir);
+  const included = collectIncludedFilesForRoot(rootDir, isSource);
   if (included.size > 0) {
     const seen = new Set(files);
     for (const f of included) {
@@ -3391,7 +3399,7 @@ export class ExtractionOrchestrator {
   /**
    * Index a single file
    */
-  async indexFile(relativePath: string): Promise<ExtractionResult> {
+  async indexFile(relativePath: string, shopifyLiquidJson?: boolean): Promise<ExtractionResult> {
     // Indexing read: follow in-root symlinks (the `../` guard still applies), #935.
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
 
@@ -3438,7 +3446,7 @@ export class ExtractionOrchestrator {
       };
     }
 
-    return this.indexFileWithContent(relativePath, content, stats);
+    return this.indexFileWithContent(relativePath, content, stats, shopifyLiquidJson);
   }
 
   /**
@@ -3448,7 +3456,8 @@ export class ExtractionOrchestrator {
   async indexFileWithContent(
     relativePath: string,
     content: string,
-    stats: fs.Stats
+    stats: fs.Stats,
+    shopifyLiquidJson?: boolean,
   ): Promise<ExtractionResult> {
     // Prevent `../` traversal; follow in-root symlinks like the directory walk (#935).
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
@@ -3463,7 +3472,7 @@ export class ExtractionOrchestrator {
       };
     }
 
-    const language = detectLanguage(relativePath, content, loadExtensionOverrides(this.rootDir), this.rootDir);
+    const language = detectLanguage(relativePath, content, loadExtensionOverrides(this.rootDir), this.rootDir, shopifyLiquidJson);
 
     // Check file size
     if (stats.size > MAX_SOURCE_FILE_SIZE_BYTES) {
@@ -3481,7 +3490,7 @@ export class ExtractionOrchestrator {
         ],
         durationMs: 0,
       };
-      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder());
+      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined);
       return result;
     }
 
@@ -3503,7 +3512,7 @@ export class ExtractionOrchestrator {
     const result = extractFromSource(relativePath, content, language, frameworkNames);
 
     // Store in database
-    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder());
+    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined);
 
     return result;
   }
@@ -3545,7 +3554,8 @@ export class ExtractionOrchestrator {
     language: Language,
     stats: fs.Stats,
     result: ExtractionResult,
-    onYield?: MaybeYield
+    onYield?: MaybeYield,
+    allowLanguageChange = false,
   ): Promise<void> {
     // The file was never parsed: its grammar failed to load (#2335). Storing
     // this would replace the file's symbols with an empty row under the new
@@ -3568,14 +3578,15 @@ export class ExtractionOrchestrator {
     const STORE_CHUNK = 2000;
     const contentHash = hashContent(content);
 
-    // Check if file already exists and hasn't changed. A skip/failure MARKER
-    // row (zero nodes + recorded errors, #1557) never blocks a store carrying
+    // A Shopify template can need a different parser after a theme marker
+    // changes, even at the same hash. A skip/failure MARKER row (zero nodes +
+    // recorded errors, #1557) never blocks a store carrying
     // real content: markers are written BEFORE the retry pass under the same
     // content hash, so treating them as "no changes" would silently discard a
     // successful retry's symbols — a permanent empty file presented as
     // recovered (the #1541 wipe, reintroduced through the marker path).
     const existingFile = this.queries.getFileByPath(filePath);
-    if (existingFile && existingFile.contentHash === contentHash) {
+    if (existingFile && existingFile.contentHash === contentHash && (!allowLanguageChange || existingFile.language === language)) {
       const existingIsMarker =
         existingFile.nodeCount === 0 && (existingFile.errors?.length ?? 0) > 0;
       const incomingHasContent = result.nodes.length > 0;
@@ -4058,6 +4069,21 @@ export class ExtractionOrchestrator {
 
     const filesToIndex: string[] = [];
     const failedFilePaths: string[] = [];
+    const overrides = loadExtensionOverrides(this.rootDir);
+    const liquidOverride = overrides['.json'] === 'liquid';
+    const classifyShopifyJson = createShopifyJsonClassifier(this.rootDir);
+    const shopifyJson = new Map<string, ShopifyJsonClassification>();
+    const isSource: typeof isSourceFile = (filePath, extensionOverrides) => {
+      const classification = classifyShopifyJson(filePath);
+      if (classification !== undefined) shopifyJson.set(filePath, classification);
+      // Retain an eligible template in discovery if its marker is unreadable.
+      // Reconciliation below keeps the old graph or defers indexing a new file.
+      return classification === 'theme' || classification === 'unknown' || isSourceFile(filePath, extensionOverrides);
+    };
+    const shopifyLiquidJson = (filePath: string): boolean | undefined => {
+      const classification = shopifyJson.get(filePath);
+      return classification === undefined ? undefined : classification === 'theme';
+    };
     // === Filesystem reconcile (git-independent) ===
     // The source of truth for "what changed" is the filesystem vs the indexed
     // state — never git. We enumerate the current source files and reconcile
@@ -4087,10 +4113,9 @@ export class ExtractionOrchestrator {
       // sync would treat it. (`include`-forced paths pass: ScopeIgnore
       // applies the include precedence itself.)
       const scope = this.scopedSyncMatcher();
-      const overrides = loadExtensionOverrides(this.rootDir);
       currentFiles = unique.filter(
         (p) =>
-          isSourceFile(p, overrides, this.rootDir) &&
+          isSource(p, overrides) &&
           !scope.ignores(p) &&
           fs.existsSync(path.join(this.rootDir, p))
       );
@@ -4107,7 +4132,7 @@ export class ExtractionOrchestrator {
       // visible to the next scoped sync (#1728).
       this.scopedMatcher = null;
       this.manifestEvidence = null;
-      currentFiles = await scanDirectoryAsync(this.rootDir, undefined, undefined, (evidence) => { this.manifestEvidence = evidence; });
+      currentFiles = await scanDirectoryAsync(this.rootDir, undefined, undefined, (evidence) => { this.manifestEvidence = evidence; }, isSource);
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-scan: ${Date.now() - tSyncScan}ms (${currentFiles.length} files)`);
       filesChecked = currentFiles.length;
 
@@ -4192,6 +4217,14 @@ export class ExtractionOrchestrator {
       }
       const fullPath = path.join(this.rootDir, filePath);
       const tracked = trackedMap.get(filePath);
+      const shopifyClassification = shopifyJson.get(filePath);
+      if (shopifyClassification === 'unknown' && !liquidOverride) {
+        // A git listing can also name a file that was deleted on disk.
+        if (fs.existsSync(fullPath)) failedFilePaths.push(filePath);
+        continue;
+      }
+      const shopifyLanguageChanged = tracked !== undefined && shopifyClassification !== undefined &&
+        (tracked.language === 'liquid') !== (shopifyClassification === 'theme' || liquidOverride);
       // A row an older engine stored while the file's grammar could not load
       // (#2335) holds no parse of these bytes: re-index it even though its
       // size, mtime and hash all match. Rows with a real parse error are
@@ -4203,7 +4236,7 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
-      if (tracked && !neverParsed) {
+      if (tracked && !neverParsed && !shopifyLanguageChanged) {
         try {
           const stat = fs.statSync(fullPath);
           if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
@@ -4243,7 +4276,7 @@ export class ExtractionOrchestrator {
         changedFilePaths.push(filePath);
         addedFilePaths.push(filePath);
         filesAdded++;
-      } else if (tracked.contentHash !== contentHash || neverParsed) {
+      } else if (tracked.contentHash !== contentHash || neverParsed || shopifyLanguageChanged) {
         onFileChange?.(filePath, content);
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
@@ -4274,8 +4307,7 @@ export class ExtractionOrchestrator {
 
     // Load only grammars needed for changed files
     if (filesToIndex.length > 0) {
-      const overrides = loadExtensionOverrides(this.rootDir);
-      await loadGrammarsForLanguages(preloadLanguagesForFiles(filesToIndex, overrides, this.rootDir));
+      await loadGrammarsForLanguages(preloadLanguagesForFiles(filesToIndex, overrides, this.rootDir, shopifyLiquidJson));
     }
 
     // Index changed files
@@ -4289,7 +4321,7 @@ export class ExtractionOrchestrator {
         currentFile: filePath,
       });
 
-      const result = await this.indexFile(filePath);
+      const result = await this.indexFile(filePath, shopifyLiquidJson(filePath));
       if (result.errors.some(e => e.severity === 'error')) failedFilePaths.push(filePath);
       if (!hasGrammarLoadFailure(result.errors)) nodesUpdated += result.nodes.length; // else nothing was stored (#2335)
 
