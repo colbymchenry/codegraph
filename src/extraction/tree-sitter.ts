@@ -41,6 +41,7 @@ import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
+import { cfmlQueryExpressions, maskCfmlQueryCommentHashes } from './cfml-interpolation';
 import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { kernelMintedCppMacroMethods } from './kernel';
@@ -936,6 +937,22 @@ function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: Syn
 
 type QueueFunctionBody = (body: SyntaxNode, defaults: readonly SyntaxNode[]) => void;
 
+interface CfmlQuerySpan {
+  start: number;
+  end: number;
+  rejected: boolean;
+}
+
+interface CfmlQuerySite {
+  text: string;
+  offset: number;
+  line: number;
+  column: number;
+  owner: string;
+  joined?: boolean;
+  refs: UnresolvedReference[];
+}
+
 export class TreeSitterExtractor {
   /**
    * The node's prose, from either place it can live: a preceding comment
@@ -963,6 +980,8 @@ export class TreeSitterExtractor {
   private filePath: string;
   private language: Language;
   private source: string;
+  private cfmlQueryBounds?: readonly CfmlQuerySpan[];
+  private cfmlQueryExpressions: CfmlQuerySite[] = [];
   private tree: Tree | null = null;
   private nodes: Node[] = [];
   /**
@@ -1130,7 +1149,7 @@ export class TreeSitterExtractor {
   /**
    * Parse and extract from the source code
    */
-  extract(): ExtractionResult {
+  extract(parseBudgetMs?: number): ExtractionResult {
     const startTime = Date.now();
 
     if (!isLanguageSupported(this.language)) {
@@ -1194,11 +1213,31 @@ export class TreeSitterExtractor {
         this.source = preParsed;
         parsed = preParsed;
       }
+      if (this.language === 'cfscript' && !this.cfmlQueryBounds) {
+        parsed = maskCfmlQueryCommentHashes(parsed);
+      }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
-      const budgetMs = indexParseBudgetMs(parsed.length);
+      const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
       this.tree = parseWithinBudget(parser, parsed, budgetMs);
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
+      }
+      if (this.cfmlQueryBounds && this.tree.rootNode.hasError) {
+        // Recovery can put the next wrapper inside an ERROR or read
+        // it as arguments. Accept only a clean pair at the exact offsets.
+        for (const span of this.cfmlQueryBounds) span.rejected = true;
+        const pending = [this.tree.rootNode];
+        while (pending.length) {
+          const node = pending.pop()!;
+          if (!node.hasError && (node.type === 'parenthesized_expression' || node.type === 'arguments')) {
+            const span = this.cfmlQueryBounds[node.startPosition.row];
+            if (span && node.startIndex + 1 === span.start && node.endIndex === span.end + 1) {
+              span.rejected = false;
+              continue;
+            }
+          }
+          for (const child of namedChildrenOf(node)) pending.push(child);
+        }
       }
       if (this.language === 'cpp' && this.tree.rootNode.hasError) {
         this.cppBraceScopes = scanCppBraceScopes(this.source);
@@ -1239,6 +1278,9 @@ export class TreeSitterExtractor {
       if (packageNodeId) this.nodeStack.push(packageNodeId);
 
       this.visitNode(this.tree.rootNode);
+      if (this.cfmlQueryExpressions.length > 0) {
+        this.extractCfmlQueryCalls(budgetMs, startTime);
+      }
 
       // Gate + flush function-as-value candidates (#756) while the file's
       // nodes and import refs are complete and the file node is still pushed.
@@ -1295,6 +1337,7 @@ export class TreeSitterExtractor {
       // Release source string to reduce GC pressure
       this.source = '';
       this.sourceAsWritten = null;
+      this.cfmlQueryExpressions = [];
     }
 
     return {
@@ -2204,6 +2247,9 @@ export class TreeSitterExtractor {
       this.extractDefaultExportObject(node)
     ) {
       skipChildren = true;
+    }
+    else if (this.language === 'cfscript' && nodeType === 'query_text') {
+      this.collectCfmlQueryExpressions(node);
     }
     // Check for function calls
     else if (this.extractor.callTypes.includes(nodeType)) {
@@ -6008,7 +6054,95 @@ export class TreeSitterExtractor {
     });
   }
 
+  private collectCfmlQueryExpressions(node: SyntaxNode): void {
+    if (this.cfmlQueryBounds) return;
+    const owner = this.nodeStack[this.nodeStack.length - 1];
+    if (!owner) return;
+    const text = this.source.slice(node.startIndex, node.endIndex);
+    if (!text.includes('#')) return;
+    const { row, column } = node.startPosition;
+    for (const span of cfmlQueryExpressions(text)) {
+      this.cfmlQueryExpressions.push({
+        text: span.text,
+        joined: span.joined,
+        offset: node.startIndex + span.start,
+        refs: [],
+        line: row + span.row + 1,
+        column: span.column + (span.row === 0 ? column : 0),
+        owner,
+      });
+    }
+  }
+
+  /** Parse live expressions together. Only failed joins get a second batch,
+   * under the same deadline. Keep each site's calls in original source order. */
+  private extractCfmlQueryCalls(budgetMs: number, startTime: number): void {
+    const sites = this.cfmlQueryExpressions;
+    let batch = sites;
+    for (let pass = 0; pass < 2 && batch.length; pass++) {
+      const parts: string[] = [];
+      const positions: { line: number; column: number; site: CfmlQuerySite; span: CfmlQuerySpan }[] = [];
+      let start = 1; // after the synthetic opening parenthesis
+      for (const site of batch) {
+        const span = { start, end: start + site.text.length, rejected: false };
+        parts.push('(', site.text, ');\n');
+        let line = site.line;
+        positions.push({ line, column: site.column - 1, site, span });
+        for (let i = 0; i < site.text.length; i++) {
+          if (site.text[i] === '\n') positions.push({ line: ++line, column: 0, site, span });
+        }
+        start = span.end + 4; // );\n(
+      }
+
+      const remaining = budgetMs - (Date.now() - startTime);
+      if (remaining <= 0) throw new ParseTimeoutError(budgetMs);
+      const extractor = new TreeSitterExtractor(this.filePath, parts.join(''), 'cfscript');
+      extractor.cfmlQueryBounds = positions.map(({ span }) => span);
+      const result = extractor.extract(remaining);
+      for (const error of result.errors) {
+        if (error.message === parseTimeoutMessage(remaining)) throw new ParseTimeoutError(budgetMs);
+        if (error.severity === 'error') {
+          this.errors.push({ message: error.message, severity: error.severity, code: error.code, filePath: this.filePath });
+        }
+      }
+      for (const ref of result.unresolvedReferences) {
+        const position = positions[ref.line - 1];
+        if (!position || (position.site.joined && position.span.rejected)) continue;
+        if (ref.referenceKind === 'calls' || ref.referenceKind === 'instantiates') {
+          position.site.refs.push({
+            ...ref,
+            fromNodeId: position.site.owner,
+            line: position.line,
+            column: ref.column + position.column,
+          });
+        }
+      }
+      if (pass) break;
+      batch = [];
+      for (const { site, span, line } of positions) {
+        if (line !== site.line || !site.joined || !span.rejected) continue;
+        // Include both original hashes. The scanner's columns include the first.
+        const original = this.source.slice(site.offset - 1, site.offset + site.text.length + 1);
+        for (const part of cfmlQueryExpressions(original, true)) {
+          batch.push({
+            ...site, text: part.text, joined: part.joined, line: line + part.row,
+            offset: site.offset - 1 + part.start,
+            column: part.column + (part.row === 0 ? site.column - 1 : 0),
+          });
+        }
+      }
+    }
+    for (const site of sites) pushAll(this.unresolvedReferences, site.refs);
+  }
+
+  /** Recovery can read a wrapper or even several expressions as a single callee. */
+  private withinCfmlQueryExpression(node: SyntaxNode): boolean {
+    const span = this.cfmlQueryBounds?.[node.startPosition.row];
+    return !!span && node.startIndex >= span.start && node.endIndex <= span.end;
+  }
+
   private extractCall(node: SyntaxNode): void {
+    if (this.cfmlQueryBounds && !this.withinCfmlQueryExpression(node)) return;
     if (this.nodeStack.length === 0) return;
 
     const callerId = this.nodeStack[this.nodeStack.length - 1];
@@ -7287,6 +7421,7 @@ export class TreeSitterExtractor {
   }
 
   private extractInstantiation(node: SyntaxNode): void {
+    if (this.cfmlQueryBounds && !this.withinCfmlQueryExpression(node)) return;
     if (this.nodeStack.length === 0) return;
     const fromId = this.nodeStack[this.nodeStack.length - 1];
     if (!fromId) return;
@@ -8348,7 +8483,9 @@ export class TreeSitterExtractor {
         this.extractImport(node);
       }
 
-      if (this.extractor!.callTypes.includes(nodeType)) {
+      if (this.language === 'cfscript' && nodeType === 'query_text') {
+        this.collectCfmlQueryExpressions(node);
+      } else if (this.extractor!.callTypes.includes(nodeType)) {
         this.extractCall(node);
       } else if (INSTANTIATION_KINDS.has(nodeType) || this.isVbnetConstructorShapedArrayCreation(node)) {
         // `new Foo()` inside a function body — emit an `instantiates`
