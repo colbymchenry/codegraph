@@ -102,6 +102,10 @@ const CASES = {
   'solidity/members': () => one('src/Big.sol', fill((i) => `  function thing${i}(uint name) public pure returns (uint) {\n    uint value = helper(name);\n    return thing${p(i)}(value);\n  }\n\n`, 'pragma solidity ^0.8.0;\n\ncontract Big {\n  function helper(uint x) internal pure returns (uint) { return x; }\n\n', '}\n')),
   'terraform/resources': () => one('main.tf', fill((i) => `variable "name${i}" {\n  type = string\n}\n\nresource "null_resource" "thing${i}" {\n  triggers = {\n    value = var.name${i}\n    prev  = null_resource.thing${p(i)}.id\n  }\n}\n\n`)),
   'nix/bindings': () => one('default.nix', fill((i) => `  thing${i} = name: let value = helper name; in thing${p(i)} value;\n`, '{ pkgs }:\nlet\n  helper = x: x;\n', 'in { inherit thing0; }\n')),
+  'bash/functions': () => one('src/big.sh', fill((i) => `thing${i}() {\n  local value=$(helper "name${i}")\n  thing${p(i)} "$value"\n}\n\n`, '#!/usr/bin/env bash\nhelper() {\n  echo "$1"\n}\n\n')),
+  // One name assigned and declared over and over, as an env script appends to PATH: each bare
+  // `export` / `readonly` revisited every earlier assignment of the name (1.2 MB: 42 s).
+  'bash/exports': () => one('src/big.sh', fill(() => 'PATH=/x:1\nexport PATH\nreadonly PATH\n', '#!/usr/bin/env bash\n')),
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),
@@ -117,6 +121,7 @@ const CASES = {
   'erlang/hex': () => one('src/big.erl', `-module(big).\n-export([use/0]).\n\nblob() -> "${hex()}".\n\nuse() -> length(blob()).\n`),
   'terraform/hex': () => one('main.tf', `locals {\n  blob = "${hex()}"\n}\n\noutput "n" {\n  value = length(local.blob)\n}\n`),
   'nix/hex': () => one('default.nix', `{ pkgs }:\nlet\n  blob = "${hex()}";\nin { inherit blob; }\n`),
+  'bash/hex': () => one('src/big.sh', `#!/usr/bin/env bash\nBLOB='${hex()}'\nuse() {\n  echo "\${#BLOB}"\n}\n`),
   'cobol/comments': () => one('src/BIG.cbl', '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BIG.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           STOP RUN.\n' + fill((i) => `      * a line of commentary, number ${i}\n`)),
   'pascal/comments': () => one('src/Big.pas', 'unit Big;\ninterface\nfunction Helper(X: string): string;\nimplementation\nfunction Helper(X: string): string;\nbegin\n  Result := X;\nend;\n' + fill((i) => `// a line of commentary, number ${i}\n`) + 'end.\n'),
   'vbnet/comments': () => one('src/Big.vb', 'Public Module Big\n  Public Function Use() As Integer\n    Return 1\n  End Function\nEnd Module\n' + fill((i) => `' a line of commentary, number ${i}\n`)),
@@ -125,6 +130,7 @@ const CASES = {
   'solidity/comments': () => one('src/Big.sol', 'pragma solidity ^0.8.0;\ncontract Big {\n  function use() public pure returns (uint) { return 1; }\n}\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
   'terraform/comments': () => one('main.tf', 'variable "name" {\n  type = string\n}\n' + fill((i) => `# a line of commentary, number ${i}\n`)),
   'nix/comments': () => one('default.nix', '{ pkgs }:\n' + fill((i) => `# a line of commentary, number ${i}\n`) + '{ x = 1; }\n'),
+  'bash/comments': () => one('src/big.sh', '#!/usr/bin/env bash\n' + fill((i) => `# a line of commentary, number ${i}\n`) + 'use_it() {\n  echo ok\n}\n'),
 
   // --- many small files that reuse the same type names --------------------------------------------
   // A compiler's test suite: thousands of independent files each declaring its own `P`, `P1`, `C`

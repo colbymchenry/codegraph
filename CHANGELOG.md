@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- Bash scripts (`.sh` and `.bash`) are now indexed — functions, variables, sourced files and the calls between project functions appear in the graph, so explore, callers, callees and impact work across shell code.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.

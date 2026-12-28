@@ -52,6 +52,7 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
+  bash: 'tree-sitter-bash.wasm',
 };
 
 /**
@@ -143,6 +144,9 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.cu': 'cpp',
   '.cuh': 'cpp',
   '.nix': 'nix',
+  // Bash scripts (.sh/.bash) — tree-sitter-bash 0.25.1 (vendored, API 15).
+  '.sh': 'bash',
+  '.bash': 'bash',
   // XML: file-level tracking; the MyBatis extractor matches `<mapper namespace="...">`
   // shape and emits SQL-statement nodes (other XML returns empty).
   '.xml': 'xml',
@@ -494,6 +498,11 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // The kernel compiles the same-commit vendored C (codegraph-kernel/grammars/
   // dart); crates.io tree-sitter-dart is a different-lineage fork (rejected).
   'dart',
+  // tree-sitter-bash 0.25.1 npm tarball's shipped wasm (ABI 15,
+  // docs/grammars/tree-sitter-bash.md). The tree-sitter-wasms 0.1.13 build
+  // imports env.isalpha, which the web-tree-sitter runtime does not provide:
+  // any file with a `case` statement threw "resolved is not a function".
+  'bash',
 ]);
 
 /** Absolute path of a language's grammar WASM (vendored or tree-sitter-wasms). */
@@ -1232,6 +1241,7 @@ export function getLanguageDisplayName(language: Language): string {
     erlang: 'Erlang',
     terraform: 'Terraform',
     arkts: 'ArkTS',
+    bash: 'Bash',
     unknown: 'Unknown',
   };
   return names[language] || language;

@@ -4228,6 +4228,40 @@ export class QueryBuilder {
     return out;
   }
 
+  /** The non-synthesized `calls` edges out of the nodes of `filePaths`, shaped for a resurrection. */
+  getCallEdgesFromFiles(
+    filePaths: readonly string[]
+  ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+    const rows = this.db
+      .prepare(
+        `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
+           FROM nodes src
+           JOIN edges e ON e.source = src.id
+          WHERE src.file_path IN (SELECT value FROM json_each(?))
+            AND e.kind = 'calls'
+            AND (e.provenance IS NULL OR e.provenance != 'heuristic')`
+      )
+      .all(JSON.stringify(filePaths)) as Array<EdgeRow & { source_file_path: string; source_language: Language }>;
+    return rows.map((row) => ({
+      ...rowToEdge(row),
+      edgeId: row.id,
+      sourceFilePath: row.source_file_path,
+      sourceLanguage: row.source_language,
+    }));
+  }
+
+  /** The row ids of the failed `calls` references of `filePaths`. */
+  getFailedCallReferenceIds(filePaths: readonly string[]): number[] {
+    return (this.db
+      .prepare(
+        `SELECT id FROM unresolved_refs
+          WHERE file_path IN (SELECT value FROM json_each(?))
+            AND status = 'failed' AND reference_kind = 'calls'`
+      )
+      .all(JSON.stringify(filePaths)) as Array<{ id: number }>)
+      .map((row) => row.id);
+  }
+
   /**
    * The resolution edges into `targetIds` — every edge into one of them but
    * `contains` and synthesized (`provenance='heuristic'`) ones — with the
@@ -6236,6 +6270,17 @@ export class QueryBuilder {
       for (const row of rows) pairs.add(`${row.file_path}\0${row.signature}`);
     }
     return pairs;
+  }
+
+  /** `file\0path` for each `source` line of the Bash scripts among `filePaths`. */
+  getBashSourcesByFiles(filePaths: string[]): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT file_path, name FROM nodes
+          WHERE kind = 'import' AND language = 'bash' AND file_path IN (SELECT value FROM json_each(?))`
+      )
+      .all(JSON.stringify(filePaths)) as Array<{ file_path: string; name: string }>;
+    return new Set(rows.map((row) => `${row.file_path}\0${row.name}`));
   }
 
   // ===========================================================================

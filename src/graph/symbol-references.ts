@@ -128,6 +128,8 @@ interface Syntax {
   block: ReadonlyArray<readonly [string, string]>;
   /** Single-line string delimiters. */
   quotes: readonly string[];
+  /** Shell rules, which the fields above can't say: see {@link shellCodeOf}. */
+  shell?: boolean;
 }
 
 const C_STYLE: Syntax = { line: ['//'], block: [['/*', '*/']], quotes: ['"', "'"] };
@@ -150,6 +152,7 @@ const SYNTAX: Partial<Record<string, Syntax>> = {
   python: { line: ['#'], block: [['"""', '"""'], ["'''", "'''"]], quotes: ['"', "'"] },
   ruby: { line: ['#'], block: [['=begin', '=end']], quotes: ['"', "'"] },
   r: { line: ['#'], block: [], quotes: ['"', "'"] },
+  bash: { line: ['#'], block: [], quotes: ['"', "'"], shell: true },
   nix: { line: ['#'], block: [['/*', '*/']], quotes: ['"'] },
   terraform: { line: ['#', '//'], block: [['/*', '*/']], quotes: ['"'] },
   lua: { line: ['--'], block: [['--[[', ']]']], quotes: ['"', "'"] },
@@ -193,6 +196,7 @@ function codeMentionLines(
 
 /** `line` with its comments and strings blanked, given the block `state` it starts in. */
 function codeOf(line: string, syntax: Syntax, state: { close: string | null }): string {
+  if (syntax.shell) return shellCodeOf(line);
   let out = '';
   let i = 0;
   scan: while (i < line.length) {
@@ -219,6 +223,51 @@ function codeOf(line: string, syntax: Syntax, state: { close: string | null }): 
     }
     out += ch;
     i++;
+  }
+  return out;
+}
+
+/**
+ * {@link codeOf} for a shell line. `#` opens a comment only where a word
+ * starts (not in `$#`, `${#x}` or `a#b`), a backslash takes the next character,
+ * single quotes hold no escapes, and `$(…)` or backticks inside double quotes
+ * are code.
+ */
+function shellCodeOf(line: string): string {
+  let out = '';
+  /** What is open, innermost last: a `"` string, a `(` or a backtick. */
+  const open: string[] = [];
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    const top = open[open.length - 1];
+    if (ch === '\\') {
+      i++;
+      out += ' ';
+    } else if (ch === '$' && line[i + 1] === '(') {
+      open.push('(');
+      i++;
+      out += ' ';
+    } else if (ch === '`') {
+      if (top === '`') open.pop();
+      else open.push('`');
+      out += ' ';
+    } else if (top === '"') {
+      if (ch === '"') open.pop();
+    } else if (ch === '"') {
+      open.push('"');
+      out += ' ';
+    } else if (ch === "'") {
+      const end = line.indexOf("'", i + 1);
+      if (end < 0) return out;
+      i = end;
+      out += ' ';
+    } else if (ch === '#' && (i === 0 || /[\s;&|()<>]/.test(line[i - 1]!))) {
+      return out;
+    } else {
+      if (ch === '(') open.push('(');
+      else if (ch === ')' && top === '(') open.pop();
+      out += ch;
+    }
   }
   return out;
 }

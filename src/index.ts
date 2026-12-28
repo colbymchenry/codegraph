@@ -1184,6 +1184,7 @@ export class CodeGraph {
       moduleConfigLanguages,
       parseManifestStamp,
       parseModuleConfigSnapshot,
+      reopenBashCallsThroughSources,
       reopenNameMatchedImports,
       reopenReferencesThroughAddedFiles,
       reopenReferencesThroughBarrels,
@@ -1763,6 +1764,12 @@ export class CodeGraph {
             console.error(`[phase-timing] sync-route-modules: ${Date.now() - tModules}ms (${reopened} refs re-opened)`);
           }
           }
+
+        // A Bash `source` line added or removed moves the calls of the scripts
+        // upstream of it, which did not change.
+        if (result.bashSourcesChangedFilePaths) {
+          reopenBashCallsThroughSources(this.queries, result.bashSourcesChangedFilePaths);
+        }
 
         // Python module answers this sync may have moved in files it never
         // touched. If the root set changed (a top-level package appeared, a

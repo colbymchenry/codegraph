@@ -191,6 +191,12 @@ export interface SyncResult {
    * plain `import` leaves this empty.
    */
   reExportsChangedFilePaths?: string[];
+  /**
+   * Bash scripts whose `source` lines this sync may have changed: added ones,
+   * ones edited to source other files, and those that sourced a removed one.
+   * Calls in the scripts upstream of them must be re-resolved.
+   */
+  bashSourcesChangedFilePaths?: string[];
   /** Tracked files this sync found gone and deleted from the index. */
   removedFilePaths?: string[];
   /**
@@ -4404,6 +4410,7 @@ export class ExtractionOrchestrator {
     // to its importers, so it joins `addedFilePaths` once stored.
     const indexedFromSkip: string[] = [];
     const removedFilePaths: string[] = [];
+    const bashSourcesChanged = new Set<string>();
     // `file\0name` definition pairs for the files this sync touches, sampled
     // BEFORE their nodes are replaced/deleted. Compared against the post-store
     // pairs below to derive `definitionDelta` (CG-33).
@@ -4542,6 +4549,12 @@ export class ExtractionOrchestrator {
         }
       }
       onFileChange?.(tracked.path);
+      // Read before the delete takes the import edges with it.
+      if (tracked.language === 'bash') {
+        for (const i of this.queries.getImportsInto(`file:${tracked.path}`, tracked.path)) {
+          if (i.language === 'bash') bashSourcesChanged.add(i.filePath);
+        }
+      }
       this.queries.deleteFile(tracked.path);
       if (recovery.deferred.delete(tracked.path)) recovery.dirty = true;
       removedFilePaths.push(tracked.path);
@@ -4703,6 +4716,7 @@ export class ExtractionOrchestrator {
     // The `export … from` statements of each file, before the store replaces
     // its import nodes (#2978).
     const reExportsBefore = filesToIndex.length > 0 ? this.queries.getReExportStatementsByFiles(filesToIndex) : new Set<string>();
+    const bashSourcesBefore = this.queries.getBashSourcesByFiles(filesToIndex);
 
     // The frameworks every file below is extracted with, current (#2516).
     if (addedFilePaths.length > 0 || removedFilePaths.length > 0) this.detectionFileListChanged = true;
@@ -4784,6 +4798,14 @@ export class ExtractionOrchestrator {
       }
     }
 
+    // An added script's importers source it now, whatever it sources itself.
+    for (const filePath of addedFilePaths) {
+      if (this.queries.getFileByPath(filePath)?.language === 'bash') bashSourcesChanged.add(filePath);
+    }
+    const bashSourcesAfter = this.queries.getBashSourcesByFiles(filesToIndex);
+    for (const pair of bashSourcesBefore) if (!bashSourcesAfter.has(pair)) bashSourcesChanged.add(pair.slice(0, pair.indexOf('\0')));
+    for (const pair of bashSourcesAfter) if (!bashSourcesBefore.has(pair)) bashSourcesChanged.add(pair.slice(0, pair.indexOf('\0')));
+
     return {
       filesChecked,
       filesAdded,
@@ -4791,6 +4813,7 @@ export class ExtractionOrchestrator {
       filesRemoved,
       nodesUpdated,
       durationMs: Date.now() - startTime,
+      ...(bashSourcesChanged.size > 0 ? { bashSourcesChangedFilePaths: [...bashSourcesChanged] } : {}),
       changedFilePaths: changedFilePaths.length > 0 ? changedFilePaths : undefined,
       ...(addedFilePaths.length > 0 ? { addedFilePaths } : {}),
       ...(failedFilePaths.length > 0 ? { failedFilePaths } : {}),
