@@ -108,6 +108,52 @@ describe('full sync when a tracked source file becomes a directory', () => {
     expect(calledFunctions()).toEqual([]);
   });
 
+  async function indexShopifyTemplate() {
+    const layout = path.join(root, 'layout');
+    const template = 'templates/index.json';
+    const section = 'sections/hero.liquid';
+    for (const folder of ['layout', 'templates', 'sections']) fs.mkdirSync(path.join(root, folder));
+    fs.writeFileSync(path.join(layout, 'theme.liquid'), '{{ content_for_layout }}');
+    const content = '{"sections":{"main":{"type":"hero"}}}';
+    fs.writeFileSync(path.join(root, template), content);
+    fs.writeFileSync(path.join(root, section), '<p>Hero</p>');
+    git('add', '--', 'layout/theme.liquid', template, section);
+
+    await graph.sync();
+    expect(graph.getFile(template)?.language).toBe('liquid');
+    expect(graph.getFileDependents(section)).toContain(template);
+    return { layout, template, section, content };
+  }
+
+  it('clears the owner of an unstaged Shopify template deletion until restoration', async () => {
+    const { template, section, content } = await indexShopifyTemplate();
+    const owner = () => graph['queries'].getShopifyJsonOwners().get(template);
+    expect(owner()).toBe('');
+
+    const fullPath = path.join(root, template);
+    fs.unlinkSync(fullPath);
+    expect(git('ls-files', '-z', '--deleted').split('\0')).toContain(template);
+
+    const removed = await graph.sync();
+    expect(removed.removedFilePaths).toEqual([template]);
+    expect(removed.failedFilePaths ?? []).toEqual([]);
+    expect(graph.getFile(template)).toBeNull();
+    expect(graph.getFileDependents(section)).not.toContain(template);
+    expect.soft(owner()).toBeUndefined();
+
+    const repeated = await graph.sync();
+    expect(repeated).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 0 });
+    expect(repeated.failedFilePaths ?? []).toEqual([]);
+    expect.soft(owner()).toBeUndefined();
+
+    fs.writeFileSync(fullPath, content);
+    const restored = await graph.sync();
+    expect(restored.filesAdded).toBe(1);
+    expect(restored.failedFilePaths ?? []).toEqual([]);
+    expect(owner()).toBe('');
+    expect(graph.getFileDependents(section)).toContain(template);
+  });
+
   it.each([
     { override: false, denied: false },
     { override: true, denied: false },
@@ -116,19 +162,7 @@ describe('full sync when a tracked source file becomes a directory', () => {
     if (override) {
       fs.writeFileSync(path.join(root, 'codegraph.json'), JSON.stringify({ extensions: { '.json': 'liquid' }, exclude: ['codegraph.json'] }));
     }
-    const layout = path.join(root, 'layout');
-    const template = 'templates/index.json';
-    const section = 'sections/hero.liquid';
-    for (const folder of ['layout', 'templates', 'sections']) fs.mkdirSync(path.join(root, folder));
-    fs.writeFileSync(path.join(layout, 'theme.liquid'), '{{ content_for_layout }}');
-    fs.writeFileSync(path.join(root, template), '{"sections":{"main":{"type":"hero"}}}');
-    fs.writeFileSync(path.join(root, section), '<p>Hero</p>');
-    git('add', '--', 'layout/theme.liquid', template, section);
-
-    await graph.sync();
-    expect(graph.getFile(template)?.language).toBe('liquid');
-    expect(graph.getFileDependents(section)).toContain(template);
-
+    const { layout, template, section } = await indexShopifyTemplate();
     const ownsTemplate = () => graph['queries'].getShopifyJsonOwners().has(template);
     expect(ownsTemplate()).toBe(true);
     const fullPath = path.join(root, template);

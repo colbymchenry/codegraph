@@ -66,6 +66,43 @@ describe('full sync with incomplete Git listings', () => {
     expect(outgoingCalls(indexed, caller, 'invoke')).toEqual(['value']);
   });
 
+  it('removes an unstaged deletion without retrying the missing file', async () => {
+    git('add', '--', source);
+    const indexed = CodeGraph.initSync(root);
+    graph = indexed;
+    expect((await indexed.indexAll()).success).toBe(true);
+    expect(indexed.getFile(source)).toBeTruthy();
+    expect(outgoingCalls(indexed, caller, 'invoke')).toEqual(['value']);
+
+    fs.unlinkSync(path.join(root, source));
+    expect(git('ls-files', '-z', '--cached').split('\0')).toContain(source);
+    expect(git('ls-files', '-z', '--deleted').split('\0')).toContain(source);
+    expect(indexed.getChangedFiles()).toEqual({ added: [], modified: [], removed: [source] });
+
+    const removed = await indexed.sync();
+    expect(removed).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 1 });
+    expect(removed.removedFilePaths).toEqual([source]);
+    expect.soft(removed.failedFilePaths ?? []).toEqual([]);
+    expect(removed.permissionDeniedPaths ?? []).toEqual([]);
+    expect(indexed.getFile(source)).toBeFalsy();
+    expect(indexed.getNodesInFile(source)).toEqual([]);
+    expect(outgoingCalls(indexed, caller, 'invoke')).toEqual([]);
+    expect(indexed.getChangedFiles()).toEqual({ added: [], modified: [], removed: [] });
+
+    const unchanged = await indexed.sync();
+    expect(unchanged).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 0 });
+    expect.soft(unchanged.failedFilePaths ?? []).toEqual([]);
+    expect(indexed.getChangedFiles()).toEqual({ added: [], modified: [], removed: [] });
+
+    write(source, 'export function value() { return 42; }');
+    expect(indexed.getChangedFiles()).toEqual({ added: [source], modified: [], removed: [] });
+    const restored = await indexed.sync();
+    expect(restored).toMatchObject({ filesAdded: 1, filesModified: 0, filesRemoved: 0 });
+    expect(restored.failedFilePaths ?? []).toEqual([]);
+    expect(indexed.getFile(source)).toBeTruthy();
+    expect(outgoingCalls(indexed, caller, 'invoke')).toEqual(['value']);
+  });
+
   it.runIf(canDenyAccess)('applies confirmed deletions and exclusions during an incomplete listing', async () => {
     const ignored = 'lib/core/:ignored.ts';
     const deleted = 'lib/core/deleted.ts';
