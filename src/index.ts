@@ -45,6 +45,7 @@ import {
 import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } from './extraction';
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
 import type { ReferenceResolver, ResolutionResult } from './resolution';
+import type { SyncResolverPool as SyncPool } from './resolution/resolver-pool';
 import { engine } from './lazy-engine';
 import { GraphTraverser, GraphQueryManager } from './graph';
 import type { CallSiteRow } from './graph';
@@ -1191,6 +1192,7 @@ export class CodeGraph {
       reopenReferencesThroughDeclaredPackages,
       reopenReferencesThroughObjectMembers,
       reopenReferencesThroughRetargetedModules,
+      syncPoolWorthStarting,
       trustedManifestList,
     } = engine();
     return this.indexMutex.withLock(async () => {
@@ -1257,6 +1259,7 @@ export class CodeGraph {
         walValve.start();
       }
       let syncComplete = false;
+      const pool = this.createSyncPool();
       try {
         // Captured BEFORE the sync runs: the sync's own incremental writes
         // populate vocab rows for the files it touches, so an end-of-sync
@@ -1442,6 +1445,13 @@ export class CodeGraph {
           if (before !== now) this.stampWorkspaceFingerprint(now);
         }
 
+        // Synthesis takes the pool on a large graph, and is already known to
+        // run: start the workers now, so they boot behind the work before it
+        // and take the references below that are worth it.
+        if (refreshSynthesis && this.synthesisHoldMs() === 0 && syncPoolWorthStarting(this.queries.getNodeCount())) {
+          pool.start();
+        }
+
         // Resolve references if files were updated
         const filesChanged = result.filesAdded > 0 || result.filesModified > 0;
         // The last edge before the failed-ref retry below: the rebind's
@@ -1464,13 +1474,20 @@ export class CodeGraph {
               total: unresolvedRefs.length,
             });
 
-            this.resolver.resolveAndPersist(unresolvedRefs, (current, total) => {
+            const onResolved = (current: number, total: number): void => {
               options.onProgress?.({
                 phase: 'resolving',
                 current,
                 total,
               });
-            });
+            };
+            if (pool.takesList(unresolvedRefs.length)) {
+              await this.resolver.resolveAndPersistBatched(
+                onResolved, undefined, undefined, { dbPath: this.db.getPath(), backpressure, shared: pool }, false, unresolvedRefs
+              );
+            } else {
+              this.resolver.resolveAndPersist(unresolvedRefs, onResolved);
+            }
 
             // Retry previously-failed refs the changed files may now satisfy
             // (#1240). Scoped resolution above only re-resolves refs FROM the
@@ -1553,7 +1570,13 @@ export class CodeGraph {
                 current: 0,
                 total: readableRetries.length,
               });
-              await this.resolver.resolveAndPersistListYielding(readableRetries);
+              if (pool.takesList(readableRetries.length)) {
+                await this.resolver.resolveAndPersistBatched(
+                  undefined, undefined, undefined, { dbPath: this.db.getPath(), backpressure, shared: pool }, false, readableRetries
+                );
+              } else {
+                await this.resolver.resolveAndPersistListYielding(readableRetries);
+              }
               options.onProgress?.({
                 phase: 'resolving',
                 current: readableRetries.length,
@@ -1707,7 +1730,10 @@ export class CodeGraph {
                 });
               },
               backpressure,
-              false
+              false,
+              false,
+              undefined,
+              pool
             );
           }
         }
@@ -1889,7 +1915,10 @@ export class CodeGraph {
               });
             },
             backpressure,
-            false
+            false,
+            false,
+            undefined,
+            pool
           );
           result.pendingRefsProcessed = recovery.stats.total;
           result.pendingRefsResolved = recovery.stats.resolved;
@@ -1950,12 +1979,15 @@ export class CodeGraph {
           } else {
             await this.resolver.refreshSynthesis(this.db.getPath(), (done, total) => {
               options.onProgress?.({ phase: 'linking', current: done, total });
-            }, backpressure);
+            }, backpressure, pool);
             this.queries.setMetadata('synthesis_pending', '0');
             this.lastSynthesisAt = Date.now();
             synthesized = true;
           }
         }
+
+        // The pass below holds a good deal itself: the workers' memory goes first.
+        await pool.close();
 
         // A call in one file types a parameter in another, so an edit of the
         // caller can move the callee's edges. Last, as in a full index.
@@ -2000,6 +2032,7 @@ export class CodeGraph {
         return result;
       } finally {
         try {
+          await pool.close();
           this.resolver.clearStagedCallerSources();
           this.orchestrator.finishCallerRecovery(syncComplete);
         } finally {
@@ -2034,6 +2067,11 @@ export class CodeGraph {
     const interval = parseSynthMinIntervalEnv(process.env.CODEGRAPH_SYNTH_MIN_INTERVAL_MS);
     if (!interval || this.lastSynthesisAt === 0) return 0;
     return Math.max(0, this.lastSynthesisAt + interval - Date.now());
+  }
+
+  /** The resolver pool of one sync, not started yet. */
+  private createSyncPool(): SyncPool {
+    return new (engine().SyncResolverPool)(this.db.getPath(), this.projectRoot, () => this.resolver.getDetectedFrameworks());
   }
 
   /** Run the synthesis a sync put off once the interval is up, unless a sync runs it first. */
@@ -2104,16 +2142,19 @@ export class CodeGraph {
       );
       walValve.start();
     }
+    const pool = this.createSyncPool();
     try {
       await this.resolver.refreshSynthesis(
         this.db.getPath(),
         undefined,
-        walValve ? () => walValve!.backpressure() : undefined
+        walValve ? () => walValve!.backpressure() : undefined,
+        pool
       );
       this.queries.setMetadata('synthesis_pending', '0');
       this.lastSynthesisAt = Date.now();
       await this.db.runMaintenance();
     } finally {
+      await pool.close();
       if (walValve) { walValve.stop(); await walValve.drain(); }
       if (deferWal) {
         try { this.db.setWalAutocheckpoint(priorAutocheckpoint); } catch { /* connection may be closing */ }
@@ -2393,12 +2434,15 @@ export class CodeGraph {
     // resolver pool's workers needn't each read the project again to do it.
     frameworksCurrent: boolean = false,
     // Run right before the resolver pool starts (see resolveAndPersistBatched).
-    beforePool?: () => void
+    beforePool?: () => void,
+    // A sync's own pool, which the run uses and leaves running.
+    shared?: SyncPool
   ): Promise<ResolutionResult> {
     return this.resolver.resolveAndPersistBatched(onProgress, undefined, onSynthesisProgress, {
       dbPath: this.db.getPath(),
       shareFrameworks: frameworksCurrent,
       beforePool,
+      shared,
       // Bulk-edge-load hooks: on big runs the resolver drops the non-unique
       // edge indexes for the batch loop and recreates them before synthesis
       // (which reads kind-keyed). Concurrent readers (a daemon serving this

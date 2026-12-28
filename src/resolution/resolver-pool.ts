@@ -23,6 +23,8 @@ import { terminateOnceStarted, workerStarted } from '../worker-teardown';
 export interface SynthPassResult {
   edges: Edge[];
   ms: number;
+  /** Files the worker could not read, for a sync to read again later (see trackSynthesisReads). */
+  readFailures?: string[];
 }
 
 export interface ChunkResult {
@@ -39,6 +41,8 @@ interface PoolWorker {
   /** Settles on the worker's first message or its end — see worker-teardown.ts. */
   started: Promise<void>;
   busy: number;
+  /** Its thread has ended, so no `exit` will come any more. */
+  gone: boolean;
 }
 
 /** How long destroy() waits for a worker to exit on 'close' before terminating it. */
@@ -84,9 +88,9 @@ export function nearGatePoolMin(): number {
  * Whether the batch loop starts the pool before its first batch, from the refs
  * it has to settle: 'up-front' at the gate, where it waits for the pool;
  * 'near-gate' in a full index from nearGatePoolMin, where it goes on while the
- * pool boots; null below, where the adaptive check decides mid-run. A sync never
- * starts it near the gate: its workers detect the project's frameworks for
- * themselves, which can read every source file.
+ * pool boots; null below, where the adaptive check decides mid-run. A sync's
+ * sweep of what it re-opened never starts it near the gate: a sync large enough
+ * has its pool running by then (see SyncResolverPool).
  */
 export function poolStartBeforeFirstBatch(total: number, fullIndex: boolean): 'up-front' | 'near-gate' | null {
   if (total >= minRefsForPool()) return 'up-front';
@@ -135,10 +139,9 @@ export function resolveWorkersWorthStarting(projectedMs: number): number {
 
 /**
  * The longest a run that starts the pool before its first batch waits for it, in
- * ms. A full index's workers are up in a second or two; a sync's detect the
- * project's frameworks for themselves, which can read every source file. Past
- * this the run goes on on its own thread, as it would with no pool, and takes the
- * pool up if it does come.
+ * ms. The workers are up in a second or two. Past this the run goes on on its
+ * own thread, as it would with no pool: a full index takes the pool up if it does
+ * come, a sync closes it.
  */
 export const POOL_START_WAIT_MS = 30_000;
 
@@ -172,6 +175,8 @@ export class ResolverPool {
   private failed: Error | null = null;
   /** Fail the workers still starting: a failure is a pool that will never be ready. */
   private failStarts: Array<(err: Error) => void> = [];
+  /** The one teardown, which every caller of destroy() waits for. */
+  private closing: Promise<void> | null = null;
 
   /**
    * Pool size from CPU headroom, memory headroom, and the explicit override.
@@ -287,13 +292,14 @@ export class ResolverPool {
       // to tell: terminating a worker that hasn't said ready exits it with code 1.
       ready.catch(() => undefined);
       this.failStarts.push(readyReject);
-      const pw: PoolWorker = { worker, ready, started, busy: 0 };
+      const pw: PoolWorker = { worker, ready, started, busy: 0, gone: false };
       worker.on('message', (msg: {
         type: string;
         id?: number;
         message?: string;
         edges?: Edge[];
         ms?: number;
+        readFailures?: string[];
         moduleConfigFiles?: string[];
       } & Partial<ChunkResult>) => {
         // Config reads belong to the whole run. A speculative chunk can be
@@ -318,7 +324,7 @@ export class ResolverPool {
           pw.busy--;
           const waiter = this.synthWaiters.get(msg.id);
           this.synthWaiters.delete(msg.id);
-          waiter?.resolve({ edges: msg.edges ?? [], ms: msg.ms ?? 0 });
+          waiter?.resolve({ edges: msg.edges ?? [], ms: msg.ms ?? 0, readFailures: msg.readFailures });
         } else if (msg.type === 'recycled' && msg.id !== undefined) {
           const waiter = this.recycleWaiters.get(msg.id);
           this.recycleWaiters.delete(msg.id);
@@ -344,6 +350,7 @@ export class ResolverPool {
         readyReject(this.failed!);
       });
       worker.on('exit', (code) => {
+        pw.gone = true;
         if (code !== 0) this.fail(new Error(`resolver worker exited with code ${code}`));
         // (Gone before it said ready, it never will. Once it has, this does nothing.)
         readyReject(this.failed ?? new Error('resolver worker exited before it was ready'));
@@ -369,6 +376,31 @@ export class ResolverPool {
   /** Give every worker what the main thread read from the whole project, ahead of any reference it is sent. */
   shareScans(scans: ProjectScans): void {
     for (const pw of this.workers) pw.worker.postMessage({ type: 'scans', scans });
+  }
+
+  /** Whether the pool can still take work: no worker failed, and nothing closed it. */
+  get usable(): boolean {
+    return this.failed === null && this.closing === null;
+  }
+
+  /**
+   * Have every worker drop what it read of the graph. A worker handles its
+   * messages in order, so whatever is sent next is answered from the graph as it
+   * is now.
+   */
+  refresh(): void {
+    for (const pw of this.workers) pw.worker.postMessage({ type: 'refresh' });
+  }
+
+  /**
+   * Turn every worker to a sync's synthesis: it reads the graph as the main
+   * thread's SynthesisStage does, the old synthesized edges hidden and `edges`,
+   * what the stage holds so far, on top. `readRetries` are the files an earlier
+   * synthesis could not read. The workers take synthesis passes only from here:
+   * reopening their connection (recycleWorkers) would drop the overlay.
+   */
+  stageSynthesis(edges: Edge[], readRetries: string[]): void {
+    for (const pw of this.workers) pw.worker.postMessage({ type: 'stage', edges, readRetries });
   }
 
   /** Number of workers — how many passes the synthesis fan-out keeps in flight. */
@@ -484,10 +516,15 @@ export class ResolverPool {
    * worker-teardown.ts). One that hasn't by `closeTimeoutMs` is terminated —
    * but never while it is still starting up: a pool torn down soon after it
    * booted, on a busy machine, can have a worker still loading its modules.
+   * A second call waits for the first.
    */
-  async destroy(closeTimeoutMs = CLOSE_TIMEOUT_MS): Promise<void> {
+  destroy(closeTimeoutMs = CLOSE_TIMEOUT_MS): Promise<void> {
+    return (this.closing ??= this.close(closeTimeoutMs));
+  }
+
+  private async close(closeTimeoutMs: number): Promise<void> {
     await Promise.all(
-      this.workers.map(
+      this.workers.filter((pw) => !pw.gone).map(
         (pw) =>
           new Promise<void>((resolve) => {
             const t = setTimeout(() => {
@@ -501,5 +538,106 @@ export class ResolverPool {
           })
       )
     );
+  }
+}
+
+/**
+ * Nodes from which a sync starts a pool for its synthesis. The passes read the
+ * whole graph whatever the sync changed, so the graph's size is the work. At half
+ * of this a one-file sync ended a second sooner on the pool, for half as much CPU
+ * again.
+ */
+const SYNC_POOL_MIN_NODES = 100_000;
+
+/** Whether a graph of this size is worth starting a pool to synthesize in a sync. */
+export function syncPoolWorthStarting(nodes: number): boolean {
+  return nodes >= SYNC_POOL_MIN_NODES || minRefsForPool() === 0;
+}
+
+/**
+ * The resolver pool of one sync. Its phases (the changed files' references, the
+ * failed ones, the sweep, synthesis) each fit a pool, and none pays for starting
+ * its own: the first that needs one starts this, the others take it as it is. A
+ * pool that failed stays down for the rest of the sync, which goes on on the
+ * main thread.
+ */
+export class SyncResolverPool {
+  /** Config files the workers read, for the index's module-config snapshot. */
+  readonly moduleConfigFiles = new Set<string>();
+  private pool: ResolverPool | null = null;
+  private tried = false;
+  private up = false;
+  /** A list was resolved on it, so its workers hold what they read for that. */
+  private used = false;
+
+  /** `frameworks`: the ones this process detected, so no worker reads the project again to find them. */
+  constructor(
+    private readonly dbPath: string,
+    private readonly projectRoot: string,
+    private readonly frameworks: () => readonly string[]
+  ) {}
+
+  /** Started, and neither failed nor closed since. */
+  get started(): boolean {
+    return this.pool?.usable ?? false;
+  }
+
+  /** Whether the workers are up: work sent now starts now. */
+  get booted(): boolean {
+    return this.up && this.started;
+  }
+
+  /**
+   * The pool, started now if nothing started it before; null when it can't be,
+   * or has failed or been closed. `worth`: how many workers what it is started
+   * for is worth, when that isn't all the machine can carry.
+   */
+  start(worth?: number): ResolverPool | null {
+    if (!this.tried) {
+      this.tried = true;
+      this.pool = ResolverPool.tryCreate(this.dbPath, this.projectRoot, this.frameworks(), worth, undefined, this.moduleConfigFiles);
+      this.pool?.ready().then(() => { this.up = true; }, () => { void this.close(); });
+    }
+    if (this.started) return this.pool;
+    // One that failed with nothing running on it: the workers left hold their memory for no one.
+    void this.close();
+    return null;
+  }
+
+  /**
+   * Before a list: the workers start it with empty caches, as those of a pool of
+   * its own would. An answer kept from the list before can rest on a base class
+   * that was missing then.
+   */
+  beginList(): void {
+    if (this.used) this.pool?.refresh();
+    this.used = true;
+  }
+
+  /**
+   * Whether a list of `count` references is resolved on this pool, which it then
+   * starts. The bar is the same while the pool is running: the workers begin a
+   * list with empty caches, and the main thread, whose are warm, has a C++ list of
+   * 10,000 done before they have filled theirs.
+   */
+  takesList(count: number): boolean {
+    const enough = minRefsForPool() === 0 ? MIN_PARALLEL_BATCH : ADAPTIVE_ENGAGE_MIN_REFS;
+    return count >= enough && this.start() !== null;
+  }
+
+  /** The pool once its workers are up, or null: it was not started, failed, or took longer than POOL_START_WAIT_MS, which closes it. */
+  async settled(): Promise<ResolverPool | null> {
+    const pool = this.tried ? this.start() : null;
+    if (!pool) return null;
+    if (!this.up) await poolStartSettled(pool.ready().then(() => { this.up = true; }));
+    if (this.booted) return pool;
+    void this.close();
+    return null;
+  }
+
+  /** Close the pool for good. Idempotent. */
+  async close(): Promise<void> {
+    this.tried = true;
+    await this.pool?.destroy();
   }
 }
