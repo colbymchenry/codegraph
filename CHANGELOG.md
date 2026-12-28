@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Deeply nested expressions at file scope no longer stop the fallback parser from indexing the rest of the file.
 - When functions share a line and the index records their full column ranges, Explore now shows dynamic calls under the correct function.
 - Explore no longer reports a dynamic call under the wrong function after its source file changes.
 - Liquid templates now follow the right sections and snippets after a theme marker appears or disappears, even when the template itself hasn’t changed.
