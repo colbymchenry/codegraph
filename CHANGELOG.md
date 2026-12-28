@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- On macOS and Linux, Pascal modules with a missing declaration name keep literal backslashes from the filename in their indexed name.
 - The native engine preserves literal backslashes in Unix filenames when displaying file nodes.
 - The TypeScript fallback reader no longer loses calls and later declarations in deeply nested arrow functions assigned to variables.
 - The TypeScript fallback reader now retains calls and later declarations when parameter defaults contain deeply nested functions.
