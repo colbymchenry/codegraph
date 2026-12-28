@@ -43,6 +43,54 @@ function run_global(other_callback) return callback() end
       }
     });
 
+  it('keeps the known default of a parameter as a possible callee (#3927)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-default-'));
+    roots.push(root);
+    fs.writeFileSync(path.join(root, 'main.lua'), `local pump = {}
+
+function pump.step() end
+
+function pump.all(step)
+    step = step or pump.step
+    return step()
+end
+`);
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      const nodes = cg.getNodesInFile('main.lua');
+      const all = nodes.find((n) => n.qualifiedName === 'pump::all')!;
+      const step = nodes.find((n) => n.qualifiedName === 'pump::step')!;
+      expect(cg.getOutgoingEdgesFrom([all.id], ['calls']).map((e) => e.target)).toEqual([step.id]);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('does not use a later or superseded assignment as a parameter default', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-order-'));
+    roots.push(root);
+    fs.writeFileSync(path.join(root, 'main.lua'), `local pump = {}
+function pump.step() end
+function early(step)
+    step()
+    step = step or pump.step
+end
+function changed(step, other)
+    step = step or pump.step
+    step = other
+    return step()
+end
+`);
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      const callers = cg.getNodesInFile('main.lua').filter((n) => n.name === 'early' || n.name === 'changed');
+      expect(callers).toHaveLength(2);
+      expect(cg.getOutgoingEdgesFrom(callers.map((n) => n.id), ['calls'])).toEqual([]);
+    } finally {
+      cg.close();
+    }
+  });
+
   it('are invisible outside their file; globals are not', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-local-'));
     roots.push(root);

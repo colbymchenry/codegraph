@@ -3008,6 +3008,48 @@ const LUA_GLOBAL_FUNCTIONS: ReadonlySet<string> = new Set([
 const LUA_REQUIRE_ALIAS = /^(?:require|[A-Za-z_]\w*(?:[Rr]equire|_module|[Ii]mport))\s*\(?\s*(["'])([^"']+)\1\s*\)?((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
 const LUA_NAME_ALIAS = /^([A-Za-z_]\w*)((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
 
+/** An assignment can give a parameter a known callee, e.g. LuaSocket's
+ * `step = step or pump.step`. Only consider writes in this function before
+ * the call. An unknown later write supersedes a known default. */
+function luaParameterCall(ref: UnresolvedRef, fn: Node, context: ResolutionContext): ResolvedRef | null {
+  const { filePath: file, referenceName: name } = ref;
+  const writes = fileScan(context, `lua-param-writes\0${file}`, () => {
+    const byBinding = new Map<string, { line: number; value: string }[]>();
+    const lines = context.getFileLines?.(file) ?? linesOf(context.readFile(file) ?? '');
+    const { around } = luaFileLocals(file, context);
+    for (let i = 0; i < lines.length; i++) {
+      const owner = around[i + 1];
+      if (!owner) continue;
+      const m = /^\s*(?:local\s+)?([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$/.exec(lines[i]!);
+      if (!m) continue;
+      const key = `${owner.id}\0${m[1]}`;
+      let list = byBinding.get(key);
+      if (!list) byBinding.set(key, (list = []));
+      list.push({ line: i + 1, value: m[2]!.split('--', 1)[0]!.trim().replace(/;$/, '').trim() });
+    }
+    return byBinding;
+  }).get(`${fn.id}\0${name}`);
+  if (!writes) return null;
+  let low = 0, high = writes.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (writes[mid]!.line < ref.line) low = mid + 1;
+    else high = mid;
+  }
+  if (!low) return null;
+  const write = writes[low - 1]!;
+  const fallback = /^([A-Za-z_]\w*)\s+or\s+(.+)$/.exec(write.value);
+  const rhs = fallback?.[1] === name ? fallback[2]! : write.value;
+  const named = LUA_NAME_ALIAS.exec(rhs);
+  if (!named || rhs === name) return null;
+  const parts = [named[1]!, ...luaMembers(named[2]!)];
+  const qualified = parts.join('::');
+  const targets = nodesNamed(context, file, parts[parts.length - 1]!).filter((n) =>
+    (n.kind === 'function' || n.kind === 'method') && n.qualifiedName === qualified);
+  if (targets.length !== 1) return null;
+  return { original: ref, targetNodeId: targets[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' };
+}
+
 /**
  * A bare Lua call through a `local` alias, followed to what the alias names:
  *
@@ -39661,7 +39703,9 @@ function matchReferenceInner(
     // function whose declaration and call are on the same line (#3927).
     const caller = context.getNodeById?.(ref.fromNodeId);
     if (ref.language === 'lua' && (caller?.kind === 'function' || caller?.kind === 'method') &&
-        caller.signature?.slice(1, -1).split(',').some((p) => p.trim() === ref.referenceName)) return null;
+        caller.signature?.slice(1, -1).split(',').some((p) => p.trim() === ref.referenceName)) {
+      return luaParameterCall(ref, caller, context);
+    }
     const aliased = luaAliasTarget(ref, context);
     if (aliased !== undefined) return aliased;
     // `ipairs(t)` is Lua's, unless the file defines its own: telescope's 122
