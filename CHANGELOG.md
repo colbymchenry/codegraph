@@ -124,6 +124,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
 - Looking up a function again right after an edit no longer shows another function’s code under its name.
 - Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
+- In Python, a class whose base is a name the file assigns or a function takes as a parameter (`Base = declarative_base()`, `def build(Base):`) is no longer shown as extending an unrelated class of that name in another file; re-index such projects to pick it up. (#3917)
 
 ## [1.6.7] - 2026-11-30
 

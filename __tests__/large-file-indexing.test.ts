@@ -103,6 +103,18 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(cg!.getOutgoingEdges(last.id).filter((e) => e.kind === 'decorates')).toHaveLength(1);
   });
 
+  it('a Python file of classes, each on a base of its own name: what the file binds is read once', async () => {
+    // Every third base is bound to something else, the rest only by the star import.
+    const { text, count } = fill(0.6 * MB, (i) => `${i % 3 ? '' : `Base${i} = make(${i})\n`}class Kid${i}(Base${i}):\n    def run(self):\n        return ${i}\n\n`,
+      'from bases import *\n\n');
+    const bases = Array.from({ length: count }, (_, i) => `class Base${i}:\n    pass\n`).join('\n');
+    expect(await index({ 'big.py': text, 'bases.py': bases })).toBeLessThan(ALLOWED_MS);
+    const parents = (i: number) => cg!.getOutgoingEdges(named('big.py', `Kid${i}`).id).filter((e) => e.kind === 'extends').map((e) => cg!.getNode(e.target)!.name);
+    const last = count - 1 - ((count - 1) % 3);
+    expect(parents(last)).toEqual([]);
+    expect(parents(last - 1)).toEqual([`Base${last - 1}`]);
+  });
+
   it('a Python table of rows, one statement: a lambda or a comprehension binds its own name on the row it is on', async () => {
     const rows = fill(0.6 * MB, (i) => `    ("name${i}", ${i}, helper(${i})),\n`).text;
     const text = [

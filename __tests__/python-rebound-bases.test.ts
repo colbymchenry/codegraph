@@ -1,0 +1,171 @@
+/**
+ * A Python base is what the file binds its name to (#3917): `class User(Base)`
+ * after `Base = declarative_base()`, or in `def build(Base):`, extends no class
+ * of another file that happens to be named `Base`. A name that could hold that
+ * class, or that the file doesn't bind, keeps its link.
+ */
+import { describe, it, expect, afterAll, beforeAll } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { CodeGraph } from '../src';
+
+const LINKED = 'lib/storage.py:Base';
+
+/** What the file holds before `class Sub(Base)`, or all of it, and whether `Sub` extends lib/storage.py's `Base`. */
+const REBOUND: Record<string, string> = {
+  call: 'from orm import declarative_base\n\nBase = declarative_base()\n\nclass Sub(Base):\n    pass\n',
+  other_class: 'class Row:\n    pass\n\nBase = Row\n\nclass Sub(Base):\n    pass\n',
+  parameter: 'def build(Base):\n    class Sub(Base):\n        pass\n    return Sub\n',
+  wrapped_parameter: 'def build(\n    name,\n    Base=None,\n):\n    class Sub(Base):\n        pass\n    return Sub\n',
+  local: 'def build(make):\n    Base = make()\n    class Sub(Base):\n        pass\n    return Sub\n',
+  closure: 'def build(make):\n    Base = make()\n    def inner():\n        class Sub(Base):\n            pass\n        return Sub\n    return inner\n',
+  method_local: 'class T:\n    def test(self):\n        Base = self.make()\n        class Sub(Base):\n            pass\n',
+  in_a_string: 'Base = make(name="Base")\n\nclass Sub(Base):\n    pass\n',
+  subscripted: 'Base = make()\n\nclass Sub(Base[int]):\n    pass\n',
+  tuple: 'engine, (Base, x) = setup()\n\nclass Sub(Base):\n    pass\n',
+  annotated: 'Base: type = make()\n\nclass Sub(Base):\n    pass\n',
+  with_target: 'with registry() as Base:\n    class Sub(Base):\n        pass\n',
+  loop_target: 'for Base in bases():\n    class Sub(Base):\n        pass\n',
+  walrus: 'if (Base := make()):\n    class Sub(Base):\n        pass\n',
+  one_line_if: 'if x: Base = make()\nelse: Base = other()\n\nclass Sub(Base):\n    pass\n',
+  after_star: 'from sqlalchemy import *\n\nBase = declarative_base()\n\nclass Sub(Base):\n    pass\n',
+  main_block: 'if __name__ == "__main__":\n    Base = make()\n    class Sub(Base):\n        pass\n',
+  class_body: 'class Outer:\n    Base = make()\n    class Sub(Base):\n        pass\n',
+  global_name: 'def setup():\n    global Base\n    Base = make()\n\ndef build():\n    class Sub(Base):\n        pass\n',
+  nonlocal_name: 'def build(make):\n    def fill():\n        nonlocal Base\n        Base = make()\n    def use():\n        class Sub(Base):\n            pass\n    return fill, use\n',
+  other_function_imports: 'def one():\n    from lib.storage import Base\n    return Base\n\ndef two(make):\n    Base = make()\n    class Sub(Base):\n        pass\n',
+  after_text: 'def build(make):\n    Base = make()\n    sql = """\nselect Base\nfrom t\n"""\n    class Sub(Base):\n        pass\n',
+  outside_attribute: 'from django.db import models\n\nBase = models.Base\n\nclass Sub(Base):\n    pass\n',
+  an_instance: 'import lib.storage\n\nBase = make(lib.storage.Base())\n\nclass Sub(Base):\n    pass\n',
+  decorated: 'Base = make()\n\n@register\n@other(1)\nclass Sub(Base):\n    pass\n',
+  crlf: 'Base = make()\r\n\r\nclass Sub(Base):\r\n    pass\r\n',
+};
+
+const KEPT: Record<string, string> = {
+  imported: 'from lib.storage import Base\n\nclass Sub(Base):\n    pass\n',
+  attribute: 'import lib.storage as storage\n\nBase = storage.Base\n\nclass Sub(Base):\n    pass\n',
+  chained: 'from lib import storage\n\n_B = Base = storage.Base\n\nclass Sub(Base):\n    pass\n',
+  tuple: 'from lib import storage\n\nRow, Base = storage.Row, storage.Base\n\nclass Sub(Base):\n    pass\n',
+  wrapped: 'from lib import storage\n\nBase = (\n    storage.Base\n)\n\nclass Sub(Base):\n    pass\n',
+  annotated: 'from lib import storage\n\nBase: type[object] = storage.Base\n\nclass Sub(Base):\n    pass\n',
+  either: 'from lib import storage\n\nBase = make() if x else storage.Base\n\nclass Sub(Base):\n    pass\n',
+  two_branches: 'from lib import storage\n\nif x:\n    Base = make()\nelse:\n    Base = storage.Base\n\nclass Sub(Base):\n    pass\n',
+  imported_module: 'import importlib\n\nBase = importlib.import_module("lib.storage").Base\n\nclass Sub(Base):\n    pass\n',
+  local_of_an_import: 'from lib.storage import Base\n\nclass T:\n    def fixture(self):\n        Base = super().fixture()\n        class Sub(Base):\n            pass\n',
+  default: 'from lib import storage\n\ndef build(Base=storage.Base):\n    class Sub(Base):\n        pass\n',
+  alias: 'from lib.storage import Base as _Base\n\nBase = _Base\n\nclass Sub(Base):\n    pass\n',
+  by_string: 'Base = import_string("lib.storage.Base")\n\nclass Sub(Base):\n    pass\n',
+  get_attribute: 'from lib import storage\n\nBase = getattr(storage, "Base")\n\nclass Sub(Base):\n    pass\n',
+  fallback: 'try:\n    from lib.storage import Base\nexcept ImportError:\n    Base = object\n\nclass Sub(Base):\n    pass\n',
+  one_line_try: 'try: from lib.storage import Base\nexcept ImportError: Base = object\n\nclass Sub(Base):\n    pass\n',
+  star: 'from lib.storage import *\n\nclass Sub(Base):\n    pass\n',
+  unbound: 'class Sub(Base):\n    pass\n',
+  bound_later: 'from lib.storage import *\n\nclass Sub(Base):\n    pass\n\nBase = None\n',
+  comprehension: 'from lib import storage\n\nBase = storage.Base\n\ndef build(xs):\n    names = [Base for Base in xs]\n    class Sub(Base):\n        pass\n',
+  lambda_parameter: 'from lib.storage import *\n\nf = lambda Base: Base\n\nclass Sub(Base):\n    pass\n',
+  keyword: 'from lib.storage import *\n\nmake(Base=1)\nd = dict(\n    Base=2,\n)\n\nclass Sub(Base):\n    pass\n',
+  stored_into: 'from lib.storage import *\n\nBase.name = 1\nregistry[Base] = 2\n\nclass Sub(Base):\n    pass\n',
+  outer_class_body: 'from lib.storage import *\n\nclass Outer:\n    Base = make()\n    def build(self):\n        class Sub(Base):\n            pass\n',
+  class_body: 'from lib import storage\n\nBase = make()\n\nclass Outer:\n    Base = storage.Base\n    class Sub(Base):\n        pass\n',
+  docstring: '"""\nBase = make()\n"""\nfrom lib.storage import *\n\nclass Sub(Base):\n    pass\n',
+  qualified: 'import lib.storage\n\nBase = make()\n\nclass Sub(lib.storage.Base):\n    pass\n',
+};
+
+const FILES: Record<string, string> = {
+  'lib/__init__.py': '',
+  'lib/storage.py': 'class Row:\n    pass\n\n\nclass Base:\n    @classmethod\n    def make(cls):\n        return cls()\n',
+  'lib/other.py': 'class Other:\n    @classmethod\n    def make(cls):\n        return cls()\n',
+  'accounts/models.py': 'class User:\n    pass\n',
+  'accounts/staff.py': 'from django.contrib.auth import get_user_model\n\nUser = get_user_model()\n\n\nclass Staff(User):\n    pass\n',
+  'app/calls.py': 'from orm import declarative_base\nfrom lib import storage\n\nBase = declarative_base()\n\n\nclass Rebound(Base):\n    pass\n\n\nclass Mine(storage.Base):\n    pass\n\n\ndef through_a_rebound():\n    Rebound.make()\n\n\ndef through_the_project():\n    Mine.make()\n',
+};
+for (const [name, text] of Object.entries(REBOUND)) FILES[`rebound/${name}.py`] = text;
+for (const [name, text] of Object.entries(KEPT)) FILES[`kept/${name}.py`] = text;
+
+let root = '';
+let cg: CodeGraph;
+
+const write = (rel: string, content: string): void => {
+  fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+  fs.writeFileSync(path.join(root, rel), content);
+};
+
+beforeAll(async () => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-py-rebound-bases-'));
+  for (const [rel, content] of Object.entries(FILES)) write(rel, content);
+  cg = await CodeGraph.init(root, { index: true });
+});
+
+afterAll(() => {
+  cg?.close();
+  if (root) fs.rmSync(root, { recursive: true, force: true });
+});
+
+const bases = (file: string, name: string): string[] => {
+  const node = cg.getNodesInFile(file).find((n) => n.name === name && n.kind === 'class')!;
+  expect(node, `${file} ${name}`).toBeDefined();
+  return cg.getOutgoingEdges(node.id).filter((e) => e.kind === 'extends').map((e) => {
+    const target = cg.getNode(e.target)!;
+    return `${target.filePath}:${target.name}`;
+  });
+};
+
+const calls = (file: string, fn: string): string[] => {
+  const node = cg.getNodesInFile(file).find((n) => n.name === fn && n.kind === 'function')!;
+  return cg.getOutgoingEdges(node.id).filter((e) => e.kind === 'calls')
+    .map((e) => cg.getNode(e.target)!).filter((n) => n.kind === 'method').map((n) => n.qualifiedName);
+};
+
+describe('a Python base the file binds itself', () => {
+  // The file has a `Base` of its own, so in a project apart: elsewhere the name has one class.
+  it('is no class of another file where another function declares one', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-py-rebound-own-'));
+    fs.writeFileSync(path.join(dir, 'storage.py'), 'class Base:\n    pass\n');
+    fs.writeFileSync(path.join(dir, 'nested.py'),
+      'def one(make):\n    class Base:\n        pass\n    return make(cls=Base)\n\n\ndef two(make):\n    Base = make()\n    class Sub(Base):\n        pass\n');
+    fs.writeFileSync(path.join(dir, 'shadowed.py'),
+      'from storage import Base\n\n\ndef build():\n    class Base:\n        pass\n    class Sub(Base):\n        pass\n');
+    const own = await CodeGraph.init(dir, { index: true });
+    try {
+      const parents = (file: string, name: string) => own.getOutgoingEdges(own.getNodesInFile(file).find((n) => n.name === name && n.kind === 'class')!.id)
+        .filter((e) => e.kind === 'extends').map((e) => own.getNode(e.target)!.filePath);
+      expect(parents('nested.py', 'Sub')).not.toContain('storage.py');
+      expect(parents('shadowed.py', 'Sub')).not.toContain('storage.py');
+    } finally {
+      own.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(Object.keys(REBOUND))('is no class of another file: %s', (name) => {
+    expect(bases(`rebound/${name}.py`, 'Sub')).not.toContain(LINKED);
+  });
+
+  it.each(Object.keys(KEPT))('keeps the class it can hold: %s', (name) => {
+    expect(bases(`kept/${name}.py`, 'Sub')).toEqual([LINKED]);
+  });
+
+  it("keeps the project's user class behind Django's get_user_model()", () => {
+    expect(bases('accounts/staff.py', 'Staff')).toEqual(['accounts/models.py:User']);
+  });
+
+  // `make` is on two classes, so no lone candidate picks one.
+  it('is not where a call through the class goes', () => {
+    expect(calls('app/calls.py', 'through_a_rebound')).toEqual([]);
+    expect(calls('app/calls.py', 'through_the_project')).toEqual(['Base::make']);
+  });
+
+  it('is read again when an edit adds or removes the binding', async () => {
+    const plain = 'from lib.storage import *\n\n\nclass Sub(Base):\n    pass\n';
+    write('app/edited.py', plain);
+    await cg.sync();
+    expect(bases('app/edited.py', 'Sub')).toEqual([LINKED]);
+    write('app/edited.py', plain.replace('\n\n\n', '\n\nBase = make()\n\n\n'));
+    await cg.sync();
+    expect(bases('app/edited.py', 'Sub')).toEqual([]);
+    write('app/edited.py', plain);
+    await cg.sync();
+    expect(bases('app/edited.py', 'Sub')).toEqual([LINKED]);
+  });
+});
