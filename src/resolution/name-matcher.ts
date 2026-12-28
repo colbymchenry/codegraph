@@ -37697,11 +37697,17 @@ const TS_NAMED_TYPE_KINDS = new Set<string>([...TS_MEMBER_OWNER_KINDS, 'type_ali
 const TS_PARAMETER_PROPERTY_MODIFIERS = new Set(['public', 'private', 'protected', 'readonly', 'override']);
 const TS_BRACKETS: ReadonlyMap<string, string> = new Map([['<', '>'], ['(', ')'], ['[', ']'], ['{', '}']]);
 
-/** The tokens of a TS type or parameter list, a string literal being one; null when a string can't be read (an escape, a template). */
+/** The tokens of TS code, comments left out; a string literal is one, and a quote alone is one that can't be read (an escape, a template). */
+function tsTokens(text: string): string[] {
+  return stripCommentsForRegex(text, 'typescript').match(/[\w$#]+(?:\.[\w$]+)*|'[^'\\\n]*'|"[^"\\\n]*"|=>|\S/g) ?? [];
+}
+
+const tsUnreadable = (tokens: readonly string[]): boolean => tokens.some((t) => t === "'" || t === '"' || t === '`');
+
+/** tsTokens of a TS type or parameter list, or null when a string in it can't be read. */
 function tsTypeTokens(text: string): string[] | null {
-  if (text.length > TS_KEPT_TYPE_LENGTH) return null;
-  const tokens = stripCommentsForRegex(text, 'typescript').match(/[\w$#]+(?:\.[\w$]+)*|'[^'\\\n]*'|"[^"\\\n]*"|=>|\S/g) ?? [];
-  return tokens.some((t) => t === "'" || t === '"' || t === '`') ? null : tokens;
+  const tokens = text.length > TS_KEPT_TYPE_LENGTH ? null : tsTokens(text);
+  return tokens && !tsUnreadable(tokens) ? tokens : null;
 }
 
 /** The index of the token that closes the bracket at `open`, each bracket by its own kind, or -1. */
@@ -37716,6 +37722,17 @@ function tsClosingToken(tokens: readonly string[], open: number): number {
     }
   }
   return -1;
+}
+
+/** Whether `name` may be a type parameter of the class or alias `owner`: where one is written in its list, or the list can't be read. */
+function tsMayBeTypeParameter(owner: Node, name: string, context: ResolutionContext): boolean {
+  const lines = context.getFileLines?.(owner.filePath) ?? context.readFile(owner.filePath)?.split(/\r?\n/) ?? [];
+  const head = lines.slice(owner.startLine - 1, owner.startLine - 1 + TS_CLASS_HEAD_LINES).join('\n');
+  const tokens = tsTokens(head.slice(0, TS_KEPT_TYPE_LENGTH));
+  const open = tokens.findIndex((t, i) => t === owner.name && /^(?:class|type)$/.test(tokens[i - 1] ?? '')) + 1;
+  if (open > 0 && tokens[open] !== '<') return false;
+  const list = open > 0 ? tokens.slice(open, tsClosingToken(tokens, open) + 1) : [];
+  return list.length === 0 || tsUnreadable(list) || list.some((t, i) => t === name && /^(?:[<,]|in|out|const)$/.test(list[i - 1]!));
 }
 
 /** The members named `name` of the class `cls`, by its lines too: a file may hold two classes of one name. */
@@ -37761,6 +37778,21 @@ function tsDeclaredFieldType(cls: Node, field: string, context: ResolutionContex
 }
 
 /**
+ * Whether the barrel `file` exports `name` straight from the file that declares `node`: by the clause that names it,
+ * or else by an `export *` that can't be taken for another: the barrel imports nothing it could export under the
+ * name instead, and the line is its only one or the file exports `node` as `name`.
+ */
+function tsBarrelLeadsTo(file: string, name: string | undefined, node: Node, context: ResolutionContext): boolean {
+  const all = context.getReExports?.(file, node.language) ?? [];
+  const leads = (r: { source: string }): boolean => context.resolveModuleFile?.(r.source, file, node.language) === node.filePath;
+  const clause = all.find((r) => r.kind !== 'wildcard' && r.exportedName === name);
+  if (clause) return leads(clause);
+  const stars = all.filter((r) => r.kind === 'wildcard');
+  return !context.getImportMappings?.(file, node.language)?.length &&
+    (stars.length === 1 || (node.isExported === true && node.name === name)) && stars.some(leads);
+}
+
+/**
  * What the TS type `tokens` write in the file of `owner`, a class or an
  * alias, keeps: a class or interface, an alias of one, one of
  * TS_KEEPING_TYPES over such a type, or an intersection whose every part is
@@ -37773,7 +37805,7 @@ function tsKeptType(tokens: readonly string[], owner: Node, ref: UnresolvedRef, 
   const importOf = (name: string) =>
     context.getImportMappings?.(owner.filePath, owner.language)?.find((m) => m.localName === name.split('.')[0]);
   const named = (written: string): TsKeptType | null => {
-    if (importAliases.has(written.split('.')[0]!) || tsClassTypeParameter(owner, written, context, true)) return null;
+    if (importAliases.has(written.split('.')[0]!) || tsMayBeTypeParameter(owner, written, context)) return null;
     let declared = { filePath: owner.filePath, name: written };
     const binding = importOf(written);
     if (binding) {
@@ -37783,7 +37815,8 @@ function tsKeptType(tokens: readonly string[], owner: Node, ref: UnresolvedRef, 
       if (!node || !module) return null;
       // Through one barrel, which is recorded; a sync wouldn't see one behind it change.
       if (module !== node.filePath) {
-        if (!context.getReExports?.(module, owner.language).some((r) => context.resolveModuleFile?.(r.source, module, owner.language) === node.filePath)) return null;
+        const name = binding.isNamespace ? written.split('.')[1] : binding.isDefault ? 'default' : binding.exportedName;
+        if (!tsBarrelLeadsTo(module, name, node, context)) return null;
         read.from.push(module);
       }
       declared = node;
@@ -37942,12 +37975,11 @@ const TS_CLASS_HEAD_LINES = 24;
  * `>`, over several lines and through constraints and defaults that hold
  * braces (`<T extends { id: string }>`). A list whose `>` is not found reads
  * as declaring `name`: a caller drops the type rather than take a parameter
- * for a project class. `pastComments` reads a list with comments in it.
+ * for a project class.
  */
-function tsClassTypeParameter(cls: Node, name: string, context: ResolutionContext, pastComments = false): boolean {
+function tsClassTypeParameter(cls: Node, name: string, context: ResolutionContext): boolean {
   const lines = context.getFileLines?.(cls.filePath) ?? context.readFile(cls.filePath)?.split(/\r?\n/) ?? [];
-  let head = lines.slice(cls.startLine - 1, cls.startLine - 1 + TS_CLASS_HEAD_LINES).join('\n');
-  if (pastComments) head = stripCommentsForRegex(head.slice(0, TS_KEPT_TYPE_LENGTH), 'typescript');
+  const head = lines.slice(cls.startLine - 1, cls.startLine - 1 + TS_CLASS_HEAD_LINES).join('\n');
   const open = new RegExp(`\\b(?:class|interface|type)\\s+${escapeRegExp(cls.name)}\\s*<`).exec(head);
   if (!open) return false;
   // The parameters between the `<` after the name and its own `>`, split

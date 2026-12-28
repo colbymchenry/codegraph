@@ -196,6 +196,10 @@ export class Unmodified { constructor(svc: Pick<Svc, 'run'>) {} go() { return th
 export class Static { static svc: Pick<Svc, 'run'>; go() { return this.svc.run(); } }
 export class Bound<Svc> { constructor(private svc: Pick<Svc, 'run'>) {} go() { return this.svc.run(); } }
 export class Commented</* its own */ Svc extends { run(): void }> { constructor(private svc: Pick<Svc, 'run'>) {} go() { return this.svc.run(); } }
+export class Quoted<T extends '>', Svc extends { run(): void }> { constructor(private svc: Pick<Svc, 'run'>) {} go() { return this.svc.run(); } }
+type Narrow<in out Svc extends { run(): void }> = Pick<Svc, 'run'>;
+export class Varied { constructor(private svc: Narrow<Other>) {} go() { return this.svc.run(); } }
+export class Bounded<const T extends Svc = Svc> { constructor(private svc: Pick<Svc, 'run'>) {} go() { return this.svc.run(); } }
 export class Parent { protected svc: Pick<Svc, 'run'>; }
 export class Child extends Parent { svc = { run() {} }; go() { return this.svc.run(); } }
 export function scope() {
@@ -210,7 +214,7 @@ export function other() {
 }
 `,
     });
-    expect(callsByClass(cg, 'use.ts')).toEqual({ Param: [], Unmodified: [], Static: [], Bound: [], Commented: [], Parent: [], Child: [], Inner: [], Twin: [] });
+    expect(callsByClass(cg, 'use.ts')).toEqual({ Param: [], Unmodified: [], Static: [], Bound: [], Commented: [], Quoted: [], Varied: [], Bounded: [RUN], Parent: [], Child: [], Inner: [], Twin: [] });
   });
 
   it('follows the import between two classes of one name', async () => {
@@ -249,6 +253,29 @@ export function other() {
     write(barrel.root, { 'barrel.ts': "export { Narrow } from './two';\n" });
     await barrel.cg.sync();
     expect(callsByClass(barrel.cg, 'use.ts').A).toEqual(['svc.ts:Other::run']);
+
+    // The barrel leads to the alias's file, but for another name.
+    const barrels = {
+      Named: "export { Narrow } from './behind';\nexport { foo } from './one';\n",
+      Starred: "export * from './behind';\nexport { foo } from './one';\n",
+      Imported: "import { Narrow } from './behind';\nexport { Narrow };\nexport * from './one';\n",
+      Renaming: "export * from './renamed';\nexport * from './hidden';\n",
+      Direct: "export { Narrow } from './one';\nexport * from './behind';\n",
+      Stars: "export * from './svc';\nexport * from './one';\n",
+    };
+    const several = await indexProject({
+      'svc.ts': SVC, 'one.ts': alias('Svc') + 'export const foo = 1;\n',
+      'hidden.ts': "import { Svc } from './svc';\ntype Narrow = Pick<Svc, 'run'>;\nexport { Narrow as Shown };\n",
+      'behind.ts': "export { Narrow } from './one';\n",
+      ...Object.fromEntries(Object.entries(barrels).flatMap(([name, text]) => [
+        [`${name}/index.ts`, text.replaceAll("'./", "'../")],
+        [`${name}/use.ts`, `import { Narrow } from './index';\n${holders({ [name]: 'Narrow' })}`],
+      ])),
+      'renamed.ts': "export { Shown as Narrow } from './hidden';\n",
+    });
+    for (const name of Object.keys(barrels)) {
+      expect(callsByClass(several.cg, `${name}/use.ts`)[name], name).toEqual(name === 'Direct' || name === 'Stars' ? [RUN] : []);
+    }
 
     const own = (body: string) => `export class Base { run() {} }\nexport class Svc extends Base { ${body} }\n`;
     const { cg, root } = await indexProject({ 'svc.ts': own('stop() {}'), 'use.ts': `import { Svc } from './svc';\n${holders({ A: 'Partial<Svc>' })}` });
