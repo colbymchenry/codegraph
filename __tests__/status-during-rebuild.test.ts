@@ -11,14 +11,97 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
+import { once } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { Worker } from 'worker_threads';
 import { CodeGraph } from '../src';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
+import { tryAcquireWriterLock } from '../src/mcp/writer-lock';
+import { terminateOnceStarted, workerStarted } from '../src/worker-teardown';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
+const FRESHNESS_WORKER = path.resolve(__dirname, '../dist/mcp/index-freshness-worker.js');
+const DIST_INDEX = path.resolve(__dirname, '../dist/index.js');
+
+type FreshnessBarrier = 'before open' | 'after open' | 'before publishing';
+
+/** Observe the built worker, pausing a real measurement when a rebuild must take over. */
+async function readMcpCounts(
+  root: string,
+  transition?: { at: FreshnessBarrier; rebuild?: () => void },
+): Promise<unknown> {
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  const worker = transition ? new Worker(`
+    const { parentPort, workerData } = require('worker_threads');
+    const cg = require(workerData.index).default;
+    const pause = at => {
+      if (workerData.at !== at) return;
+      parentPort.postMessage({ type: 'barrier', at });
+      if (Atomics.wait(workerData.gate, 0, 0, 15_000) === 'timed-out') {
+        throw new Error('The rebuild did not reach the barrier');
+      }
+    };
+    const open = cg.openSync;
+    cg.openSync = function (...args) {
+      pause('before open');
+      const graph = open.apply(this, args);
+      pause('after open');
+      return graph;
+    };
+    const close = cg.prototype.close;
+    cg.prototype.close = function (...args) {
+      close.apply(this, args);
+      pause('before publishing');
+    };
+    require(workerData.file);
+  `, {
+    eval: true,
+    workerData: { root, at: transition.at, gate, index: DIST_INDEX, file: FRESHNESS_WORKER },
+  }) : new Worker(FRESHNESS_WORKER, { workerData: { root } });
+  const loaded = workerStarted(worker);
+  const messages: Array<{ type: string; at?: FreshnessBarrier; counts?: unknown }> = [];
+  let transitionError: unknown;
+  worker.on('message', message => {
+    messages.push(message);
+    if (message.type === 'barrier' && transition) {
+      try {
+        transition.rebuild?.();
+      } catch (error) {
+        transitionError = error;
+      } finally {
+        Atomics.store(gate, 0, 1);
+        Atomics.notify(gate, 0);
+      }
+    }
+  });
+  const exited = once(worker, 'exit');
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const [code] = await Promise.race([
+      exited,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('The freshness worker did not exit')), 10_000);
+      }),
+    ]);
+    if (transitionError) throw transitionError;
+    expect(code).toBe(0);
+    expect(messages.map(message => message.type)).toEqual(
+      transition?.rebuild ? ['loaded', 'barrier', 'counts'] : ['loaded', 'counts'],
+    );
+    if (transition?.rebuild) expect(messages[1]?.at).toBe(transition.at);
+    return messages.at(-1)?.counts;
+  } finally {
+    clearTimeout(timer);
+    if (worker.threadId !== -1) await terminateOnceStarted(worker, loaded);
+  }
+}
+
+function schema(conn: DatabaseConnection): unknown[] {
+  return conn.getDb().prepare('SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name').all();
+}
 
 function runStatus(cwd: string, json: boolean): string {
   return execFileSync(process.execPath, [BIN, 'status', ...(json ? ['--json'] : [])], {
@@ -183,6 +266,188 @@ describe('codegraph status during an index rebuild (#2913)', () => {
     const atRest = runStatus(dir, false);
     expect(atRest).toContain('1 references from an interrupted run are awaiting resolution');
     expect(atRest).toContain('re-index to pick up');
+  });
+
+  describe('MCP freshness worker', () => {
+    function startRebuild(writer: DatabaseConnection, locks: Array<'writer.pid' | 'rebuild.pid'>): unknown[] {
+      for (const lock of locks) {
+        expect(tryAcquireWriterLock(dir, 'rebuild', lock).kind).toBe('acquired');
+      }
+      writer.beginBulkEdgeLoad();
+      return schema(writer);
+    }
+
+    it.each(['rebuild.pid', 'writer.pid'] as const)(
+      'leaves an active bulk load alone when it sees %s',
+      async (lock) => {
+        const writer = DatabaseConnection.open(dbPath);
+        try {
+          const complete = schema(writer);
+          const during = startRebuild(writer, [lock]);
+          expect(during.length).toBeLessThan(complete.length);
+          const lockPath = path.join(dir, '.codegraph', lock);
+          const marker = fs.readFileSync(lockPath, 'utf8');
+          const ignore = path.join(dir, '.codegraph', '.gitignore');
+          fs.unlinkSync(ignore);
+
+          const counts = await readMcpCounts(dir, { at: 'before open' });
+          expect(schema(writer)).toEqual(during);
+          expect(fs.existsSync(ignore)).toBe(false);
+          expect(fs.readFileSync(lockPath, 'utf8')).toBe(marker);
+          expect(counts).toBeNull();
+
+          const ids = writer.getDb().prepare("SELECT id FROM nodes WHERE kind = 'function' ORDER BY start_line").all() as Array<{ id: string }>;
+          expect(ids).toHaveLength(2);
+          new QueryBuilder(writer.getDb()).insertEdges([{ source: ids[0]!.id, target: ids[1]!.id, kind: 'references' }]);
+          await writer.endBulkEdgeLoad();
+          expect(schema(writer)).toEqual(complete);
+        } finally {
+          writer.close();
+        }
+      },
+    );
+
+    it.each(['before open', 'after open', 'before publishing'] as const)(
+      'discards counts when a rebuild starts %s',
+      async (at) => {
+        const writer = DatabaseConnection.open(dbPath);
+        try {
+          const complete = schema(writer);
+          const ignore = path.join(dir, '.codegraph', '.gitignore');
+          let during: unknown[] | undefined;
+          const counts = await readMcpCounts(dir, {
+            at,
+            rebuild: () => {
+              fs.rmSync(ignore);
+              during = startRebuild(writer, ['rebuild.pid', 'writer.pid']);
+            },
+          });
+          expect(during?.length).toBeLessThan(complete.length);
+          expect(schema(writer)).toEqual(during);
+          expect(fs.existsSync(ignore)).toBe(false);
+          expect(counts).toBeNull();
+          await writer.endBulkEdgeLoad();
+          expect(schema(writer)).toEqual(complete);
+        } finally {
+          writer.close();
+        }
+      },
+    );
+
+    it('does not recover an interrupted bulk load or repair a missing ignore file while idle', async () => {
+      const writer = DatabaseConnection.open(dbPath);
+      let during: unknown[];
+      try {
+        const complete = schema(writer);
+        writer.beginBulkNodeLoad();
+        writer.beginBulkEdgeLoad();
+        during = schema(writer);
+        expect(during.length).toBeLessThan(complete.length);
+      } finally {
+        writer.close();
+      }
+      const ignore = path.join(dir, '.codegraph', '.gitignore');
+      fs.unlinkSync(ignore);
+
+      expect(await readMcpCounts(dir)).toEqual({ added: 0, modified: 0, removed: 0 });
+      const observed = DatabaseConnection.open(dbPath, { readOnly: true });
+      try {
+        expect(schema(observed)).toEqual(during);
+        expect(fs.existsSync(ignore)).toBe(false);
+      } finally {
+        observed.close();
+      }
+    });
+
+    it('reports unknown when the files table is missing and leaves the partial schema alone', async () => {
+      const writer = DatabaseConnection.open(dbPath);
+      try {
+        writer.beginBulkEdgeLoad();
+        const db = writer.getDb();
+        db.exec('PRAGMA foreign_keys = OFF; DROP TABLE files');
+        const during = schema(writer);
+        expect(await readMcpCounts(dir)).toBeNull();
+        expect(schema(writer)).toEqual(during);
+      } finally {
+        writer.close();
+      }
+    });
+
+    it.each([
+      ['rebuild.pid', '{"pid":'],
+      ['writer.pid', ''],
+      ['writer.pid', JSON.stringify({ pid: process.pid, mode: 'direct' })],
+      ['rebuild.pid', '{"pid":0,"mode":"rebuild","startedAt":1}'],
+      ['writer.pid', '{"pid":-1,"mode":"rebuild","startedAt":1}'],
+      ['rebuild.pid', '{"pid":1.5,"mode":"rebuild","startedAt":1}'],
+      ['writer.pid', JSON.stringify({ pid: process.pid, mode: 'direct', startedAt: 1 }) + ' '.repeat(8192)],
+    ])('quickly reports unknown for an invalid %s record (%#)', async (lock, marker) => {
+      const lockPath = path.join(dir, '.codegraph', lock);
+      fs.writeFileSync(lockPath, marker);
+      expect(await readMcpCounts(dir)).toBeNull();
+      expect(fs.readFileSync(lockPath, 'utf8')).toBe(marker);
+    });
+
+    it.runIf(process.platform !== 'win32').each(['rebuild.pid', 'writer.pid'])(
+      'quickly reports unknown for a FIFO at %s',
+      (lock) => {
+        const fifo = path.join(dir, '.codegraph', lock);
+        execFileSync('mkfifo', [fifo]);
+        // A regressed thread would block inside open(), beyond the reach of
+        // Worker.terminate(). Bound it with a separate process instead.
+        const script = `
+          const { Worker } = require('worker_threads');
+          const [file, root] = process.argv.slice(1);
+          const worker = new Worker(file, { workerData: { root } });
+          const messages = [];
+          worker.on('message', message => messages.push(message));
+          worker.on('exit', code => console.log(JSON.stringify({ code, messages })));
+        `;
+        const result = execFileSync(process.execPath, ['-e', script, FRESHNESS_WORKER, dir], {
+          encoding: 'utf8',
+          timeout: 10_000,
+          killSignal: 'SIGKILL',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        expect(JSON.parse(result)).toEqual({
+          code: 0,
+          messages: [{ type: 'loaded' }, { type: 'counts', counts: null }],
+        });
+        expect(fs.lstatSync(fifo).isFIFO()).toBe(true);
+      },
+    );
+
+    it('matches CLI status for a committed edit, an addition and a removal when idle', async () => {
+      const env = { ...process.env };
+      delete env.GIT_AUTHOR_EMAIL;
+      delete env.GIT_COMMITTER_EMAIL;
+      const git = (...args: string[]) => execFileSync('git', [
+        '-c', 'user.name=CodeGraph Test', '-c', 'user.email=', ...args,
+      ], { cwd: dir, env, stdio: 'pipe' });
+      git('init', '-q');
+      fs.writeFileSync(path.join(dir, 'remove.ts'), 'export const remove = 1;\n');
+      git('add', 'a.ts', 'remove.ts');
+      git('commit', '-qm', 'baseline');
+      const cg = CodeGraph.openSync(dir);
+      try {
+        await cg.indexAll();
+      } finally {
+        cg.close();
+      }
+
+      fs.appendFileSync(path.join(dir, 'a.ts'), 'export const changed = 1;\n');
+      git('add', 'a.ts');
+      git('commit', '-qm', 'edit');
+      fs.unlinkSync(path.join(dir, 'remove.ts'));
+      fs.writeFileSync(path.join(dir, 'added.ts'), 'export const added = 1;\n');
+      fs.writeFileSync(path.join(dir, '.codegraph', 'rebuild.pid'),
+        JSON.stringify({ pid: 2_147_483_000, mode: 'rebuild', startedAt: 1, ready: false }));
+      expect(tryAcquireWriterLock(dir, 'direct').kind).toBe('acquired');
+
+      const cli = statusJson(dir).pendingChanges;
+      expect(cli).toEqual({ added: 1, modified: 1, removed: 1 });
+      expect(await readMcpCounts(dir)).toEqual(cli);
+    });
   });
 });
 

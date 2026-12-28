@@ -8,9 +8,11 @@
  * shape onto everyone.
  */
 
+import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import type { WriteResult } from './types';
 import {
   CODEGRAPH_INSTRUCTIONS_BLOCK,
   CODEGRAPH_SECTION_START,
@@ -73,7 +75,7 @@ export function getCodeGraphPermissions(): string[] {
   return ['mcp__codegraph__*'];
 }
 
-function isJsonObject(value: unknown): value is Record<string, unknown> {
+export function isJsonObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
@@ -97,7 +99,52 @@ export function readJsonFile(filePath: string): Record<string, any> {
     return {};
   }
   try {
-    const config = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    return parseJsonObject(fs.readFileSync(filePath, 'utf-8'));
+  } catch {
+    return {};
+  }
+}
+
+/** Read before adding an entry, so an unreadable file is never treated as empty. */
+export function readJsonFileForWrite(filePath: string): Record<string, any> {
+  const text = readFileForWrite(filePath, () => fs.readFileSync(filePath, 'utf-8'));
+  return text === undefined ? {} : parseJsonObject(text);
+}
+
+interface JsonFileSnapshot {
+  bytes: Buffer | undefined;
+  data: Record<string, any>;
+}
+
+/** Keep the original bytes when the caller needs to detect a competing edit. */
+export function readJsonFileSnapshotForWrite(filePath: string): JsonFileSnapshot {
+  const bytes = readFileForWrite(filePath, () => fs.readFileSync(filePath));
+  return { bytes, data: bytes === undefined ? {} : parseJsonObject(bytes.toString('utf-8')) };
+}
+
+function readFileForWrite<T>(filePath: string, read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      try {
+        // Follow links: a dangling target may be created, but a file that
+        // has appeared since the failed read must not be replaced.
+        if (!fs.statSync(filePath, { throwIfNoEntry: false })) return undefined;
+      } catch (statError) {
+        err = statError;
+      }
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new ConfigNotEditableError(
+      `${path.resolve(filePath)} could not be read (${reason}), so it was left as it is.`,
+    );
+  }
+}
+
+function parseJsonObject(text: string): Record<string, any> {
+  try {
+    const config = JSON.parse(text);
     return isJsonObject(config) ? config : {};
   } catch {
     return {};
@@ -120,10 +167,10 @@ export function isPromptHookCommand(command: unknown): boolean {
 }
 
 /**
- * Write a file atomically: write to `<path>.tmp.<pid>`, then rename.
+ * Write a file atomically: exclusively create a temporary sibling, then rename.
  *
- * Prevents corruption if the process crashes mid-write. The temp
- * file is cleaned up on rename failure.
+ * Prevents corruption if the process crashes mid-write. The temporary
+ * file is cleaned up on write or rename failure.
  *
  * A symbolic link is written through, never replaced (#2721). Renaming
  * onto the link's own path swapped the link for a regular copy, so a
@@ -136,32 +183,61 @@ export function isPromptHookCommand(command: unknown): boolean {
  * linked file can't be written, the error names the link and nothing
  * changes.
  */
-export function atomicWriteFileSync(filePath: string, content: string): void {
+export function atomicWriteFileSync(filePath: string, content: string, beforeRename?: (target: string) => void): void {
   if (!isSymbolicLink(filePath)) {
-    writeThenRename(filePath, content, true);
+    writeThenRename(filePath, content, true, beforeRename);
     return;
   }
   let target = filePath;
   try {
     target = linkTarget(filePath);
-    writeThenRename(target, content, false);
+    writeThenRename(target, content, false, beforeRename);
   } catch (err) {
+    if (err instanceof ConfigNotEditableError) throw err;
     throw linkWriteError(filePath, target, err);
   }
 }
 
-function writeThenRename(filePath: string, content: string, createFolder: boolean): void {
+function writeThenRename(
+  filePath: string,
+  content: string,
+  createFolder: boolean,
+  beforeRename?: (target: string) => void,
+): void {
+  const name = path.basename(filePath);
+  if (!name || !filePath.endsWith(name)) {
+    throw Object.assign(new Error(`Expected a config file path: ${filePath}`), { code: 'EISDIR' });
+  }
   const dir = path.dirname(filePath);
   if (createFolder && !fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  const tmpPath = filePath + '.tmp.' + process.pid;
-  try {
-    fs.writeFileSync(tmpPath, content);
-    fs.renameSync(tmpPath, filePath);
-  } catch (err) {
-    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-    throw err;
+  // Keep the original parent spelling, including Windows drive-relative paths.
+  const prefix = filePath.slice(0, -name.length);
+  // Start with a different character so the temp can never have the destination's name.
+  const marker = name.startsWith('.') ? '_' : '.';
+  for (let attempt = 1; ; attempt++) {
+    const tmpPath = prefix + marker + randomBytes(6).toString('base64url');
+    let fd: number;
+    try {
+      fd = fs.openSync(tmpPath, 'wx');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST' && attempt < 5) continue;
+      throw err;
+    }
+    try {
+      try {
+        fs.writeFileSync(fd, content);
+      } finally {
+        fs.closeSync(fd);
+      }
+      beforeRename?.(filePath);
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      throw err;
+    }
+    return;
   }
 }
 
@@ -214,18 +290,26 @@ function linkWriteError(link: string, target: string, cause: unknown): Error {
  * it. A symbolic link is kept instead and `emptied` is written through it:
  * the link is the user's, usually into a shared dotfiles folder, and
  * deleting it would leave codegraph's entry behind in the shared file
- * (#2721).
+ * (#2721). Returns false if unlinking the file failed.
  */
-export function removeFileUnlessLinked(filePath: string, emptied: string): void {
+export function removeFileUnlessLinked(filePath: string, emptied: string): boolean {
   if (isSymbolicLink(filePath)) {
     atomicWriteFileSync(filePath, emptied);
-    return;
+    return true;
   }
-  try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+  try {
+    fs.unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-/** An agent's config can't be edited, so nothing was written for that agent. */
+/** A config file can't be edited safely. */
 export class ConfigNotEditableError extends Error {
+  /** Files changed before the install reached the config it could not edit. */
+  changedFiles?: WriteResult['files'];
+
   constructor(fileOrMessage: string, problem?: string) {
     super(problem === undefined ? fileOrMessage :
       `${fileOrMessage} ${problem}. CodeGraph can't add or update its server there safely, ` +
@@ -239,10 +323,11 @@ export class ConfigNotEditableError extends Error {
  * Back up invalid JSON or a non-object root before replacing it.
  * Leave missing files and JSON objects alone.
  */
-export function backupUnparseableJson(filePath: string): void {
-  if (!fs.existsSync(filePath)) return;
+export function backupUnparseableJson(filePath: string, bytes?: Buffer): void {
+  if (bytes === undefined && !fs.existsSync(filePath)) return;
   try {
-    if (isJsonObject(JSON.parse(fs.readFileSync(filePath, 'utf-8')))) return;
+    const text = bytes?.toString('utf-8') ?? fs.readFileSync(filePath, 'utf-8');
+    if (isJsonObject(JSON.parse(text))) return;
     console.warn(`  Warning: ${path.basename(filePath)} is not a JSON object.`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -251,7 +336,7 @@ export function backupUnparseableJson(filePath: string): void {
   backupJsonFile(filePath);
 }
 
-function backupJsonFile(filePath: string): void {
+export function backupJsonFile(filePath: string): void {
   let reason = 'all 1000 backup names are taken';
   for (let i = 0; i < 1000; i++) {
     const dest = i === 0 ? filePath + '.backup' : `${filePath}.backup.${i}`;
@@ -297,9 +382,17 @@ export function mcpServersForWrite(config: Record<string, unknown>, filePath: st
  * where an unparseable one gets preserved (issue #1870) — reading a
  * config no longer has that side effect.
  */
-export function writeJsonFile(filePath: string, data: Record<string, any>): void {
-  backupUnparseableJson(filePath);
-  atomicWriteFileSync(filePath, JSON.stringify(data, null, 2) + '\n');
+export function writeJsonFile(filePath: string, data: Record<string, any>, snapshot?: JsonFileSnapshot): void {
+  if (snapshot === undefined || snapshot.bytes !== undefined) backupUnparseableJson(filePath, snapshot?.bytes);
+  const beforeRename = snapshot && ((target: string) => {
+    const current = readFileForWrite(target, () => fs.readFileSync(target));
+    const original = snapshot.bytes;
+    const unchanged = original === undefined ? current === undefined : current !== undefined && original.equals(current);
+    if (!unchanged) {
+      throw new ConfigNotEditableError(`${path.resolve(filePath)} changed during installation, so it was left as it is. Run the install again to apply the changes.`);
+    }
+  });
+  atomicWriteFileSync(filePath, JSON.stringify(data, null, 2) + '\n', beforeRename);
 }
 
 /**

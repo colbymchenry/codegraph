@@ -15,8 +15,9 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { readRegularFileSync } from '../file-limits';
 import { getCodeGraphDir } from '../directory';
-import { FileLock, releaseOwnedFileSync } from '../utils';
+import { FileLock, linkLockFile, releaseOwnedFileSync } from '../utils';
 
 /** Signal-0 liveness (EPERM ⇒ alive). Local copy to avoid a daemon↔writer cycle. */
 function isProcessAlive(pid: number): boolean {
@@ -52,6 +53,9 @@ export type WriterAcquireResult =
   | { kind: 'acquired'; pidPath: string; info: WriterLockInfo }
   | { kind: 'taken'; existing: WriterLockInfo | null; pidPath: string };
 
+type SlotAcquireResult = WriterAcquireResult
+  | { kind: 'reentered'; pidPath: string; info: WriterLockInfo };
+
 function encode(info: WriterLockInfo): string {
   return JSON.stringify(info) + '\n';
 }
@@ -59,7 +63,8 @@ function encode(info: WriterLockInfo): string {
 export function decodeWriterLockInfo(raw: string): WriterLockInfo | null {
   try {
     const parsed = JSON.parse(raw.trim()) as Partial<WriterLockInfo>;
-    if (typeof parsed.pid !== 'number' || typeof parsed.mode !== 'string') return null;
+    if (typeof parsed.pid !== 'number' || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0 ||
+      parsed.pid > 2_147_483_647 || typeof parsed.mode !== 'string') return null;
     return {
       pid: parsed.pid,
       mode: parsed.mode,
@@ -81,8 +86,76 @@ export function tryAcquireWriterLock(
   lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid',
 ): WriterAcquireResult {
   const pidPath = getWriterPidPath(projectRoot, lockName);
-  fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+  const directory = path.dirname(pidPath);
+  const rebuildPath = path.join(directory, 'rebuild.pid');
+  const databasePath = path.join(directory, 'codegraph.db');
+  const database = lockName === 'writer.pid' ? readDatabaseStat(databasePath) : undefined;
+  const blockedByRemoval = (requireReadable = false): WriterAcquireResult | undefined => {
+    try {
+      const removal = readLockAt(rebuildPath, requireReadable);
+      if (removal?.mode === 'uninit' && isProcessAlive(removal.pid)) {
+        return { kind: 'taken', existing: removal, pidPath };
+      }
+    } catch {
+      return { kind: 'taken', existing: null, pidPath };
+    }
+    return undefined;
+  };
+  if (lockName === 'writer.pid') {
+    const blocked = blockedByRemoval();
+    if (blocked) return blocked;
+  }
+  fs.mkdirSync(directory, { recursive: true });
+  const result = acquireSlot(pidPath, mode);
+  // A retry of an existing writer leaves its lease for the remover to see.
+  if (result.kind === 'reentered') return { ...result, kind: 'acquired' };
+  if (lockName === 'writer.pid' && result.kind === 'acquired') {
+    const blocked = blockedByRemoval(true);
+    if (blocked) {
+      releaseSlot(pidPath, result.info);
+      return blocked;
+    }
+    // A remover may have deleted the new writer slot and released its marker
+    // already. Confirm ownership only after checking the marker.
+    const existing = readLockAt(pidPath);
+    if (!matchesLease(existing, result.info)) return { kind: 'taken', existing, pidPath };
+    // The remover's cleanup may have missed a writer published after it listed
+    // the directory. Confirm that any database we saw before the claim survives.
+    if (database !== undefined) {
+      const current = database && readDatabaseStat(databasePath);
+      if (!database || !current || current.dev !== database.dev || current.ino !== database.ino ||
+          current.birthtimeNs !== database.birthtimeNs) {
+        releaseSlot(pidPath, result.info);
+        return { kind: 'taken', existing: null, pidPath };
+      }
+    }
+  }
+  return result;
+}
 
+// An absent database is expected on first init. A stat error leaves its state unknown.
+function readDatabaseStat(file: string): fs.BigIntStats | null | undefined {
+  try {
+    return fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  } catch {
+    return null;
+  }
+}
+
+function readLockAt(file: string, requireReadable = false): WriterLockInfo | null {
+  try {
+    return decodeWriterLockInfo(readRegularFileSync(file, 'utf8', 4096));
+  } catch (error) {
+    if (requireReadable && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+
+function matchesLease(current: WriterLockInfo | null, expected: WriterLockInfo): boolean {
+  return current?.pid === expected.pid && current.mode === expected.mode && current.startedAt === expected.startedAt;
+}
+
+function acquireSlot(pidPath: string, mode: string): SlotAcquireResult {
   const info: WriterLockInfo = {
     pid: process.pid,
     mode,
@@ -91,46 +164,30 @@ export function tryAcquireWriterLock(
   };
 
   const breaker = new FileLock(`${pidPath}.break`);
-  const taken = (): WriterAcquireResult => {
-    let existing: WriterLockInfo | null = null;
-    try {
-      existing = decodeWriterLockInfo(fs.readFileSync(pidPath, 'utf8'));
-    } catch { /* unreadable */ }
-    return { kind: 'taken', existing, pidPath };
-  };
+  const taken = (): WriterAcquireResult => ({ kind: 'taken', existing: readLockAt(pidPath), pidPath });
   const attempt = (): WriterAcquireResult => {
     const tmp = `${pidPath}.${process.pid}.tmp`;
-    let acquired = false;
-    try {
-      fs.writeFileSync(tmp, encode(info), { mode: 0o600 });
-      try {
-        fs.linkSync(tmp, pidPath);
-        acquired = true;
-      } catch (err: unknown) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-          // Without hard links, keep stale cleanup out between exclusive create
-          // and the PID write. A dead creator can be replaced immediately.
-          try { breaker.acquire(); } catch { return taken(); }
-          try {
-            const fd = fs.openSync(pidPath, 'wx', 0o600);
-            try {
-              fs.writeSync(fd, encode(info));
-              acquired = true;
-            } finally {
-              fs.closeSync(fd);
-            }
-          } catch (e2: unknown) {
-            if ((e2 as NodeJS.ErrnoException).code !== 'EEXIST') throw e2;
-          } finally {
-            breaker.release();
-          }
-        }
-      }
-    } finally {
-      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
-    }
+    const record = encode(info);
+    const acquired = (): WriterAcquireResult => ({ kind: 'acquired', pidPath, info });
+    const linked = linkLockFile(pidPath, tmp, record, 0o600);
+    if (linked !== undefined) return linked ? acquired() : taken();
 
-    return acquired ? { kind: 'acquired', pidPath, info } : taken();
+    // Keep stale cleanup out between exclusive create and the PID write.
+    try { breaker.acquire(); } catch { return taken(); }
+    try {
+      const fd = fs.openSync(pidPath, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, record);
+        return acquired();
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return taken();
+      throw error;
+    } finally {
+      breaker.release();
+    }
   };
 
   const result = attempt();
@@ -138,7 +195,7 @@ export function tryAcquireWriterLock(
   const { existing } = result;
   if (existing?.pid === process.pid) {
     // Same process already holds it (daemon acquired before engine watch).
-    return { kind: 'acquired', pidPath, info: existing };
+    return { kind: 'reentered', pidPath, info: existing };
   }
   if (existing && existing.pid > 0 && isProcessAlive(existing.pid)) return result;
 
@@ -146,7 +203,7 @@ export function tryAcquireWriterLock(
   // so a late reader cannot delete the winner's live record (#2979).
   try {
     breaker.withLock(() => {
-      const raw = fs.readFileSync(pidPath, 'utf8');
+      const raw = readRegularFileSync(pidPath, 'utf8', 4096);
       const current = decodeWriterLockInfo(raw);
       if (current && (current.pid !== existing?.pid || (current.pid > 0 && isProcessAlive(current.pid)))) return;
       fs.unlinkSync(pidPath);
@@ -176,29 +233,13 @@ const READY_RETRY_DELAYS_MS = [10, 15, 25, 45, 80];
  */
 export function markWriterReady(projectRoot: string): boolean {
   const pidPath = getWriterPidPath(projectRoot);
-  const tmp = `${pidPath}.${process.pid}.ready.tmp`;
   try {
     const info = readWriterLock(projectRoot);
     if (!info || info.pid !== process.pid) return false;
-    fs.writeFileSync(tmp, encode({ ...info, ready: true }), { mode: 0o600 });
-    for (let attempt = 0; ; attempt++) {
-      try {
-        fs.renameSync(tmp, pidPath);
-        return true;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        const delay = READY_RETRY_DELAYS_MS[attempt];
-        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || delay === undefined) {
-          return false;
-        }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay + Math.floor(Math.random() * 25));
-        if (readWriterLock(projectRoot)?.pid !== process.pid) return false;
-      }
-    }
+    return publishWriterRecord(pidPath, 'ready', { ...info, ready: true },
+      () => readWriterLock(projectRoot)?.pid === process.pid);
   } catch {
     return false;
-  } finally {
-    try { fs.unlinkSync(tmp); } catch { /* renamed, or never written */ }
   }
 }
 
@@ -215,48 +256,143 @@ const SWAP_RETRY_DELAYS_MS = [25, 50, 100, 200];
  */
 export function swapWriterLock(projectRoot: string, fromPid: number, next: WriterLockInfo): boolean {
   const pidPath = getWriterPidPath(projectRoot);
-  const tmp = `${pidPath}.${process.pid}.swap.tmp`;
+  const ownsWriter = () => readWriterLock(projectRoot)?.pid === fromPid;
   try {
-    if (readWriterLock(projectRoot)?.pid !== fromPid) return false;
-    fs.writeFileSync(tmp, encode(next), { mode: 0o600 });
-    for (let attempt = 0; ; attempt++) {
+    if (!ownsWriter()) return false;
+    return publishWriterRecord(pidPath, 'swap', next, ownsWriter);
+  } catch {
+    return false;
+  }
+}
+
+function publishWriterRecord(
+  pidPath: string,
+  operation: 'ready' | 'swap',
+  next: WriterLockInfo,
+  ownsWriter: () => boolean,
+): boolean {
+  const tmp = `${pidPath}.${process.pid}.${operation}.tmp`;
+  const retryDelays = operation === 'ready' ? READY_RETRY_DELAYS_MS : SWAP_RETRY_DELAYS_MS;
+  let created: fs.BigIntStats | undefined;
+  const ownsStaged = (): boolean => {
+    const entry = fs.lstatSync(tmp, { bigint: true, throwIfNoEntry: false });
+    return !!created && !!entry && entry.dev === created.dev && entry.ino === created.ino &&
+      entry.birthtimeNs === created.birthtimeNs;
+  };
+
+  try {
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    try {
+      // Save the identity before writing so a partial write can be cleaned up.
+      created = fs.fstatSync(fd, { bigint: true });
+      fs.writeFileSync(fd, encode(next));
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    for (let attempt = 0; ownsStaged(); attempt++) {
       try {
         fs.renameSync(tmp, pidPath);
+        created = undefined;
         return true;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        const delay = SWAP_RETRY_DELAYS_MS[attempt];
+        const delay = retryDelays[attempt];
         if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || delay === undefined) {
           return false;
         }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
-        if (readWriterLock(projectRoot)?.pid !== fromPid) return false;
+        const jitter = operation === 'ready' ? Math.floor(Math.random() * 25) : 0;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay + jitter);
+        if (!ownsWriter()) return false;
       }
     }
-  } catch {
     return false;
   } finally {
-    try { fs.unlinkSync(tmp); } catch { /* renamed, or never written */ }
+    if (created) releaseOwnedFileSync(tmp, ownsStaged);
   }
+}
+
+function releaseSlot(pidPath: string, expected?: WriterLockInfo): void {
+  releaseOwnedFileSync(pidPath, () => {
+    const info = readLockAt(pidPath);
+    return info?.pid === process.pid && (!expected || matchesLease(info, expected));
+  });
 }
 
 /** Release if we still own the lock (pid match). */
 export function releaseWriterLock(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): void {
-  const pidPath = getWriterPidPath(projectRoot, lockName);
-  releaseOwnedFileSync(pidPath, () => {
-    if (!fs.existsSync(pidPath)) return false;
-    const info = decodeWriterLockInfo(fs.readFileSync(pidPath, 'utf8'));
-    return !!info && info.pid === process.pid;
-  });
+  releaseSlot(getWriterPidPath(projectRoot, lockName));
+}
+
+/** Reserve the exact index directory for removal, using the same slot as init and index. */
+export function holdIndexForRemoval(indexDir: string): () => void {
+  const rebuild = acquireSlot(path.join(indexDir, 'rebuild.pid'), 'uninit');
+  if (rebuild.kind === 'taken') {
+    throw new Error('The CodeGraph index is already in use. Retry after the other command finishes.');
+  }
+  const release = () => releaseSlot(rebuild.pidPath, rebuild.info);
+  try {
+    // An opaque writer slot is unsafe to remove. Read it without waiting on a
+    // pipe or accepting an unbounded record. Malformed and dead PIDs are stale.
+    const writer = path.join(indexDir, 'writer.pid');
+    let holder: WriterLockInfo | null;
+    try {
+      holder = decodeWriterLockInfo(readRegularFileSync(writer, 'utf8', 4096));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      holder = null;
+    }
+    if (holder && isProcessAlive(holder.pid)) {
+      throw new Error(`CodeGraph writer PID ${holder.pid} is still running. Close it and retry.`);
+    }
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 /** Read current lock without acquiring. */
 export function readWriterLock(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): WriterLockInfo | null {
-  const pidPath = getWriterPidPath(projectRoot, lockName);
+  return readLockAt(getWriterPidPath(projectRoot, lockName));
+}
+
+const MAX_FRESHNESS_LOCK_BYTES = 4096;
+
+function lockBlocksFreshness(directory: string, name: 'rebuild.pid' | 'writer.pid'): boolean {
+  const pidPath = path.join(directory, name);
+  const entry = fs.lstatSync(pidPath, { throwIfNoEntry: false });
+  if (!entry) return false;
+  if (!entry.isFile() || entry.size > MAX_FRESHNESS_LOCK_BYTES) return true;
+
+  // The name can be replaced between lstat and open. A FIFO must never park
+  // the worker, and the size limit applies to the opened file too.
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(pidPath, flags);
   try {
-    return decodeWriterLockInfo(fs.readFileSync(pidPath, 'utf8'));
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== entry.dev || opened.ino !== entry.ino ||
+        opened.size > MAX_FRESHNESS_LOCK_BYTES) return true;
+    const bytes = Buffer.alloc(opened.size + 1);
+    const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    if (size !== opened.size) return true;
+    const lock = decodeWriterLockInfo(bytes.toString('utf8', 0, size));
+    if (!lock || !Number.isSafeInteger(lock.pid) || lock.pid <= 0 || lock.pid > 0x7fffffff ||
+        !lock.mode.trim() || !Number.isSafeInteger(lock.startedAt) || lock.startedAt <= 0) return true;
+
+    return (name === 'rebuild.pid' || lock.mode === 'rebuild') && isProcessAlive(lock.pid);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Whether a live rebuild or an unreadable lock makes freshness counts uncertain. */
+export function rebuildBlocksFreshness(root: string): boolean {
+  try {
+    const directory = path.dirname(getWriterPidPath(root));
+    return lockBlocksFreshness(directory, 'rebuild.pid') || lockBlocksFreshness(directory, 'writer.pid');
   } catch {
-    return null;
+    return true;
   }
 }
 
@@ -333,7 +469,7 @@ export function writerBlockingRebuild(root: string): WriterLockInfo | null {
 /** Whether another live process holds the project's rebuild lock (`codegraph index`, or a first `codegraph init`). */
 export function isRebuildInProgress(root: string): boolean {
   const lock = readWriterLock(root, 'rebuild.pid');
-  return !!lock && lock.pid !== process.pid && isProcessAlive(lock.pid);
+  return !!lock && lock.mode !== 'uninit' && lock.pid !== process.pid && isProcessAlive(lock.pid);
 }
 
 /**

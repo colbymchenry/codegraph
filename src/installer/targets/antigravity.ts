@@ -68,6 +68,7 @@ import {
   jsonDeepEqual,
   mcpServersForWrite,
   readJsonFile,
+  readJsonFileForWrite,
   writeJsonFile,
 } from './shared';
 
@@ -246,10 +247,7 @@ class AntigravityTarget implements AgentTarget {
 
 function writeMcpEntry(): WriteResult['files'][number] {
   const file = preferredMcpConfigPath();
-  const dir = path.dirname(file);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-  const existing = readJsonFile(file);
+  const existing = readJsonFileForWrite(file);
   const before = existing.mcpServers?.codegraph;
   const after = buildAntigravityEntry();
 

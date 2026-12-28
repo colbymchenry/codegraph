@@ -78,7 +78,7 @@ export interface RunInstallerOptions {
 }
 
 export interface InstallOutcome {
-  /** Display names of the chosen agents whose config can't be edited, so nothing was written for them. */
+  /** Display names of the chosen agents whose setup could not be completed. */
   notInstalled: string[];
 }
 
@@ -243,6 +243,18 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
   const installedIds: TargetId[] = [];
   const installed: string[] = [];
   const notInstalled: string[] = [];
+  const partiallyInstalled: string[] = [];
+  const leftAlone: string[] = [];
+
+  function logInstalledFile(name: string, file: WriteResult['files'][number]): void {
+    const verb = file.action === 'unchanged'
+      ? 'Unchanged'
+      : file.action === 'created' ? 'Created'
+        : file.action === 'removed' ? 'Removed'
+          : 'Updated';
+    clack.log.success(`${name}: ${verb} ${tildify(file.path)}`);
+  }
+
   let sawCreated = false;
   let sawUpdated = false;
   for (const target of targets) {
@@ -259,7 +271,14 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
       // One agent's config that can't be edited must not cost the others their
       // install. Any other failure still ends the run.
       if (!(err instanceof ConfigNotEditableError)) throw err;
-      clack.log.warn(`${target.displayName}: not installed — ${err.message}`);
+      if (err.changedFiles?.length) {
+        for (const file of err.changedFiles) logInstalledFile(target.displayName, file);
+        clack.log.warn(`${target.displayName}: partially set up — ${err.message}`);
+        partiallyInstalled.push(target.displayName);
+      } else {
+        clack.log.warn(`${target.displayName}: not installed — ${err.message}`);
+        leftAlone.push(target.displayName);
+      }
       notInstalled.push(target.displayName);
       continue;
     }
@@ -268,12 +287,7 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     for (const file of result.files) {
       if (file.action === 'created') sawCreated = true;
       if (file.action === 'updated') sawUpdated = true;
-      const verb = file.action === 'unchanged'
-        ? 'Unchanged'
-        : file.action === 'created' ? 'Created'
-          : file.action === 'removed' ? 'Removed'
-            : 'Updated';
-      clack.log.success(`${target.displayName}: ${verb} ${tildify(file.path)}`);
+      logInstalledFile(target.displayName, file);
     }
     for (const note of result.notes ?? []) {
       clack.log.info(`${target.displayName}: ${note}`);
@@ -319,10 +333,15 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
   await getTelemetry().flushNow();
 
   if (notInstalled.length > 0) {
-    const done = installed.length > 0
-      ? `Installed for ${installed.join(', ')}. Restart ${installed.length > 1 ? 'them' : 'it'} to use CodeGraph.`
-      : 'No agent was set up.';
-    clack.outro(`${done} Left alone: ${notInstalled.join(', ')}.`);
+    const summary: string[] = [];
+    if (installed.length > 0) {
+      summary.push(`Installed for ${installed.join(', ')}. Restart ${installed.length > 1 ? 'them' : 'it'} to use CodeGraph.`);
+    } else if (partiallyInstalled.length === 0) {
+      summary.push('No agent was set up.');
+    }
+    if (partiallyInstalled.length > 0) summary.push(`Partially set up: ${partiallyInstalled.join(', ')}.`);
+    if (leftAlone.length > 0) summary.push(`Left alone: ${leftAlone.join(', ')}.`);
+    clack.outro(summary.join(' '));
     return { notInstalled };
   }
 
@@ -416,8 +435,9 @@ export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsu
 /**
  * Per-target outcome of a refresh sweep. `refreshed` means at least one
  * filesystem entry was created, updated, or removed; `unchanged` means the target was
- * already current (every write reported byte-identical); `failed` means a
- * write threw (`error` says why); the other two mirror `UninstallStatus`.
+ * already current (every write reported byte-identical). A `failed` report
+ * explains why detection or installation threw. The other two statuses
+ * mirror `UninstallStatus`.
  */
 export interface RefreshReport {
   id: TargetId;
@@ -481,16 +501,15 @@ export function refreshTargets(
     if (!target.supportsLocation(location)) {
       return { ...base, status: 'unsupported' as const, changedPaths: [] };
     }
-    if (noProjectHere || !target.detect(location).alreadyConfigured) {
-      return { ...base, status: 'not-configured' as const, changedPaths: [] };
-    }
     let result: WriteResult;
     try {
+      if (noProjectHere || !target.detect(location).alreadyConfigured) {
+        return { ...base, status: 'not-configured' as const, changedPaths: [] };
+      }
       result = target.install(location, { autoAllow: false, promptHook: undefined });
     } catch (err) {
-      // One agent's file that can't be written (a symbolic link to a
-      // read-only file, say: #2721) must not stop the rest of the sweep
-      // `codegraph upgrade` runs.
+      // An agent's file that can't be read or written must not stop the
+      // rest of the sweep `codegraph upgrade` runs.
       const error = err instanceof Error ? err.message : String(err);
       return { ...base, status: 'failed' as const, changedPaths: [], error };
     }

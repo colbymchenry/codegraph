@@ -66,7 +66,16 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
-- In JavaScript and TypeScript, a call through a class field, such as `this.service.save()`, written in a named arrow function inside a method now counts as a caller of that method, as it already did outside one; re-index a project to pick these up.
+- Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
+- CodeGraph no longer overwrites or deletes existing files when an MCP session starts watching a project or hands it over to another session.
+- `codegraph uninit` now asks you to retry if another process is building or updating the project index.
+- Checking MCP status during an index rebuild no longer interrupts the rebuild.
+- `codegraph uninit` now refuses to remove a parent project's index when a nested index is being rebuilt or the selected index changes.
+- When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
+- Refreshing agent settings now continues with other agents when one configuration cannot be read.
+- The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
+- The installer now reports a partial Claude Code setup when it changes some files but cannot finish configuring the agent.
+- Updating agent settings during installation now leaves existing neighboring files intact.
 - When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
 - If the session updating the index closes, another session on the same project can take over automatic updates.
 - Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
@@ -100,6 +109,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - C and C++ files with Windows (CRLF) line endings no longer lose code below a line that ends in a `//` comment: the `#else` branch of a conditional in C++, and a C function whose return type is written as a macro; re-index such projects to pick it up.
 - Fixed `codegraph init` and `codegraph sync` failing with "EACCES: permission denied" (on Windows, "EPERM: operation not permitted") in a C or C++ project that has a `build`, `out`, `cmake-build-debug` or `cmake-build-release` folder you don't have permission to open.
 - In projects with Windows (CRLF) line endings, a call on a Go or TypeScript field is no longer linked to the wrong class because a comment beside the field names another type, and calls on a parameter of a Ruby method whose parameter list runs over several lines with a bracket in a comment, and Python methods passed as values, are no longer left without a link; re-index such projects to pick it up.
+- In JavaScript and TypeScript, a call through a class field, such as `this.service.save()`, written in a named arrow function inside a method now counts as a caller of that method, as it already did outside one; re-index a project to pick these up.
 - Swift files with Windows (CRLF) line endings no longer lose types and functions around a multi-line string that continues a line with a backslash; re-index such projects to pick them up.
 - COBOL files with Windows (CRLF) line endings no longer lose the paragraphs and `PERFORM` calls below an `EXEC SQL INCLUDE … END-EXEC` written without a period; re-index such projects to pick them up.
 - `codegraph install` no longer fails with a JavaScript error, or reports "Updated" without writing anything, when the config file of Claude Code, Cursor, Gemini CLI, Kiro, Antigravity or GitHub Copilot CLI holds JSON that is not an object, such as `null` or a list: the file is copied to a `.backup` beside it and replaced with a working config, and `install --refresh` and `uninstall` now leave such a file alone instead of failing.
@@ -116,6 +126,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing no longer fails on calls inside Kotlin types or their extensions when the type name matches a built-in JavaScript property (re-index such projects to pick it up).
 - A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
 - Looking up a function again right after an edit no longer shows another function’s code under its name.
+- Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
 
 ## [1.6.7] - 2026-11-30
 

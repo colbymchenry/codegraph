@@ -20,6 +20,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { spawn, spawnSync } from 'child_process';
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser';
+import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { ALL_TARGETS, getTarget, resolveTargetFlag } from '../src/installer/targets/registry';
 import { uninstallTargets, uninstallSummary, refreshTargets, promptHookQuestion, type UninstallReport } from '../src/installer';
 import { upsertTomlTable, removeTomlTable, buildTomlTable, tomlDefinesTable } from '../src/installer/targets/toml';
@@ -28,13 +29,16 @@ import {
   writePromptHookEntry as writeCodexPromptHook,
   removePromptHookEntry as removeCodexPromptHook,
 } from '../src/installer/targets/codex';
-import { configDirFromEnv, replaceOrAppendMarkedSection, removeMarkedSection } from '../src/installer/targets/shared';
+import { atomicWriteFileSync, ConfigNotEditableError, configDirFromEnv, replaceOrAppendMarkedSection, removeMarkedSection } from '../src/installer/targets/shared';
 import {
   CODEGRAPH_INSTRUCTIONS_BLOCK,
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
   OPENCODE_INSTRUCTIONS_BLOCK,
 } from '../src/installer/instructions-template';
+
+// Keep real file operations while allowing targeted read failures on every platform.
+vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
 
 /**
  * A fresh temp folder, by its real path. On macOS `os.tmpdir()` is under
@@ -1286,6 +1290,254 @@ describe('Installer targets — partial-state idempotency', () => {
   const promptCommands = (s: any): string[] =>
     (s.hooks?.UserPromptSubmit ?? []).flatMap((g: any) => (g.hooks ?? []).map((h: any) => h.command));
 
+  describe('Claude settings backups', () => {
+    const claude = getTarget('claude')!;
+    const permission = 'mcp__codegraph__*';
+    const ownHook = [{ hooks: [{ type: 'command', command: 'my-own-hook' }] }];
+    const promptHook = [{ hooks: [{ type: 'command', command: HOOK_CMD }] }];
+
+    it.each([
+      { label: 'a permissions string', permissions: 'mine', extra: {} },
+      { label: 'a permissions array', permissions: ['mine'], extra: {} },
+      { label: 'an allow string', permissions: { allow: 'mine', deny: ['Bash'] }, extra: { deny: ['Bash'] } },
+    ])('backs up $label before adding the opted-in permission', ({ permissions, extra }) => {
+      const file = seedSettings('global', { permissions, hooks: 'untouched', other: { keep: true } });
+      const original = fs.readFileSync(file, 'utf-8');
+
+      claude.install('global', { autoAllow: true, promptHook: false });
+
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(original);
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+        permissions: { ...extra, allow: [permission] },
+        hooks: 'untouched',
+        other: { keep: true },
+      });
+    });
+
+    it.each([
+      { label: 'a hooks string', hooks: 'mine', extra: {} },
+      { label: 'a UserPromptSubmit object', hooks: { UserPromptSubmit: { mine: true }, Stop: ownHook }, extra: { Stop: ownHook } },
+    ])('backs up $label before adding the opted-in hook', ({ hooks, extra }) => {
+      const file = seedSettings('global', { hooks, permissions: 'untouched', other: { keep: true } });
+      const original = fs.readFileSync(file, 'utf-8');
+
+      claude.install('global', { autoAllow: false, promptHook: true });
+
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(original);
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+        hooks: { ...extra, UserPromptSubmit: promptHook },
+        permissions: 'untouched',
+        other: { keep: true },
+      });
+    });
+
+    it('keeps an earlier backup and captures both malformed fields in one backup', () => {
+      const file = seedSettings('global', { permissions: { allow: 'mine' }, hooks: { UserPromptSubmit: {} } });
+      const original = fs.readFileSync(file, 'utf-8');
+      fs.writeFileSync(file + '.backup', 'earlier backup');
+
+      claude.install('global', { autoAllow: true, promptHook: true });
+
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe('earlier backup');
+      expect(fs.readFileSync(file + '.backup.1', 'utf-8')).toBe(original);
+      expect(fs.existsSync(file + '.backup.2')).toBe(false);
+      const repaired = fs.readFileSync(file, 'utf-8');
+      expect(JSON.parse(repaired)).toEqual({
+        permissions: { allow: [permission] },
+        hooks: { UserPromptSubmit: promptHook },
+      });
+
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const second = claude.install('global', { autoAllow: true, promptHook: true });
+        expect(second.files).toContainEqual({ path: file, action: 'unchanged' });
+        expect(fs.readFileSync(file, 'utf-8')).toBe(repaired);
+        expect(fs.existsSync(file + '.backup.2')).toBe(false);
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('backs up the original settings before permission and legacy hook edits', () => {
+      const file = seedSettings('global', {
+        permissions: { allow: ['Bash'] },
+        hooks: {
+          UserPromptSubmit: {},
+          Stop: [{ hooks: [{ type: 'command', command: 'codegraph sync-if-dirty' }] }, ...ownHook],
+        },
+      });
+      const original = fs.readFileSync(file, 'utf-8');
+
+      claude.install('global', { autoAllow: true, promptHook: true });
+
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(original);
+      expect(fs.existsSync(file + '.backup.1')).toBe(false);
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+        permissions: { allow: ['Bash', permission] },
+        hooks: { UserPromptSubmit: promptHook, Stop: ownHook },
+      });
+    });
+
+    it('preserves a user edit made immediately after the settings write', () => {
+      const legacyHook = { hooks: [{ type: 'command', command: 'codegraph sync-if-dirty' }] };
+      const file = seedSettings('global', {
+        permissions: { allow: ['Read'] },
+        hooks: { UserPromptSubmit: ownHook, Stop: [legacyHook, ...ownHook] },
+      });
+      const userEdit = JSON.stringify({
+        permissions: { allow: ['Read', permission] },
+        hooks: { UserPromptSubmit: 'draft hook', Stop: [legacyHook, ...ownHook] },
+        preferredTheme: 'dark',
+      });
+      let installed: unknown;
+      let settingsWrites = 0;
+      const renameSync = fs.renameSync;
+      const rename = vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+        renameSync(source, destination);
+        if (destination !== file) return;
+        settingsWrites += 1;
+        if (settingsWrites !== 1) return;
+        installed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        fs.writeFileSync(file, userEdit);
+      });
+      try {
+        claude.install('global', { autoAllow: true, promptHook: true });
+      } finally {
+        rename.mockRestore();
+      }
+
+      expect(fs.readFileSync(file, 'utf-8')).toBe(userEdit);
+      expect(settingsWrites).toBe(1);
+      expect(installed).toEqual({
+        permissions: { allow: ['Read', permission] },
+        hooks: { UserPromptSubmit: [...ownHook, ...promptHook], Stop: ownHook },
+      });
+      expect(fs.existsSync(file + '.backup')).toBe(false);
+    });
+
+    it('refuses to overwrite a user edit made after reading settings', () => {
+      const file = seedSettings('global', {
+        permissions: { allow: [permission] },
+        hooks: { UserPromptSubmit: ownHook },
+      });
+      const userEdit = JSON.stringify({
+        permissions: { allow: [permission] },
+        hooks: { UserPromptSubmit: 'draft hook', Stop: ownHook },
+        preferredTheme: 'dark',
+      }, null, '\t').replace(/\n/g, '\r\n') + '\r\n';
+      const readFile = fs.readFileSync;
+      let edited = false;
+      const read = vi.spyOn(fs, 'readFileSync').mockImplementation(((
+        source: fs.PathOrFileDescriptor,
+        options?: Parameters<typeof fs.readFileSync>[1],
+      ) => {
+        const bytes = readFile(source, options);
+        if (source === file && !edited) {
+          edited = true;
+          fs.writeFileSync(file, userEdit);
+        }
+        return bytes;
+      }) as typeof fs.readFileSync);
+
+      let error: unknown;
+      try {
+        claude.install('global', { autoAllow: true, promptHook: true });
+      } catch (caught) {
+        error = caught;
+      } finally {
+        read.mockRestore();
+      }
+
+      expect(edited).toBe(true);
+      expect.soft(error).toBeInstanceOf(ConfigNotEditableError);
+      expect.soft(fs.readFileSync(file, 'utf-8')).toBe(userEdit);
+      expect(error).toMatchObject({ changedFiles: [{ path: path.join(tmpHome, '.claude.json'), action: 'created' }] });
+      expect(fs.existsSync(file + '.backup')).toBe(false);
+    });
+
+    it.each(['created', 'deleted'] as const)('refuses to replace settings %s during the write', (change) => {
+      const file = path.join(tmpHome, '.claude', 'settings.json');
+      claude.install('global', { autoAllow: false });
+      if (change === 'deleted') seedSettings('global', { preferredTheme: 'dark' });
+      const userEdit = '{"preferredTheme":"light"}\r\n';
+      const writeFile = fs.writeFileSync;
+      let edited = false;
+      // Settings are the only file this install will write. Intervene after
+      // it stages the replacement and before it renames the temporary file.
+      const write = vi.spyOn(fs, 'writeFileSync').mockImplementation((destination, data, options) => {
+        writeFile(destination, data, options);
+        if (typeof destination !== 'number' || edited) return;
+        edited = true;
+        if (change === 'created') writeFile(file, userEdit);
+        else fs.unlinkSync(file);
+      });
+      try {
+        expect(() => claude.install('global', { autoAllow: true })).toThrow(ConfigNotEditableError);
+      } finally {
+        write.mockRestore();
+      }
+
+      expect(edited).toBe(true);
+      if (change === 'created') expect(fs.readFileSync(file, 'utf-8')).toBe(userEdit);
+      else expect(fs.existsSync(file)).toBe(false);
+    });
+
+    it('refuses to change settings when the backup cannot be made', () => {
+      const file = seedSettings('global', { permissions: { allow: ['Bash'] }, hooks: 'mine' });
+      const original = fs.readFileSync(file, 'utf-8');
+      for (let i = 0; i < 1000; i++) {
+        const suffix = i === 0 ? '.backup' : `.backup.${i}`;
+        fs.writeFileSync(file + suffix, 'earlier backup');
+      }
+
+      expect(() => claude.install('global', { autoAllow: true, promptHook: true }))
+        .toThrow(ConfigNotEditableError);
+      expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+      expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe('earlier backup');
+    });
+
+    it('leaves malformed settings alone during detection, refresh and opt-out', () => {
+      claude.install('global', { autoAllow: false });
+      const file = seedSettings('global', { permissions: 'mine', hooks: { UserPromptSubmit: {} } });
+      const original = fs.readFileSync(file, 'utf-8');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(claude.detect('global').alreadyConfigured).toBe(true);
+        expect(refreshTargets([claude], 'global')[0].status).toBe('unchanged');
+        claude.install('global', { autoAllow: false, promptHook: false });
+        expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+        expect(fs.existsSync(file + '.backup')).toBe(false);
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('adds missing settings without a backup and preserves valid user preferences', () => {
+      const file = seedSettings('global', { permissions: { deny: ['Bash'] }, hooks: { Stop: ownHook } });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        claude.install('global', { autoAllow: true, promptHook: true });
+        expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+          permissions: { allow: [permission], deny: ['Bash'] },
+          hooks: { UserPromptSubmit: promptHook, Stop: ownHook },
+        });
+        fs.writeFileSync(file, JSON.stringify({
+          permissions: { allow: ['Read', permission], deny: ['Bash'] },
+          hooks: { UserPromptSubmit: [...ownHook, ...promptHook], Stop: ownHook },
+        }));
+        const edited = fs.readFileSync(file, 'utf-8');
+        claude.install('global', { autoAllow: true, promptHook: true });
+        expect(fs.readFileSync(file, 'utf-8')).toBe(edited);
+        expect(fs.existsSync(file + '.backup')).toBe(false);
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
   it('claude: install with promptHook:true writes the UserPromptSubmit hook (alongside permissions)', () => {
     const claude = getTarget('claude')!;
     claude.install('global', { autoAllow: true, promptHook: true });
@@ -2145,6 +2397,56 @@ describe('Installer — refreshTargets sweep (codegraph install --refresh)', () 
     fs.rmSync(tmpCwd, { recursive: true, force: true });
   });
 
+  describe('Refresh detection failures', () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each([
+      ['opencode', 'global'], ['opencode', 'local'],
+      ['copilot-vscode', 'global'], ['copilot-vscode', 'local'],
+      ['copilot-jetbrains', 'global'],
+    ] as const)('%s %s reports a read failure and continues', (id, location) => {
+      const target = getTarget(id)!;
+      target.install(location, { autoAllow: false });
+      const file = target.detect(location).configPath!;
+      const before = fs.readFileSync(file, 'utf-8');
+      const claude = getTarget('claude')!;
+      claude.install(location, { autoAllow: false });
+      const claudeMd = path.join(location === 'global' ? tmpHome : tmpCwd, '.claude', 'CLAUDE.md');
+      fs.writeFileSync(claudeMd, LEGACY_BLOCK + '\n');
+      const originalRead = fs.readFileSync;
+      const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((name: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+        if (name === file) throw new Error('config read failed');
+        return (originalRead as (...args: any[]) => any)(name, ...args);
+      }) as typeof fs.readFileSync);
+      const reports = refreshTargets([target, claude], location);
+      spy.mockRestore();
+      expect(reports[0]).toMatchObject({ status: 'failed', error: 'config read failed', changedPaths: [] });
+      expect(fs.readFileSync(file, 'utf-8')).toBe(before);
+      expect(reports[1].status).toBe('refreshed');
+      expect(reports[1].changedPaths).toContain(claudeMd);
+    });
+
+    it('skips unsupported and unsafe local targets without detecting them', () => {
+      const jetbrains = getTarget('copilot-jetbrains')!;
+      const opencode = getTarget('opencode')!;
+      const file = opencode.detect('global').configPath!;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, '{}');
+      process.chdir(tmpHome);
+      const jetbrainsDetect = vi.spyOn(jetbrains, 'detect');
+      const opencodeDetect = vi.spyOn(opencode, 'detect');
+      const reports = refreshTargets([jetbrains, opencode], 'local');
+      expect(jetbrainsDetect).not.toHaveBeenCalled();
+      expect(opencodeDetect).not.toHaveBeenCalled();
+      jetbrainsDetect.mockRestore();
+      opencodeDetect.mockRestore();
+      expect(reports.map((r) => [r.status, r.changedPaths])).toEqual([
+        ['unsupported', []], ['not-configured', []],
+      ]);
+      expect(fs.readFileSync(file, 'utf-8')).toBe('{}');
+    });
+  });
+
   it('rewrites a stale instructions block a previous version left, and reports refreshed', () => {
     const claude = getTarget('claude')!;
     claude.install('global', { autoAllow: true });
@@ -2582,6 +2884,84 @@ function canCreateFileSymlink(): boolean {
 const FILE_SYMLINKS = canCreateFileSymlink();
 const NO_FILE_SYMLINKS = ' — skipped: creating a file symlink needs Developer Mode or admin rights on Windows';
 
+describe('Installer atomic config writes', () => {
+  let dir: string;
+  let config: string;
+
+  beforeEach(() => {
+    dir = mkTmpDir('atomic-config');
+    config = path.join(dir, 'config.json');
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('updates a config without consuming an existing sibling file', () => {
+    const sibling = config + '.tmp.' + process.pid;
+    fs.writeFileSync(sibling, 'existing sibling contents');
+    fs.writeFileSync(config, 'old config');
+
+    atomicWriteFileSync(config, 'updated config');
+
+    expect(fs.readFileSync(config, 'utf8')).toBe('updated config');
+    expect(fs.existsSync(sibling)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf8')).toBe('existing sibling contents');
+    expect(fs.readdirSync(dir).sort()).toEqual([path.basename(config), path.basename(sibling)].sort());
+  });
+
+  it.runIf(FILE_SYMLINKS)(`leaves a neighboring backup intact${FILE_SYMLINKS ? '' : NO_FILE_SYMLINKS}`, () => {
+    const backup = config + '.backup';
+    const sibling = config + '.tmp.' + process.pid;
+    fs.writeFileSync(backup, 'saved config');
+    fs.symlinkSync(backup, sibling, 'file');
+
+    atomicWriteFileSync(config, 'new config');
+
+    expect(fs.readFileSync(backup, 'utf8')).toBe('saved config');
+    expect(fs.lstatSync(sibling).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(config).isFile()).toBe(true);
+    expect(fs.readFileSync(config, 'utf8')).toBe('new config');
+  });
+
+  it('cleans up after a rename failure and keeps existing files', () => {
+    const sibling = config + '.tmp.' + process.pid;
+    fs.mkdirSync(config);
+    fs.writeFileSync(path.join(config, 'keep.txt'), 'existing directory contents');
+    fs.writeFileSync(sibling, 'existing sibling contents');
+
+    expect(() => atomicWriteFileSync(config, 'updated config')).toThrow();
+
+    expect(fs.readFileSync(path.join(config, 'keep.txt'), 'utf8')).toBe('existing directory contents');
+    expect(fs.existsSync(sibling)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf8')).toBe('existing sibling contents');
+    expect(fs.readdirSync(dir).sort()).toEqual([path.basename(config), path.basename(sibling)].sort());
+  });
+
+  it('supports a config filename near the filesystem component limit', () => {
+    const longConfig = path.join(dir, 'a'.repeat(250) + '.json');
+
+    atomicWriteFileSync(longConfig, 'new config');
+
+    expect(fs.readFileSync(longConfig, 'utf8')).toBe('new config');
+    expect(fs.readdirSync(dir)).toEqual([path.basename(longConfig)]);
+  });
+
+  it('creates and updates a regular config with standard file creation permissions', () => {
+    const reference = path.join(dir, 'reference.json');
+    fs.writeFileSync(reference, '');
+
+    atomicWriteFileSync(config, 'new config');
+    expect(fs.readFileSync(config, 'utf8')).toBe('new config');
+    expect(fs.statSync(config).mode).toBe(fs.statSync(reference).mode);
+
+    atomicWriteFileSync(config, 'updated config');
+    expect(fs.readFileSync(config, 'utf8')).toBe('updated config');
+    expect(fs.statSync(config).mode).toBe(fs.statSync(reference).mode);
+    expect(fs.readdirSync(dir).sort()).toEqual(['config.json', 'reference.json']);
+  });
+});
+
 describe.skipIf(!FILE_SYMLINKS)(`Installer — a symbolic link is written through, never replaced (#2721)${FILE_SYMLINKS ? '' : NO_FILE_SYMLINKS}`, () => {
   let tmpHome: string;
   let tmpCwd: string;
@@ -2755,7 +3135,7 @@ describe.skipIf(!FILE_SYMLINKS)(`Installer — a symbolic link is written throug
     expect(() => getTarget('codex')!.install('global', { autoAllow: false })).toThrow(/AGENTS\.md is a symbolic link to .*it is read-only/);
     expect(isLink(agentsMd)).toBe(true);
     expect(fs.readFileSync(shared, 'utf-8')).toBe('# managed by home-manager\n');
-    expect(fs.readdirSync(path.dirname(shared)).filter((n) => n.includes('.tmp.'))).toEqual([]);
+    expect(fs.readdirSync(path.dirname(shared))).toEqual([path.basename(shared)]);
   });
 
   it('uninstall empties a linked file that held only CodeGraph\'s part, instead of deleting the link', () => {
@@ -4657,15 +5037,19 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
   const BROKEN = '{\n  "servers": {\n    "other": {"command": "x"\n  }\n}\n';
 
   /** The built CLI, in the test's throwaway home and project (`useTmpDirs` points both variables and cwd there). */
-  function run(...args: string[]): { status: number | null; stdout: string; stderr: string } {
+  function runWithNodeArgs(nodeArgs: string[], args: string[]) {
     const bin = path.resolve(__dirname, '../dist/bin/codegraph.js');
-    return spawnSync(process.execPath, [bin, ...args], {
+    return spawnSync(process.execPath, [...nodeArgs, bin, ...args], {
       cwd: dirs.cwd(),
       encoding: 'utf-8',
       env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', CODEGRAPH_NO_UPDATE_CHECK: '1', NO_COLOR: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 120_000,
     });
+  }
+
+  function run(...args: string[]) {
+    return runWithNodeArgs([], args);
   }
 
   function plantBroken(): string {
@@ -4733,6 +5117,125 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
     expect(fs.readFileSync(opencode, 'utf-8')).toBe('{ "mcp": {');
     expect(r.stdout).toContain('No agent was set up. Left alone: VS Code (Copilot Chat), opencode.');
     expect(r.status, r.stdout + r.stderr).toBe(1);
+  });
+
+  describe('Installer partial setup', () => {
+    const brokenSettings = '{ "permissions": {';
+    const backupText = 'previous backup';
+
+    function blockSettingsBackup(): string {
+      const settings = path.join(dirs.cwd(), '.claude', 'settings.json');
+      fs.mkdirSync(path.dirname(settings), { recursive: true });
+      fs.writeFileSync(settings, brokenSettings);
+      // Exhaust the backup names with ordinary files so the refusal works
+      // regardless of platform or the permissions of the test process.
+      for (let i = 0; i < 1000; i++) {
+        const suffix = i === 0 ? '.backup' : `.backup.${i}`;
+        fs.writeFileSync(settings + suffix, backupText);
+      }
+      return settings;
+    }
+
+    it('reports partial setup when the MCP entry was written before settings were refused', () => {
+      const settings = blockSettingsBackup();
+
+      const r = run('install', '--yes', '--location', 'local', '--target', 'claude');
+
+      const mcp = JSON.parse(fs.readFileSync(path.join(dirs.cwd(), '.mcp.json'), 'utf-8'));
+      expect(mcp.mcpServers.codegraph).toBeDefined();
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(fs.readFileSync(settings + '.backup', 'utf-8')).toBe(backupText);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('settings.json could not be backed up');
+      expect(r.stdout).toContain(`Claude Code: Created ${path.join(dirs.cwd(), '.mcp.json')}`);
+      expect(r.stdout).toContain('Claude Code: partially set up');
+      expect(r.stdout).toContain('Partially set up: Claude Code.');
+      expect(r.stdout).not.toContain('Left alone: Claude Code.');
+      expect(r.stdout).not.toContain('No agent was set up.');
+    });
+
+    it('reports partial setup alongside a success and an untouched agent', () => {
+      const settings = blockSettingsBackup();
+      const vscode = plantBroken();
+
+      const r = run('install', '--yes', '--location', 'local', '--target', 'claude,cursor,copilot-vscode');
+
+      const cursor = JSON.parse(fs.readFileSync(path.join(dirs.cwd(), '.cursor', 'mcp.json'), 'utf-8'));
+      expect(cursor.mcpServers.codegraph).toBeDefined();
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(fs.readFileSync(vscode, 'utf-8')).toBe(BROKEN);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('Installed for Cursor.');
+      expect(r.stdout).toContain('Partially set up: Claude Code.');
+      expect(r.stdout).toContain('Left alone: VS Code (Copilot Chat).');
+    });
+
+    it('reports Claude Code as left alone when its MCP entry was already current', () => {
+      const args = ['install', '--yes', '--location', 'local', '--target', 'claude'];
+      const initial = run(...args);
+      expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+      const mcp = path.join(dirs.cwd(), '.mcp.json');
+      const originalMcp = fs.readFileSync(mcp, 'utf-8');
+      const settings = blockSettingsBackup();
+
+      const r = run(...args);
+
+      expect(fs.readFileSync(mcp, 'utf-8')).toBe(originalMcp);
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('settings.json could not be backed up');
+      expect(r.stdout).toContain('No agent was set up. Left alone: Claude Code.');
+      expect(r.stdout).not.toContain('Partially set up: Claude Code.');
+    });
+
+    it.each([
+      ['is denied', true],
+      ['succeeds', false],
+    ] as const)('reports actual changes when legacy config removal %s', (_result, denyUnlink) => {
+      const args = ['install', '--yes', '--location', 'local', '--target', 'claude'];
+      const initial = run(...args);
+      expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+      const mcp = path.join(dirs.cwd(), '.mcp.json');
+      const originalMcp = fs.readFileSync(mcp, 'utf-8');
+      const legacy = path.join(dirs.cwd(), '.claude.json');
+      fs.writeFileSync(legacy, originalMcp);
+      const settings = blockSettingsBackup();
+
+      let nodeArgs: string[] = [];
+      if (denyUnlink) {
+        const preload = path.join(dirs.home(), 'deny-legacy-unlink.cjs');
+        fs.writeFileSync(preload, `
+          const fs = require('node:fs');
+          const unlink = fs.unlinkSync;
+          fs.unlinkSync = file => {
+            if (file === ${JSON.stringify(legacy)}) {
+              console.error('Fixture denied legacy config removal');
+              throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+            }
+            return unlink(file);
+          };
+        `);
+        nodeArgs = [...WASM_RUNTIME_FLAGS, '--require', preload];
+      }
+
+      const r = runWithNodeArgs(nodeArgs, args);
+
+      expect(fs.readFileSync(mcp, 'utf-8')).toBe(originalMcp);
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(brokenSettings);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain('settings.json could not be backed up');
+      if (denyUnlink) {
+        expect(r.stderr).toContain('Fixture denied legacy config removal');
+        expect(fs.readFileSync(legacy, 'utf-8')).toBe(originalMcp);
+        expect(r.stdout).toContain('No agent was set up. Left alone: Claude Code.');
+        expect(r.stdout).not.toContain('Claude Code: Removed ');
+        expect(r.stdout).not.toContain('Partially set up: Claude Code.');
+      } else {
+        expect(fs.existsSync(legacy)).toBe(false);
+        expect(r.stdout).toContain(`Claude Code: Removed ${legacy}`);
+        expect(r.stdout).toContain('Partially set up: Claude Code.');
+      }
+    });
   });
 
   it('install --refresh exits 1 on an out-of-date entry it left alone, and refreshes the others', () => {
@@ -5649,6 +6152,122 @@ describe('Installer targets — Codex prompt hook (#3335)', () => {
     expect(promptHookQuestion(pick('claude', 'cursor', 'codex'))).toMatch(/; Claude Code and Codex CLI\)\.$/);
     // Every target that says it has the hook does something with the option.
     expect(ALL_TARGETS.filter((t) => t.supportsPromptHook).map((t) => t.id).sort()).toEqual(['claude', 'codex']);
+  });
+});
+
+describe('Installer config read failures', () => {
+  const dirs = useTmpDirs('config-read');
+  const cursor = getTarget('cursor')!;
+  const cursorConfig = () => path.join(dirs.home(), '.cursor', 'mcp.json');
+  const backupBytes = 'An earlier backup\r\n';
+
+  afterEach(() => vi.restoreAllMocks());
+
+  function seedConfig(file: string, config: object): string {
+    const bytes = JSON.stringify(config, null, 4) + '\r\n';
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    fs.writeFileSync(file + '.backup', backupBytes);
+    return bytes;
+  }
+
+  function failFirstRead(file: string, code: string) {
+    const readFile = fs.readFileSync;
+    let failed = false;
+    return vi.spyOn(fs, 'readFileSync').mockImplementation(((
+      readPath: fs.PathOrFileDescriptor,
+      options?: Parameters<typeof fs.readFileSync>[1],
+    ) => {
+      if (readPath === file && !failed) {
+        failed = true;
+        throw Object.assign(new Error('Simulated config read failure'), { code });
+      }
+      return readFile(readPath, options);
+    }) as typeof fs.readFileSync);
+  }
+
+  function expectInstallToStop(file: string, bytes: string, code: string, install: () => void): void {
+    const reads = failFirstRead(file, code);
+    // Report both failures if an install silently replaces the config.
+    expect.soft(install).toThrow(file);
+    expect(reads.mock.calls.some(([readPath]) => readPath === file)).toBe(true);
+    reads.mockRestore();
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+    expect(fs.existsSync(file + '.backup.1')).toBe(false);
+  }
+
+  it.each(['EACCES', 'ENOENT'])('preserves Cursor config and backup when the first read fails with %s, then retries', (code) => {
+    const file = cursorConfig();
+    const original = { theme: 'dark', mcpServers: { other: { command: 'other-server' } } };
+    const bytes = seedConfig(file, original);
+    const install = () => cursor.install('global', { autoAllow: false });
+
+    expectInstallToStop(file, bytes, code, install);
+
+    expect(install().files).toContainEqual({ path: file, action: 'updated' });
+    const config = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    expect(config).toMatchObject(original);
+    expect(config.mcpServers.codegraph).toBeDefined();
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+  });
+
+  it('preserves Claude settings and backup when the first read fails with EIO, then retries', () => {
+    const file = path.join(dirs.home(), '.claude', 'settings.json');
+    const bytes = seedConfig(file, { theme: 'dark', permissions: { allow: ['Read'] } });
+    const claude = getTarget('claude')!;
+    const install = () => claude.install('global', { autoAllow: true });
+
+    expectInstallToStop(file, bytes, 'EIO', install);
+
+    expect(install().files).toContainEqual({ path: file, action: 'updated' });
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({
+      theme: 'dark', permissions: { allow: ['Read', 'mcp__codegraph__*'] },
+    });
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+  });
+
+  it('detects an unreadable config silently without touching it', () => {
+    const file = cursorConfig();
+    const bytes = seedConfig(file, { mcpServers: { codegraph: { command: 'codegraph' } } });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const reads = failFirstRead(file, 'EACCES');
+
+    expect(cursor.detect('global')).toMatchObject({ configPath: file, alreadyConfigured: false });
+    expect(warn).not.toHaveBeenCalled();
+    expect(reads.mock.calls.some(([readPath]) => readPath === file)).toBe(true);
+    reads.mockRestore();
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+    expect(fs.readFileSync(file + '.backup', 'utf-8')).toBe(backupBytes);
+    expect(fs.existsSync(file + '.backup.1')).toBe(false);
+    expect(cursor.detect('global').alreadyConfigured).toBe(true);
+  });
+
+  it('creates a missing config without a backup', () => {
+    const file = cursorConfig();
+
+    expect(cursor.install('global', { autoAllow: false }).files).toContainEqual({ path: file, action: 'created' });
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.codegraph).toBeDefined();
+    expect(fs.existsSync(file + '.backup')).toBe(false);
+  });
+
+  it.runIf(FILE_SYMLINKS)('creates the target of a dangling config link only when its folder exists', () => {
+    const file = cursorConfig();
+    const linkedFile = path.join(dirs.home(), 'dotfiles', 'cursor.json');
+    fs.mkdirSync(path.dirname(file));
+    fs.symlinkSync(linkedFile, file, 'file');
+    const install = () => cursor.install('global', { autoAllow: false });
+
+    expect(install).toThrow(/mcp\.json is a symbolic link to .*its folder does not exist/);
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(path.dirname(linkedFile))).toBe(false);
+
+    fs.mkdirSync(path.dirname(linkedFile));
+    expect(install().files).toContainEqual({ path: file, action: 'created' });
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(linkedFile, 'utf-8')).mcpServers.codegraph).toBeDefined();
+    expect(fs.existsSync(file + '.backup')).toBe(false);
   });
 });
 
