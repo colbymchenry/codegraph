@@ -115,12 +115,19 @@ async function expectRefused(run: ReturnType<typeof start>, before: Awaited<Retu
   const result = await finish(run);
   expect(fs.existsSync(db(parent)), result.out).toBe(true);
   expect(result.status, result.out).toBe(1);
-  expect(result.out).toMatch(/retry/i);
+  expect(instructions(result.out), result.out).toMatch(/retry/i);
   expect(await parentSnapshot()).toEqual(before);
 }
 
+// Ignore the echoed fixture path when checking the CLI's instructions.
+function instructions(output: string) {
+  const normalizedRoot = root.replaceAll('\\', '/');
+  const escapedRoot = normalizedRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return output.replaceAll('\\', '/').replace(new RegExp(escapedRoot, process.platform === 'win32' ? 'gi' : 'g'), '<project>');
+}
+
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-uninit-target-')));
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-uninit-retry-target-')));
   parent = path.join(root, 'parent');
   child = path.join(parent, 'child');
   barriers = path.join(root, 'barriers');
@@ -203,6 +210,23 @@ it('refuses when an intermediate database cannot be inspected and leaves the par
   await expectRefused(start(child, ['uninit', '--force'], { mode: 'permission', target: db(child) }), before);
   expect(fs.readFileSync(hookFile)).toEqual(hookBefore);
   await query(child, 'childSymbol');
+}, 60_000);
+
+it.skipIf(process.platform === 'win32')('gives retry advice only once when a path contains a newline', async () => {
+  child = path.join(parent, 'child\nfolder');
+  await init(parent, 'parentSymbol');
+  fs.mkdirSync(child);
+  const before = await parentSnapshot();
+  const uninit = start(child, ['uninit']);
+  await waitFor(() => uninit.stdout().includes('Continue?'), 'confirmation prompt', uninit);
+  fs.mkdirSync(path.join(child, indexDir));
+  fs.writeFileSync(path.join(child, indexDir, 'rebuild.pid'), String(process.pid));
+  uninit.cli.stdin.end('y\n');
+  const result = await finish(uninit);
+  expect(result.status, result.out).toBe(1);
+  expect(instructions(result.out), result.out).toMatch(/retry when it finishes/i);
+  expect(instructions(result.out).match(/\bretry\b/gi), result.out).toHaveLength(1);
+  expect(await parentSnapshot()).toEqual(before);
 }, 60_000);
 
 it('rechecks build markers after the prompt and still permits selecting the parent explicitly', async () => {
