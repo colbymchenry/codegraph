@@ -51,8 +51,9 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphRemovalSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
-import { LockUnavailableError } from '../errors';
+import { FileLockTakenError, LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { isWslWindowsDrive } from '../sync/watch-policy';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
@@ -80,6 +81,7 @@ import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../
 import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_DEPTH } from '../graph/type-hierarchy';
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
+import type { IndexOptions } from '../index';
 import { isTestPath } from '../search/query-utils';
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
@@ -1456,19 +1458,41 @@ program
       // and that index then fails with "database is locked" (#2913). The git
       // hooks run this command, so a commit was enough.
       const { isRebuildInProgress } = await import('../mcp/writer-lock');
-      if (isRebuildInProgress(projectPath)) {
+      const reportRebuild = (): void => {
         if (!options.quiet) {
           info('A full index of this project ("codegraph init" or "codegraph index") is running in another process, so nothing was synced. Run "codegraph sync" once it finishes to pick up later changes.');
         }
+      };
+      if (isRebuildInProgress(projectPath)) {
+        reportRebuild();
         return;
       }
 
       const { default: CodeGraph } = await loadCodeGraph();
       const cg = await CodeGraph.open(projectPath);
 
+      // A watcher or startup catch-up may briefly hold the sync lock. Retry
+      // only a refused acquisition, before sync could have changed the index.
+      const sync = async (syncOptions?: IndexOptions) => {
+        let retryUntil: number | undefined;
+        while (!isRebuildInProgress(projectPath)) {
+          try {
+            return await cg.sync(syncOptions);
+          } catch (err) {
+            if (!(err instanceof LockUnavailableError && err.cause instanceof FileLockTakenError)) throw err;
+            const now = performance.now();
+            retryUntil ??= now + 1000;
+            const remaining = retryUntil - now;
+            if (remaining <= 0) throw err;
+            await delay(Math.min(50, remaining));
+          }
+        }
+        return undefined;
+      };
+
       try {
         if (options.quiet) {
-          await cg.sync();
+          await sync();
           return;
         }
 
@@ -1478,9 +1502,13 @@ program
         process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
         const progress = createShimmerProgress();
 
-        const result = await cg.sync({
+        const result = await sync({
           onProgress: progress.onProgress,
         }).finally(() => progress.stop());
+        if (!result) {
+          reportRebuild();
+          return;
+        }
 
         const totalChanges = result.filesAdded + result.filesModified + result.filesRemoved;
         // Sync re-reads changed files only, so a file left alone keeps what an

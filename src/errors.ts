@@ -225,6 +225,9 @@ export function setLogger(logger: Logger): void {
   currentLogger = logger;
 }
 
+/** An existing file lock prevented acquisition. Filesystem errors propagate separately. */
+export class FileLockTakenError extends Error {}
+
 /**
  * Thrown by a `syncFn` to signal that the underlying sync couldn't acquire
  * the cross-process write lock (#449). The watcher treats this as "no
@@ -233,8 +236,8 @@ export function setLogger(logger: Logger): void {
  * external indexer can hit this every debounce cycle.
  */
 export class LockUnavailableError extends Error {
-  constructor(message = 'CodeGraph file lock unavailable; another process is writing') {
-    super(message);
+  constructor(message = 'CodeGraph file lock unavailable; another process is writing', options?: ErrorOptions) {
+    super(message, options);
     this.name = 'LockUnavailableError';
   }
 }
