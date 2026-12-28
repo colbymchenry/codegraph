@@ -267,15 +267,13 @@ export class WalCheckpointValve {
       }
       this.log(`backfill pass ${i + 1}: busy=${res.busy} log=${res.log} checkpointed=${res.checkpointed} wal=${this.mb(this.db.getWalSizeBytes())}`);
       if (res.busy === 0 && res.log === res.checkpointed) {
-        // Backfill complete AND we are at a parked barrier (backfillFully only
-        // runs under a writer pause): the no-reader window is guaranteed, so
-        // chop the FILE too — a fully-backfilled WAL otherwise keeps growing
-        // whenever commits land while pool readers hold marks (§7a.1: 22GB
-        // on-disk at kernel scale despite backfills). A racing reader turns
-        // this into a no-op (busy=1); the passive result above still stands.
+        // With the writer parked, try to shrink the file too. A racing reader
+        // can prevent truncation even when PASSIVE backfilled every frame.
         const trunc = await this.db.checkpointWalTruncate();
-        if (trunc) this.log(`truncate: busy=${trunc.busy} wal=${this.mb(this.db.getWalSizeBytes())}`);
-        this.sizeAtLastFullBackfill = this.db.getWalSizeBytes();
+        const walAfterTrunc = this.db.getWalSizeBytes();
+        if (trunc) this.log(`truncate: busy=${trunc.busy} wal=${this.mb(walAfterTrunc)}`);
+        if (walAfterTrunc > this.fileCapBytes) continue;
+        this.sizeAtLastFullBackfill = walAfterTrunc;
         this.consecutiveGiveUps = 0;
         return;
       }

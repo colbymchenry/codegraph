@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Indexing now stops if SQLite’s write-ahead log stays above its size limit after repeated attempts to shrink it.
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
 - Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.

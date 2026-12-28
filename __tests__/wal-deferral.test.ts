@@ -481,6 +481,31 @@ describe('WAL valve fail-closed (#1539)', () => {
     db.close();
   });
 
+  it.each(['busy', 'null'])('retries then aborts when full PASSIVE and %s TRUNCATE leave the WAL over the file cap', async (result) => {
+    const db = openDb();
+    const valve = new WalCheckpointValve(db, 1); // 4 MiB file cap
+    db.getWalSizeBytes = () => 4 * 1024 * 1024 + 1;
+    db.checkpointWalPassive = async () => ({ busy: 0, log: 100, checkpointed: 100 });
+    const truncate = vi.fn(async () => result === 'busy' ? { busy: 1, log: 100, checkpointed: 100 } : null);
+    db.checkpointWalTruncate = truncate;
+
+    await expect(valve.backpressure()).rejects.toBeInstanceOf(WalValveAbortError);
+    expect(truncate.mock.calls.length).toBeGreaterThan(1);
+    db.close();
+  });
+
+  it('resumes after full PASSIVE and busy TRUNCATE at exactly the file cap', async () => {
+    const db = openDb();
+    const valve = new WalCheckpointValve(db, 1);
+    db.getWalSizeBytes = () => 4 * 1024 * 1024;
+    db.checkpointWalPassive = async () => ({ busy: 0, log: 100, checkpointed: 100 });
+    db.checkpointWalTruncate = async () => ({ busy: 1, log: 100, checkpointed: 100 });
+
+    await expect(valve.backpressure()).resolves.toBeUndefined();
+    expect(valve.backpressure()).toBeNull();
+    db.close();
+  });
+
   it('aborts when checkpoint machinery is unavailable while over the file cap', async () => {
     const db = openDb();
     db.setWalAutocheckpoint(0);
