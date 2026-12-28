@@ -631,7 +631,7 @@ describe('gdscript resolution: incremental sync converges with a full index', { 
 });
 
 describe('gdscript resolution: chaos regressions', () => {
-  it('a signal on an engine-typed receiver, Object, Node and RefCounted among them, is not found by its name', async () => {
+  it('a signal by name only through Object/Node/RefCounted onto a compatible script', async () => {
     const g = await index({
       'health.gd': lines('class_name Health', 'extends Node', 'signal changed', 'signal visibility_changed', 'func damage() -> void:', '\tchanged.emit()'),
       'user.gd': lines(
@@ -651,14 +651,13 @@ describe('gdscript resolution: chaos regressions', () => {
         '\tpass',
       ),
     });
-    // A receiver is followed only by the type it declares: `n: Node` says
-    // nothing of Health, so its connect on line 12 is not linked by the name.
+    // Only `n: Node` can hold the Node script Health; its connect is on line 12.
     const refs = (g.cg as any).db.db
       .prepare(`SELECT e.line FROM edges e JOIN nodes t ON t.id = e.target WHERE e.kind = 'references' AND t.name = 'changed'`)
       .all()
       .map((r: any) => r.line)
       .sort((a: number, b: number) => a - b);
-    expect(refs).toEqual([6]);
+    expect(refs).toEqual([6, 12]);
     expect(g.callers('Health::visibility_changed')).toEqual([]);
   });
 

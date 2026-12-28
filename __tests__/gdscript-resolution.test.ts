@@ -982,3 +982,127 @@ describe('what an edge is not', () => {
     expect(edges(graph, 'caller.gd', 'on_self', 'calls')).toEqual(['caller.gd:print', 'caller.gd:range']);
   });
 });
+
+describe('a signal by its name, and a type test', () => {
+  const edges = (graph: CodeGraph, from: string, kind: 'calls' | 'references') => {
+    const source = graph.getNodesInFile('caller.gd').find((n) => n.name === from && n.kind === 'method')!;
+    return graph.getOutgoingEdges(source.id).filter((e) => e.kind === kind)
+      .map((e) => graph.getNode(e.target)!).filter((n) => n.filePath !== 'caller.gd')
+      .map((n) => `${n.filePath}:${n.name}`).sort();
+  };
+  const player = 'class_name Player\nextends CharacterBody2D\nsignal died\nfunc hit() -> void:\n\tpass';
+
+  it('reads a signal on a value declared as Object, Node or RefCounted as the one of that name a script it can hold declares', async () => {
+    const graph = await index({
+      'player.gd': player,
+      'tools.gd': 'extends Node\nsignal color_changed\nsignal twice',
+      'brush.gd': 'extends Node2D\nsignal twice',
+      'model.gd': 'class_name Model\nextends Resource\nsignal saved',
+      'counter.gd': 'class_name Counter\nsignal counted',
+      'caller.gd': [
+        'extends Node',
+        'func by_node(n: Node) -> void:',
+        '\tn.died.connect(_on)',
+        '\tn.color_changed.emit()',
+        'func by_object(o: Object) -> void:',
+        '\to.saved.connect(_on)',
+        '\to.died.emit()',
+        'func by_ref(r: RefCounted) -> void:',
+        '\tr.counted.connect(_on)',
+        '\tr.died.connect(_on)',
+        'func not_a_node(n: Node) -> void:',
+        '\tn.saved.connect(_on)',
+        '\tn.counted.emit()',
+        'func two(n: Node) -> void:',
+        '\tn.twice.emit()',
+        'func concrete(t: Timer) -> void:',
+        '\tt.died.connect(_on)',
+        'func _on() -> void:',
+        '\tpass',
+      ].join('\n'),
+    });
+    expect(edges(graph, 'by_node', 'references')).toEqual(['player.gd:died', 'tools.gd:color_changed']);
+    expect(edges(graph, 'by_object', 'references')).toEqual(['model.gd:saved', 'player.gd:died']);
+    expect(edges(graph, 'by_ref', 'references')).toEqual(['counter.gd:counted']);
+    expect(edges(graph, 'not_a_node', 'references')).toEqual([]);
+    expect(edges(graph, 'two', 'references')).toEqual([]);
+    expect(edges(graph, 'concrete', 'references')).toEqual([]);
+  });
+
+  it('takes a value a type test narrows for that class, in its branch and after a test that leaves', async () => {
+    const graph = await index({
+      'player.gd': player,
+      'tools.gd': 'extends Node\nsignal color_changed',
+      'caller.gd': [
+        'extends Node',
+        'func branches(n: Node) -> void:',
+        '\tif n is Player:',
+        '\t\tn.hit()',
+        '\t\tn.died.connect(_on)',
+        '\telif n is ColorPickerButton:',
+        '\t\tn.color_changed.emit(Color.RED)',
+        '\telse:',
+        '\t\tn.hit()',
+        'func in_else(n: Node) -> void:',
+        '\tif n is ColorPickerButton:',
+        '\t\tpass',
+        '\telse:',
+        '\t\tn.color_changed.emit()',
+        'func with_and(n: Node, x: bool) -> void:',
+        '\tif x and (n is Player):',
+        '\t\tn.hit()',
+        'func with_or(n: Node, x: bool) -> void:',
+        '\tif x or n is Player:',
+        '\t\tn.hit()',
+        'func is_not(n: Node) -> void:',
+        '\tif n is not Player:',
+        '\t\tn.hit()',
+        'func untyped(n) -> void:',
+        '\tif n is Player:',
+        '\t\tvar p = n',
+        '\t\tp.hit()',
+        'func reassigned(n: Node, m: Node) -> void:',
+        '\tif n is Player:',
+        '\t\tn = m',
+        '\t\tn.hit()',
+        'func by_lambda(n: Node) -> void:',
+        '\tif n is Player:',
+        '\t\tvar f := func(n: Node): n.hit()',
+        'func leaves(n: Node) -> void:',
+        '\tif n is not Player:',
+        '\t\treturn',
+        '\tn.hit()',
+        'func continues(list: Array) -> void:',
+        '\tfor n in list:',
+        '\t\tif not n is Player or n.is_queued_for_deletion():',
+        '\t\t\t# a comment after the leaving statement',
+        '\t\t\tcontinue',
+        '\t\t\t# and after',
+        '\t\tn.hit()',
+        'func stays(n: Node) -> void:',
+        '\tif not n is Player:',
+        '\t\tprint(1)',
+        '\tn.hit()',
+        'func with_else(n: Node) -> void:',
+        '\tif not n is Player:',
+        '\t\treturn',
+        '\telse:',
+        '\t\tpass',
+        '\tn.hit()',
+        'func before(n: Node) -> void:',
+        '\tn.hit()',
+        '\tif not n is Player:',
+        '\t\treturn',
+        'func _on() -> void:',
+        '\tpass',
+      ].join('\n'),
+    });
+    expect(edges(graph, 'branches', 'calls')).toEqual(['player.gd:hit']);
+    expect(edges(graph, 'branches', 'references')).toEqual(['player.gd:died']);
+    expect(edges(graph, 'in_else', 'references')).toEqual(['tools.gd:color_changed']);
+    for (const from of ['with_and', 'untyped', 'leaves', 'continues']) expect(edges(graph, from, 'calls')).toEqual(['player.gd:hit']);
+    for (const from of ['with_or', 'is_not', 'reassigned', 'by_lambda', 'stays', 'with_else', 'before']) {
+      expect(edges(graph, from, 'calls')).toEqual([]);
+    }
+  });
+});

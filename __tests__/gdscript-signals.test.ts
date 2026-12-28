@@ -89,9 +89,9 @@ describe('gdscript signals and imports', () => {
       )
       .all()
       .map((r: any) => r.src);
-    // `other: Node` says nothing of this signal, so `subscribe` isn't linked:
-    // a receiver is only followed by the type it declares.
-    expect(refs).toEqual(['emit_it', 'legacy', 'legacy_connect', 'subscribe_typed', 'wire']);
+    // `other: Node` is linked by the signal's name: the project has one
+    // `data_loaded`, on a script a Node can be.
+    expect(refs).toEqual(['emit_it', 'legacy', 'legacy_connect', 'subscribe', 'subscribe_typed', 'wire']);
 
     const engineRefs = db
       .prepare(

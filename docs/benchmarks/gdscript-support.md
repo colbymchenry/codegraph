@@ -24,7 +24,14 @@ when the node has no script.
   variable is given something of another type: in its block for a local,
   anywhere in its class for a member. Then it is a Variant; `:=` keeps the type
   whatever is assigned later.
-- A type test does not narrow: `if o is T: o.m()` has no edge.
+- A type test narrows a value inside `if o is T:` and `elif o is T:`, a side of
+  an `and` included, and after an `if not o is T:` or `if o is not T:` with no
+  `elif` or `else` whose branch ends in `return`, `break` or `continue`. An
+  `else` is not narrowed, nor anything past an assignment to `o`.
+- A signal on a value declared as `Object`, `Node` or `RefCounted` is found by
+  its name: the project's one signal of that name on a script such a value can
+  hold, and none when there are two or more. A value of any other engine class
+  has only the engine's signals.
 - Engine signals, and a signal behind a chain longer than one member, are not
   bridged. A named handler still gets a reference from where it was registered,
   whatever comes before `connect`.

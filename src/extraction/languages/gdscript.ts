@@ -309,11 +309,80 @@ function bindingOf(name: string, at: SyntaxNode, ctx: ExtractorContext): SyntaxN
   return null;
 }
 
+/**
+ * The type a condition says `name` is when it is `holds`: `name is T`, a side
+ * of an `and` that is true, `not` turning it about, or a side of an `or` that
+ * is false. `name is not T` is the test negated.
+ */
+function testedType(test: SyntaxNode | null, name: string, holds: boolean, ctx: ExtractorContext): string | null {
+  while (test?.type === 'parenthesized_expression') test = test.namedChild(0);
+  if (test?.type === 'unary_operator') {
+    const op = test.child(0)?.type;
+    return op === 'not' || op === '!' ? testedType(test.namedChild(0), name, !holds, ctx) : null;
+  }
+  if (test?.type !== 'binary_operator') return null;
+  const ops = test.childrenForFieldName('op').map((op) => op.type);
+  const [left, right] = [getChildByField(test, 'left'), getChildByField(test, 'right')];
+  if (ops.length === 1 && (ops[0] === 'and' || ops[0] === '&&') && holds) {
+    return testedType(left, name, true, ctx) ?? testedType(right, name, true, ctx);
+  }
+  if (ops.length === 1 && (ops[0] === 'or' || ops[0] === '||') && !holds) {
+    return testedType(left, name, false, ctx) ?? testedType(right, name, false, ctx);
+  }
+  if (ops[0] !== 'is' || holds === ops.includes('not') || left?.type !== 'identifier' || text(left, ctx) !== name) return null;
+  const named = right?.type === 'identifier' || (right?.type === 'attribute' && right.namedChildren.every((c) => c.type === 'identifier'));
+  return named ? text(right!, ctx) : null;
+}
+
+/** Whether `name` is assigned anything between two points of a file. */
+function assignedBetween(name: string, from: number, to: number, at: SyntaxNode, ctx: ExtractorContext): boolean {
+  return assignmentsTo(name, at, ctx).some((assignment) => assignment.startIndex >= from && assignment.startIndex < to);
+}
+
+/** The statements a branch ends every way through it with: what follows the `if` runs only when its condition is false. */
+const LEAVING_STATEMENTS: ReadonlySet<string> = new Set(['return_statement', 'break_statement', 'continue_statement']);
+
+/**
+ * The type a type test gives `name` read at `at`, within one function: inside
+ * `if name is T:` or `elif name is T:`, never their `else`, and after an
+ * `if not name is T:` whose branch has no `elif` or `else` and ends in
+ * `return`, `break` or `continue`. The innermost test counts, and only while
+ * nothing is assigned to `name` between the test and `at`.
+ */
+function narrowedType(name: string, at: SyntaxNode, ctx: ExtractorContext): string | null {
+  const declared = bindingOf(name, at, ctx);
+  const same = (test: SyntaxNode): boolean => bindingOf(name, test, ctx)?.id === declared?.id;
+  for (let node = at; node.parent; node = node.parent) {
+    const scope = node.parent;
+    if (scope.type === 'function_definition' || scope.type === 'constructor_definition' || scope.type === 'lambda' ||
+      scope.type === 'class_definition' || scope.type === 'source') return null;
+    if (scope.type !== 'body') continue;
+    const earlier = scope.namedChildren.filter((c) => c.endIndex <= node.startIndex && c.type === 'if_statement').reverse();
+    for (const exit of earlier) {
+      const condition = getChildByField(exit, 'condition');
+      const branch = getChildByField(exit, 'body')?.namedChildren.filter((c) => c.type !== 'comment');
+      const leaves = !!branch && branch.length > 0 && LEAVING_STATEMENTS.has(branch[branch.length - 1]!.type);
+      if (!condition || !leaves || getChildByField(exit, 'alternative')) continue;
+      const type = testedType(condition, name, false, ctx);
+      if (type && same(condition)) return assignedBetween(name, condition.endIndex, at.startIndex, at, ctx) ? null : type;
+    }
+    const branch = scope.parent;
+    if ((branch?.type === 'if_statement' || branch?.type === 'elif_clause') && getChildByField(branch, 'body')?.id === scope.id) {
+      const condition = getChildByField(branch, 'condition');
+      const type = condition && testedType(condition, name, true, ctx);
+      if (type && same(condition)) return assignedBetween(name, condition.endIndex, at.startIndex, at, ctx) ? null : type;
+    }
+  }
+  return null;
+}
+
 /** Keep receiver evidence rather than reducing every object call to a bare name. */
 function receiverName(receiver: SyntaxNode, at: SyntaxNode, ctx: ExtractorContext): string | null {
   if (receiver.type !== 'identifier') return null;
   const name = text(receiver, ctx);
   if (name === 'self' || name === 'super') return name;
+  const narrowed = narrowedType(name, at, ctx);
+  if (narrowed) return narrowed;
   const binding = bindingOf(name, at, ctx);
   if (!binding) return name; // a globally registered class, or an unresolved dynamic receiver
   if (binding.type !== 'for_statement') return bindingType(binding, ctx);

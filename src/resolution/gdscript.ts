@@ -1,4 +1,9 @@
-/** GDScript uses exact script paths and class ownership, never global method-name guesses. */
+/**
+ * GDScript uses exact script paths and class ownership, never global
+ * method-name guesses. The one name read across the project is a signal's on a
+ * value declared as a generic engine class (`other: Node`), when the project
+ * has exactly one signal of that name on a script that class can hold.
+ */
 import * as path from 'path';
 import type { QueryBuilder } from '../db/queries';
 import type { Node, ReferenceKind } from '../types';
@@ -168,10 +173,22 @@ const isBinding = (n: Node): boolean => n.kind === 'constant' || n.kind === 'fie
 interface Written { type: string; from: UnresolvedRef }
 
 /**
- * What a value is as a receiver chain walks it: an instance of a class, or a
- * typed Array or Dictionary, whose element types are read where they are written.
+ * What a value is as a receiver chain walks it: an instance of a class, a typed
+ * Array or Dictionary, whose element types are read where they are written, or
+ * a value declared as one of the engine classes scripts commonly extend.
  */
-type Walked = { cls: Node } | { elements: Written } | { keys: Written; values: Written };
+type Walked = { cls: Node } | { elements: Written } | { keys: Written; values: Written } | { engine: string };
+
+/**
+ * The engine classes a script commonly extends, so that a value declared as
+ * one may well be a project script carrying a signal (`other: Node` ->
+ * `other.died`). A more specific engine type, `Timer` or `Tween`, has the
+ * engine's own signals.
+ */
+const GENERIC_BASES: ReadonlySet<string> = new Set(['Object', 'Node', 'RefCounted']);
+
+/** The engine roots a value declared as `Node` never holds. */
+const NON_NODE_ROOTS: ReadonlySet<string> = new Set(['Object', 'RefCounted', 'Resource']);
 
 const classOf = (walked: Walked | undefined): Node | undefined => (walked && 'cls' in walked ? walked.cls : undefined);
 
@@ -271,6 +288,7 @@ function typeNamed(name: string, ref: UnresolvedRef, ctx: ResolutionContext, inh
   const classes = ctx.getNodesByName(name).filter((n) => n.language === 'gdscript' && n.kind === 'class' && n.isExported &&
     projectDir(n.filePath, ctx) === projectDir(ref.filePath, ctx));
   if (classes.length === 1) return { cls: classes[0]! };
+  if (classes.length === 0 && GENERIC_BASES.has(name)) return { engine: name };
   if (!inherited || classes.length > 1) return undefined;
   // What a base class declares, after the global names so that finding a base can't come back here.
   const seen = new Set<string>();
@@ -321,6 +339,7 @@ function writtenAt(written: Written, ctx: ResolutionContext): Walked | undefined
 
 /** What calling `name` on what `walked` is gives. */
 function callType(walked: Walked, name: string, ref: UnresolvedRef, ctx: ResolutionContext): Walked | undefined {
+  if ('engine' in walked) return undefined;
   if ('cls' in walked) {
     if (name === 'new') return walked;
     const method = memberOf(walked.cls, name, { ...ref, referenceKind: 'calls' }, ctx);
@@ -336,7 +355,7 @@ function callType(walked: Walked, name: string, ref: UnresolvedRef, ctx: Resolut
 
 /** `[]` takes an Array's element or a Dictionary's value; `[*]`, what iterating gives, a Dictionary's key instead. */
 function elementType(walked: Walked | undefined, iterated: boolean, ctx: ResolutionContext): Walked | undefined {
-  if (!walked || 'cls' in walked) return undefined;
+  if (!walked || 'cls' in walked || 'engine' in walked) return undefined;
   if ('elements' in walked) return writtenAt(walked.elements, ctx);
   return writtenAt(iterated ? walked.keys : walked.values, ctx);
 }
@@ -487,14 +506,52 @@ function matchScopedReference(ref: UnresolvedRef, ctx: ResolutionContext): Resol
 function signalUse(ref: UnresolvedRef, use: 'emit' | 'connect', receiver: string, name: string, written: string, ctx: ResolutionContext): ResolvedRef | null {
   const call = { ...ref, referenceKind: 'calls' as const };
   const byString = name.startsWith('&');
+  const signalName = byString ? name.slice(1) : name;
   const asCall = (method: Node | undefined): ResolvedRef | null => (method ? { ...resolved(ref, [method])!, edgeKind: 'calls' } : null);
+  const walked = receiverType(receiver, ref, ctx);
   if (byString) {
-    const method = asCall(memberOf(receiverClass(receiver, call, ctx), use === 'emit' ? 'emit_signal' : 'connect', call, ctx));
+    const method = asCall(memberOf(classOf(walked), use === 'emit' ? 'emit_signal' : 'connect', call, ctx));
     if (method) return method;
   }
-  const signal = memberOf(receiverClass(receiver, ref, ctx), byString ? name.slice(1) : name, ref, ctx);
+  const signal = memberOf(classOf(walked), signalName, ref, ctx);
   if (signal) return resolved(ref, [signal]);
-  return byString ? null : asCall(memberOf(receiverClass(written, call, ctx), use, call, ctx));
+  const method = byString ? null : asCall(memberOf(receiverClass(written, call, ctx), use, call, ctx));
+  return method ?? signalByName(walked, signalName, ref, ctx);
+}
+
+/** The engine class a project class's `extends` chain ends on: `RefCounted` when it states none. */
+function engineRoot(cls: Node, ref: UnresolvedRef, ctx: ResolutionContext): string {
+  let last = cls;
+  const seen = new Set<string>([cls.id]);
+  for (let base = parentOf(cls, ref, ctx); base && !seen.has(base.id) && seen.size < 32; base = parentOf(base, ref, ctx)) {
+    seen.add(base.id);
+    last = base;
+  }
+  const written = /^extends\s+(.+)$/.exec(last.signature ?? '')?.[1]?.trim();
+  return written && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(written) ? written : 'RefCounted';
+}
+
+/**
+ * A signal on a value declared as a generic engine class (`other: Node`): the
+ * one signal of that name in the project, on a script whose engine root fits
+ * the declared class. Two or more such signals, and a value of any other engine
+ * class, give nothing: a type test that narrows the value to a class (`if
+ * other is Player:`) reads it by that class instead.
+ */
+function signalByName(walked: Walked | undefined, name: string, ref: UnresolvedRef, ctx: ResolutionContext): ResolvedRef | null {
+  if (!walked || !('engine' in walked)) return null;
+  const declared = walked.engine;
+  const project = projectDir(ref.filePath, ctx);
+  const signals = ctx.getNodesByName(name).filter((n) => {
+    if (n.kind !== 'field' || n.language !== 'gdscript' || !n.decorators?.includes('signal')) return false;
+    if (projectDir(n.filePath, ctx) !== project) return false;
+    const ownerName = n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf('::'));
+    const owner = ctx.getNodesInFile(n.filePath).find((c) => c.kind === 'class' && c.qualifiedName === ownerName);
+    const root = owner ? engineRoot(owner, ref, ctx) : 'RefCounted';
+    // A value declared as `Node` holds a node, so its signal is a node script's.
+    return declared === 'Object' || root === declared || (declared === 'Node' && !NON_NODE_ROOTS.has(root));
+  });
+  return signals.length === 1 ? { ...resolved(ref, signals)!, confidence: 0.7 } : null;
 }
 
 /** A scene's `[connection]` handler, a `res://` path, or a resource's `script_class`. */
