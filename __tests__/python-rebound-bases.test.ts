@@ -36,6 +36,14 @@ const REBOUND: Record<string, string> = {
   nonlocal_name: 'def build(make):\n    def fill():\n        nonlocal Base\n        Base = make()\n    def use():\n        class Sub(Base):\n            pass\n    return fill, use\n',
   other_function_imports: 'def one():\n    from lib.storage import Base\n    return Base\n\ndef two(make):\n    Base = make()\n    class Sub(Base):\n        pass\n',
   after_text: 'def build(make):\n    Base = make()\n    sql = """\nselect Base\nfrom t\n"""\n    class Sub(Base):\n        pass\n',
+  text_closed_at_the_margin: 'class T:\n    def test(self):\n        Base = self.make()\n        sql = """\nselect\n""".strip()\n        class Sub(Base):\n            pass\n',
+  star_replaced: 'from lib.storage import *\n\nBase = make()\n\nclass Sub(Base):\n    pass\n',
+  star_hidden_by_a_parameter: 'from lib.storage import *\n\ndef build(Base):\n    class Sub(Base):\n        pass\n',
+  star_of_another_module: 'from lib.other import *\n\nBase = make()\n\nclass Sub(Base):\n    pass\n',
+  second_variable: '_made = make()\nBase = _made\n\nclass Sub(Base):\n    pass\n',
+  round_and_round: 'Other = make()\nBase = Other\nOther = Base\n\nclass Sub(Base):\n    pass\n',
+  wrapped_after: 'Base = make()\nBase = patched(Base)\n\nclass Sub(Base):\n    pass\n',
+  labelled: 'Base = make("lib.models", name="Base")\n\nclass Sub(Base):\n    pass\n',
   outside_attribute: 'from django.db import models\n\nBase = models.Base\n\nclass Sub(Base):\n    pass\n',
   an_instance: 'import lib.storage\n\nBase = make(lib.storage.Base())\n\nclass Sub(Base):\n    pass\n',
   decorated: 'Base = make()\n\n@register\n@other(1)\nclass Sub(Base):\n    pass\n',
@@ -69,16 +77,32 @@ const KEPT: Record<string, string> = {
   outer_class_body: 'from lib.storage import *\n\nclass Outer:\n    Base = make()\n    def build(self):\n        class Sub(Base):\n            pass\n',
   class_body: 'from lib import storage\n\nBase = make()\n\nclass Outer:\n    Base = storage.Base\n    class Sub(Base):\n        pass\n',
   docstring: '"""\nBase = make()\n"""\nfrom lib.storage import *\n\nclass Sub(Base):\n    pass\n',
+  helper_method: 'class T:\n    def _base(self):\n        from lib.storage import Base\n        return Base\n    def test(self):\n        Base = self._base()\n        class Sub(Base):\n            pass\n',
+  inherited_helper: 'class One:\n    def _target(self):\n        from lib.storage import Base\n        return Base\n\nclass Two(One):\n    def _target(self):\n        Base = super()._target()\n        class Sub(Base):\n            pass\n        return Sub\n',
+  helper_attribute: 'from lib import storage\n\ndef pick():\n    return storage.Base\n\nBase = pick()\n\nclass Sub(Base):\n    pass\n',
+  declared_type: 'from lib.storage import base_type\n\nBase = base_type()\n\nclass Sub(Base):\n    pass\n',
+  star_fallback: 'try:\n    from lib.storage import *\nexcept ImportError:\n    Base = object\n\nclass Sub(Base):\n    pass\n',
+  star_passed_on: 'from lib.api import *\n\nif DEBUG:\n    Base = make()\n\nclass Sub(Base):\n    pass\n',
+  from_itself: 'from lib import storage\n\nBase = storage.Base\nBase = patched(Base)\n\nclass Sub(Base):\n    pass\n',
+  default_of_itself: 'from lib import storage\n\nBase = storage.Base\n\ndef build(Base=Base):\n    class Sub(Base):\n        pass\n',
+  second_variable: 'from lib import storage\n\n_default = storage.Base\nBase = _default\n\nclass Sub(Base):\n    pass\n',
+  by_dotted_string: 'Base = load_class("lib.storage.Base")\n\nclass Sub(Base):\n    pass\n',
+  by_two_strings: 'Base, found = optional_import("lib.storage", name="Base")\n\nclass Sub(Base):\n    pass\n',
+  by_subscript: 'import lib.storage\n\nBase = vars(lib.storage)["Base"]\n\nclass Sub(Base):\n    pass\n',
+  one_line_if: 'if PY3: from lib.storage import Base\nelse: Base = object\n\nclass Sub(Base):\n    pass\n',
+  one_line_except: 'try:\n    Base = make()\nexcept ImportError: from lib.storage import Base\n\nclass Sub(Base):\n    pass\n',
+  text_closed_at_the_margin: 'from lib.storage import *\n\nclass T:\n    Base = make()\n    def test(self):\n        sql = """\nselect\n""".strip()\n        class Sub(Base):\n            pass\n',
   qualified: 'import lib.storage\n\nBase = make()\n\nclass Sub(lib.storage.Base):\n    pass\n',
 };
 
 const FILES: Record<string, string> = {
   'lib/__init__.py': '',
-  'lib/storage.py': 'class Row:\n    pass\n\n\nclass Base:\n    @classmethod\n    def make(cls):\n        return cls()\n',
+  'lib/storage.py': 'class Row:\n    pass\n\n\nclass Base:\n    @classmethod\n    def make(cls):\n        return cls()\n\n\ndef base_type() -> "type[Base]":\n    return build()\n',
+  'lib/api.py': 'from .storage import Base, Row\n',
   'lib/other.py': 'class Other:\n    @classmethod\n    def make(cls):\n        return cls()\n',
   'accounts/models.py': 'class User:\n    pass\n',
   'accounts/staff.py': 'from django.contrib.auth import get_user_model\n\nUser = get_user_model()\n\n\nclass Staff(User):\n    pass\n',
-  'app/calls.py': 'from orm import declarative_base\nfrom lib import storage\n\nBase = declarative_base()\n\n\nclass Rebound(Base):\n    pass\n\n\nclass Mine(storage.Base):\n    pass\n\n\ndef through_a_rebound():\n    Rebound.make()\n\n\ndef through_the_project():\n    Mine.make()\n',
+  'app/calls.py': 'from orm import declarative_base\nfrom lib import storage\n\nBase = declarative_base()\n\n\nclass Rebound(Base):\n    pass\n\n\nclass Mine(storage.Base):\n    pass\n\n\ndef through_a_rebound():\n    Rebound.make()\n\n\ndef through_the_project():\n    Mine.make()\n\n\nclass Both(Mixin[Base], storage.Base):\n    pass\n\n\ndef through_both():\n    Both.make()\n',
 };
 for (const [name, text] of Object.entries(REBOUND)) FILES[`rebound/${name}.py`] = text;
 for (const [name, text] of Object.entries(KEPT)) FILES[`kept/${name}.py`] = text;
@@ -154,6 +178,7 @@ describe('a Python base the file binds itself', () => {
   it('is not where a call through the class goes', () => {
     expect(calls('app/calls.py', 'through_a_rebound')).toEqual([]);
     expect(calls('app/calls.py', 'through_the_project')).toEqual(['Base::make']);
+    expect(calls('app/calls.py', 'through_both')).toEqual(['Base::make']);
   });
 
   it('is read again when an edit adds or removes the binding', async () => {
