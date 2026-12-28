@@ -184,47 +184,63 @@ export function canProbeDaemonIdentity(info: DaemonLockInfo): boolean {
  * its socket. A bare PID liveness probe is insufficient because OSes reuse PIDs
  * after an OOM/SIGKILL (#1553).
  */
-export function probeDaemonIdentity(info: DaemonLockInfo, timeoutMs = 1_000): Promise<boolean> {
-  if (!canProbeDaemonIdentity(info)) return Promise.resolve(false);
-  return new Promise<boolean>((resolve) => {
+export async function probeDaemonIdentity(info: DaemonLockInfo, timeoutMs = 1_000): Promise<boolean> {
+  return await checkDaemonIdentity(info, timeoutMs) === 'verified';
+}
+
+type DaemonIdentityCheck = 'verified' | 'stale' | 'unverified' | 'not-socket';
+
+/** A busy listener can time out while its socket and ownership are still valid. */
+export function checkDaemonIdentity(info: DaemonLockInfo, timeoutMs = 1_000): Promise<DaemonIdentityCheck> {
+  if (!canProbeDaemonIdentity(info)) return Promise.resolve('stale');
+  return new Promise<DaemonIdentityCheck>((resolve) => {
     let socket: net.Socket;
     let buffer = '';
+    let connected = false;
     let done = false;
-    const finish = (ok: boolean) => {
+    const finish = (result: DaemonIdentityCheck) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       socket.destroy();
-      resolve(ok);
+      resolve(result);
     };
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    const timer = setTimeout(() => finish('unverified'), timeoutMs);
     timer.unref?.();
     try {
       socket = net.createConnection(info.socketPath);
     } catch {
       clearTimeout(timer);
-      resolve(false);
+      resolve('unverified');
       return;
     }
+    socket.once('connect', () => { connected = true; });
     socket.setEncoding('utf8');
     socket.on('data', (chunk) => {
       buffer += String(chunk);
-      if (buffer.length > 4096) return finish(false);
+      if (buffer.length > 4096) return finish('unverified');
       const newline = buffer.indexOf('\n');
       if (newline < 0) return;
       try {
         const hello = JSON.parse(buffer.slice(0, newline)) as Record<string, unknown>;
-        finish(
-          hello.protocol === 1 &&
-          hello.pid === info.pid &&
-          (info.version === 'unknown' || hello.codegraph === info.version)
-        );
+        if (hello.protocol !== 1) return finish('unverified');
+        if (hello.pid === info.pid && (info.version === 'unknown' || hello.codegraph === info.version)) {
+          return finish('verified');
+        }
+        // A complete hello can contradict the recorded identity.
+        if (typeof hello.pid === 'number' && Number.isInteger(hello.pid) && hello.pid > 0 &&
+            typeof hello.codegraph === 'string') return finish('stale');
+        finish('unverified');
       } catch {
-        finish(false);
+        finish('unverified');
       }
     });
-    socket.on('error', () => finish(false));
-    socket.on('close', () => finish(false));
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      if (!connected && error.code === 'ENOTSOCK') return finish('not-socket');
+      const absent = error.code === 'ENOENT' || error.code === 'ECONNREFUSED';
+      finish(!connected && absent ? 'stale' : 'unverified');
+    });
+    socket.on('close', () => finish('unverified'));
   });
 }
 

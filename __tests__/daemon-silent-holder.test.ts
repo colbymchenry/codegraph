@@ -11,7 +11,7 @@
  * as when a spawned daemon never binds, and the proxy's retries (#2277) pick
  * the daemon up again once its watchdog has replaced it.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChildProcessWithoutNullStreams, spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as net from 'net';
@@ -20,7 +20,16 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { connectAnyDaemonCandidate, pollForDaemon } from '../src/mcp/index';
 import { connectWithHello, DAEMON_HELLO_TIMEOUT_MS } from '../src/mcp/proxy';
-import { getDaemonPidPath, getDaemonSocketCandidates } from '../src/mcp/daemon-paths';
+import { encodeLockInfo, getDaemonPidPath, getDaemonSocketCandidates, probeDaemonIdentity } from '../src/mcp/daemon-paths';
+import {
+  clearStaleDaemonArtifacts,
+  deregisterDaemon,
+  listDaemons,
+  listVerifiedDaemons,
+  registerDaemon,
+  stopDaemonAt,
+  type DaemonRecord,
+} from '../src/mcp/daemon-registry';
 import { getWriterPidPath } from '../src/mcp/writer-lock';
 import { CodeGraphPackageVersion } from '../src/mcp/version';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
@@ -132,6 +141,131 @@ describe('a probe of a pipe holder that never says hello', () => {
     const took = Date.now() - started;
     expect(took).toBeGreaterThanOrEqual(250);
     expect(took).toBeLessThan(DAEMON_HELLO_TIMEOUT_MS);
+  });
+});
+
+describe('daemon management during a slow hello', () => {
+  let record: DaemonRecord;
+  let pidPath: string;
+  let server: net.Server | undefined;
+  const held = new Set<net.Socket>();
+
+  beforeEach(() => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-slow-hello-')));
+    pidPath = getDaemonPidPath(root);
+    fs.mkdirSync(path.dirname(pidPath));
+    record = {
+      root, pid: process.pid, socketPath: getDaemonSocketCandidates(root)[0]!,
+      version: CodeGraphPackageVersion, startedAt: Date.now(),
+    };
+    fs.writeFileSync(pidPath, encodeLockInfo(record));
+    registerDaemon(record);
+
+    const kill = process.kill;
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid !== process.pid || signal !== 0) throw new Error('Unexpected process signal');
+      return kill(pid, signal);
+    });
+  });
+
+  afterEach(async () => {
+    try {
+      expect(vi.mocked(process.kill).mock.calls.every(([pid, signal]) => pid === process.pid && signal === 0)).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      for (const socket of held) socket.destroy();
+      if (server) {
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+        server = undefined;
+      }
+      deregisterDaemon(record.root);
+      fs.rmSync(record.root, { recursive: true, force: true });
+    }
+  });
+
+  async function listen(onConnection: (socket: net.Socket) => void): Promise<void> {
+    const listener = net.createServer((socket) => {
+      held.add(socket);
+      socket.on('error', () => { /* a probe may have disconnected */ });
+      socket.once('close', () => held.delete(socket));
+      onConnection(socket);
+    });
+    await new Promise<void>((resolve, reject) => {
+      listener.once('error', reject);
+      listener.listen(record.socketPath, resolve);
+    });
+    server = listener;
+  }
+
+  function sayHello(socket: net.Socket, identity: DaemonRecord): void {
+    socket.end(JSON.stringify({ protocol: 1, pid: identity.pid, codegraph: identity.version }) + '\n');
+  }
+
+  const controls = [
+    {
+      name: 'stop',
+      run: async (root: string) => (await stopDaemonAt(root)).outcome,
+      unverified: 'unverified', stale: 'not-running',
+    },
+    {
+      name: 'stale cleanup',
+      run: clearStaleDaemonArtifacts,
+      unverified: false, stale: true,
+    },
+    {
+      name: 'registry pruning',
+      run: async (root: string) => (await listVerifiedDaemons()).some((entry) => entry.root === root),
+      unverified: false, stale: false,
+    },
+  ];
+
+  it.each(controls)('$name preserves an endpoint that has not said hello before the deadline', async ({ run, unverified }) => {
+    let accepted = 0;
+    let ready = false;
+    await listen((socket) => {
+      accepted++;
+      if (ready) sayHello(socket, record);
+    });
+    const socketStat = () => process.platform === 'win32' ? undefined : fs.statSync(record.socketPath, { throwIfNoEntry: false });
+    const originalSocket = socketStat();
+
+    // The listener accepts the probe but withholds the hello until the command
+    // returns, so a busy test machine cannot make the hello arrive early.
+    expect.soft(await run(record.root)).toBe(unverified);
+    expect(accepted).toBeGreaterThan(0);
+    expect.soft(fs.existsSync(pidPath) ? fs.readFileSync(pidPath, 'utf8') : null).toBe(encodeLockInfo(record));
+    expect.soft(socketStat()?.ino).toBe(originalSocket?.ino);
+    expect.soft(listDaemons({ prune: false })).toContainEqual(record);
+    ready = true;
+    expect(await probeDaemonIdentity(record)).toBe(true);
+  });
+
+  it.each(controls)('$name still prunes an absent endpoint', async ({ name, run, stale }) => {
+    expect(await run(record.root)).toBe(stale);
+    expect(listDaemons({ prune: false })).toEqual([]);
+    if (name !== 'registry pruning') expect(fs.existsSync(pidPath)).toBe(false);
+  });
+
+  it.each(controls)('$name still prunes metadata contradicted by a valid hello', async ({ name, run, stale }) => {
+    await listen((socket) => sayHello(socket, { ...record, version: '0.0.0-test' }));
+
+    expect(await run(record.root)).toBe(stale);
+    expect(listDaemons({ prune: false })).toEqual([]);
+    if (name !== 'registry pruning') expect(fs.existsSync(pidPath)).toBe(false);
+  });
+
+  it.each(controls)('$name preserves a replacement recorded during a mismatched hello', async ({ run, unverified }) => {
+    const replacement = { ...record, version: '0.0.0-test', startedAt: record.startedAt + 1 };
+    await listen((socket) => {
+      fs.writeFileSync(pidPath, encodeLockInfo(replacement));
+      registerDaemon(replacement);
+      sayHello(socket, replacement);
+    });
+
+    expect(await run(record.root)).toBe(unverified);
+    expect(fs.readFileSync(pidPath, 'utf8')).toBe(encodeLockInfo(replacement));
+    expect(listDaemons({ prune: false })).toContainEqual(replacement);
+    expect(await probeDaemonIdentity(replacement)).toBe(true);
   });
 });
 
