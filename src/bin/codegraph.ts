@@ -1022,6 +1022,32 @@ async function runInit(
 
     const ignoreBeforeRepair = options.localOnly ? gitignoreMetadata(projectPath) : undefined;
     if (isInitialized(projectPath)) {
+      // Project discovery accepts a nodes table alone. An older initialization
+      // could stop there, before the rest of the core tables were created.
+      const directory = getCodeGraphDir(projectPath);
+      const database = path.join(directory, 'codegraph.db');
+      const stat = fs.statSync(database, { bigint: true, throwIfNoEntry: false });
+      if (stat && inspectCodeGraphRemovalSchema(database, stat) === 'unverified') {
+        const { isRebuildRunning, readWriterLock, rebuildBlocksFreshness } = await import('../mcp/writer-lock');
+        const { isProcessAlive } = await import('../mcp/daemon-registry');
+        const { FileLock } = await import('../utils');
+        const writer = readWriterLock(projectPath);
+        const lock = new FileLock(path.join(directory, 'codegraph.lock'));
+        if (isRebuildRunning(projectPath)) {
+          clack.log.info('An index rebuild is running in another process. Wait for it to finish, then retry.');
+        } else if (rebuildBlocksFreshness(projectPath) || (writer && isProcessAlive(writer.pid)) || lock.isHeld()) {
+          clack.log.warn('The index may still be in use. Close any running CodeGraph sessions, then retry.');
+        } else if (['-wal', '-shm', '-journal'].some(suffix => fs.existsSync(database + suffix))) {
+          clack.log.warn('SQLite journal files are present and the index may still be in use. Close any processes using the index, then retry.');
+          clack.log.info('If the journal files persist after retrying and you have confirmed that no process is using the index, rename the entire index folder and run "codegraph init" again.');
+        } else {
+          clack.log.warn(`Could not verify the index in ${directory}. Its database may be incomplete.`);
+          clack.log.info('Once no process is using it, move that folder aside and run "codegraph init" again.');
+        }
+        clack.outro('');
+        return;
+      }
+
       // `.codegraph/` alone isn't a working index: a first run that was killed
       // or failed partway leaves it behind, and "Already initialized" then reads
       // like a setup that only needs a sync (#3228). Say how the last run ended,
