@@ -141,40 +141,56 @@ interface EffectiveOptions {
 /** Guards against a pathological chain; real ones are 1-3 deep. */
 const MAX_EXTENDS_DEPTH = 32;
 
+/** The config files of one folder that {@link loadProjectAliases} reads, in the order it prefers them. */
+export const ALIAS_CONFIG_NAMES = ['tsconfig.json', 'jsconfig.json', 'tsconfig.base.json'] as const;
+
 /**
- * Locate an `extends` target the way tsc does: `./x`-style values are
+ * The paths an `extends` value may name, the way tsc looks: `./x`-style values are
  * relative to the referencing config, anything else is a node_modules
  * package specifier resolved by walking up from that config. A missing
  * `.json` extension is implied, and a bare package name means its
  * `tsconfig.json`.
  */
+function extendsCandidates(spec: string, fromDir: string): string[] {
+  const forms = (base: string): string[] => [base, `${base}.json`, path.join(base, 'tsconfig.json')];
+  if (spec.startsWith('./') || spec.startsWith('../') || path.isAbsolute(spec)) return forms(path.resolve(fromDir, spec));
+
+  const candidates: string[] = [];
+  let dir = fromDir;
+  for (;;) {
+    candidates.push(...forms(path.join(dir, 'node_modules', spec)));
+    const parent = path.dirname(dir);
+    if (parent === dir) return candidates;
+    dir = parent;
+  }
+}
+
+/** The first of {@link extendsCandidates} that is a file. */
 function resolveExtendsTarget(spec: string, fromDir: string): string | null {
-  const isFile = (p: string): boolean => {
+  return extendsCandidates(spec, fromDir).find((p) => {
     try {
       return fs.statSync(p).isFile();
     } catch {
       return false;
     }
-  };
+  }) ?? null;
+}
 
-  if (spec.startsWith('./') || spec.startsWith('../') || path.isAbsolute(spec)) {
-    const base = path.resolve(fromDir, spec);
-    for (const cand of [base, `${base}.json`, path.join(base, 'tsconfig.json')]) {
-      if (isFile(cand)) return cand;
-    }
-    return null;
-  }
+/** A config's `extends` entries. */
+function extendsSpecs(raw: RawTsconfig): string[] {
+  const specs = Array.isArray(raw.extends) ? raw.extends : [raw.extends];
+  return specs.filter((spec): spec is string => typeof spec === 'string');
+}
 
-  let dir = fromDir;
-  for (;;) {
-    const base = path.join(dir, 'node_modules', spec);
-    for (const cand of [base, `${base}.json`, path.join(base, 'tsconfig.json')]) {
-      if (isFile(cand)) return cand;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
+/**
+ * Every path the `extends` of the config at `filePath` may name, whether or not
+ * a file is there now, so a config that was deleted still finds who extended
+ * it. Empty for a file that can't be read.
+ */
+export function aliasConfigExtends(filePath: string): string[] {
+  const abs = path.resolve(filePath);
+  const raw = readTsconfigLike(abs);
+  return raw ? extendsSpecs(raw).flatMap((spec) => extendsCandidates(spec, path.dirname(abs))) : [];
 }
 
 /**
@@ -204,9 +220,7 @@ function loadEffectiveOptions(
   const dir = path.dirname(abs);
   const effective: EffectiveOptions = {};
 
-  const parents = typeof raw.extends === 'string' ? [raw.extends] : Array.isArray(raw.extends) ? raw.extends : [];
-  for (const spec of parents) {
-    if (typeof spec !== 'string') continue;
+  for (const spec of extendsSpecs(raw)) {
     const target = resolveExtendsTarget(spec, dir);
     if (!target) {
       logDebug('path-aliases: unresolved extends', { from: abs, spec });
@@ -287,10 +301,9 @@ export function loadProjectAliases(projectRoot: string, read?: Set<string>): Ali
   // The fallback is for the Nx layouts where that never happens — a
   // solution-style root config (`references`, no `extends`, no `paths`), or
   // no root `tsconfig.json` at all.
-  const candidates = ['tsconfig.json', 'jsconfig.json', 'tsconfig.base.json'];
   let effective: EffectiveOptions | null = null;
   let usedFile: string | null = null;
-  for (const name of candidates) {
+  for (const name of ALIAS_CONFIG_NAMES) {
     const p = path.join(projectRoot, name);
     if (!fs.existsSync(p)) continue;
     const opts = loadEffectiveOptions(p, new Set(), 0, read);
