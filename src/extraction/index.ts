@@ -166,6 +166,8 @@ export interface SyncResult {
   addedFilePaths?: string[];
   /** Paths not absorbed because reading or extraction failed; retain for status/retry. */
   failedFilePaths?: string[];
+  /** Project-relative files or directories for which sync encountered access denied. */
+  permissionDeniedPaths?: string[];
   /**
    * Symbol names whose set of definitions this sync CHANGED — names the synced
    * files gained or lost, as the symmetric difference of their `file\0name`
@@ -778,6 +780,57 @@ function walkRealpath(dir: string): string {
   }
 }
 
+function isPermissionDenied(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'EACCES' || code === 'EPERM';
+}
+
+type DeniedDirectoryFilter = (filePath: string, checkSource: () => boolean) => boolean;
+
+/** Eligibility evidence for paths a scan could not enumerate or resolve. */
+class ScanAccessDenials {
+  private readonly files = new Set<string>();
+  private readonly directories = new Map<string, DeniedDirectoryFilter[]>();
+
+  constructor(private readonly reported: Set<string>) {}
+
+  addFile(filePath: string): void {
+    this.files.add(filePath);
+    this.reported.add(filePath);
+  }
+
+  addDirectory(directory: string, allows: DeniedDirectoryFilter): void {
+    const filters = this.directories.get(directory);
+    if (filters) filters.push(allows);
+    else this.directories.set(directory, [allows]);
+    this.reported.add(directory || '.');
+  }
+
+  retains(filePath: string, checkSource: (filePath: string) => boolean): boolean {
+    if (this.files.has(filePath)) return checkSource(filePath);
+    if (this.directories.size === 0 || escapesRoot(filePath) || filePath.split('/').includes('..')) return false;
+    // If both walks encountered a denial, share the direct file check.
+    let isCurrentSource: boolean | undefined;
+    const check = () => isCurrentSource ??= checkSource(filePath);
+    // Only strict descendants of a directory are covered. A file once stored
+    // under the directory's own name was replaced, regardless of its contents.
+    for (let slash = filePath.lastIndexOf('/'); slash > 0; slash = filePath.lastIndexOf('/', slash - 1)) {
+      if (this.directories.get(filePath.slice(0, slash))?.some((allows) => allows(filePath, check))) return true;
+    }
+    return this.directories.get('')?.some((allows) => allows(filePath, check)) ?? false;
+  }
+}
+
+function probeSyncFile(fullPath: string): fs.Stats | 'absent' | 'denied' | 'unknown' {
+  try {
+    const stat = fs.statSync(fullPath, { throwIfNoEntry: false });
+    return stat?.isFile() ? stat : 'absent';
+  } catch (error) {
+    if (isPermissionDenied(error)) return 'denied';
+    return isMissingPathError(error) ? 'absent' : 'unknown';
+  }
+}
+
 /**
  * Actively discover the source files an `include` whitelist forces in. `git
  * ls-files` never lists gitignored files, so a filtered filesystem walk of just
@@ -797,34 +850,31 @@ function collectIncludedFiles(
   roots: string[],
   overrides: Record<string, Language>,
   isSource = isSourceFile,
+  denials?: ScanAccessDenials,
 ): Set<string> {
   const out = new Set<string>();
   const defaults = defaultsOnlyIgnore();
   const visited = new Set<string>();
 
+  const canWalk = (rel: string): boolean => !rel || (!defaults.ignores(rel + '/') && !exclude?.ignores(rel + '/'));
+  const canInclude = (rel: string): boolean => !defaults.ignores(rel) && include.ignores(rel) && !exclude?.ignores(rel);
+  const retainIncluded: DeniedDirectoryFilter = (filePath, checkSource) => canInclude(filePath) && checkSource();
+
   const consider = (abs: string, rel: string, isDir: boolean): void => {
     if (isDir) {
-      if (defaults.ignores(rel + '/')) return; // never node_modules/dist/… via include
-      // An explicit `exclude` always wins over `include`; prune the whole subtree
-      // here so a large excluded dir (a committed frontend's own vendored deps,
-      // build output, …) is never walked — the per-file guard below still catches
-      // anything a directory pattern doesn't, so this is a pure efficiency win.
-      if (exclude && exclude.ignores(rel + '/')) return;
-      walk(abs);
-    } else {
-      if (defaults.ignores(rel)) return;
-      if (!include.ignores(rel)) return;
-      if (exclude && exclude.ignores(rel)) return;
-      if (!isSource(rel, overrides, rootDir)) return;
+      // Never force in default-ignored directories or explicit exclusions.
+      if (canWalk(rel)) walk(abs, rel);
+    } else if (canInclude(rel) && isSource(rel, overrides, rootDir)) {
       out.add(rel);
     }
   };
 
-  function walk(absDir: string): void {
+  function walk(absDir: string, relDir: string): void {
     let realDir: string;
     try {
       realDir = walkRealpath(absDir);
-    } catch {
+    } catch (error) {
+      if (denials && isPermissionDenied(error) && canWalk(relDir)) denials.addDirectory(relDir, retainIncluded);
       return;
     }
     if (visited.has(realDir)) return; // symlink-cycle guard
@@ -833,7 +883,8 @@ function collectIncludedFiles(
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (denials && isPermissionDenied(error) && canWalk(relDir)) denials.addDirectory(relDir, retainIncluded);
       return;
     }
     for (const entry of entries) {
@@ -844,18 +895,24 @@ function collectIncludedFiles(
       if (entry.isSymbolicLink()) {
         try {
           const st = fs.statSync(fs.realpathSync(abs));
-          consider(abs, rel, st.isDirectory());
-        } catch {
-          // broken symlink — skip
+          if (st.isDirectory()) consider(abs, rel, true);
+          else if (st.isFile()) consider(abs, rel, false);
+        } catch (error) {
+          if (denials && isPermissionDenied(error)) {
+            if (canWalk(rel)) denials.addDirectory(rel, retainIncluded);
+            if (canInclude(rel) && isSource(rel, overrides, rootDir)) denials.addFile(rel);
+          }
         }
         continue;
       }
-      consider(abs, rel, entry.isDirectory());
+      if (entry.isDirectory()) consider(abs, rel, true);
+      else if (entry.isFile()) consider(abs, rel, false);
     }
   }
 
   for (const root of roots) {
-    walk(root === '' ? rootDir : path.join(rootDir, root));
+    const rel = root.slice(0, -1);
+    walk(rel ? path.join(rootDir, rel) : rootDir, rel);
   }
   return out;
 }
@@ -866,11 +923,11 @@ function collectIncludedFiles(
  * roots, exclude, and overrides so both enumeration paths (git and filesystem
  * walk) add the same files.
  */
-function collectIncludedFilesForRoot(rootDir: string, isSource = isSourceFile): Set<string> {
+function collectIncludedFilesForRoot(rootDir: string, isSource = isSourceFile, denials?: ScanAccessDenials): Set<string> {
   const include = loadIncludeMatcher(rootDir);
   if (!include) return new Set();
   const roots = includeStaticRoots(loadIncludePatterns(rootDir));
-  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), roots, loadExtensionOverrides(rootDir), isSource);
+  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), roots, loadExtensionOverrides(rootDir), isSource, denials);
 }
 
 /**
@@ -1675,6 +1732,7 @@ function getGitVisibleFiles(
   rootDir: string,
   onManifestEvidence?: (evidence: ManifestEvidence) => void,
   isSource = isSourceFile,
+  denials?: ScanAccessDenials,
 ): Set<string> | null {
   try {
     // Check if the project directory is gitignored by a parent repo.
@@ -1721,7 +1779,7 @@ function getGitVisibleFiles(
     // listed them above — discover them directly off disk and add them. (The
     // common SVN+Git dual-VCS case: source committed to SVN, gitignored out of
     // Git, but still wanted in the graph.)
-    for (const f of collectIncludedFilesForRoot(rootDir, isSource)) visible.add(f);
+    for (const f of collectIncludedFilesForRoot(rootDir, isSource, denials)) visible.add(f);
     return visible;
   } catch (error) {
     // Any failure here (git missing, a `git rev-parse`/`ls-files` timeout or
@@ -2070,11 +2128,12 @@ export async function scanDirectoryAsync(
   /** Given what git's listings say about the package manifests (git repositories only; see ManifestEvidence). */
   onManifestEvidence?: (evidence: ManifestEvidence) => void,
   isSource = isSourceFile,
+  denials?: ScanAccessDenials,
 ): Promise<string[]> {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
-  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, isSource);
+  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, isSource, denials);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
@@ -2094,7 +2153,7 @@ export async function scanDirectoryAsync(
     return files;
   }
 
-  return scanDirectoryWalk(rootDir, onProgress, stats, isSource);
+  return scanDirectoryWalk(rootDir, onProgress, stats, isSource, denials);
 }
 
 /**
@@ -2105,6 +2164,7 @@ function scanDirectoryWalk(
   onProgress?: (current: number, file: string) => void,
   stats?: ScanSkipStats,
   isSource = isSourceFile,
+  denials?: ScanAccessDenials,
 ): string[] {
   const files: string[] = [];
   let count = 0;
@@ -2141,11 +2201,40 @@ function scanDirectoryWalk(
     return false;
   };
 
+  let descendantIgnores: Map<string, ScopedIgnore | null> | undefined;
+  function isIgnoredBelow(filePath: string, deniedDir: string): boolean {
+    // A search-only directory can hide its listing while known descendant
+    // paths, including .gitignore files, are still directly readable.
+    const cache = descendantIgnores ??= new Map();
+    for (let slash = filePath.indexOf('/', deniedDir.length + 1); slash !== -1; slash = filePath.indexOf('/', slash + 1)) {
+      const parent = filePath.slice(0, slash);
+      let matcher = cache.get(parent);
+      if (matcher === undefined) {
+        matcher = loadIgnore(path.join(rootDir, parent));
+        cache.set(parent, matcher);
+      }
+      if (matcher?.ig.ignores(filePath.slice(slash + 1))) return true;
+    }
+    return false;
+  }
+
+  function recordDeniedDirectory(dir: string, active: ScopedIgnore[]): void {
+    const relativeDir = normalizePath(path.relative(rootDir, dir));
+    denials?.addDirectory(relativeDir, (filePath, checkSource) =>
+      !isIgnored(path.join(rootDir, filePath), false, active) &&
+      checkSource() &&
+      !isIgnoredBelow(filePath, relativeDir));
+  }
+
   function walk(dir: string, matchers: ScopedIgnore[]): void {
     let realDir: string;
     try {
       realDir = fs.realpathSync(dir);
-    } catch {
+    } catch (error) {
+      if (denials && isPermissionDenied(error)) {
+        const own = dir === rootDir ? null : loadIgnore(dir);
+        recordDeniedDirectory(dir, own ? [...matchers, own] : matchers);
+      }
       logDebug('Skipping unresolvable directory', { dir });
       return;
     }
@@ -2166,6 +2255,7 @@ function scanDirectoryWalk(
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (error) {
+      if (denials && isPermissionDenied(error)) recordDeniedDirectory(dir, active);
       logDebug('Skipping unreadable directory', { dir, error: String(error) });
       return;
     }
@@ -2213,7 +2303,16 @@ function scanDirectoryWalk(
               }
             }
           }
-        } catch {
+        } catch (error) {
+          if (denials && isPermissionDenied(error)) {
+            if (!isIgnored(fullPath, true, active)) {
+              const own = loadIgnore(fullPath);
+              recordDeniedDirectory(fullPath, own ? [...active, own] : active);
+            }
+            if (!isIgnored(fullPath, false, active) && isSource(relativePath, overrides, rootDir)) {
+              denials.addFile(relativePath);
+            }
+          }
           logDebug('Skipping broken symlink', { path: fullPath });
         }
         continue;
@@ -2250,7 +2349,7 @@ function scanDirectoryWalk(
   // Force-include first-party source whitelisted in `codegraph.json` `include`
   // — the walk above honours `.gitignore`, so anything gitignored was dropped;
   // add it back here (deduped). Mirrors the git path's union.
-  const included = collectIncludedFilesForRoot(rootDir, isSource);
+  const included = collectIncludedFilesForRoot(rootDir, isSource, denials);
   if (included.size > 0) {
     const seen = new Set(files);
     for (const f of included) {
@@ -4157,6 +4256,13 @@ export class ExtractionOrchestrator {
 
     const filesToIndex: string[] = [];
     const failedFilePaths: string[] = [];
+    const permissionDeniedPaths = new Set<string>();
+    const unavailableFiles = new Set<string>();
+    const recordUnavailableFile = (filePath: string, status: 'denied' | 'unknown'): void => {
+      if (status === 'denied') permissionDeniedPaths.add(filePath);
+      unavailableFiles.add(filePath);
+      failedFilePaths.push(filePath);
+    };
     const overrides = loadExtensionOverrides(this.rootDir);
     const liquidOverride = overrides['.json'] === 'liquid';
     const classifyShopifyJson = createShopifyJsonClassifier(this.rootDir);
@@ -4166,7 +4272,7 @@ export class ExtractionOrchestrator {
       if (classification !== undefined) shopifyJson.set(filePath, classification);
       // Retain an eligible template in discovery if its marker is unreadable.
       // Reconciliation below keeps the old graph or defers indexing a new file.
-      return classification === 'theme' || classification === 'unknown' || isSourceFile(filePath, extensionOverrides);
+      return (classification !== undefined && classification !== 'outside-theme') || isSourceFile(filePath, extensionOverrides);
     };
     const shopifyLiquidJson = (filePath: string): boolean | undefined => {
       const classification = shopifyJson.get(filePath);
@@ -4184,6 +4290,8 @@ export class ExtractionOrchestrator {
     const tSyncScan = Date.now();
     let currentFiles: string[];
     let trackedFiles: FileRecord[];
+    let scanDenials: ScanAccessDenials | undefined;
+    let scopedFileStats: Map<string, fs.Stats> | undefined;
     if (scopedPaths && scopedPaths.length > 0) {
       // Scoped reconcile: stat only the reported paths. filesChecked counts
       // the PATHS examined (not the files found) — it must stay non-zero even
@@ -4191,9 +4299,8 @@ export class ExtractionOrchestrator {
       // reads `filesChecked === 0 && durationMs === 0` as the
       // lock-unavailable signature (#449).
       const unique = [...new Set(scopedPaths)];
-      // A scoped path is "present" only if it exists AND is in scope — the
-      // same two gates the full walk applies (source extension, scope
-      // matcher). Without the scope gate a caller's stale view of scope
+      // A scoped path is "present" only if it is a regular source file in
+      // scope. Without the scope gate a caller's stale view of scope
       // leaked straight into the index: the watcher re-parsed a file the
       // user had just excluded in `codegraph.json` while `codegraph sync`
       // removed it (#1590). Out-of-scope paths fall out of `currentFiles`,
@@ -4201,12 +4308,15 @@ export class ExtractionOrchestrator {
       // sync would treat it. (`include`-forced paths pass: ScopeIgnore
       // applies the include precedence itself.)
       const scope = this.scopedSyncMatcher();
-      currentFiles = unique.filter(
-        (p) =>
-          isSource(p, overrides) &&
-          !scope.ignores(p) &&
-          fs.existsSync(path.join(this.rootDir, p))
-      );
+      // Carry each eligible file's stat into change detection and synthesis retry.
+      scopedFileStats = new Map();
+      for (const filePath of unique) {
+        if (!isSource(filePath, overrides) || scope.ignores(filePath)) continue;
+        const status = probeSyncFile(path.join(this.rootDir, filePath));
+        if (typeof status !== 'string') scopedFileStats.set(filePath, status);
+        else if (status === 'denied' || status === 'unknown') recordUnavailableFile(filePath, status);
+      }
+      currentFiles = [...scopedFileStats.keys()];
       trackedFiles = [];
       for (const p of unique) {
         const rec = this.queries.getFileByPath(p);
@@ -4220,7 +4330,10 @@ export class ExtractionOrchestrator {
       // visible to the next scoped sync (#1728).
       this.scopedMatcher = null;
       this.manifestEvidence = null;
-      currentFiles = await scanDirectoryAsync(this.rootDir, undefined, undefined, (evidence) => { this.manifestEvidence = evidence; }, isSource);
+      scanDenials = new ScanAccessDenials(permissionDeniedPaths);
+      currentFiles = await scanDirectoryAsync(
+        this.rootDir, undefined, undefined, (evidence) => { this.manifestEvidence = evidence; }, isSource, scanDenials,
+      );
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-scan: ${Date.now() - tSyncScan}ms (${currentFiles.length} files)`);
       filesChecked = currentFiles.length;
 
@@ -4232,7 +4345,7 @@ export class ExtractionOrchestrator {
       trackedFiles = this.queries.getAllFiles();
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-tracked-load: ${Date.now() - tTracked}ms (${trackedFiles.length} tracked)`);
     }
-    const currentSet = new Set(currentFiles);
+    const currentSet = scopedFileStats ?? new Set(currentFiles);
     const trackedMap = new Map<string, FileRecord>();
     for (const f of trackedFiles) {
       trackedMap.set(f.path, f);
@@ -4271,13 +4384,36 @@ export class ExtractionOrchestrator {
       removedFilePaths.push(tracked.path);
       filesRemoved++;
     };
+    // Only inspect an omitted indexed path when a scan denial covers it.
+    const checkOmittedSource = (filePath: string): boolean => {
+      const fullPath = lexicalPathWithinRoot(this.rootDir, filePath);
+      return !!fullPath && isSource(filePath, overrides) && probeSyncFile(fullPath) !== 'absent';
+    };
     const removed: FileRecord[] = [];
     for (const tracked of trackedFiles) {
-      if (!currentSet.has(tracked.path) || !fs.existsSync(path.join(this.rootDir, tracked.path))) {
-        removed.push(tracked);
-      }
       if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const filePath = tracked.path;
+      if (!scanDenials) {
+        // Scoped paths already got a direct regular-file/permission check.
+        if (!currentSet.has(filePath) && !unavailableFiles.has(filePath)) removed.push(tracked);
+        continue;
+      }
+      if (currentSet.has(filePath)) {
+        // Keep the ordinary full-scan existence check. Only a negative answer
+        // needs an errno-aware probe, since existsSync also hides access errors.
+        const fullPath = path.join(this.rootDir, filePath);
+        if (fs.existsSync(fullPath)) continue;
+        const status = probeSyncFile(fullPath);
+        if (status === 'absent') removed.push(tracked);
+        else if (status === 'denied' || status === 'unknown') recordUnavailableFile(filePath, status);
+        continue;
+      }
+      if (scanDenials.retains(filePath, checkOmittedSource)) {
+        failedFilePaths.push(filePath);
+      } else {
+        removed.push(tracked);
       }
     }
     // The references other files make THROUGH the removed ones to files that
@@ -4305,14 +4441,17 @@ export class ExtractionOrchestrator {
       if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
+      if (unavailableFiles.size > 0 && unavailableFiles.has(filePath)) continue;
       const fullPath = path.join(this.rootDir, filePath);
       const tracked = trackedMap.get(filePath);
       const retryCaller = recovery.deferred.has(filePath);
       const retrySynthesisInput = tracked && synthesisRetry?.shouldRetry(filePath);
       const shopifyClassification = shopifyJson.get(filePath);
-      if (shopifyClassification === 'unknown' && !liquidOverride) {
+      if ((shopifyClassification === 'unknown' || shopifyClassification === 'denied') && !liquidOverride) {
         // A git listing can also name a file that was deleted on disk.
-        if (fs.existsSync(fullPath)) failedFilePaths.push(filePath);
+        const status = scopedFileStats?.get(filePath) ?? probeSyncFile(fullPath);
+        if (status === 'denied' || (typeof status !== 'string' && shopifyClassification === 'denied')) recordUnavailableFile(filePath, 'denied');
+        else if (typeof status !== 'string' || status === 'unknown') failedFilePaths.push(filePath);
         continue;
       }
       const shopifyLanguageChanged = tracked !== undefined && shopifyClassification !== undefined &&
@@ -4331,13 +4470,14 @@ export class ExtractionOrchestrator {
       let unchangedStat: fs.Stats | undefined;
       if (tracked && !neverParsed && !shopifyLanguageChanged && !retryCaller) {
         try {
-          const stat = fs.statSync(fullPath);
+          const stat = scopedFileStats?.get(filePath) ?? fs.statSync(fullPath);
           if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
             if (!retrySynthesisInput) continue;
             unchangedStat = stat;
           }
         } catch (error) {
           logDebug('Skipping unstattable file during sync', { filePath, error: String(error) });
+          if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
           failedFilePaths.push(filePath);
           continue;
         }
@@ -4349,6 +4489,7 @@ export class ExtractionOrchestrator {
       try {
         content = readSourceOrStamp(fullPath, unchangedStat);
       } catch (error) {
+        if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
         // An unchanged file probed for synthesis still needs no extraction.
         if (!unchangedStat) {
           logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
@@ -4484,6 +4625,7 @@ export class ExtractionOrchestrator {
       changedFilePaths: changedFilePaths.length > 0 ? changedFilePaths : undefined,
       ...(addedFilePaths.length > 0 ? { addedFilePaths } : {}),
       ...(failedFilePaths.length > 0 ? { failedFilePaths } : {}),
+      ...(permissionDeniedPaths.size > 0 ? { permissionDeniedPaths: [...permissionDeniedPaths] } : {}),
       definitionDelta: definitionDelta.length > 0 ? definitionDelta : undefined,
       ...(reExportsChanged.length > 0 ? { reExportsChangedFilePaths: reExportsChanged } : {}),
       ...(removedFilePaths.length > 0 ? { removedFilePaths } : {}),
