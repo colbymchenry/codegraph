@@ -1283,6 +1283,12 @@ export class CodeGraph {
         let refreshSynthesis = this.queries.getMetadata('synthesis_pending') === '1' ||
           this.queries.getUnresolvedReferencesCount() > 0;
         if (refreshSynthesis) this.queries.setMetadata('synthesis_pending', '1');
+        const retrySynthesisPaths = refreshSynthesis ? undefined : this.resolver.getSynthesisReadRetries();
+        const requestSynthesis = (): void => {
+          if (refreshSynthesis) return;
+          refreshSynthesis = true;
+          this.queries.setMetadata('synthesis_pending', '1');
+        };
         // The route nodes as they were before this sync replaced or removed a
         // file — read at the first change, so a sync that changes nothing
         // reads nothing, and only where a router binds navigation calls to
@@ -1294,12 +1300,15 @@ export class CodeGraph {
           (filePath, content) => {
             flowChange.before(filePath);
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
-            if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
+            if (!refreshSynthesis && (retrySynthesisPaths?.has(filePath) ||
+              this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
               this.queries.wasSynthesisInput(filePath) ||
               (content !== undefined && hasSynthesisPattern(filePath, content)))) {
-              refreshSynthesis = true;
-              this.queries.setMetadata('synthesis_pending', '1');
+              requestSynthesis();
             }
+          }, retrySynthesisPaths && {
+            shouldRetry: (filePath) => !refreshSynthesis && retrySynthesisPaths.has(filePath),
+            onReadable: requestSynthesis,
           });
 
         // Frameworks detected again because what detection read changed: the
