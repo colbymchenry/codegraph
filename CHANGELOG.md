@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Reinstalling or refreshing CodeGraph preserves your custom server settings, and uninstalling it leaves the surrounding JSON intact.
 - `codegraph init` can retry after an early interruption without failing on a duplicate database entry.
 - CodeGraph's fallback reader now indexes deeply nested expressions without dropping calls or later declarations in the file.
 - Sync now refreshes links when configuration files used during parallel indexing change.
