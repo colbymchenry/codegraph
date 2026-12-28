@@ -11,6 +11,7 @@ import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import { Parser, Language as WasmLanguage } from 'web-tree-sitter';
 import { ExtractionError, Language } from '../types';
+import { isMissingPathError } from '../utils';
 
 export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'astro' | 'liquid' | 'razor' | 'yaml' | 'twig' | 'xml' | 'properties' | 'unknown'>;
 
@@ -265,6 +266,8 @@ const SHOPIFY_THEME_MARKERS = ['layout/theme.liquid', 'config/settings_schema.js
 
 /** The folders a Shopify theme is made of. */
 const SHOPIFY_THEME_FOLDERS = /^(assets|blocks|config|layout|locales|sections|snippets|templates)$/i;
+const SHOPIFY_JSON_FOLDERS = /^(templates|sections)$/i;
+const SHOPIFY_JSON_PATH = /(^|\/)(templates|sections)\/.+\.json$/i;
 
 /**
  * The root of the Shopify theme `filePath` is in: the directory holding the
@@ -301,11 +304,40 @@ export function shopifyThemeRoot(
  * root `filePath` is relative to; without one there is no theme to find.
  */
 export function isShopifyLiquidJson(filePath: string, rootDir?: string): boolean {
-  // Allow nested template dirs (`templates/customers/login.json`), not just
-  // top-level (`templates/product.json`).
-  if (rootDir === undefined || !/(^|\/)(templates|sections)\/.+\.json$/i.test(filePath)) return false;
+  if (rootDir === undefined || !SHOPIFY_JSON_PATH.test(filePath)) return false;
   const exists = (relativePath: string): boolean => fs.existsSync(path.join(rootDir, relativePath));
-  return shopifyThemeRoot(filePath, exists, /^(templates|sections)$/i) !== undefined;
+  return shopifyThemeRoot(filePath, exists, SHOPIFY_JSON_FOLDERS) !== undefined;
+}
+
+export type ShopifyJsonClassification = 'theme' | 'outside-theme' | 'unknown';
+
+/** For one sync, share marker probes across all templates and section groups. */
+export function createShopifyJsonClassifier(rootDir: string): (filePath: string) => ShopifyJsonClassification | undefined {
+  const markers = new Map<string, 'present' | 'absent' | 'unknown'>();
+  function observeMarker(relativePath: string): 'present' | 'absent' | 'unknown' {
+    const cached = markers.get(relativePath);
+    if (cached !== undefined) return cached;
+    let observed: 'present' | 'absent' | 'unknown';
+    try {
+      observed = fs.statSync(path.join(rootDir, relativePath), { throwIfNoEntry: false }) ? 'present' : 'absent';
+    } catch (error) {
+      observed = isMissingPathError(error) ? 'absent' : 'unknown';
+    }
+    markers.set(relativePath, observed);
+    return observed;
+  }
+
+  return (filePath) => {
+    if (!SHOPIFY_JSON_PATH.test(filePath)) return undefined;
+    let uncertain = false;
+    const theme = shopifyThemeRoot(filePath, (marker) => {
+      const observed = observeMarker(marker);
+      if (observed === 'unknown') uncertain = true;
+      return observed === 'present';
+    }, SHOPIFY_JSON_FOLDERS);
+    if (theme !== undefined) return 'theme';
+    return uncertain ? 'unknown' : 'outside-theme';
+  };
 }
 
 /**
@@ -605,14 +637,18 @@ export function getParser(language: Language): Parser | null {
  * `rootDir` is the project root `filePath` is relative to, as for
  * `isSourceFile`: a Shopify theme's JSON templates are Liquid only with it.
  */
-export function detectLanguage(filePath: string, source?: string, overrides?: Record<string, Language>, rootDir?: string): Language {
+export function detectLanguage(
+  filePath: string, source?: string, overrides?: Record<string, Language>, rootDir?: string,
+  /** Reuse the sync's confirmed marker observation when it already classified the path. */
+  shopifyLiquidJson?: boolean,
+): Language {
   // Play `conf/routes` has no grammar — route through the no-symbol path; the
   // Play framework resolver extracts route nodes from it.
   if (isPlayRoutesFile(filePath)) return 'yaml';
   const ext = filePath.substring(filePath.lastIndexOf('.')).toLowerCase();
   // A Shopify theme's OS 2.0 JSON templates / section groups → the Liquid
   // extractor (it links each section `"type"` to its `sections/<type>.liquid`).
-  if (isShopifyLiquidJson(filePath, rootDir)) return 'liquid';
+  if (shopifyLiquidJson ?? isShopifyLiquidJson(filePath, rootDir)) return 'liquid';
   // OTP `.app`/`.app.src` resource files — Erlang terms the grammar parses as
   // top-level expressions (last-dot ext `.src` is too generic for the map).
   if (isErlangAppFile(filePath)) return 'erlang';

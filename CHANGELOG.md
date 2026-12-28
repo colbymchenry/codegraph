@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
 - CodeGraph no longer overwrites or deletes existing files when an MCP session starts watching a project or hands it over to another session.
 - `codegraph uninit` now asks you to retry if another process is building or updating the project index.
 - Checking MCP status during an index rebuild no longer interrupts the rebuild.
