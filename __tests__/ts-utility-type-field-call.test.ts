@@ -6,7 +6,7 @@
  * project is named, so the call linked to nothing. A missing link is better than
  * a wrong one: every shape but those recognised stays unlinked.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -115,12 +115,10 @@ export class Hidden { #svc!: Pick<Svc, 'run'>; go() { return this.#svc.run(); } 
 export class Generic { constructor(private svc: Pick<Repo<{ id: string }>, 'find'>) {} go() { this.svc.find(); } }
 export class Iface { constructor(protected svc: Readonly<Port>) {} go() { this.svc.send(); } }
 export class Inherits { constructor(public svc: Pick<Svc, 'inherited'>) {} go() { this.svc.inherited(); } }
-export class Parent { constructor(protected svc: Pick<Svc, 'run'>) {} }
-export class Child extends Parent { go() { this.svc.run(); } }
 `,
     });
     expect(callsByClass(cg, 'use.ts')).toEqual({
-      Prop: [RUN], Hidden: [RUN], Generic: ['svc.ts:Repo::find'], Iface: ['svc.ts:Port::send'], Inherits: ['svc.ts:Base::inherited'], Parent: [], Child: [RUN],
+      Prop: [RUN], Hidden: [RUN], Generic: ['svc.ts:Repo::find'], Iface: ['svc.ts:Port::send'], Inherits: ['svc.ts:Base::inherited'],
     });
   });
 
@@ -183,7 +181,9 @@ declare const svc: Svc;
     await expectAll(IMPORT + own, types, []);
     await expectAll(`${IMPORT}import { Pick, Partial } from './own';\n`, types, [], 'run', { 'own.ts': own });
     await expectAll(`${IMPORT}import type { Shape as Pick, Partial } from 'elsewhere';\n`, types, []);
-    await expectAll(`${IMPORT}import Pick = Lib.Pick;\nimport Partial = Lib.Partial;\n`, types, []);
+    await expectAll(`${IMPORT}import Pick = Lib.Pick;\nimport /* its */ Partial = Lib.Partial;\n`, types, []);
+    // One that is itself made of utility types is read for what it is.
+    await expectAll(`${IMPORT}type Pick<T, K> = Readonly<Other>;\n`, { A: "Pick<Svc, 'run'>" }, ['svc.ts:Other::run']);
     // Another file's is not this one's.
     await expectAll(IMPORT, types, [RUN], 'run', { 'own.ts': own.replace('a?: T;', 'run() {}') });
   });
@@ -195,6 +195,9 @@ declare const svc: Svc;
 export class Unmodified { constructor(svc: Pick<Svc, 'run'>) {} go() { return this.svc.run(); } }
 export class Static { static svc: Pick<Svc, 'run'>; go() { return this.svc.run(); } }
 export class Bound<Svc> { constructor(private svc: Pick<Svc, 'run'>) {} go() { return this.svc.run(); } }
+export class Commented</* its own */ Svc extends { run(): void }> { constructor(private svc: Pick<Svc, 'run'>) {} go() { return this.svc.run(); } }
+export class Parent { protected svc: Pick<Svc, 'run'>; }
+export class Child extends Parent { svc = { run() {} }; go() { return this.svc.run(); } }
 export function scope() {
   type Svc = Repo<string>;
   class Inner { private svc: Partial<Svc>; go() { return this.svc.run(); } }
@@ -207,7 +210,7 @@ export function other() {
 }
 `,
     });
-    expect(callsByClass(cg, 'use.ts')).toEqual({ Param: [], Unmodified: [], Static: [], Bound: [], Inner: [], Twin: [] });
+    expect(callsByClass(cg, 'use.ts')).toEqual({ Param: [], Unmodified: [], Static: [], Bound: [], Commented: [], Parent: [], Child: [], Inner: [], Twin: [] });
   });
 
   it('follows the import between two classes of one name', async () => {
@@ -219,6 +222,54 @@ export function other() {
       'one/use.ts': `import { Svc } from '../two/svc';\nimport { Narrow } from '../two/types';\n${holders({ A: "Pick<Svc, 'run'>", B: 'Narrow' })}`,
     });
     expect(callsByClass(cg, 'one/use.ts')).toEqual({ A: ['two/svc.ts:Svc::run'], B: ['two/svc.ts:Svc::run'] });
+  });
+
+  it('links nothing for a class it cannot tell from another, or a static method', async () => {
+    const two = 'namespace Local { export class Svc { run() {} } }\nexport class Svc { run() {} }\n';
+    await expectAll(two, { A: 'Partial<Svc>' }, []);
+    await expectAll("import { Svc } from './two';\n", { A: 'Partial<Svc>' }, [], 'run', { 'two.ts': two });
+    await expectAll("import { Svc } from './two';\n", { A: 'Partial<Svc>' }, [], 'run', {
+      'two.ts': 'class Base { run() {} }\nexport class Svc extends Base { static run() {} }\n',
+    });
+    await expectAll('namespace Lib { export class Svc { run() {} } }\nimport Svc = Elsewhere.Svc;\n', { A: 'Partial<Svc>' }, []);
+  });
+
+  it('links after a sync as a fresh index does, when a barrel or the class changes', async () => {
+    const alias = (of: string) => `import { ${of} } from './svc';\nexport type Narrow = Pick<${of}, 'run'>;\n`;
+    const barrel = await indexProject({
+      'svc.ts': SVC, 'one.ts': alias('Svc'), 'two.ts': alias('Other'),
+      'barrel.ts': "export { Narrow } from './one';\n",
+      'outer.ts': "export { Narrow } from './barrel';\n",
+      'use.ts': `import { Narrow } from './barrel';\n${holders({ A: 'Narrow' })}`,
+      'far.ts': `import { Narrow } from './outer';\n${holders({ B: 'Narrow' })}`,
+    });
+    expect(callsByClass(barrel.cg, 'use.ts').A).toEqual([RUN]);
+    // Behind a second barrel, whose change a sync wouldn't see.
+    expect(callsByClass(barrel.cg, 'far.ts').B).toEqual([]);
+    write(barrel.root, { 'barrel.ts': "export { Narrow } from './two';\n" });
+    await barrel.cg.sync();
+    expect(callsByClass(barrel.cg, 'use.ts').A).toEqual(['svc.ts:Other::run']);
+
+    const own = (body: string) => `export class Base { run() {} }\nexport class Svc extends Base { ${body} }\n`;
+    const { cg, root } = await indexProject({ 'svc.ts': own('stop() {}'), 'use.ts': `import { Svc } from './svc';\n${holders({ A: 'Partial<Svc>' })}` });
+    expect(callsByClass(cg, 'use.ts').A).toEqual(['svc.ts:Base::run']);
+    write(root, { 'svc.ts': own('stop() {} run() {}') });
+    await cg.sync();
+    expect(callsByClass(cg, 'use.ts').A).toEqual([RUN]);
+  });
+
+  it("reads a constructor's parameters once, however many of its fields are called", async () => {
+    const n = 40;
+    const list = (f: (i: number) => string, by: string) => Array.from({ length: n }, (_, i) => f(i)).join(by);
+    const match = vi.spyOn(String.prototype, 'match');
+    const { cg } = await indexProject({
+      'svc.ts': SVC,
+      'use.ts': `${IMPORT}export class Wide {\n  constructor(${list((i) => `private s${i}: Pick<Svc, 'run'>`, ', ')}) {}\n${list((i) => `  go${i}() { this.s${i}.run(); }`, '\n')}\n}\n`,
+    });
+    const reads = match.mock.contexts.filter((text) => String(text).startsWith("(private s0: Pick<Svc, 'run'>")).length;
+    match.mockRestore();
+    expect(callsByClass(cg, 'use.ts').Wide).toEqual(Array(n).fill(RUN));
+    expect(reads).toBe(1);
   });
 
   it('is read again when a sync changes the alias in another file', async () => {

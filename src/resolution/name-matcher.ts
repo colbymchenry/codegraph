@@ -25859,7 +25859,6 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   TS_CREATE_INSTANCE_DECLARED.delete(context);
   TS_NAMED_TYPES.delete(context);
   TS_ALIASED_TYPES.delete(context);
-  TS_IMPORT_EQUALS_NAMES.delete(context);
   TARGET_LANGUAGE.delete(context);
   PY_LINES.delete(context);
   PY_ATTR_MEMO.delete(context);
@@ -36967,6 +36966,8 @@ interface TsClassDecl {
   /** Field lookups so far; the token index is built on the second. */
   lookups: number;
   linesByToken: Map<string, number[]> | null;
+  /** What tsParameterProperties reads, once asked. */
+  properties?: ReadonlyMap<string, readonly string[]> | null;
 }
 /** The last few classes' declarations — calls arrive file by file. */
 const TS_CLASS_LINES = new WeakMap<ResolutionContext, Map<string, TsClassDecl | null>>();
@@ -37682,7 +37683,7 @@ interface TsKeptType {
   /** Whether a utility type or an intersection was read on the way. */
   utility: boolean;
   keeps: (member: string) => boolean;
-  /** The files of the aliases the type was read through, for a sync to re-open the answer when one changes (`typeFrom`). */
+  /** The files the type was read from, its own included, for a sync to re-open the answer when one changes (`typeFrom`). */
   from?: string[];
 }
 
@@ -37692,22 +37693,9 @@ const TS_KEEPING_TYPES = new Set(['Pick', 'Omit', 'Partial', 'Required', 'Readon
 const TS_KEPT_TYPE_NAMES = 64;
 const TS_KEPT_TYPE_LENGTH = 10_000;
 const TS_KEPT_ALIAS_LINES = 200;
+const TS_NAMED_TYPE_KINDS = new Set<string>([...TS_MEMBER_OWNER_KINDS, 'type_alias', 'enum']);
 const TS_PARAMETER_PROPERTY_MODIFIERS = new Set(['public', 'private', 'protected', 'readonly', 'override']);
 const TS_BRACKETS: ReadonlyMap<string, string> = new Map([['<', '>'], ['(', ')'], ['[', ']'], ['{', '}']]);
-
-/** Per-context memo: file → the names its `import X = …` lines bind, which its import mappings don't list. */
-const TS_IMPORT_EQUALS_NAMES = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
-
-function tsImportEqualsNames(file: string, context: ResolutionContext): Set<string> {
-  let memo = TS_IMPORT_EQUALS_NAMES.get(context);
-  if (!memo) TS_IMPORT_EQUALS_NAMES.set(context, (memo = new Map()));
-  let names = memo.get(file);
-  if (!names) {
-    names = new Set(Array.from((context.readFile(file) ?? '').matchAll(/\bimport\s+(?:type\s+)?([\w$]+)\s*=/g), (m) => m[1]!));
-    memo.set(file, names);
-  }
-  return names;
-}
 
 /** The tokens of a TS type or parameter list, a string literal being one; null when a string can't be read (an escape, a template). */
 function tsTypeTokens(text: string): string[] | null {
@@ -37730,76 +37718,85 @@ function tsClosingToken(tokens: readonly string[], open: number): number {
   return -1;
 }
 
-/**
- * The type `field` is declared with in `cls`'s own body, as the parser read
- * it: a property's, or a constructor's parameter property's. Null when it
- * isn't declared exactly once, or is static.
- */
-function tsDeclaredFieldType(cls: Node, field: string, context: ResolutionContext): string[] | null {
-  const types: string[][] = [];
-  const members = (name: string): Node[] => context.getNodesByQualifiedName(`${cls.qualifiedName}::${name}`)
+/** The members named `name` of the class `cls`, by its lines too: a file may hold two classes of one name. */
+function tsClassMembers(cls: Node, name: string, context: ResolutionContext): Node[] {
+  return context.getNodesByQualifiedName(`${cls.qualifiedName}::${name}`)
     .filter((n) => n.filePath === cls.filePath && n.startLine >= cls.startLine && n.endLine <= cls.endLine);
-  for (const n of members(field)) {
-    if (n.kind === 'method') continue;
+}
+
+/** The types of `cls`'s parameter properties, by name, read once for the class; null when its constructor can't be read. */
+function tsParameterProperties(cls: Node, context: ResolutionContext): ReadonlyMap<string, readonly string[]> | null {
+  const decl = tsClassDecl(cls, context);
+  if (!decl || decl.properties !== undefined) return decl?.properties ?? null;
+  decl.properties = null;
+  const types = new Map<string, string[]>();
+  for (const n of tsClassMembers(cls, 'constructor', context)) {
     const tokens = tsTypeTokens(n.signature ?? '');
-    if (n.isStatic || tokens?.pop() !== field) return null;
-    types.push(tokens);
-  }
-  for (const n of members('constructor')) {
-    if (!n.signature?.includes(field)) continue;
-    const tokens = tsTypeTokens(n.signature);
     if (!tokens) return null;
-    // From one top-level token to the next; `from` is where the field's type starts, inside it.
-    let from = -1;
+    // From one top-level token to the next, over whole brackets.
     for (let i = 1; i < tokens.length; i++) {
-      if (from >= 0 && (i === tokens.length - 1 || tokens[i] === ',' || tokens[i] === '=')) {
-        types.push(tokens.slice(from, i));
-        from = -1;
-      } else if (from < 0 && tokens[i] === field && TS_PARAMETER_PROPERTY_MODIFIERS.has(tokens[i - 1]!)) {
-        const colon = tokens[i + 1] === '?' ? i + 2 : i + 1;
-        if (tokens[colon] === ':') from = (i = colon) + 1;
-      }
-      if (TS_BRACKETS.has(tokens[i]!) && (i = tsClosingToken(tokens, i)) < 0) return null;
+      const colon = tokens[i + 1] === '?' ? i + 2 : i + 1;
+      if (TS_PARAMETER_PROPERTY_MODIFIERS.has(tokens[i - 1]!) && tokens[colon] === ':') {
+        let end = colon + 1;
+        for (; end < tokens.length - 1 && tokens[end] !== ',' && tokens[end] !== '='; end++) {
+          if (TS_BRACKETS.has(tokens[end]!) && (end = tsClosingToken(tokens, end)) < 0) return null;
+        }
+        types.set(tokens[i]!, tokens.slice(colon + 1, end));
+        i = end;
+      } else if (TS_BRACKETS.has(tokens[i]!) && (i = tsClosingToken(tokens, i)) < 0) return null;
     }
   }
-  return types.length === 1 ? types[0]! : null;
+  return (decl.properties = types);
+}
+
+/** The type of the instance field `field` that `cls` itself declares, once, as a property or a parameter property; else null. */
+function tsDeclaredFieldType(cls: Node, field: string, context: ResolutionContext): readonly string[] | null {
+  const properties = tsParameterProperties(cls, context);
+  const members = tsClassMembers(cls, field, context);
+  const inParameters = properties?.get(field);
+  if (!properties || members.length + (inParameters ? 1 : 0) !== 1) return null;
+  if (inParameters) return inParameters;
+  const tokens = tsTypeTokens(members[0]!.signature ?? '');
+  return !members[0]!.isStatic && tokens?.pop() === field ? tokens : null;
 }
 
 /**
- * What the TS type `tokens` write, in the file of `owner` (the class or alias
- * it is written in), keeps: a class or interface, an alias of one, or one of
- * TS_KEEPING_TYPES over such a type, beside `null` and `undefined`, or an
- * intersection whose every part is of the same one. Null for any other type,
- * a type parameter, keys that aren't string literals, or a name that means
- * something else there than TypeScript's utility type.
+ * What the TS type `tokens` write in the file of `owner`, a class or an
+ * alias, keeps: a class or interface, an alias of one, one of
+ * TS_KEEPING_TYPES over such a type, or an intersection whose every part is
+ * of the same one, beside `null` and `undefined`. Null for any other type.
  */
 function tsKeptType(tokens: readonly string[], owner: Node, ref: UnresolvedRef, context: ResolutionContext, read: { left: number; from: string[] }): TsKeptType | null {
   const at: UnresolvedRef = { ...ref, filePath: owner.filePath, language: owner.language };
   let i = 0;
-  const imports = (name: string): boolean =>
-    context.getImportMappings?.(owner.filePath, owner.language)?.some((m) => m.localName === name.split('.')[0]) === true;
+  const { importAliases } = tsGlobalScope(owner.filePath, context) ?? { importAliases: new Set<string>() };
+  const importOf = (name: string) =>
+    context.getImportMappings?.(owner.filePath, owner.language)?.find((m) => m.localName === name.split('.')[0]);
   const named = (written: string): TsKeptType | null => {
-    if (tsClassTypeParameter(owner, written, context)) return null;
-    const type = tsNamedType(written, { filePath: owner.filePath, language: owner.language, id: '' }, at, context);
-    if (type === 'outside') return null;
-    if (type) {
-      // The lookups by name that follow take the file's first type of the name.
-      const first = tsTypeDeclaredIn(type.filePath, type.name, context);
-      return first && first.qualifiedName === type.name ? { type: first, utility: false, keeps: () => true } : null;
-    }
+    if (importAliases.has(written.split('.')[0]!) || tsClassTypeParameter(owner, written, context, true)) return null;
     let declared = { filePath: owner.filePath, name: written };
-    if (imports(written)) {
+    const binding = importOf(written);
+    if (binding) {
       const imported = context.resolveImport?.({ ...at, referenceName: written, referenceKind: 'references' });
       const node = imported ? context.getNodeById?.(imported.targetNodeId) : undefined;
-      if (!node) return null;
+      const module = context.resolveModuleFile?.(binding.source, owner.filePath, owner.language);
+      if (!node || !module) return null;
+      // Through one barrel, which is recorded; a sync wouldn't see one behind it change.
+      if (module !== node.filePath) {
+        if (!context.getReExports?.(module, owner.language).some((r) => context.resolveModuleFile?.(r.source, module, owner.language) === node.filePath)) return null;
+        read.from.push(module);
+      }
       declared = node;
     }
-    const aliases = nodesNamed(context, declared.filePath, declared.name).filter((n) => n.name === declared.name && n.kind === 'type_alias');
-    const alias = aliases[0];
-    if (!alias || aliases.length > 1 || alias.qualifiedName !== alias.name || alias.endLine - alias.startLine > TS_KEPT_ALIAS_LINES) return null;
-    read.from.push(alias.filePath);
-    const value = tsTypeTokens(tsAliasValueText(alias, context) ?? '');
-    return value && tsKeptType(value, alias, ref, context, read);
+    // The only type of its name in the file: one inside a namespace isn't told from one beside it.
+    const types = nodesNamed(context, declared.filePath, declared.name).filter((n) => n.name === declared.name && TS_NAMED_TYPE_KINDS.has(n.kind));
+    const type = types[0];
+    if (!type || types.length > 1 || type.qualifiedName !== type.name) return null;
+    read.from.push(type.filePath);
+    if (TS_MEMBER_OWNER_KINDS.has(type.kind)) return { type, utility: false, keeps: () => true };
+    if (type.kind !== 'type_alias' || type.endLine - type.startLine > TS_KEPT_ALIAS_LINES) return null;
+    const value = tsTypeTokens(tsAliasValueText(type, context) ?? '');
+    return value && tsKeptType(value, type, ref, context, read);
   };
   const single = (): TsKeptType | null => {
     if (read.left-- <= 0) return null;
@@ -37810,7 +37807,7 @@ function tsKeptType(tokens: readonly string[], owner: Node, ref: UnresolvedRef, 
     }
     if (!/^[A-Za-z_$]/.test(name)) return null;
     if (tokens[i] !== '<') return named(name);
-    if (!TS_KEEPING_TYPES.has(name) || imports(name) || tsImportEqualsNames(owner.filePath, context).has(name) || nodesNamed(context, owner.filePath, name).some((n) => n.name === name)) {
+    if (!TS_KEEPING_TYPES.has(name) || importOf(name) || importAliases.has(name) || nodesNamed(context, owner.filePath, name).some((n) => n.name === name)) {
       const close = tsClosingToken(tokens, i);
       if (close < 0) return null;
       i = close + 1;
@@ -37835,10 +37832,8 @@ function tsKeptType(tokens: readonly string[], owner: Node, ref: UnresolvedRef, 
     return { type: of.type, utility: true, keeps: (member) => (!listsKeys || keys.has(member) === (name === 'Pick')) && of.keeps(member) };
   };
   const intersection = (): TsKeptType | null => {
-    if (tokens[i] === '&') i++;
     let all = single();
-    while (all && tokens[i] === '&') {
-      i++;
+    while (all && tokens[i] === '&' && ++i) {
       const [before, part] = [all, single()];
       all = part && part.type.id === before.type.id
         ? { type: before.type, utility: true, keeps: (member) => before.keeps(member) || part.keeps(member) }
@@ -37865,12 +37860,10 @@ function tsKeptType(tokens: readonly string[], owner: Node, ref: UnresolvedRef, 
 }
 
 /**
- * What a TS field holds whose type is written with utility types over a
- * class or interface: `svc: Pick<Svc, 'run'>`, or an alias of it. Null for
- * a field any other type is written for, which the caller reads by its
- * name. Read only on a class at its file's top level, where a name means
- * what the file imports or declares: a function around the class may have a
- * type of the name of its own, which isn't indexed.
+ * What a TS field typed with utility types over a class or interface holds:
+ * `svc: Pick<Svc, 'run'>`, or an alias of it. Null for any other type, which
+ * the caller reads by its name, and for a class not at its file's top level:
+ * a function around it may have a type of the same name, which isn't indexed.
  */
 function tsUtilityFieldType(decl: TsFieldDecl, cls: Node, field: string, ref: UnresolvedRef, context: ResolutionContext): TsKeptType | null {
   if (decl.kept !== undefined) return decl.kept;
@@ -37949,11 +37942,12 @@ const TS_CLASS_HEAD_LINES = 24;
  * `>`, over several lines and through constraints and defaults that hold
  * braces (`<T extends { id: string }>`). A list whose `>` is not found reads
  * as declaring `name`: a caller drops the type rather than take a parameter
- * for a project class.
+ * for a project class. `pastComments` reads a list with comments in it.
  */
-function tsClassTypeParameter(cls: Node, name: string, context: ResolutionContext): boolean {
+function tsClassTypeParameter(cls: Node, name: string, context: ResolutionContext, pastComments = false): boolean {
   const lines = context.getFileLines?.(cls.filePath) ?? context.readFile(cls.filePath)?.split(/\r?\n/) ?? [];
-  const head = lines.slice(cls.startLine - 1, cls.startLine - 1 + TS_CLASS_HEAD_LINES).join('\n');
+  let head = lines.slice(cls.startLine - 1, cls.startLine - 1 + TS_CLASS_HEAD_LINES).join('\n');
+  if (pastComments) head = stripCommentsForRegex(head.slice(0, TS_KEPT_TYPE_LENGTH), 'typescript');
   const open = new RegExp(`\\b(?:class|interface|type)\\s+${escapeRegExp(cls.name)}\\s*<`).exec(head);
   if (!open) return false;
   // The parameters between the `<` after the name and its own `>`, split
@@ -38031,13 +38025,17 @@ function matchTsThisFieldCall(
         ? { valueType: false, type: decl.element }
         : null;
   if (found) {
-    // Two classes of the caller's name in the file: which one it is in, and so whose field this is, isn't known.
-    const kept = !element && owners.filter((n) => n.filePath === ref.filePath).length === 1
+    // Only a field the calling class itself declares, when the file has one class of its name: a class
+    // between it and a base may declare the field again in a way this doesn't read.
+    const own = owners.filter((n) => n.filePath === ref.filePath);
+    const kept = !element && own.length === 1 && own[0]!.id === found.cls.id
       ? tsUtilityFieldType(found.decl, found.cls, field, ref, context)
       : null;
     if (kept) {
       if (!kept.keeps(methodName)) return null;
       const hit = tsFieldCall({ valueType: false, type: kept.type.name }, kept.type, methodName, ref, context);
+      // A static method isn't what an instance calls.
+      if (hit && context.getNodeById?.(hit.targetNodeId)?.isStatic) return null;
       return withTypeFrom(hit, kept.from?.filter((f) => f !== ref.filePath));
     }
     const decl = held(found.decl, found.cls);
