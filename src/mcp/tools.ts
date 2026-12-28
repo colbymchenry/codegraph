@@ -412,6 +412,14 @@ export function showsEveryNamedSymbol(
   return namedSymbolsShown(defs, emitted).size === new Set(defs.map((def) => def.name)).size;
 }
 
+/** Whether the fallback keeps every name the anchored answer shows and adds at least one. */
+export function fallbackShowsMoreDefinitions(
+  mine: ReadonlySet<string>,
+  theirs: ReadonlySet<string>,
+): boolean {
+  return theirs.size > mine.size && [...mine].every((name) => theirs.has(name));
+}
+
 /** Lines shown of a container an anchored query named, whose whole range is not rendered. */
 const NAMED_ENVELOPE_OPENING_LINES = 3;
 
@@ -8512,24 +8520,16 @@ export class ToolHandler {
       });
       sourceBytes += emitted.bytes;
     }
-    // An answer anchored on named symbols must show them: that is all the
-    // smaller size is for. Where one is missing, the query is answered again as
-    // any other is, with the word search and the tier's own budget (the answer
-    // it had before there was an anchored one), and that answer is the one
-    // returned if it shows a named definition this one does not. So anchoring
-    // can make an answer smaller and never costs a definition the general path
-    // shows. Where the general answer shows no more of what was named (it has
-    // the same file limit, and a symbol that is most of a large file fits
-    // neither), the smaller answer stands: a longer one that is missing the
-    // same definitions is worse.
+    // If a named definition is missing, try again with word search and the
+    // tier's full budget. Keep the anchored answer on a tie or if the general
+    // answer would lose a name, even if it shows more names in total.
     if (anchors) {
       const held = [...heldByFile].map(([path, ranges]) => ({ path, ranges }));
       const mine = namedSymbolsShown(shownDefs, [...emittedFiles, ...held]);
       if (mine.size < new Set(shownDefs.map((def) => def.name)).size) {
         const general = await this.handleExplore(args, false, driftCache);
         const theirs = namedSymbolsShown(shownDefs, [...(general[EXPLORE_EMISSION_KEY]?.files ?? []), ...held]);
-        const generalShowsMore = [...theirs].some((name) => !mine.has(name));
-        if (generalShowsMore) return general;
+        if (fallbackShowsMoreDefinitions(mine, theirs)) return general;
       }
     }
 

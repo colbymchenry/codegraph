@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- A broader search in `codegraph_explore` no longer drops definitions already found for the symbols you named.
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
 - Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
