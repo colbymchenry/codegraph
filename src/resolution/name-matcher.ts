@@ -589,24 +589,14 @@ function pythonBaseList(cls: Node, context: ResolutionContext): string | undefin
   return undefined;
 }
 
-/** The header of a compound statement, up to what it runs on the same line. */
-const PYTHON_BLOCK_HEADER = /^\s*(?:(?:el)?if|while|else|try|finally|except|with|for)\b[^:]*:(?!=)/;
-
-/** One statement that binds a name, other than an import: its line, what it gives the name with strings blanked, and its text as written. A nested `def` or `class` `declares` it; one in no `if`, `try` or loop runs `always`. */
-interface PythonNameStatement { line: number; value: string; raw: string; declares?: boolean; always?: boolean }
-
 /** The module, a function or a class body of a Python file, and what its own statements bind. */
 interface PythonBindScope {
   kind: 'module' | 'function' | 'class';
   parent: number;
-  /** The function's own name. */
-  fn: string;
-  names: Map<string, PythonNameStatement[]>;
+  /** Each name it binds other than by an import, by the lines that do. A nested `def` or `class` `declares` it; `get_user_model()` gives the project's `userModel`. */
+  names: Map<string, Array<{ line: number; declares?: boolean; userModel?: boolean }>>;
   imports: Set<string>;
-  /** Its `from x import *`. */
-  stars: Array<{ source: string; line: number }>;
-  /** How far its statements are indented, once one is read. */
-  indent?: number;
+  star: boolean;
   /** Names a `global` or `nonlocal` statement hands to another scope. */
   elsewhere: Map<string, number>;
 }
@@ -635,16 +625,16 @@ interface PythonBindings {
   scopes: PythonBindScope[];
   /** The scope each `class` statement is written in, by its line. */
   classes: Map<number, number>;
-  /** The names a class is imported under, by its own. */
-  aliases: Map<string, string[]>;
-  /** The functions here that import a name, or return an attribute of that name. */
-  givers: Map<string, Set<string>>;
+  /** Every module its imports may name, wherever they stand: `from a import b` names `a` and `a.b`. */
+  modules: Map<string, string[]>;
+  /** The strings that could name a module or a class: `"lib.storage.Base"`. */
+  strings: Set<string>;
 }
 
 /**
  * Every name each scope of a Python file binds, read in one pass over its
  * statements however many names are asked for. A comprehension's or a lambda's
- * own variable, a bare `name: T`, `name += x` and `del` bind nothing here.
+ * own variable, a bare `name: T` and `del` bind nothing here.
  */
 function pythonBindScopes(filePath: string, context: ResolutionContext): PythonBindings {
   return pythonNameScan(context, `bindscopes\0${filePath}`, () => {
@@ -654,23 +644,36 @@ function pythonBindScopes(filePath: string, context: ResolutionContext): PythonB
     const indentOf = (line: string) => line.length - line.trimStart().length;
     // `""".strip()`: what follows a text that ends on this line is still the statement it is in.
     const endsText = (i: number) => lines[i]!.trim() !== '' && indentOf(lines[i]!) !== indentOf(written[i] ?? '');
-    const scope = (kind: PythonBindScope['kind'], parent: number, fn = ''): PythonBindScope =>
-      ({ kind, parent, fn, names: new Map(), imports: new Set(), stars: [], elsewhere: new Map() });
-    const givers = new Map<string, Set<string>>();
-    const gives = (at: number, name: string) => {
-      if (scopes[at]!.kind !== 'function') return;
-      const fns = givers.get(name);
-      if (fns) fns.add(scopes[at]!.fn);
-      else givers.set(name, new Set([scopes[at]!.fn]));
-    };
+    const scope = (kind: PythonBindScope['kind'], parent: number): PythonBindScope =>
+      ({ kind, parent, names: new Map(), imports: new Set(), star: false, elsewhere: new Map() });
     const scopes = [scope('module', -1)];
     const classes = new Map<number, number>();
+    const modules = new Map<string, string[]>();
+    const strings = new Set<string>();
     const open: Array<{ indent: number; scope: number }> = [{ indent: -1, scope: 0 }];
-    const bind = (at: number, name: string, statement: PythonNameStatement) => {
+    const bind = (at: number, name: string, by: { line: number; declares?: boolean; userModel?: boolean }) => {
       const { names } = scopes[scopes[at]!.elsewhere.get(name) ?? at]!;
       const had = names.get(name);
-      if (had) had.push(statement);
-      else names.set(name, [statement]);
+      if (had) had.push(by);
+      else names.set(name, [by]);
+    };
+    /** Reads an import, also one after a one-line `if x:` or `def f():`. */
+    const readImport = (at: number, part: string): boolean => {
+      const m = /(?:^|:)\s*(?:from\s+([\w.]+)\s*)?import\b([\s\S]*)$/.exec(part);
+      if (!m) return false;
+      const from = m[1];
+      const members = from === undefined ? [] : modules.get(from) ?? [];
+      if (from !== undefined) modules.set(from, members);
+      for (const item of m[2]!.replace(/[()]/g, ' ').split(',')) {
+        if (from !== undefined && item.trim() === '*') scopes[at]!.star = true;
+        const named = /^\s*([\w.]+)(?:\s+as\s+(\w+))?\s*$/.exec(item);
+        if (!named) continue;
+        if (from !== undefined) members.push(named[1]!);
+        else if (!modules.has(named[1]!)) modules.set(named[1]!, []);
+        const name = named[2] ?? (from !== undefined ? named[1]! : named[1]!.split('.')[0]!);
+        scopes[scopes[at]!.elsewhere.get(name) ?? at]!.imports.add(name);
+      }
+      return true;
     };
     for (let i = 0; i < lines.length; ) {
       const first = i++;
@@ -679,32 +682,29 @@ function pythonBindScopes(filePath: string, context: ResolutionContext): PythonB
       const indent = indentOf(lines[first]!);
       while (open.length > 1 && open[open.length - 1]!.indent >= indent) open.pop();
       const at = open[open.length - 1]!.scope;
-      const rawText = lines.slice(first, i).map((l) => l.replace(/\\\s*$/, ' ')).join('\n');
-      const codeText = lines.slice(first, i).map((l) => pythonBlankStrings(l).replace(/\\\s*$/, ' ')).join('\n');
       const line = first + 1;
-      scopes[at]!.indent ??= indent;
+      const code = lines.slice(first, i).map((l) => {
+        for (const m of l.matchAll(/(["'])(\.*[A-Za-z_]\w*(?:[.:]\w+)*)\1/g)) strings.add(m[2]!.replace(':', '.'));
+        return pythonBlankStrings(l).replace(/\\\s*$/, ' ');
+      }).join('\n');
 
-      const def = /^\s*(?:async\s+)?(def|class)\s+(\w+)/.exec(codeText);
+      const def = /^\s*(?:async\s+)?(def|class)\s+(\w+)/.exec(code);
       if (def) {
         const isClass = def[1] === 'class';
         if (isClass) classes.set(line, at);
-        bind(at, def[2]!, { line, value: '', raw: '', declares: true });
-        scopes.push(scope(isClass ? 'class' : 'function', at, def[2]!));
-        open.push({ indent, scope: scopes.length - 1 });
-        const list = isClass ? null : /^\s*(?:async\s+)?def\s+\w+\s*(?:\[[^\]]*\]\s*)?\(/.exec(codeText);
+        bind(at, def[2]!, { line, declares: true });
+        scopes.push(scope(isClass ? 'class' : 'function', at));
+        const inner = scopes.length - 1;
+        open.push({ indent, scope: inner });
+        const list = isClass ? null : /^\s*(?:async\s+)?def\s+\w+\s*(?:\[[^\]]*\]\s*)?\(/.exec(code);
         if (list) {
-          const params = codeText.slice(list[0].length, pythonClosingParen(codeText, list[0].length - 1));
-          for (const param of pythonTopLevelParts(params)) {
-            const m = /^\s*\*{0,2}\s*([A-Za-z_]\w*)/.exec(param);
-            if (m) bind(scopes.length - 1, m[1]!, { line, value: param.slice(m[0].length), raw: '' });
-          }
+          const params = code.slice(list[0].length, pythonClosingParen(code, list[0].length - 1));
+          for (const name of pythonParamNames(params)) bind(inner, name, { line });
         }
+        for (const part of code.split(';')) readImport(inner, part);
         continue;
       }
-      let from = 0;
-      for (const part of codeText.split(';')) {
-        const raw = rawText.slice(from, from + part.length);
-        from += part.length + 1;
+      for (const part of code.split(';')) {
         const declared = /^\s*(global|nonlocal)\s+([\w\s,]+)$/.exec(part);
         if (declared) {
           let holder = 0;
@@ -715,131 +715,58 @@ function pythonBindScopes(filePath: string, context: ResolutionContext): PythonB
           for (const name of declared[2]!.split(',')) scopes[at]!.elsewhere.set(name.trim(), Math.max(0, holder));
           continue;
         }
-        // What a one-line `if x:` or `except Error:` runs.
-        const body = part.replace(PYTHON_BLOCK_HEADER, '');
-        const imported = /^\s*(?:from\s+([\w.]+)\s*)?import\b([\s\S]*)$/.exec(body);
-        if (imported) {
-          for (const item of imported[2]!.replace(/[()]/g, ' ').split(',')) {
-            if (imported[1] && item.trim() === '*') scopes[at]!.stars.push({ source: imported[1], line });
-            const m = /^\s*([\w.]+)(?:\s+as\s+(\w+))?\s*$/.exec(item);
-            if (!m) continue;
-            const name = m[2] ?? (imported[1] ? m[1]! : m[1]!.split('.')[0]!);
-            scopes[scopes[at]!.elsewhere.get(name) ?? at]!.imports.add(name);
-            gives(at, name);
-          }
-          continue;
-        }
-        const returned = /^\s*return\b([\s\S]*)$/.exec(body);
-        if (returned) for (const m of returned[1]!.matchAll(/\.\s*([A-Za-z_]\w*)\b(?!\s*[.(])/g)) gives(at, m[1]!);
-
-        const always = indent === scopes[at]!.indent && body === part;
-        const bindTarget = (target: string, value: string) => {
-          for (const name of pythonTargetNames(target)) bind(at, name, { line, value, raw, always });
-        };
-        const targets = /^\s*\w+\s*(?:\*\*|\/\/|>>|<<|[-+*/%&|^@])=/.test(body) ? [] : pythonAssignTargets(part);
-        if (targets.length > 0) {
-          let to = 0;
-          for (const target of targets) to = part.indexOf('=', part.indexOf(target, to) + target.length) + 1;
-          for (const target of targets) bindTarget(target, part.slice(to));
-        }
+        if (readImport(at, part)) continue;
+        const targets = pythonAssignTargets(part);
         const loop = /^\s*(?:async\s+)?for\s+([\s\S]+?)\s+in\b/.exec(part);
-        if (loop) bindTarget(loop[1]!, part.slice(loop[0].length));
+        if (loop) targets.push(loop[1]!);
         if (/^\s*(?:async\s+)?(?:with|except)\b/.test(part)) {
-          for (const m of part.matchAll(/\bas\s+(\([^)]*\)|\[[^\]]*\]|[\w.]+)/g)) bindTarget(m[1]!, part.slice(0, m.index));
+          for (const m of part.matchAll(/\bas\s+(\([^)]*\)|\[[^\]]*\]|[\w.]+)/g)) targets.push(m[1]!);
         }
-        for (const m of part.matchAll(/(?<![.\w])(\w+)\s*:=/g)) bindTarget(m[1]!, part.slice(m.index! + m[0].length));
+        for (const m of part.matchAll(/(?<![.\w])(\w+)\s*:=/g)) targets.push(m[1]!);
+        if (targets.length === 0) continue;
+        const by = { line, userModel: /\bget_user_model\s*\(/.test(part) };
+        for (const target of targets) for (const name of pythonTargetNames(target)) bind(at, name, by);
       }
     }
-    const aliases = new Map<string, string[]>();
-    for (const imp of context.getImportMappings(filePath, 'python')) {
-      if (imp.isNamespace || imp.localName === imp.exportedName) continue;
-      const locals = aliases.get(imp.exportedName);
-      if (locals) locals.push(imp.localName);
-      else aliases.set(imp.exportedName, [imp.localName]);
-    }
-    return { scopes, classes, aliases, givers };
+    return { scopes, classes, modules, strings };
   });
 }
 
-/** Calls that look a class up by its bare name in a string. */
-const PYTHON_CLASS_LOOKUP = /\b(?:getattr|get_model|import_string|import_class|import_from_string)\s*\(/;
-
-/** Longer than any statement that names a class: a table isn't read for one. */
-const PYTHON_CLASS_VALUE_MAX = 4000;
-
-/** Whether a function `fn` of the file `decl` is in names `decl`: `def make_base() -> type[Base]:`. */
-function pythonFunctionNamesClass(fn: string, decl: Node, context: ResolutionContext): boolean {
-  const functions = pythonNameScan(context, `functionsnamed\0${decl.filePath}`, () => {
-    const byName = new Map<string, Node[]>();
-    for (const n of context.getNodesInFile(decl.filePath)) {
-      if (n.kind !== 'function' && n.kind !== 'method') continue;
-      const had = byName.get(n.name);
-      if (had) had.push(n);
-      else byName.set(n.name, [n]);
+/** The project files the imports of a Python file name, those inside its functions included. */
+function pythonFilesItImports(filePath: string, context: ResolutionContext): Set<string> {
+  return pythonNameScan(context, `filesitimports\0${filePath}`, () => {
+    const files = new Set<string>();
+    for (const [source, members] of pythonBindScopes(filePath, context).modules) {
+      const file = context.resolveModuleFile?.(source, filePath, 'python');
+      if (file) files.add(file);
+      // What a plain module gives is no module of its own.
+      if (file && !/(?:^|\/)__init__\.pyi?$/.test(file)) continue;
+      for (const member of members) {
+        const inner = context.resolveModuleFile?.(`${source}${source.endsWith('.') ? '' : '.'}${member}`, filePath, 'python');
+        if (inner) files.add(inner);
+      }
     }
-    return byName;
+    return files;
   });
-  return (functions.get(fn) ?? []).some((n) => pythonNameScan(context, `functionwords\0${n.id}`, () =>
-    new Set(pythonMemberLines(decl.filePath, context).slice(n.startLine - 1, n.endLine).join('\n').match(/[A-Za-z_]\w*/g) ?? [])).has(decl.name));
 }
 
 /**
- * Whether what a statement in scope `at` gives a name could be the project
- * class `decl`. It is told by the class's own name: read off anything but a
- * module from outside the project (`storage.Base`), imported under another
- * one, or in a string that looks it up; by a call of a function that imports,
- * returns or declares it; or by another variable that could hold it. Django's
- * `get_user_model()` is the project's `User`.
+ * Whether a Python file could get at class `decl` of another file: it imports
+ * that file, or one that does, or names the module or the class in a string.
  */
-function pythonMayHoldClass(st: PythonNameStatement, at: number, decl: Node, filePath: string, context: ResolutionContext, depth = 0): boolean {
-  if (st.value.length > PYTHON_CLASS_VALUE_MAX) return depth === 0;
-  const { scopes, aliases, givers } = pythonBindScopes(filePath, context);
-  const n = escapeRegExp(decl.name);
-  for (const m of st.value.matchAll(new RegExp(`\\.\\s*${n}\\b(?!\\s*\\()`, 'g'))) {
-    // Back to the first word of the chain; what a call or a subscript gives has none.
-    let from = m.index!;
-    while (from > 0 && /[\w.]/.test(st.value[from - 1]!)) from--;
-    const head = /^[A-Za-z_]\w*/.exec(st.value.slice(from, m.index!))?.[0];
-    if (!head || !isPythonNameFromOutside(head, filePath, decl, context)) return true;
-  }
-  if (aliases.get(decl.name)?.some((local) => new RegExp(`(?<![\\w.])${escapeRegExp(local)}\\b`).test(st.value))) return true;
-
-  if (new RegExp(`(["'])[\\w.:]*[.:]${n}\\1|\\[\\s*(["'])${n}\\2\\s*\\]`).test(st.raw)) return true;
-  if (new RegExp(`(["'])${n}\\1`).test(st.raw) && (PYTHON_CLASS_LOOKUP.test(st.value)
-    || [...st.raw.matchAll(/(["'])(\w+(?:\.\w+)+)\1/g)].some((m) => isInPythonModulePath(decl.filePath, m[2]!)))) return true;
-
-  for (const m of st.value.matchAll(/(?<!\w)([A-Za-z_]\w*)\s*\(/g)) {
-    if (m[1] === 'get_user_model' || pythonFunctionNamesClass(m[1]!, decl, context)) return true;
-    if (givers.get(decl.name)?.has(m[1]!) && !isPythonNameFromOutside(decl.name, filePath, decl, context)) return true;
-  }
-
-  if (depth === 3) return false;
-  const others = new Set([...st.value.matchAll(/(?<![\w.])([A-Za-z_]\w*)\b(?!\s*(?:[.([]|=(?!=)))/g)].map((m) => m[1]!));
-  others.delete(decl.name);
-  return [...others].slice(0, 8).some((other) => {
-    for (let s = at; s >= 0; s = scopes[s]!.parent) {
-      if (s !== at && scopes[s]!.kind === 'class') continue;
-      s = scopes[s]!.elsewhere.get(other) ?? s;
-      if (scopes[s]!.imports.has(other)) return false;
-      const bound = scopes[s]!.names.get(other);
-      if (!bound) continue;
-      const here = s;
-      return pythonNameScan(context, `mayhold\0${filePath}\0${here}\0${other}\0${decl.id}\0${depth}`, () =>
-        bound.slice(0, 50).some((b) => !b.declares && pythonMayHoldClass(b, here, decl, filePath, context, depth + 1)));
-    }
-    return false;
+function pythonFileLeadsTo(filePath: string, decl: Node, context: ResolutionContext): boolean {
+  const imported = pythonNameScan(context, `leadsto\0${filePath}\0${decl.filePath}`, () => {
+    const files = pythonFilesItImports(filePath, context);
+    return files.has(decl.filePath) || [...files].some((file) => pythonFilesItImports(file, context).has(decl.filePath));
   });
-}
-
-/** Whether `from source import *` in a file can give it `decl`, by the module it names or one that module passes on. */
-function pythonStarGives(source: string, filePath: string, decl: Node, context: ResolutionContext, seen = new Set<string>()): boolean {
-  const file = context.resolveModuleFile?.(source, filePath, 'python');
-  if (!file) return !source.startsWith('.') && isInPythonModulePath(decl.filePath, source);
-  if (file === decl.filePath) return true;
-  if (seen.has(file)) return false;
-  seen.add(file);
-  const { imports, names, stars } = pythonBindScopes(file, context).scopes[0]!;
-  return imports.has(decl.name) || names.has(decl.name) || stars.some((s) => pythonStarGives(s.source, file, decl, context, seen));
+  if (imported) return true;
+  const { strings } = pythonBindScopes(filePath, context);
+  const parts = decl.filePath.replace(/(?:\/__init__)?\.pyi?$/, '').split('/');
+  return parts.some((_, i) => {
+    const module = parts.slice(i).join('.');
+    return strings.has(`${module}.${decl.name}`) || strings.has(`.${module}`)
+      || ((module.includes('.') || parts.length === 1) && strings.has(module));
+  });
 }
 
 /**
@@ -848,64 +775,58 @@ function pythonStarGives(source: string, filePath: string, decl: Node, context: 
  * isn't it: `Base = declarative_base()`, `Base = Row`, or `def build(Base):`
  * around the class (#3917). Read where Python reads it: the scope the `class`
  * statement is in, by what stands above it there, then the functions around
- * that, then the module. A name bound nowhere is left alone, and so is one that
- * scope imports ({@link isPythonNameFromOutside}) and one that could still be
- * the class: only what surely isn't it takes the link away.
+ * that, then the module. What the name is given isn't read. It can be `decl`
+ * in more ways than can be listed (`storage.Base`, `self._get_base()`, a
+ * lookup by string), and each takes a file that can get at `decl`: one that
+ * can't is the only one to lose the link.
  */
 export function isPythonBaseRebound(name: string, cls: Node, decl: Node, context: ResolutionContext): boolean {
   if (cls.language !== 'python' || decl.filePath === cls.filePath || !/^[A-Za-z_]\w*$/.test(name)) return false;
   const { scopes, classes } = pythonBindScopes(cls.filePath, context);
   const own = classes.get(cls.startLine);
   if (own === undefined) return false;
-  let rebound = false;
   for (let at = own; at >= 0; at = scopes[at]!.parent) {
     // A class body's names are read by its own statements only.
     if (at !== own && scopes[at]!.kind === 'class') continue;
     at = scopes[at]!.elsewhere.get(name) ?? at;
-    const here = at;
-    // Once per name and class it may be, for however many classes extend it.
-    const first = pythonNameScan(context, `basebound\0${cls.filePath}\0${here}\0${name}\0${decl.id}`, () => {
-      const { imports, names, stars } = scopes[here]!;
-      const lines = { imported: imports.has(name), star: 0, replaced: Infinity, bound: Infinity, held: Infinity, declared: Infinity };
-      if (lines.imported) return lines;
-      for (const s of stars) if (s.line > lines.star && pythonStarGives(s.source, cls.filePath, decl, context)) lines.star = s.line;
-      // `Base = patched(Base)` and `def build(Base=Base)` leave the name what it was.
-      const itself = new RegExp(`(?<![\\w.])${name}\\b(?!\\s*=(?!=))`);
-      for (const st of names.get(name) ?? []) {
-        if (st.declares) lines.declared = Math.min(lines.declared, st.line);
-        else if (st.line < lines.held && pythonMayHoldClass(st, here, decl, cls.filePath, context)) lines.held = st.line;
-        else if (itself.test(st.value)) continue;
-        else if (st.always && st.line > lines.star) lines.replaced = Math.min(lines.replaced, st.line);
-        lines.bound = Math.min(lines.bound, st.line);
+    const { imports, names, star } = scopes[at]!;
+    if (imports.has(name)) return false;
+    const bound = names.get(name);
+    if (!bound) continue;
+    // Once per name, for however many classes extend it.
+    const first = pythonNameScan(context, `basebound\0${cls.filePath}\0${at}\0${name}`, () => {
+      const lines = { bound: Infinity, declared: Infinity, userModel: Infinity };
+      for (const by of bound) {
+        lines.bound = Math.min(lines.bound, by.line);
+        if (by.declares) lines.declared = Math.min(lines.declared, by.line);
+        if (by.userModel) lines.userModel = Math.min(lines.userModel, by.line);
       }
       return lines;
     });
-    // A local named like a class the code around it imports is that class as a
-    // rule (`MutableDict = super().make_type()`), unless it's a class itself.
-    if (first.imported) return false;
-    if (rebound) continue;
     // What stands below the class in its own scope isn't what it reads.
     const upTo = at === own ? cls.startLine : Infinity;
-    if (first.held < upTo || (first.star > 0 && first.replaced >= upTo)) return false;
-    if (first.declared < upTo) return true;
-    rebound = first.bound < upTo;
+    if (first.bound >= upTo) continue;
+    // Django's `get_user_model()` is the project's `User`.
+    if (first.userModel < upTo) return false;
+    return (first.declared < upTo && !star) || !pythonFileLeadsTo(cls.filePath, decl, context);
   }
-  return rebound;
+  return false;
 }
 
 /**
  * Whether the base `sup` of Python class `cls` comes from outside the project,
  * so that `decl`, the project class of that name, isn't it. A dotted base is
- * bound through its first word: `enum.Enum` through `import enum`. So does one
- * the file binds itself.
+ * bound through its first word: `enum.Enum` through `import enum`. A bare one
+ * the file binds itself isn't it either.
  */
 function isPythonBaseFromOutside(cls: Node, sup: string, decl: Node, context: ResolutionContext): boolean {
-  // `Mixin[Base]` doesn't extend `Base`.
+  // `Mixin[Base]` doesn't extend `Base`, and `(Base, storage.Base)` names it twice.
   let list = pythonBaseList(cls, context) ?? '';
   while (/\[[^[\]]*\]/.test(list)) list = list.replace(/\[[^[\]]*\]/g, '');
-  const written = new RegExp(`(?<![\\w.])([\\w.]*\\.)?${escapeRegExp(sup)}\\b`).exec(list);
-  if (!written?.[1] && isPythonBaseRebound(sup, cls, decl, context)) return true;
-  return isPythonNameFromOutside(written?.[1]?.split('.')[0] ?? sup, cls.filePath, decl, context);
+  const written = [...list.matchAll(new RegExp(`(?<![\\w.])([\\w.]*\\.)?${escapeRegExp(sup)}\\b`, 'g'))].map((m) => m[1]);
+  return (written.length > 0 ? written : [undefined]).every((through) =>
+    (!through && isPythonBaseRebound(sup, cls, decl, context))
+    || isPythonNameFromOutside(through?.split('.')[0] ?? sup, cls.filePath, decl, context));
 }
 
 function pythonBases(cls: Node, ref: UnresolvedRef, context: ResolutionContext): Node[] {
@@ -34803,7 +34724,7 @@ function pythonBlankStrings(line: string): string {
  * target.
  */
 function pythonAssignTargets(statement: string): string[] {
-  const stmt = statement.replace(PYTHON_BLOCK_HEADER, '');
+  const stmt = statement.replace(/^\s*(?:(?:el)?if|while|else|try|finally|except|with|for)\b[^:]*:(?!=)/, '');
   const targets: string[] = [];
   let depth = 0;
   let from = 0;

@@ -104,9 +104,8 @@ describe('a large file indexes in the time its size asks for', () => {
   });
 
   it('a Python file of classes, each on a base of its own name: what the file binds is read once', async () => {
-    // Every third base is bound to something else, the rest only by the star import.
-    const { text, count } = fill(0.6 * MB, (i) => `${i % 3 ? '' : `Base${i} = make(${i})\n`}class Kid${i}(Base${i}):\n    def run(self):\n        return ${i}\n\n`,
-      'from bases import *\n\n');
+    // Every third base is bound to something else, the rest nowhere in the file.
+    const { text, count } = fill(0.6 * MB, (i) => `${i % 3 ? '' : `Base${i} = make(${i})\n`}class Kid${i}(Base${i}):\n    def run(self):\n        return ${i}\n\n`);
     const bases = Array.from({ length: count }, (_, i) => `class Base${i}:\n    pass\n`).join('\n');
     expect(await index({ 'big.py': text, 'bases.py': bases })).toBeLessThan(ALLOWED_MS);
     const parents = (i: number) => cg!.getOutgoingEdges(named('big.py', `Kid${i}`).id).filter((e) => e.kind === 'extends').map((e) => cg!.getNode(e.target)!.name);
