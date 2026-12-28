@@ -499,12 +499,10 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // closure). Built from the CRATE TARBALL's src/ (NOT a tag sha-match:
   // alex-pinkus keeps generated files off main), and the kernel compiles the
   // same tarball's src/ (codegraph-kernel/grammars/swift) — table identity by
-  // construction. Both carry docs/grammars/tree-sitter-swift.patch (the
-  // scanner's out-of-memory report uses stdio, which a wasm parser lacks; and
-  // upstream's unreleased 0c5444e4: a directive word at the end of the input
-  // or before a NUL made it read past the word's string; and two rules: a
-  // backslash before a carriage return is an escape, and a regex literal over
-  // several lines may open before one) — see that doc's .md.
+  // construction. Both builds apply docs/grammars/tree-sitter-swift.patch
+  // for allocation failures, compiler directives, raw string delimiters and
+  // nested interpolation, and CRLF in string escapes and multiline regexes.
+  // See docs/grammars/tree-sitter-swift.md for the sources and build steps.
   'swift',
   // fwcd/tree-sitter-kotlin main@d6af96d2e23e (untagged; 0.3.8, the newest
   // tag, read a call named after a modifier keyword as a modifier, #3410),

@@ -6,17 +6,17 @@ the [alex-pinkus/tree-sitter-swift](https://github.com/alex-pinkus/tree-sitter-s
 `src/extraction/wasm/tree-sitter-swift.wasm` is built from (see
 `docs/design/swift-kernel-port-checklist.md` §Grammar prep for why the
 tarball and not the tag) — with the patch in `tree-sitter-swift.patch`
-applied: in `src/scanner.c` one change of CodeGraph's own and upstream's
-commit `0c5444e4`, which is in no release yet; in `src/grammar.json` two
-rules, CodeGraph's own. `src/parser.c` is generated from the patched
-`src/grammar.json`. Both the kernel's copy and the wasm are built from these
+applied. The scanner includes upstream's fixes in `0c5444e4` and `40735af9`
+and two local changes for allocation failures and nested interpolation.
+The patch also changes two rules in `src/grammar.json`. The patched rules
+generate `src/parser.c`. Both the kernel's copy and the wasm are built from these
 sources.
 
 | file | upstream sha256 | patched sha256 |
 |---|---|---|
 | `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | `88317a165007d85b979fa6856ca10696872fc6a9b891b894c5adc01ac8d64f4f` |
 | `src/grammar.json` (not vendored) | `d53a541b8aab32c84138a1be8360a9ad2f6e6a6823a79e69c7cc8b957ebbcdb1` | `80d2b795b9cffc4fc04ba90c2ad696ccaa5f54055959dd6d57fe45867fc76b0d` |
-| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5` |
+| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `7d653e2bd0fc03f022f48fcbd929a59b41bc159f1f6fe73f9e51bec50caee122` |
 
 (sha256 of the files as the tarball ships them, LF line endings. The
 `tree_sitter/` headers and `LICENSE` are the tarball's, unchanged.)
@@ -40,9 +40,7 @@ call wrapper like `try` and `await`). Both engines handle them.
 
 ## What the patch fixes
 
-The patch makes two changes to `src/scanner.c`, one of CodeGraph's own and one
-that is upstream's, taken verbatim, and one to each of two rules of the grammar,
-CodeGraph's own.
+The patch makes four changes to `src/scanner.c` and two to the grammar rules.
 
 **The out-of-memory report** (CodeGraph's). 0.7.4's
 `tree_sitter_swift_external_scanner_create` reports a failed `calloc` with
@@ -115,6 +113,23 @@ line end and `/#`, which is taken with CRLF and refused with LF). The other
 pattern renumbers nearly every lexer state: its `parser.c` and wasm add 116,462
 bytes to the repository as a push sends them, against 34,688.
 
+**Raw strings with long delimiters** (upstream's commit `40735af9`).
+The scanner saves the open string's count of `#` as four bytes between
+tokens. Reading those bytes as signed `char` sign-extended any byte from
+0x80 through 0xFF before shifting it. This corrupted counts such as 128,
+255, and 511 when a string spanned multiple tokens, so the parser could
+lose the string's end and the declarations after it. `deserialize` now
+reads all four bytes as `uint8_t` before widening.
+
+An interpolation can contain another raw string that has its own interpolation.
+The scanner pushes a count when a new string first suspends for interpolation.
+The parser's continuation state tells the scanner when to resume the innermost
+suspended string. The scanner removes its count when that string closes.
+A string without interpolation uses no stack entry. Each saved count takes
+four bytes, with the existing four-byte zero value for an empty stack.
+At the 1,024-byte serialization limit, the scanner declines to open another
+interpolation until an existing one closes.
+
 **`src/parser.c`** is what `tree-sitter generate --abi 15 src/grammar.json`
 writes with tree-sitter-cli 0.25.10 from the patched `src/grammar.json`, with
 the tarball's first line kept (the CLI now names its version there). The same
@@ -125,22 +140,6 @@ and the eleven parse actions for that opening token, which are marked not
 reusable. The mark has no effect here: the runtime looks at it only in a parse
 state whose external lexer state is 0, and none of the 17 states that take this
 token is one. No action itself differs.
-
-## Known about the scanner
-
-`deserialize` reads the saved number of `#` of an open raw string from `const
-char *` bytes and widens each before it shifts it, so a count whose low byte is
-0x80 or more (128 to 255 `#`, 511, 1000, …) comes back wrong between the
-tokens of a raw string with an interpolation or over several lines, and the
-string's end is not found: in both engines and on every platform, now that the
-kernel compiles its C with a signed `char` as the wasm build does
-(`docs/design/kernel-error-trees.md`, "Signed characters"). Upstream fixed it in
-[`40735af9`](https://github.com/alex-pinkus/tree-sitter-swift/commit/40735af9c8f50ff420963866186882ab583d2336)
-(the four bytes read through `uint8_t`), which is in no release yet (0.7.4 is
-the newest tag). Taking it is a grammar update on both sides, the vendored C and
-the wasm together, and with it a raw string of 128 `#` reads as one of 127 does:
-`swift-raw-string-many-hashes.test.ts`'s statement of the reference's reading
-at 128 changes with it.
 
 ## Rebuild
 
@@ -166,16 +165,24 @@ Then rebuild the kernel (`npm run build:kernel`) and run
 --lang swift --max-deferral 0.3` on a Swift repo: the wasm and the kernel must
 parse the same.
 
-The wasm: tree-sitter-cli 0.25.10 and emsdk 4.0.4 (what the CLI's Docker
-fallback pins), on macOS (Apple silicon). Two builds give the same bytes:
-sha256 `e57c47cbfe511e55eded76b137e21437631d5aafccbe2d351a6080a1d3747dbc`,
-4,149,386 bytes. The wasm it replaces (4,149,243 bytes, sha256
-`15fc9924daac06916b9472e28b5e5a5082b7095ab9228fb7fede66d086fc345d`, the patch
-without the regex rule) is rebuilt byte for byte by the same toolchain from
-those files, and every table of the new wasm equals its own
-(read through web-tree-sitter: ABI 15, 11,522 states, every node kind with its
-named and visible flags, every field, the supertypes, and every next-state
-entry and lookahead set of every state): only the lexer's code differs.
+The wasm is built with tree-sitter-cli 0.25.10 and emsdk 4.0.4 (the version
+pinned by the CLI's Docker fallback) on macOS (Apple silicon). Two builds of the
+current artifact produced the same 4,149,623 bytes, sha256
+`af8a1f4224ac17e944658c0a71a89c5b9705e6b8b7550cf1f140b2ac07cdfac5`.
+The preceding unsigned-byte fix without nested interpolation support produced
+4,149,392 bytes, sha256
+`f1e4474985749fbc0ebd8b0c594d838eaca0d076d03ebca0125dbbc7c19a16a9`.
+The same toolchain reproduces the artifact before the unsigned-byte fix byte for byte
+(4,149,386 bytes, sha256
+`e57c47cbfe511e55eded76b137e21437631d5aafccbe2d351a6080a1d3747dbc`).
+The raw-string fix changes only the external scanner. The generated
+`parser.c` matches the previous build byte for byte.
+
+The earlier CRLF regex change replaced a 4,149,243-byte wasm (sha256
+`15fc9924daac06916b9472e28b5e5a5082b7095ab9228fb7fede66d086fc345d`).
+The same toolchain reproduced that artifact byte for byte. The regex change
+kept the ABI at 15 and all 11,522 parse states and their lookahead sets,
+node kinds and flags, fields, supertypes, and next-state entries.
 
 ## Re-verify
 
@@ -194,6 +201,12 @@ entry and lookahead set of every state): only the lexer's code differs.
   and a word) and passes the rest; on Windows the old native parser's tree
   also differed from the wasm tree on a NUL followed by a line end or by
   code.
+- `__tests__/swift-raw-string-many-hashes.test.ts`: single-token controls,
+  interpolated strings, and multiline strings at and around 127/128 and
+  255/256 hashes, with LF and CRLF. The wasm tree is clean and extraction
+  preserves later functions at their exact source positions. Nested cases
+  cover equal, increasing, and decreasing counts, multiline strings, and
+  three levels. The native tree and extraction agree with the wasm results.
 - `__tests__/swift-crlf-multiline-regex.test.ts`: a regex literal over several
   lines as a field, a local and an argument, and literals on one line, LF
   against CRLF, with the kernel and without it, and no error in any of their
@@ -225,9 +238,9 @@ entry and lookahead set of every state): only the lexer's code differs.
 
 ## When the patch can shrink
 
-When upstream releases a version that holds `0c5444e4` (a tag after 0.7.4,
-and the crate of the same version), the patch's second hunk goes with the
-move to that version, and the wasm is rebuilt from that release's tarball in
-the same change; the out-of-memory hunk stays until upstream drops its stdio
-report. A release that regenerates `parser.c` is a grammar bump with its own
-gates, not this hunk's removal.
+When adopting an upstream release that includes `0c5444e4` and `40735af9`,
+remove only the changes already present upstream. Keep the stack of
+delimiter counts until upstream also handles nested interpolation, and keep
+the allocation change until upstream drops its stdio report. Rebuild the wasm
+from the patched tarball. A release that regenerates `parser.c` also needs
+the grammar update checks.
