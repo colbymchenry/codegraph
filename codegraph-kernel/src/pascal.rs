@@ -707,7 +707,7 @@ pub fn extract(file_path: &str, source: &str, as_written: Option<&str>) -> Resul
     // File node (TreeSitterExtractor.extract): pascal has no getBodyDocstring
     // and no packageTypes.
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-    let base_name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
+    let base_name = crate::jspath::basename_utf8(file_path);
     w.nodes.push(NodeRec {
         kind: "file",
         name: base_name.to_string(),

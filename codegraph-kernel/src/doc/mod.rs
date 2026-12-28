@@ -163,7 +163,7 @@ pub fn debug(op: &str, content: &str, arg: &str) -> Result<String, String> {
         }
         "astroFrontmatterEnd" => return Ok(sfc::astro_frontmatter_end(&t).to_string()),
         "basename" => {
-            values::push_json_str(&mut out, sfc::basename(content));
+            values::push_json_str(&mut out, crate::jspath::basename_utf8(content));
         }
         // The hook that would defer a part (`part-preparse`), by the part's
         // language and the document's path (`arg`): none, now that the kernel

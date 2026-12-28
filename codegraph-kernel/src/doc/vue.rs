@@ -89,7 +89,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<Values, String> {
         end_line: line_count,
         start_column: 0,
         end_column: 0,
-        name: sfc::basename(file_path).to_string(),
+        name: crate::jspath::basename_utf8(file_path).to_string(),
         qualified_name: file_path.to_string(),
         id: ids::file_node_id(file_path),
         docstring: None,

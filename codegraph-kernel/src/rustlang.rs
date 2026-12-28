@@ -180,7 +180,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-    let base_name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
+    let base_name = crate::jspath::basename_utf8(file_path);
     let mut flags = BoolFlags::default();
     flags.set(FLAG_IS_EXPORTED, false);
     let file_id = w.arena.put(&ids::file_node_id(file_path));

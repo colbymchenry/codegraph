@@ -43,11 +43,12 @@
 
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { tryKernelExtract, resetKernelForTests } from '../src/extraction/kernel';
-import type { ExtractionResult } from '../src/types';
+import type { ExtractionResult, Language } from '../src/types';
 
 const KERNEL_PATH = path.join(
   __dirname,
@@ -77,7 +78,7 @@ let savedEnv: Record<string, string | undefined>;
 describe.skipIf(!kernelBuilt)('kernel Erlang extraction parity', () => {
   beforeAll(async () => {
     await initGrammars();
-    await loadGrammarsForLanguages(['erlang']);
+    await loadGrammarsForLanguages(['erlang', 'typescript']);
   });
 
   beforeEach(() => {
@@ -93,14 +94,14 @@ describe.skipIf(!kernelBuilt)('kernel Erlang extraction parity', () => {
     resetKernelForTests();
   });
 
-  function assertParity(filePath: string, source: string, minNodes = 1): ExtractionResult {
+  function assertParity(filePath: string, source: string, minNodes = 1, language: Language = 'erlang'): ExtractionResult {
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    const viaKernel = tryKernelExtract(filePath, source, 'erlang');
+    const viaKernel = tryKernelExtract(filePath, source, language);
     expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
 
     process.env.CODEGRAPH_KERNEL = '0';
-    const viaWasm = extractFromSource(filePath, source, 'erlang');
+    const viaWasm = extractFromSource(filePath, source, language);
     delete process.env.CODEGRAPH_KERNEL;
 
     const k = canon(viaKernel!);
@@ -114,6 +115,39 @@ describe.skipIf(!kernelBuilt)('kernel Erlang extraction parity', () => {
 
   const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
   const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+  const FILE_CASES = [
+    ['erlang', 'erl', '-module(a).\nf() -> ok.\n'],
+    ['typescript', 'ts', 'export function f() { return 42; }\n'],
+  ] as const;
+
+  it.runIf(process.platform !== 'win32').each(FILE_CASES)('keeps a literal backslash in a real %s filename', (language, extension, source) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kernel-file-name-'));
+    try {
+      const name = `a\\b.${extension}`;
+      const filePath = path.join(dir, name);
+      fs.writeFileSync(filePath, source);
+
+      const result = assertParity(filePath, fs.readFileSync(filePath, 'utf8'), 2, language);
+      const file = result.nodes.find((node) => node.kind === 'file');
+      expect(file).toMatchObject({ name, filePath, qualifiedName: filePath, id: `file:${filePath}` });
+      const childKind = language === 'erlang' ? 'namespace' : 'function';
+      const child = result.nodes.find((node) => node.kind === childKind);
+      expect(child).toMatchObject({ filePath });
+      expect(result.edges).toContainEqual({ source: file!.id, target: child!.id, kind: 'contains' });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform === 'win32').each(FILE_CASES)('uses backslashes as separators in a Windows %s path', (language, extension, source) => {
+    const name = `b.${extension}`;
+    const filePath = `C:\\src\\${name}`;
+    const result = assertParity(filePath, source, 2, language);
+    expect(result.nodes.find((node) => node.kind === 'file')).toMatchObject({
+      name, filePath, qualifiedName: filePath, id: `file:${filePath}`,
+    });
+  });
 
   it('torture fixture: hook branches, attribute leaks, the call zoo', () => {
     const result = assertParity('src/torture.erl', read('torture.erl'), 40);
@@ -149,48 +183,14 @@ describe.skipIf(!kernelBuilt)('kernel Erlang extraction parity', () => {
     assertParity('src/torture_bom.erl', '﻿' + read('torture.erl'), 40);
   });
 
-  // A path that holds backslashes reaches extraction only through a direct
-  // call: the indexer turns every `\` into `/` before it extracts, on every
-  // platform, so an index never stores one. Both arms take the module's own
-  // name from the path split on `/` alone, so `?MODULE` keeps the backslashes.
-  // The file node's name is the one place the platform shows: the reference
-  // asks path.basename, for which `\` separates only on Windows, and the kernel
-  // splits on both everywhere. Hence one test per platform.
-  it.runIf(process.platform === 'win32')('gen_server own module comes from a Windows-style path split on / only', () => {
-    const src = '-module(w).\nf() -> gen_server:call(?MODULE, x).\n';
-    const result = assertParity('apps\\a\\src\\w_win.erl', src, 2);
-    expect(result.unresolvedReferences.map((r) => r.referenceName)).toContain('apps\\a\\src\\w_win::handle_call/3');
-  });
-
-  it.runIf(process.platform !== 'win32')('gen_server own module comes from a path holding backslashes split on / only (POSIX: the reference names the file node by the whole path)', () => {
+  // The Erlang module name splits on / alone, independently of the platform's
+  // separators for the file node name.
+  it('gen_server own module keeps backslashes in the path on every platform', () => {
     const src = '-module(w).\nf() -> gen_server:call(?MODULE, x).\n';
     const filePath = 'apps\\a\\src\\w_win.erl';
-    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    delete process.env.CODEGRAPH_KERNEL;
-    const viaKernel = tryKernelExtract(filePath, src, 'erlang');
-    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
-    process.env.CODEGRAPH_KERNEL = '0';
-    const viaWasm = extractFromSource(filePath, src, 'erlang');
-    delete process.env.CODEGRAPH_KERNEL;
-
-    for (const result of [viaKernel!, viaWasm]) {
-      expect(result.unresolvedReferences.map((r) => r.referenceName)).toContain('apps\\a\\src\\w_win::handle_call/3');
-    }
-    // To POSIX's path.basename a backslash is a character of the file's name.
-    const fileName = (result: ExtractionResult) => result.nodes.find((n) => n.kind === 'file')!.name;
-    expect(fileName(viaWasm)).toBe(filePath);
-    expect(fileName(viaKernel!)).toBe('w_win.erl');
-    // Nothing else differs between the arms.
-    const unnamed = (result: ExtractionResult): ExtractionResult => ({
-      ...result,
-      nodes: result.nodes.map((n) => (n.kind === 'file' ? { ...n, name: '' } : n)),
-    });
-    const k = canon(unnamed(viaKernel!));
-    const w = canon(unnamed(viaWasm));
-    expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
-    expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
-    expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
-    expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(3);
+    const result = assertParity(filePath, src, 3);
+    expect(result.unresolvedReferences.map((r) => r.referenceName)).toContain('apps\\a\\src\\w_win::handle_call/3');
+    expect(result.nodes.find((n) => n.kind === 'file')!.name).toBe(path.basename(filePath));
   });
 
   it('OTP application resource files: .app.src, .app, and the same text as a module', () => {

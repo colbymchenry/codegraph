@@ -773,48 +773,6 @@ pub fn script_language(attrs: &[u16], host: ScriptHost) -> ScriptLanguage {
     ScriptLanguage::JavaScript
 }
 
-/// `path.basename(filePath)`, as the platform's `path` module answers it.
-pub fn basename(path: &str) -> &str {
-    #[cfg(windows)]
-    {
-        basename_win32(path)
-    }
-    #[cfg(not(windows))]
-    {
-        basename_posix(path)
-    }
-}
-
-/// `path.posix.basename`: the last segment, trailing `/` dropped. Called by
-/// `basename` everywhere but Windows, and by the tests on every platform.
-#[cfg_attr(windows, allow(dead_code))]
-pub fn basename_posix(path: &str) -> &str {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return "";
-    }
-    match trimmed.rfind('/') {
-        Some(k) => &trimmed[k + 1..],
-        None => trimmed,
-    }
-}
-
-/// `path.win32.basename`: either separator, and a drive's `C:` is no segment.
-#[allow(dead_code)]
-pub fn basename_win32(path: &str) -> &str {
-    let b = path.as_bytes();
-    let start = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' { 2 } else { 0 };
-    let rest = &path[start..];
-    let trimmed = rest.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return "";
-    }
-    match trimmed.rfind(['/', '\\']) {
-        Some(k) => &trimmed[k + 1..],
-        None => trimmed,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,16 +876,5 @@ mod tests {
         assert_eq!(astro_frontmatter_end(&t("\n  ---\nconst a = 1\n--- \n<p/>")), 24);
         assert_eq!(astro_frontmatter_end(&t("---\nx")), 0);
         assert_eq!(astro_frontmatter_end(&t("<p/>\n---\n---")), 0);
-    }
-
-    #[test]
-    fn basenames() {
-        assert_eq!(basename_posix("src/a/B.svelte"), "B.svelte");
-        assert_eq!(basename_posix("B.svelte/"), "B.svelte");
-        assert_eq!(basename_posix("/"), "");
-        assert_eq!(basename_posix("a\\b.svelte"), "a\\b.svelte");
-        assert_eq!(basename_win32("C:\\a\\b.svelte"), "b.svelte");
-        assert_eq!(basename_win32("C:x"), "x");
-        assert_eq!(basename_win32("a/b\\"), "b");
     }
 }

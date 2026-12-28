@@ -46,6 +46,32 @@ const BACKSLASH: u16 = b'\\' as u16;
 const DOT: u16 = b'.' as u16;
 const COLON: u16 = b':' as u16;
 
+/// Platform `path.basename(path)` for UTF-8 input, with no allocation.
+pub fn basename_utf8(path: &str) -> &str {
+    #[cfg(windows)]
+    {
+        basename_win32(path)
+    }
+    #[cfg(not(windows))]
+    {
+        basename_posix(path)
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn basename_posix(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    trimmed.rsplit('/').next().unwrap_or(trimmed)
+}
+
+#[cfg(any(windows, test))]
+fn basename_win32(path: &str) -> &str {
+    let b = path.as_bytes();
+    let start = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' { 2 } else { 0 };
+    let trimmed = path[start..].trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
 /// What `path` reads outside its arguments.
 pub struct PathEnv<'a> {
     /// `isWindows` (`process.platform === 'win32'`).
@@ -1206,6 +1232,17 @@ pub fn json_units(s: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_basenames_match_both_node_path_flavors() {
+        assert_eq!(basename_posix("src/a/B.svelte"), "B.svelte");
+        assert_eq!(basename_posix("B.svelte/"), "B.svelte");
+        assert_eq!(basename_posix("/"), "");
+        assert_eq!(basename_posix("a\\b.svelte"), "a\\b.svelte");
+        assert_eq!(basename_win32("C:\\a\\b.svelte"), "b.svelte");
+        assert_eq!(basename_win32("C:x"), "x");
+        assert_eq!(basename_win32("a/b\\"), "b");
+    }
 
     fn s(v: &[u16]) -> String {
         String::from_utf16_lossy(v)
