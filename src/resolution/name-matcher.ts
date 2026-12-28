@@ -631,8 +631,8 @@ interface PythonBindings {
   strings: Set<string>;
   /** The strings that name a Python file: `"lib/storage.py"`. */
   paths: Set<string>;
-  /** Whether it asks Django for the project's user class. */
-  userModel: boolean;
+  /** Whether the file has a class looked up while it runs: `import_module(…)`, Django's `get_model(…)`, a module's own `__getattr__`. */
+  looksUp: boolean;
 }
 
 /**
@@ -733,9 +733,12 @@ function pythonBindScopes(filePath: string, context: ResolutionContext): PythonB
         for (const target of targets) for (const name of pythonTargetNames(target)) bind(at, name, { line });
       }
     }
-    return { scopes, classes, modules, strings, paths, userModel: lines.some((l) => /\bget_user_model\s*\(/.test(l)) };
+    return { scopes, classes, modules, strings, paths, looksUp: lines.some((l) => PYTHON_LOOKS_UP.test(l)) };
   });
 }
+
+/** What a Python file looks a module or a class up with while it runs. */
+const PYTHON_LOOKS_UP = /\b(?:import_module|__import__|import_string|import_object|get_model|get_user_model|AUTH_USER_MODEL|spec_from_file_location|run_path|pytest_plugins)\b|^def __getattr__\b/;
 
 const isPythonPackageFile = (file: string): boolean => /(?:^|\/)__init__\.pyi?$/.test(file);
 
@@ -755,25 +758,31 @@ function pythonFilesItImports(filePath: string, context: ResolutionContext): { f
         const inner = fileOf(`${source}${source.endsWith('.') ? '' : '.'}${member}`);
         if (inner) { files.add(inner); found = true; }
       }
-      if (!found) missing.push(source, ...members.map((m) => `${source}.${m}`));
+      if (found) continue;
+      const named = [source, ...members.map((m) => `${source}${source.endsWith('.') ? '' : '.'}${m}`)];
+      missing.push(...named);
+      // A relative one by its path too, which another file's can be told by.
+      const up = /^\.+/.exec(source)?.[0].length;
+      if (up) missing.push(...named.map((m) => [...path.posix.dirname(filePath).split('/').slice(0, up > 1 ? 1 - up : undefined), m.slice(up)].join('.')));
     }
     return { files, missing };
   });
 }
 
 /** What a set of Python files gives a class of: the files, what they import that names none, and the packages among them. */
-interface PythonReach { files: Set<string>; missing: Set<string>; packages: Set<string> }
+interface PythonReach { files: Set<string>; missing: Set<string>; packages: Set<string>; looksUp: boolean }
 
 /** What a package gives through its `__init__.py` and those it imports, however many: `nn/__init__.py`, `nn/modules/__init__.py`, `nn/modules/module.py`. */
 function pythonPackageReach(init: string, context: ResolutionContext): PythonReach {
   return pythonNameScan(context, `packagereach\0${init}`, () => {
-    const reach: PythonReach = { files: new Set(), missing: new Set(), packages: new Set() };
+    const reach: PythonReach = { files: new Set(), missing: new Set(), packages: new Set(), looksUp: false };
     const next = [init];
     for (let file = next.pop(); file !== undefined; file = next.pop()) {
       if (reach.files.has(file)) continue;
       reach.files.add(file);
       if (!isPythonPackageFile(file)) continue;
       reach.packages.add(file);
+      reach.looksUp ||= pythonBindScopes(file, context).looksUp;
       const { files, missing } = pythonFilesItImports(file, context);
       for (const f of files) next.push(f);
       for (const m of missing) reach.missing.add(m);
@@ -785,8 +794,8 @@ function pythonPackageReach(init: string, context: ResolutionContext): PythonRea
 /** {@link pythonPackageReach} and what the modules it comes to import in turn. One per package, however many files import it. */
 function pythonPackageReachOneOn(init: string, context: ResolutionContext): PythonReach {
   return pythonNameScan(context, `packagereachoneon\0${init}`, () => {
-    const { files, missing, packages } = pythonPackageReach(init, context);
-    const reach: PythonReach = { files: new Set(files), missing: new Set(missing), packages };
+    const { files, missing, packages, looksUp } = pythonPackageReach(init, context);
+    const reach: PythonReach = { files: new Set(files), missing: new Set(missing), packages, looksUp };
     const inner = new Set<string>();
     for (const file of files) {
       if (isPythonPackageFile(file)) continue;
@@ -802,7 +811,8 @@ function pythonPackageReachOneOn(init: string, context: ResolutionContext): Pyth
 /**
  * Where a Python file can get a class: the files it imports and those they
  * import, a package's `__init__.py` being no step of its own, and what pytest
- * hands it from a `conftest.py` beside or above it. A package's part is shared
+ * hands it from a `conftest.py` beside or above it, no step either. `unknown`
+ * when what it can get can't be told from imports. A package's part is shared
  * by the files that import it.
  */
 function pythonFileReach(filePath: string, context: ResolutionContext): { files: Set<string>; missing: Set<string>; packages: string[]; inner: string[]; unknown: boolean } {
@@ -811,7 +821,10 @@ function pythonFileReach(filePath: string, context: ResolutionContext): { files:
     const direct = new Set(own.files);
     for (let dir = path.posix.dirname(filePath); ; dir = path.posix.dirname(dir)) {
       const conftest = path.posix.join(dir, 'conftest.py');
-      if (conftest !== filePath && context.fileExists(conftest)) direct.add(conftest);
+      if (conftest !== filePath && context.fileExists(conftest)) {
+        direct.add(conftest);
+        for (const f of pythonFilesItImports(conftest, context).files) direct.add(f);
+      }
       if (dir === '.' || dir === '/') break;
     }
     const files = new Set(direct);
@@ -825,9 +838,15 @@ function pythonFileReach(filePath: string, context: ResolutionContext): { files:
       for (const f of theirs.files) if (isPythonPackageFile(f)) inner.add(f); else files.add(f);
     }
     // A module of the project that isn't there, or not yet, could give anything.
-    const unknown = own.missing.some((m) => {
+    const beside = (module: string) => {
+      for (let dir = path.posix.dirname(filePath); ; dir = path.posix.dirname(dir)) {
+        if (context.fileExists(path.posix.join(dir, `${module}.py`)) || context.fileExists(path.posix.join(dir, module, '__init__.py'))) return true;
+        if (dir === '.' || dir === '/') return false;
+      }
+    };
+    const unknown = [filePath, ...direct].some((f) => !isPythonPackageFile(f) && pythonBindScopes(f, context).looksUp) || own.missing.some((m) => {
       const top = m.split('.')[0]!;
-      return top === '' || (m !== top && (!!context.resolveModuleFile?.(top, filePath, 'python') || context.fileExists(top)));
+      return top === '' || (m === top ? beside(m) : !!context.resolveModuleFile?.(top, filePath, 'python') || context.fileExists(top));
     });
     return { files, missing, packages, inner: [...inner].filter((f) => !direct.has(f)), unknown };
   });
@@ -851,9 +870,6 @@ function pythonStringsName(filePath: string, decl: Node, context: ResolutionCont
   }
   const folders = decl.filePath.split('/');
   if (folders.some((_, i) => paths.has(folders.slice(i).join('/')))) return true;
-  // Django's `get_model("users", "User")`, for a class of users/models.py.
-  const app = /([^/]+)\/models(?:\.py$|\/)/.exec(decl.filePath)?.[1];
-  if (named && app && strings.has(app)) return true;
   const leaf = folders[folders.length - 1] === '__init__.py' ? folders[folders.length - 2] : folders[folders.length - 1]!.replace(/\.pyi?$/, '');
   return !!leaf && strings.has(leaf) && context.resolveModuleFile?.(leaf, filePath, 'python') === decl.filePath;
 }
@@ -864,12 +880,16 @@ function pythonFileLeadsTo(filePath: string, decl: Node, context: ResolutionCont
   const names = pythonModuleNames(decl.filePath);
   return unknown || files.has(decl.filePath) || names.some((m) => missing.has(m))
     || pythonStringsName(filePath, decl, context)
-    || inner.some((p) => pythonPackageReach(p, context).files.has(decl.filePath))
+    || inner.some((p) => {
+      const reach = pythonPackageReach(p, context);
+      return reach.looksUp || reach.files.has(decl.filePath) || names.some((m) => reach.missing.has(m));
+    })
     || packages.some((p) => {
       const reach = pythonPackageReachOneOn(p, context);
-      return reach.files.has(decl.filePath) || names.some((m) => reach.missing.has(m))
+      return reach.looksUp || reach.files.has(decl.filePath) || names.some((m) => reach.missing.has(m))
         // A lazy package: `_LAZY = {"Base": ".storage"}`.
-        || [...reach.packages].some((file) => pythonStringsName(file, decl, context));
+        || pythonNameScan(context, `packagenames\0${p}\0${decl.filePath}\0${decl.name}`, () =>
+          [...reach.packages].some((file) => pythonStringsName(file, decl, context)));
     });
 }
 
@@ -887,10 +907,9 @@ function pythonFileLeadsTo(filePath: string, decl: Node, context: ResolutionCont
  */
 export function isPythonBaseRebound(name: string, cls: Node, decl: Node, context: ResolutionContext, declared = true): boolean {
   if (cls.language !== 'python' || decl.filePath === cls.filePath || !/^[A-Za-z_]\w*$/.test(name)) return false;
-  const { scopes, classes, userModel } = pythonBindScopes(cls.filePath, context);
+  const { scopes, classes } = pythonBindScopes(cls.filePath, context);
   const own = classes.get(cls.startLine);
-  // Django's `get_user_model()` is a class of the project no import leads to.
-  if (own === undefined || userModel) return false;
+  if (own === undefined) return false;
   for (let at = own; at >= 0; at = scopes[at]!.parent) {
     // A class body's names are read by its own statements only.
     if (at !== own && scopes[at]!.kind === 'class') continue;

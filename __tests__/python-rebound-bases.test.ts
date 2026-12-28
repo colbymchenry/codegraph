@@ -181,6 +181,70 @@ const calls = (file: string, fn: string): string[] => {
     .map((e) => cg.getNode(e.target)!).filter((n) => n.kind === 'method').map((n) => n.qualifiedName);
 };
 
+/** Classes a file gets while it runs, or through an import that can't be followed: a project each, the class in the first file. */
+const LOOKED_UP: Record<string, Record<string, string>> = {
+  'a path kept in another module': {
+    'lib/storage.py': 'class Base:\n    pass\n',
+    'app/conf.py': 'BASE_CLASS = "lib.storage.Base"\n',
+    'app/sub.py': 'from app import conf\nfrom tools import import_string\n\nBase = import_string(conf.BASE_CLASS)\n\n\nclass Sub(Base):\n    pass\n',
+  },
+  'a package that loads its modules when asked': {
+    'lib/storage.py': 'class Base:\n    pass\n',
+    'lib/__init__.py': 'import importlib\n\n_submodules = ["storage"]\n\n\ndef __getattr__(name):\n    return importlib.import_module(f"lib.{name}")\n',
+    'app/sub.py': 'import lib\n\nBase = lib.storage.Base\n\n\nclass Sub(Base):\n    pass\n',
+  },
+  'a helper beside the file, imported as a script would': {
+    'lib/storage.py': 'class Base:\n    pass\n',
+    'app/__init__.py': '',
+    'app/helper.py': 'from lib.storage import Base as _Base\n\n\ndef get_base():\n    return _Base\n',
+    'app/sub.py': 'import helper\n\nBase = helper.get_base()\n\n\nclass Sub(Base):\n    pass\n',
+  },
+  'a helper that imports past its package': {
+    'top/lib/storage.py': 'class Base:\n    pass\n',
+    'top/app/__init__.py': '',
+    'top/app/helper.py': 'from ..lib.storage import Base as _Base\n\n\ndef get_base():\n    return _Base\n',
+    'top/app/sub.py': 'from .helper import get_base\n\nBase = get_base()\n\n\nclass Sub(Base):\n    pass\n',
+  },
+  'a module whose name is put together': {
+    'app/backends/sql.py': 'class Base:\n    pass\n',
+    'app/sub.py': 'import importlib\n\nBase = importlib.import_module(f"app.backends.{kind}").Base\n\n\nclass Sub(Base):\n    pass\n',
+  },
+  'a fixture of a pytest plugin': {
+    'lib/storage.py': 'class Base:\n    pass\n',
+    'app/conftest.py': 'pytest_plugins = ["app.fixtures.db"]\n',
+    'app/fixtures/db.py': 'import pytest\nfrom lib.storage import Base as _Base\n\n\n@pytest.fixture(name="Base")\ndef base():\n    return _Base\n',
+    'app/unit/sub.py': 'def test_sub(Base):\n    class Sub(Base):\n        pass\n',
+  },
+  "Django's AUTH_USER_MODEL": {
+    'accounts/models.py': 'class User:\n    pass\n',
+    'accounts/sub.py': 'from django.conf import settings\n\nUser = apps.get_registered_model(*settings.AUTH_USER_MODEL.split("."))\n\n\nclass Sub(User):\n    pass\n',
+  },
+  'a Django model named in lower case': {
+    'accounts/models.py': 'class User:\n    pass\n',
+    'accounts/sub.py': 'User = apps.get_model("accounts.user")\n\n\nclass Sub(User):\n    pass\n',
+  },
+};
+
+describe('a Python base looked up while the file runs', () => {
+  it.each(Object.keys(LOOKED_UP))('keeps its class: %s', async (name) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-py-looked-up-'));
+    let graph: CodeGraph | undefined;
+    try {
+      for (const [rel, text] of Object.entries(LOOKED_UP[name]!)) {
+        fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+        fs.writeFileSync(path.join(dir, rel), text);
+      }
+      graph = await CodeGraph.init(dir, { index: true });
+      const sub = graph.getNodesByName('Sub').find((n) => n.kind === 'class')!;
+      const parents = graph.getOutgoingEdges(sub.id).filter((e) => e.kind === 'extends').map((e) => graph!.getNode(e.target)?.filePath);
+      expect(parents).toEqual([Object.keys(LOOKED_UP[name]!)[0]]);
+    } finally {
+      graph?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('a Python base the file binds itself', () => {
   // The file has a `Base` of its own, so in a project apart: elsewhere the name has one class.
   it('is no class of another file where another function declares one', async () => {
