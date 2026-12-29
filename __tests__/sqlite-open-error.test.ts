@@ -92,6 +92,28 @@ function lockDatabase(dbPath: string): void {
   cleanups.push(() => { holder.exec('ROLLBACK'); holder.close(); });
 }
 
+/** Leave a hot rollback journal by exiting after SQLite spills uncommitted pages. */
+function leaveHotRollbackJournal(dbPath: string): void {
+  const sql = `
+    PRAGMA journal_mode = DELETE;
+    PRAGMA synchronous = FULL;
+    CREATE TABLE recovery_fixture (payload BLOB);
+    WITH RECURSIVE rows(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM rows WHERE n < 32)
+    INSERT INTO recovery_fixture SELECT zeroblob(3072) FROM rows;
+    PRAGMA cache_size = 1;
+    BEGIN IMMEDIATE;
+    UPDATE recovery_fixture SET payload = zeroblob(3073);
+  `;
+  const writer = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', `
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec(${JSON.stringify(sql)});
+    // Exit immediately so the connection does not close and roll back.
+    process.exit(0);
+  `, dbPath], { encoding: 'utf8', timeout: 10_000 });
+  expect(writer.status, writer.stderr).toBe(0);
+}
+
 function thrownBy(fn: () => unknown): unknown {
   try {
     fn();
@@ -125,6 +147,20 @@ describe('naming a failed open', () => {
     // Callers branching on SQLite's codes see what they saw before.
     expect(err.code).toBe('ERR_SQLITE_ERROR');
     expect(err.errcode).toBe(errcode);
+    expect(err.cause).toBe(original);
+  });
+
+  it.each([264, 776])('explains recovery after an interrupted SQLite transaction for code %i', (errcode) => {
+    const message = 'attempt to write a readonly database';
+    const original = sqliteError(errcode, message);
+    const err = toDatabaseOpenError(original, dbPath) as DatabaseOpenError;
+    expect(err).toBeInstanceOf(DatabaseOpenError);
+    expect(err.message).toContain(`${dbPath}: ${message} (SQLITE_READONLY).`);
+    expect(err.message).toContain('interrupted transaction');
+    expect(err.message).toContain('write access');
+    expect(err.message).toContain('after any current writer finishes');
+    expect(err.message).not.toContain('The database or its folder is read-only');
+    expect(err).toMatchObject({ code: 'ERR_SQLITE_ERROR', errcode, errstr: message, sqliteCode: 'SQLITE_READONLY' });
     expect(err.cause).toBe(original);
   });
 
@@ -213,6 +249,27 @@ function cli(args: string[], nodeFlags: string[] = []): { status: number | null;
 }
 
 describe('the CLI', () => {
+  it.each(['status', 'query', 'explore'])('%s explains recovery after an interrupted SQLite transaction', async (command) => {
+    const { root, dbPath } = await indexedProject();
+    leaveHotRollbackJournal(dbPath);
+    const journalPath = `${dbPath}-journal`;
+    const journal = fs.readFileSync(journalPath);
+    const database = fs.readFileSync(dbPath);
+    // A populated journal header confirms SQLite actually spilled dirty pages.
+    expect(journal.subarray(0, 8).toString('hex')).toBe('d9d505f920a163d7');
+
+    const args = command === 'status' ? [command, root] : [command, 'alpha', '--path', root];
+    const { status, output } = cli(args);
+    expect(status, output).toBe(1);
+    expect(output).toContain(`Could not open the CodeGraph database at ${dbPath}`);
+    expect(output).toContain('(SQLITE_READONLY)');
+    expect(output).toContain('interrupted transaction');
+    expect(output).toContain('"codegraph sync" with write access');
+    expect(output).not.toContain('The database or its folder is read-only');
+    expect(fs.readFileSync(dbPath).equals(database)).toBe(true);
+    expect(fs.readFileSync(journalPath).equals(journal)).toBe(true);
+  }, 120_000);
+
   it.runIf(process.platform === 'win32')('names the SQLite failure in status, sync and query', async () => {
     const { root, dbPath } = await indexedProject();
     holdExclusively(dbPath);
