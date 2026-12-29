@@ -1990,7 +1990,11 @@ interface GitChanges {
  * case this cannot see (the child status that would report the deletions is gone
  * with it); a full `codegraph index` reconciles that.
  */
-export function getGitChangedFiles(rootDir: string, sinceCommit?: string | null): GitChanges | null {
+export function getGitChangedFiles(
+  rootDir: string,
+  sinceCommit?: string | null,
+  isSource: typeof isSourceFile = isSourceFile,
+): GitChanges | null {
   try {
     // `git status` only ever describes the WORKING TREE, so a change that has
     // been committed leaves no entry and never enters the candidate set — the
@@ -2004,13 +2008,13 @@ export function getGitChangedFiles(rootDir: string, sinceCommit?: string | null)
     // Custom extension → language overrides from the project's codegraph.json,
     // so change detection sees the same custom-extension files the full index does.
     const overrides = loadExtensionOverrides(rootDir);
-    const isSource = (filePath: string): boolean => isSourceFile(filePath, overrides, rootDir);
+    const sourceFilter = (filePath: string): boolean => isSource(filePath, overrides, rootDir);
     // A project in a folder below its repository's root (#1636). Git can say
     // nothing about a folder its repository ignores: decline, as the scan
     // does, so callers take the full scan that indexed the project.
     const repoPrefix = gitRepoPrefix(rootDir);
     if (repoPrefix && isIgnoredByEnclosingRepo(rootDir)) return null;
-    collectGitStatus(rootDir, '', changes, isSource, loadIncludeIgnoredMatcher(rootDir), loadExcludeMatcher(rootDir), sinceCommit ?? undefined, repoPrefix);
+    collectGitStatus(rootDir, '', changes, sourceFilter, loadIncludeIgnoredMatcher(rootDir), loadExcludeMatcher(rootDir), sinceCommit ?? undefined, repoPrefix);
     return changes;
   } catch {
     return null;
@@ -5126,11 +5130,11 @@ export class ExtractionOrchestrator {
    * and an indexed file `include` covers is one when its path no longer holds
    * a file. The caller checks the current contents and scope of each candidate.
    */
-  private includedFileChanges(): string[] {
+  private includedFileChanges(isSource: typeof isSourceFile): string[] {
     const include = loadIncludeMatcher(this.rootDir);
     if (!include) return [];
     const out: string[] = [];
-    const onDisk = collectIncludedFilesForRoot(this.rootDir);
+    const onDisk = collectIncludedFilesForRoot(this.rootDir, isSource);
     for (const filePath of onDisk) {
       const tracked = this.queries.getFileByPath(filePath);
       if (!tracked) {
@@ -5178,8 +5182,18 @@ export class ExtractionOrchestrator {
     let sinceCommit: string | null = null;
     try { sinceCommit = this.queries.getMetadata(INDEXED_AT_COMMIT_KEY) ?? null; } catch { /* advisory */ }
     const dirtyPaths = this.indexedDirtyPaths(sinceCommit);
+    const { classify: classifyShopifyJson } = createShopifyJsonClassifier(this.rootDir);
+    const isStatusSource: typeof isSourceFile = (filePath, overrides) => {
+      if (isSourceFile(filePath, overrides)) return true;
+      const classification = classifyShopifyJson(filePath);
+      if (classification === 'theme') return true;
+      // A failed marker lookup leaves the indexed classification as evidence.
+      // Keep that candidate so its own bytes or confirmed absence decide status.
+      return (classification === 'denied' || classification === 'unknown') &&
+        this.queries.getFileByPath(filePath)?.language === 'liquid';
+    };
     const gitChanges = dirtyPaths !== null && canTrustGitFastPath(this.rootDir, sinceCommit)
-      ? getGitChangedFiles(this.rootDir, sinceCommit)
+      ? getGitChangedFiles(this.rootDir, sinceCommit, isStatusSource)
       : null;
 
     if (gitChanges) {
@@ -5191,13 +5205,13 @@ export class ExtractionOrchestrator {
       // Git supplies candidates, never the verdict. A committed deletion may
       // have been recreated locally; a previously indexed dirty path may have
       // vanished from git status after restore. Classify current disk vs DB once.
-      const candidates = new Set([...gitChanges.deleted, ...gitChanges.modified, ...gitChanges.added, ...dirtyPaths!, ...this.sparseCheckoutChanges(), ...this.includedFileChanges()]);
+      const candidates = new Set([...gitChanges.deleted, ...gitChanges.modified, ...gitChanges.added, ...dirtyPaths!, ...this.sparseCheckoutChanges(), ...this.includedFileChanges(isStatusSource)]);
       const scope = this.scopedSyncMatcher();
       const overrides = loadExtensionOverrides(this.rootDir);
       for (const filePath of candidates) {
         const tracked = this.queries.getFileByPath(filePath);
         const fullPath = path.join(this.rootDir, filePath);
-        if (!isSourceFile(filePath, overrides, this.rootDir) || scope.ignores(filePath)) {
+        if (!isStatusSource(filePath, overrides) || scope.ignores(filePath)) {
           if (tracked) removed.push(filePath);
           continue;
         }
@@ -5236,7 +5250,6 @@ export class ExtractionOrchestrator {
       trackedMap.set(f.path, f);
     }
 
-    const { classify: classifyShopifyJson } = createShopifyJsonClassifier(this.rootDir);
     const isSource: typeof isSourceFile = (filePath, overrides) => {
       if (isSourceFile(filePath, overrides)) return true;
       const classification = classifyShopifyJson(filePath);
