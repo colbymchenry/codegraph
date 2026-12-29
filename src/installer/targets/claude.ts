@@ -153,11 +153,30 @@ class ClaudeCodeTarget implements AgentTarget {
       // pointers there. Upsert self-heals a stale pre-#529 long block.
       files.push(upsertInstructionsEntry(instructionsPath(loc)));
     } catch (err) {
-      if (err instanceof ConfigNotEditableError) {
-        const changedFiles = files.filter(({ action }) =>
-          action === 'created' || action === 'updated' || action === 'removed',
-        );
-        if (changedFiles.length > 0) err.changedFiles = changedFiles;
+      const changedFiles = files.filter(({ action }) =>
+        action === 'created' || action === 'updated' || action === 'removed',
+      );
+      if (changedFiles.length > 0) {
+        if (err instanceof ConfigNotEditableError) {
+          err.changedFiles = changedFiles;
+        } else {
+          // Settings reports individual permissions and hook actions for one atomic write.
+          const settings = settingsJsonPath(loc);
+          const settingsChanges = changedFiles.filter((file) => file.path === settings);
+          const legacy = loc === 'local' ? legacyLocalMcpPath() : undefined;
+          const completed = changedFiles.filter((file) => file.path !== settings).map((file) => {
+            // Migration can remove a server entry while preserving the legacy file.
+            if (file.path === legacy && file.action === 'removed' && fs.existsSync(file.path)) {
+              return { path: file.path, action: 'updated' as const };
+            }
+            return file;
+          });
+          if (settingsChanges.length > 0) {
+            const created = settingsChanges.some((file) => file.action === 'created');
+            completed.push({ path: settings, action: created ? 'created' : 'updated' });
+          }
+          opts.reportCompletedChanges?.(completed);
+        }
       }
       throw err;
     }

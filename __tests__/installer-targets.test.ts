@@ -5486,6 +5486,110 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
       return settings;
     }
 
+    function installWithRenameError(destination: string) {
+      const preload = path.join(dirs.home(), 'fail-config-rename.cjs');
+      fs.writeFileSync(preload, `
+        const fs = require('node:fs');
+        const rename = fs.renameSync;
+        fs.renameSync = (source, destination) => {
+          if (destination === ${JSON.stringify(destination)}) {
+            throw Object.assign(new Error('Fixture config rename failed with EIO'), { code: 'EIO' });
+          }
+          return rename(source, destination);
+        };
+      `);
+
+      const r = runWithNodeArgs([...WASM_RUNTIME_FLAGS, '--require', preload],
+        ['install', '--yes', '--location', 'local', '--target', 'claude,cursor']);
+
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stderr).toContain('Fixture config rename failed with EIO');
+      expect(fs.existsSync(path.join(dirs.cwd(), '.cursor'))).toBe(false);
+      return r;
+    }
+
+    it('reports completed files before a fatal settings write error', () => {
+      const mcp = path.join(dirs.cwd(), '.mcp.json');
+      const settings = path.join(dirs.cwd(), '.claude', 'settings.json');
+      const originalSettings = '{"theme":"fixture-theme"}\n';
+      fs.mkdirSync(path.dirname(settings));
+      fs.writeFileSync(settings, originalSettings);
+
+      const r = installWithRenameError(settings);
+
+      expect(JSON.parse(fs.readFileSync(mcp, 'utf-8')).mcpServers.codegraph).toBeDefined();
+      expect(fs.readFileSync(settings, 'utf-8')).toBe(originalSettings);
+      expect(fs.readdirSync(path.dirname(settings))).toEqual(['settings.json']);
+      expect(r.stdout + r.stderr).not.toContain('fixture-theme');
+      expect(r.stdout).not.toContain(`Claude Code: Updated ${settings}`);
+      expect(r.stdout).toContain(`Claude Code: Created ${mcp}`);
+    });
+
+    it.each([
+      ['create', 'Created'],
+      ['update', 'Updated'],
+      ['cleanup', 'Updated'],
+    ] as const)('reports one settings action for %s on a fatal instructions write error', (mode, action) => {
+      const settings = path.join(dirs.cwd(), '.claude', 'settings.json');
+      const instructions = path.join(dirs.cwd(), '.claude', 'CLAUDE.md');
+      const mcp = path.join(dirs.cwd(), '.mcp.json');
+      const legacy = path.join(dirs.cwd(), '.claude.json');
+      const originalInstructions = 'Private fixture instructions\n';
+      fs.mkdirSync(path.dirname(settings));
+      if (mode === 'update') {
+        fs.writeFileSync(settings, JSON.stringify({ theme: 'fixture-theme' }));
+        fs.writeFileSync(legacy, JSON.stringify({ mcpServers: { codegraph: { command: 'codegraph' } } }));
+      } else if (mode === 'cleanup') {
+        const initial = run('install', '--yes', '--location', 'local', '--target', 'claude');
+        expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+        const installed = JSON.parse(fs.readFileSync(settings, 'utf-8'));
+        installed.theme = 'fixture-theme';
+        installed.hooks.Stop = [{ hooks: [{ type: 'command', command: 'codegraph sync-if-dirty' }] }];
+        fs.writeFileSync(settings, JSON.stringify(installed));
+      }
+      fs.writeFileSync(instructions, originalInstructions);
+
+      const r = installWithRenameError(instructions);
+
+      expect(fs.readFileSync(instructions, 'utf-8')).toBe(originalInstructions);
+      expect(fs.readdirSync(path.dirname(settings)).sort()).toEqual(['CLAUDE.md', 'settings.json']);
+      expect(JSON.parse(fs.readFileSync(mcp, 'utf-8')).mcpServers.codegraph).toBeDefined();
+      const installed = JSON.parse(fs.readFileSync(settings, 'utf-8'));
+      expect(installed.permissions.allow).toContain('mcp__codegraph__*');
+      expect(installed.hooks.UserPromptSubmit).toHaveLength(1);
+      expect(installed.hooks.Stop).toBeUndefined();
+      if (mode !== 'create') expect(installed.theme).toBe('fixture-theme');
+      if (mode === 'update') {
+        expect(fs.existsSync(legacy)).toBe(false);
+        expect(r.stdout).toContain(`Claude Code: Removed ${legacy}`);
+      }
+      expect(r.stdout + r.stderr).not.toContain('Private fixture instructions');
+      expect(r.stdout.split('\n').filter((line) => line.includes(settings))).toEqual([
+        expect.stringContaining(`Claude Code: ${action} ${settings}`),
+      ]);
+    });
+
+    it('reports a surviving legacy file as updated on a fatal instructions write error', () => {
+      const legacy = path.join(dirs.cwd(), '.claude.json');
+      const mcp = path.join(dirs.cwd(), '.mcp.json');
+      const instructions = path.join(dirs.cwd(), '.claude', 'CLAUDE.md');
+      const legacySibling = { fixture: 'private legacy value' };
+      fs.writeFileSync(legacy, JSON.stringify({
+        ...legacySibling,
+        mcpServers: { codegraph: { command: 'codegraph' } },
+      }));
+
+      const r = installWithRenameError(instructions);
+
+      expect(JSON.parse(fs.readFileSync(mcp, 'utf-8')).mcpServers.codegraph).toBeDefined();
+      expect(JSON.parse(fs.readFileSync(legacy, 'utf-8'))).toEqual(legacySibling);
+      expect(fs.existsSync(instructions)).toBe(false);
+      expect(r.stdout + r.stderr).not.toContain(legacySibling.fixture);
+      expect(r.stdout.split('\n').filter((line) => line.includes(legacy))).toEqual([
+        expect.stringContaining(`Claude Code: Updated ${legacy}`),
+      ]);
+    });
+
     it('reports partial setup when the MCP entry was written before settings were refused', () => {
       const settings = blockSettingsBackup();
 
