@@ -193,6 +193,8 @@ export interface SyncResult {
   reExportsChangedFilePaths?: string[];
   /** Tracked files this sync found gone and deleted from the index. */
   removedFilePaths?: string[];
+  /** Shopify JSON files whose refs were re-opened after theme ownership changed. */
+  shopifyReopenedFiles?: string[];
   /**
    * The frameworks extraction detected, when this sync had to detect them
    * again because what detection read had changed (#2516). Absent when the
@@ -3961,6 +3963,7 @@ export class ExtractionOrchestrator {
           this.reattachCrossFileEdges(crossFileIncomingEdges, priorNodes, validNodes);
         }
       });
+      if (language === 'liquid' && /\.json$/i.test(filePath)) this.reindexedTemplates?.add(filePath);
       return;
     }
 
@@ -4025,6 +4028,7 @@ export class ExtractionOrchestrator {
       generated,
     };
     this.queries.upsertFile(fileRecord);
+    if (language === 'liquid' && /\.json$/i.test(filePath)) this.reindexedTemplates?.add(filePath);
   }
 
   /**
@@ -4388,6 +4392,81 @@ export class ExtractionOrchestrator {
     return refs.length;
   }
 
+  private reindexedTemplates?: Set<string>;
+
+  // Unlike sync, indexFiles and an indexAll over an existing database do
+  // not reconcile unchanged templates. Update only the rows actually stored:
+  // stamping a hash-skipped template could hide a still-needed rebind.
+  async trackReindexedTemplates(index: () => Promise<IndexResult>): Promise<IndexResult> {
+    const written = new Set<string>();
+    this.reindexedTemplates = written;
+    try {
+      return await index();
+    } finally {
+      this.reindexedTemplates = undefined;
+      if (written.size > 0) {
+        const owners = this.queries.getShopifyJsonOwners();
+        const { classify, owner } = createShopifyJsonClassifier(this.rootDir);
+        for (const file of written) {
+          if (classify(file) === undefined) continue;
+          const result = owner(file);
+          if ('root' in result) owners.set(file, result.root);
+          else owners.delete(file);
+        }
+        this.saveShopifyJsonOwners(owners);
+      }
+    }
+  }
+
+  /** Seed the owners used to resolve Liquid JSON in a fresh index. */
+  snapshotShopifyJsonOwners(): Map<string, string | null> {
+    const { classify, owner } = createShopifyJsonClassifier(this.rootDir);
+    const owners = new Map<string, string | null>();
+    for (const filePath of this.queries.getFilePathsByLanguage('liquid')) {
+      if (classify(filePath) === undefined) continue;
+      const result = owner(filePath);
+      if ('root' in result) owners.set(filePath, result.root);
+    }
+    return owners;
+  }
+
+  saveShopifyJsonOwners(owners: Map<string, string | null>): void {
+    this.queries.setShopifyJsonOwners(owners);
+  }
+
+  private refreshShopifyJsonOwners(
+    observed: Map<string, string | null>,
+    removed: string[],
+    failed: string[],
+  ): string[] {
+    if (observed.size === 0 && removed.length === 0) return [];
+    const owners = this.queries.getShopifyJsonOwners();
+    let changed = false;
+    const unavailable = new Set(failed);
+    for (const file of removed) {
+      if (!unavailable.has(file) && owners.delete(file)) changed = true;
+    }
+    const reopen: string[] = [];
+    for (const [file, owner] of observed) {
+      if (unavailable.has(file) || owners.get(file) === owner) continue;
+      // No owner entry on an older index: resolve these refs once against the
+      // current theme, so the upgrade also repairs already-stale edges.
+      // Even a file offered to extraction can be skipped if its hash matches.
+      // Freshly stored files already have pending refs and no edges to reopen.
+      reopen.push(file);
+      owners.set(file, owner);
+      changed = true;
+    }
+    if (reopen.length > 0) {
+      this.reopenEdges(this.queries.getResolutionEdgesFromFiles('liquid', reopen));
+      this.queries.requeueFailedReferencesInFiles(reopen);
+    }
+    // Re-queued refs are durable before recording the new owner. A stopped
+    // sync leaves pending work for the next sync's recovery pass.
+    if (changed) this.saveShopifyJsonOwners(owners);
+    return reopen;
+  }
+
   /**
    * Sync the index with the current file state.
    *
@@ -4466,7 +4545,9 @@ export class ExtractionOrchestrator {
     };
     const overrides = loadExtensionOverrides(this.rootDir);
     const liquidOverride = overrides['.json'] === 'liquid';
-    const classifyShopifyJson = createShopifyJsonClassifier(this.rootDir);
+    const { classify: classifyShopifyJson, owner: shopifyOwner } = createShopifyJsonClassifier(this.rootDir);
+    const shopifyOwners = new Map<string, string | null>();
+    const removedShopifyFiles: string[] = [];
     const shopifyJson = new Map<string, ShopifyJsonClassification>();
     const isSource: typeof isSourceFile = (filePath, extensionOverrides) => {
       const classification = classifyShopifyJson(filePath);
@@ -4583,6 +4664,7 @@ export class ExtractionOrchestrator {
       this.queries.deleteFile(tracked.path);
       if (recovery.deferred.delete(tracked.path)) recovery.dirty = true;
       removedFilePaths.push(tracked.path);
+      if (tracked.language === 'liquid' && /\.json$/i.test(tracked.path)) removedShopifyFiles.push(tracked.path);
       filesRemoved++;
     };
     // Only inspect an omitted indexed path when a scan denial covers it.
@@ -4661,8 +4743,22 @@ export class ExtractionOrchestrator {
         else if (typeof status !== 'string' || status === 'unknown') failedFilePaths.push(filePath);
         continue;
       }
-      const shopifyLanguageChanged = tracked !== undefined && shopifyClassification !== undefined &&
-        (tracked.language === 'liquid') !== (shopifyClassification === 'theme' || liquidOverride);
+      let shopifyLanguageChanged = false;
+      if (shopifyClassification !== undefined) {
+        const useLiquid = shopifyClassification === 'theme' || liquidOverride;
+        if (useLiquid) {
+          const owner = shopifyOwner(filePath);
+          if ('failure' in owner) {
+            const status = scopedFileStats?.get(filePath) ?? probeSyncFile(fullPath);
+            if (status !== 'absent') recordUnavailableFile(filePath, status === 'denied' ? 'denied' : owner.failure);
+            continue;
+          }
+          shopifyOwners.set(filePath, owner.root);
+        } else if (tracked?.language === 'liquid') {
+          removedShopifyFiles.push(filePath);
+        }
+        shopifyLanguageChanged = tracked !== undefined && (tracked.language === 'liquid') !== useLiquid;
+      }
       // A row an older engine stored while the file's grammar could not load
       // (#2335) holds no parse of these bytes: re-index it even though its
       // size, mtime and hash all match. Rows with a real parse error are
@@ -4779,6 +4875,10 @@ export class ExtractionOrchestrator {
       if (pause) await pause;
     }
 
+    const shopifyReopenedFiles = this.refreshShopifyJsonOwners(
+      shopifyOwners, removedShopifyFiles, failedFilePaths,
+    );
+
     for (const filePath of indexedFromSkip) {
       if ((this.queries.getFileByPath(filePath)?.nodeCount ?? 0) > 0) addedFilePaths.push(filePath);
     }
@@ -4836,6 +4936,7 @@ export class ExtractionOrchestrator {
       definitionDelta: definitionDelta.length > 0 ? definitionDelta : undefined,
       ...(reExportsChanged.length > 0 ? { reExportsChangedFilePaths: reExportsChanged } : {}),
       ...(removedFilePaths.length > 0 ? { removedFilePaths } : {}),
+      ...(shopifyReopenedFiles.length > 0 ? { shopifyReopenedFiles } : {}),
       ...(detectedFrameworks ? { detectedFrameworks } : {}),
     };
   }

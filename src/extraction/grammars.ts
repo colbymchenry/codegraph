@@ -312,7 +312,7 @@ export function isShopifyLiquidJson(filePath: string, rootDir?: string): boolean
 export type ShopifyJsonClassification = 'theme' | 'outside-theme' | 'unknown' | 'denied';
 
 /** For one sync, share marker probes across all templates and section groups. */
-export function createShopifyJsonClassifier(rootDir: string): (filePath: string) => ShopifyJsonClassification | undefined {
+export function createShopifyJsonClassifier(rootDir: string) {
   type MarkerStatus = 'present' | 'absent' | 'unknown' | 'denied';
   const markers = new Map<string, MarkerStatus>();
   function observeMarker(relativePath: string): MarkerStatus {
@@ -330,7 +330,7 @@ export function createShopifyJsonClassifier(rootDir: string): (filePath: string)
     return observed;
   }
 
-  return (filePath) => {
+  function classify(filePath: string): ShopifyJsonClassification | undefined {
     if (!SHOPIFY_JSON_PATH.test(filePath)) return undefined;
     let uncertain = false;
     let denied = false;
@@ -343,7 +343,27 @@ export function createShopifyJsonClassifier(rootDir: string): (filePath: string)
     if (theme !== undefined) return 'theme';
     if (denied) return 'denied';
     return uncertain ? 'unknown' : 'outside-theme';
-  };
+  }
+
+  function owner(filePath: string): { root: string | null } | { failure: 'denied' | 'unknown' } {
+    // Resolution considers all Shopify folders. A nearer unreadable marker
+    // leaves the owner in doubt even if a farther theme still makes this Liquid.
+    let failed: Array<{ dir: string; status: 'denied' | 'unknown' }> | undefined;
+    const root = shopifyThemeRoot(filePath, (marker) => {
+      const status = observeMarker(marker);
+      if (status === 'denied' || status === 'unknown') {
+        const dir = path.posix.dirname(path.posix.dirname(marker));
+        (failed ??= []).push({ dir: dir === '.' ? '' : dir, status });
+      }
+      return status === 'present';
+    });
+    // Another marker in the same theme confirms it despite a failed probe.
+    const uncertain = failed?.filter(({ dir }) => dir !== root);
+    if (uncertain?.length) return { failure: uncertain.some(({ status }) => status === 'denied') ? 'denied' : 'unknown' };
+    return { root: root ?? null };
+  }
+
+  return { classify, owner };
 }
 
 /**

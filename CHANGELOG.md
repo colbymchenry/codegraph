@@ -84,6 +84,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sync keeps untracked files and their call links in the index when directory permissions prevent Git from listing them.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
 - Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
+- Sync updates Shopify JSON section links when a template or section group moves under a different theme.
 - CodeGraph no longer overwrites or deletes existing files when an MCP session starts watching a project or hands it over to another session.
 - `codegraph uninit` now asks you to retry if another process is building or updating the project index.
 - Checking MCP status during an index rebuild no longer interrupts the rebuild.

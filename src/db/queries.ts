@@ -5041,6 +5041,11 @@ export class QueryBuilder {
     return rows.map((r) => r.path);
   }
 
+  getFilePathsByLanguage(language: Language): string[] {
+    const rows = this.db.prepare('SELECT path FROM files WHERE language = ?').all(language) as Array<{ path: string }>;
+    return rows.map(({ path }) => path);
+  }
+
   /**
    * Get all distinct node names (lightweight — just name strings for pre-filtering)
    */
@@ -6000,6 +6005,20 @@ export class QueryBuilder {
     return changed;
   }
 
+  /** Return parked references from the named files to the pending set. */
+  requeueFailedReferencesInFiles(filePaths: string[]): void {
+    if (filePaths.length === 0) return;
+    this.db.transaction(() => {
+      for (let i = 0; i < filePaths.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+        const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+        this.db.prepare(
+          `UPDATE unresolved_refs INDEXED BY idx_unresolved_file_path
+            SET status = 'pending' WHERE status = 'failed' AND file_path IN (${chunk.map(() => '?').join(',')})`
+        ).run(...chunk);
+      }
+    })();
+  }
+
   /** Delete edges by primary key — the rebind pass's half of a re-resolution. */
   deleteEdgesByIds(edgeIds: number[]): number {
     if (edgeIds.length === 0) return 0;
@@ -6382,6 +6401,23 @@ export class QueryBuilder {
     this.db.prepare(
       'INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
     ).run(key, value, Date.now());
+  }
+
+  getShopifyJsonOwners(): Map<string, string | null> {
+    const entries = safeJsonParse<unknown>(this.getMetadata('shopify_json_owners') ?? '[]', []);
+    const owners = new Map<string, string | null>();
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && (typeof entry[1] === 'string' || entry[1] === null)) {
+          owners.set(entry[0], entry[1]);
+        }
+      }
+    }
+    return owners;
+  }
+
+  setShopifyJsonOwners(owners: Map<string, string | null>): void {
+    this.setMetadata('shopify_json_owners', JSON.stringify([...owners]));
   }
 
   /**
