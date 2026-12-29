@@ -6,6 +6,7 @@ import {
   acquireWriterLockForDirect,
   acquireWriterLockForRebuild,
   getWriterPidPath,
+  holdIndexForRemoval,
   markWriterReady,
   readWriterLock,
   releaseWriterLock,
@@ -301,6 +302,258 @@ describe('writer lock recovery', () => {
         vi.useRealTimers();
       }
     });
+  });
+
+  it('claims the rebuild marker after a transient stale unlink refusal', () => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    fs.writeFileSync(marker, JSON.stringify({ pid: DEAD_PID, mode: 'rebuild', startedAt: 10 }));
+    const denied = denyOneUnlink(marker);
+
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid')).toMatchObject({
+      kind: 'acquired',
+      info: { pid: process.pid, mode: 'rebuild' },
+    });
+    expect(denied()).toBe(true);
+    expect(readWriterLock(root, 'rebuild.pid')).toMatchObject({ pid: process.pid, mode: 'rebuild' });
+  });
+
+  it.each(['no database', 'the original database'])('rebuild makes progress through a publication gap with %s', (state) => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    const database = path.join(path.dirname(marker), 'codegraph.db');
+    fs.writeFileSync(marker, JSON.stringify({ pid: DEAD_PID, mode: 'rebuild', startedAt: 10 }));
+    if (state === 'the original database') fs.writeFileSync(database, 'original');
+    const denied = denyOneUnlink(marker);
+    const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+      expect(denied()).toBe(true);
+      expect(fs.existsSync(`${marker}.break`)).toBe(false);
+      fs.unlinkSync(marker);
+      return 'timed-out';
+    });
+
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('acquired');
+    expect(wait).toHaveBeenCalledTimes(1);
+    expect(readWriterLock(root, 'rebuild.pid')?.pid).toBe(process.pid);
+    expect(fs.existsSync(database)).toBe(state === 'the original database');
+  });
+
+  it.each(['project index directory replaced', 'database replaced', 'database removed', 'database created'])('rebuild leaves a %s during retry', (change) => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    const directory = path.dirname(marker);
+    const database = path.join(directory, 'codegraph.db');
+    const retired = path.join(root, 'retired');
+    const incoming = path.join(root, 'incoming');
+    const raw = JSON.stringify({ pid: DEAD_PID, mode: 'rebuild', startedAt: 10 });
+    fs.writeFileSync(marker, raw);
+    if (change === 'database replaced' || change === 'database removed') fs.writeFileSync(database, 'original');
+    fs.writeFileSync(incoming, 'replacement');
+    const denied = denyOneUnlink(marker);
+    const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+      expect(denied()).toBe(true);
+      expect(fs.existsSync(`${marker}.break`)).toBe(false);
+      if (change === 'project index directory replaced') {
+        fs.renameSync(directory, retired);
+        fs.mkdirSync(directory);
+      } else {
+        fs.unlinkSync(marker);
+        if (change !== 'database created') fs.renameSync(database, retired);
+        if (change !== 'database removed') fs.renameSync(incoming, database);
+      }
+      return 'timed-out';
+    });
+
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('taken');
+    expect(wait).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(fs.existsSync(`${marker}.break`)).toBe(false);
+    if (change === 'project index directory replaced') {
+      expect(fs.readFileSync(path.join(retired, 'rebuild.pid'), 'utf8')).toBe(raw);
+      expect(fs.existsSync(database)).toBe(false);
+    } else {
+      if (change !== 'database created') expect(fs.readFileSync(retired, 'utf8')).toBe('original');
+      if (change === 'database removed') expect(fs.existsSync(database)).toBe(false);
+      else expect(fs.readFileSync(database, 'utf8')).toBe('replacement');
+    }
+  });
+
+  it.each(['before the first unlink', 'after a refused unlink'])('rebuild leaves the stale marker when the database stat fails %s', (phase) => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    const database = path.join(path.dirname(marker), 'codegraph.db');
+    const stale = { pid: DEAD_PID, mode: 'rebuild', startedAt: 10 };
+    fs.writeFileSync(marker, JSON.stringify(stale));
+    const denied = denyOneUnlink(marker);
+    const failStat = (file: fs.PathLike) => file === database && (phase === 'before the first unlink' || denied());
+    const statSync = fs.statSync;
+    const lstatSync = fs.lstatSync;
+    vi.spyOn(fs, 'statSync').mockImplementation((file, options) => {
+      if (failStat(file)) throw fsError('EACCES');
+      return statSync(file, options);
+    });
+    vi.spyOn(fs, 'lstatSync').mockImplementation((file, options) => {
+      if (failStat(file)) throw fsError('EACCES');
+      return lstatSync(file, options);
+    });
+
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid')).toMatchObject({ kind: 'taken', existing: stale });
+    expect(readWriterLock(root, 'rebuild.pid')).toEqual(stale);
+    expect(fs.existsSync(`${marker}.break`)).toBe(false);
+  });
+
+  it.each([false, true])('rebuild leaves a changed database after publishing its marker (replacement marker %s)', (replaceMarker) => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    const database = path.join(path.dirname(marker), 'codegraph.db');
+    fs.writeFileSync(marker, JSON.stringify({ pid: DEAD_PID, mode: 'rebuild', startedAt: 10 }));
+    fs.writeFileSync(database, 'original');
+    const unlinkSync = fs.unlinkSync;
+    let refused = false;
+    let replacementEntry: fs.BigIntStats | undefined;
+    let changed = false;
+    const afterPublish = () => {
+      if (changed) return;
+      changed = true;
+      fs.renameSync(database, path.join(root, 'retired'));
+      fs.writeFileSync(database, 'replacement');
+      if (replaceMarker) {
+        const next = path.join(root, 'replacement.pid');
+        fs.copyFileSync(marker, next);
+        replacementEntry = fs.statSync(next, { bigint: true });
+        fs.renameSync(next, marker);
+      }
+    };
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(file => {
+      if (file === marker && !refused) {
+        refused = true;
+        throw fsError('EPERM');
+      }
+      unlinkSync(file);
+      if (file === `${marker}.break` && readWriterLock(root, 'rebuild.pid')?.pid === process.pid) afterPublish();
+    });
+    const linkSync = fs.linkSync;
+    vi.spyOn(fs, 'linkSync').mockImplementation((source, dest) => {
+      linkSync(source, dest);
+      if (dest === marker) afterPublish();
+    });
+
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('taken');
+    expect(refused).toBe(true);
+    expect(changed).toBe(true);
+    expect(fs.readFileSync(database, 'utf8')).toBe('replacement');
+    if (replaceMarker) {
+      expect(fs.statSync(marker, { bigint: true }).ino).toBe(replacementEntry?.ino);
+      expect(readWriterLock(root, 'rebuild.pid')?.pid).toBe(process.pid);
+    } else {
+      expect(fs.existsSync(marker)).toBe(false);
+    }
+  });
+
+  it('preserves a byte-identical replacement rebuild marker published between unlink attempts', () => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    const stale = { pid: DEAD_PID, mode: 'rebuild', startedAt: 10 };
+    const raw = JSON.stringify(stale);
+    fs.writeFileSync(marker, raw);
+    const replacement = path.join(path.dirname(marker), 'replacement.pid');
+    fs.writeFileSync(replacement, raw);
+    const replacementEntry = fs.statSync(replacement, { bigint: true });
+    expect(replacementEntry.ino).not.toBe(fs.statSync(marker, { bigint: true }).ino);
+    const denied = denyOneUnlink(marker);
+    let guardReleased = false;
+    vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+      guardReleased = denied() && !fs.existsSync(`${marker}.break`);
+      fs.renameSync(replacement, marker);
+      return 'timed-out';
+    });
+
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid')).toMatchObject({ kind: 'taken', existing: stale });
+    expect(guardReleased).toBe(true);
+    expect(fs.statSync(marker, { bigint: true }).ino).toBe(replacementEntry.ino);
+    expect(fs.readFileSync(marker, 'utf8')).toBe(raw);
+  });
+
+  it('preserves a replacement rebuild lease with the same PID', () => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    fs.writeFileSync(marker, JSON.stringify({ pid: DEAD_PID, mode: 'rebuild', startedAt: 10 }));
+    const replacement = { pid: DEAD_PID, mode: 'rebuild', startedAt: 20 };
+    const denied = denyOneUnlink(marker, () => fs.writeFileSync(marker, JSON.stringify(replacement)));
+
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid')).toMatchObject({ kind: 'taken', existing: replacement });
+    expect(denied()).toBe(true);
+    expect(readWriterLock(root, 'rebuild.pid')).toEqual(replacement);
+  });
+
+  it('preserves a rebuild marker if its PID becomes live before the next unlink attempt', () => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    const stale = { pid: DEAD_PID, mode: 'rebuild', startedAt: 10 };
+    fs.writeFileSync(marker, JSON.stringify(stale));
+    const denied = denyOneUnlink(marker);
+    const kill = process.kill;
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === DEAD_PID && signal === 0 && denied()) return true;
+      return kill(pid, signal);
+    });
+
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid')).toMatchObject({ kind: 'taken', existing: stale });
+    expect(denied()).toBe(true);
+    expect(readWriterLock(root, 'rebuild.pid')).toEqual(stale);
+  });
+
+  describe.each(['EACCES', 'EAGAIN', 'EIO'])('uncertain rebuild PID liveness with %s', (code) => {
+    it.each([
+      { phase: 'the initial check', priorChecks: 0, unlinkAttempts: 0 },
+      { phase: 'the first guarded check', priorChecks: 1, unlinkAttempts: 0 },
+      { phase: 'the guarded check after an unlink refusal', priorChecks: 2, unlinkAttempts: 1 },
+    ])('preserves the marker at $phase', ({ priorChecks, unlinkAttempts }) => {
+      const marker = getWriterPidPath(root, 'rebuild.pid');
+      const stale = { pid: DEAD_PID, mode: 'rebuild', startedAt: 10 };
+      fs.writeFileSync(marker, JSON.stringify(stale));
+      const unlinkSync = fs.unlinkSync;
+      let unlinks = 0;
+      vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+        if (file === marker && ++unlinks === 1 && unlinkAttempts === 1) throw fsError('EPERM');
+        return unlinkSync(file);
+      });
+      const kill = process.kill;
+      let checks = 0;
+      vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+        if (pid !== DEAD_PID || signal !== 0) return kill(pid, signal);
+        throw fsError(++checks <= priorChecks ? 'ESRCH' : code);
+      });
+
+      expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid')).toMatchObject({ kind: 'taken', existing: stale });
+      expect(checks).toBe(priorChecks + 1);
+      expect(unlinks).toBe(unlinkAttempts);
+      expect(readWriterLock(root, 'rebuild.pid')).toEqual(stale);
+    });
+  });
+
+  it.each(['EPERM', 'EIO'])('leaves a dead rebuild marker when unlink keeps failing with %s', (code) => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    const stale = { pid: DEAD_PID, mode: 'rebuild', startedAt: 10 };
+    fs.writeFileSync(marker, JSON.stringify(stale));
+    const unlinkSync = fs.unlinkSync;
+    let attempts = 0;
+    vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+      if (file === marker && ++attempts < 10) throw fsError(code);
+      return unlinkSync(file);
+    });
+
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid')).toMatchObject({ kind: 'taken', existing: stale });
+    if (code === 'EPERM') {
+      expect(attempts).toBeGreaterThan(1);
+      expect(attempts).toBeLessThan(10);
+    } else {
+      expect(attempts).toBe(1);
+    }
+    expect(readWriterLock(root, 'rebuild.pid')).toEqual(stale);
+  });
+
+  it('does not retry a refused stale rebuild marker unlink when reserving the index for removal', () => {
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    const stale = { pid: DEAD_PID, mode: 'rebuild', startedAt: 10 };
+    fs.writeFileSync(marker, JSON.stringify(stale));
+    const denied = denyOneUnlink(marker);
+
+    expect(() => holdIndexForRemoval(path.dirname(marker))).toThrow('The CodeGraph index is already in use');
+    expect(denied()).toBe(true);
+    expect(readWriterLock(root, 'rebuild.pid')).toEqual(stale);
   });
 
   it('takes over the next dead writer immediately after one breaker unlink refusal', () => {
