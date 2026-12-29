@@ -23,11 +23,12 @@
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
+import * as path from 'path';
 
 /** Parse a cgroup value file: numeric bytes, or null for absent/'max'. */
-function readCgroupBytes(path: string): number | null {
+function readCgroupBytes(filePath: string): number | null {
   try {
-    const raw = fs.readFileSync(path, 'utf8').trim();
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
     if (raw === 'max') return null;
     const n = Number.parseInt(raw, 10);
     return Number.isFinite(n) && n >= 0 ? n : null;
@@ -39,11 +40,62 @@ function readCgroupBytes(path: string): number | null {
 /** `inactive_file` from a cgroup memory.stat file — reclaimable page cache. */
 function readInactiveFile(statPath: string): number {
   try {
-    const m = /^inactive_file (\d+)$/m.exec(fs.readFileSync(statPath, 'utf8'));
-    return m ? Number.parseInt(m[1]!, 10) : 0;
+    const content = fs.readFileSync(statPath, 'utf8');
+    const exact = /^inactive_file (\d+)$/m.exec(content);
+    if (exact) return Number.parseInt(exact[1]!, 10);
+    const total = /^total_inactive_file (\d+)$/m.exec(content);
+    return total ? Number.parseInt(total[1]!, 10) : 0;
   } catch {
     return 0;
   }
+}
+
+export interface CgroupMemoryOptions {
+  procCgroupPath?: string;
+  cgroupRoot?: string;
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Walk from `baseDir/<relPath>` up to `baseDir` (inclusive), sanitizing
+ * segments so `/proc/self/cgroup` entries can never escape `baseDir`.
+ */
+function cgroupAncestorDirs(baseDir: string, relPath: string | null): string[] {
+  const dirs: string[] = [];
+  const segments = (relPath ?? '')
+    .split('/')
+    .filter((s) => s.length > 0 && s !== '.' && s !== '..');
+  for (let i = segments.length; i >= 0; i--) {
+    dirs.push(i === 0 ? baseDir : path.join(baseDir, ...segments.slice(0, i)));
+  }
+  return dirs;
+}
+
+/** Extract v2 unified path (`0::<path>`) and v1 memory controller path from `/proc/self/cgroup`. */
+function parseProcCgroup(procCgroupPath: string): { v2Path: string | null; v1MemoryPath: string | null } {
+  let v2Path: string | null = null;
+  let v1MemoryPath: string | null = null;
+  try {
+    const content = fs.readFileSync(procCgroupPath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      if (!rawLine) continue;
+      const firstColon = rawLine.indexOf(':');
+      if (firstColon < 0) continue;
+      const secondColon = rawLine.indexOf(':', firstColon + 1);
+      if (secondColon < 0) continue;
+      const id = rawLine.slice(0, firstColon);
+      const controllers = rawLine.slice(firstColon + 1, secondColon);
+      const relPath = rawLine.slice(secondColon + 1).trim();
+      if (id === '0' && controllers === '') {
+        v2Path = relPath;
+      } else if (controllers.split(',').includes('memory')) {
+        v1MemoryPath = relPath;
+      }
+    }
+  } catch {
+    // Unreadable /proc/self/cgroup — callers still inspect root cgroup files.
+  }
+  return { v2Path, v1MemoryPath };
 }
 
 /**
@@ -57,25 +109,46 @@ function readInactiveFile(statPath: string): number {
  * disabled the resolver pool (§7a.1 diagnostic run). This is the same
  * working-set convention `docker stats` uses.
  */
-export function cgroupMemoryAvailable(): number | null {
-  if (process.platform !== 'linux') return null;
-  // v2 unified hierarchy
-  const v2Max = readCgroupBytes('/sys/fs/cgroup/memory.max');
-  if (v2Max !== null) {
-    const current = readCgroupBytes('/sys/fs/cgroup/memory.current') ?? 0;
-    const reclaimable = readInactiveFile('/sys/fs/cgroup/memory.stat');
-    return Math.max(0, v2Max - Math.max(0, current - reclaimable));
+export function cgroupMemoryAvailable(opts: CgroupMemoryOptions = {}): number | null {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== 'linux') return null;
+
+  const cgroupRoot = opts.cgroupRoot ?? '/sys/fs/cgroup';
+  const procCgroupPath = opts.procCgroupPath ?? '/proc/self/cgroup';
+  const { v2Path, v1MemoryPath } = parseProcCgroup(procCgroupPath);
+
+  // v2 unified hierarchy: check the process's own cgroup and every ancestor up
+  // to the mount root, keeping the tightest headroom across memory.max and
+  // memory.high (systemd services frequently cap nested units with MemoryHigh
+  // while root /sys/fs/cgroup/memory.max stays 'max').
+  let minV2Headroom: number | null = null;
+  for (const dir of cgroupAncestorDirs(cgroupRoot, v2Path)) {
+    const v2Max = readCgroupBytes(path.join(dir, 'memory.max'));
+    const v2High = readCgroupBytes(path.join(dir, 'memory.high'));
+    const limit =
+      v2Max !== null && v2High !== null ? Math.min(v2Max, v2High) : (v2Max ?? v2High);
+    if (limit === null) continue;
+    const current = readCgroupBytes(path.join(dir, 'memory.current')) ?? 0;
+    const reclaimable = readInactiveFile(path.join(dir, 'memory.stat'));
+    const headroom = Math.max(0, limit - Math.max(0, current - reclaimable));
+    minV2Headroom = minV2Headroom === null ? headroom : Math.min(minV2Headroom, headroom);
   }
-  // v1
-  const v1Limit = readCgroupBytes('/sys/fs/cgroup/memory/memory.limit_in_bytes');
-  // v1 reports "no limit" as a huge sentinel (~PAGE_COUNTER_MAX); treat
-  // anything at or beyond half the address-space-ish range as uncontained.
-  if (v1Limit !== null && v1Limit < 2 ** 60) {
-    const usage = readCgroupBytes('/sys/fs/cgroup/memory/memory.usage_in_bytes') ?? 0;
-    const reclaimable = readInactiveFile('/sys/fs/cgroup/memory/memory.stat');
-    return Math.max(0, v1Limit - Math.max(0, usage - reclaimable));
+  if (minV2Headroom !== null) return minV2Headroom;
+
+  // v1 memory controller hierarchy
+  let minV1Headroom: number | null = null;
+  const v1Base = path.join(cgroupRoot, 'memory');
+  for (const dir of cgroupAncestorDirs(v1Base, v1MemoryPath)) {
+    const v1Limit = readCgroupBytes(path.join(dir, 'memory.limit_in_bytes'));
+    // v1 reports "no limit" as a huge sentinel (~PAGE_COUNTER_MAX); treat
+    // anything at or beyond half the address-space-ish range as uncontained.
+    if (v1Limit === null || v1Limit >= 2 ** 60) continue;
+    const usage = readCgroupBytes(path.join(dir, 'memory.usage_in_bytes')) ?? 0;
+    const reclaimable = readInactiveFile(path.join(dir, 'memory.stat'));
+    const headroom = Math.max(0, v1Limit - Math.max(0, usage - reclaimable));
+    minV1Headroom = minV1Headroom === null ? headroom : Math.min(minV1Headroom, headroom);
   }
-  return null;
+  return minV1Headroom;
 }
 
 /**
