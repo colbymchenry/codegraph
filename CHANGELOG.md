@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- A restarting CodeGraph daemon keeps its writer lock if its launcher releases the lock at the same time.
 - Live updates can resume after a database write lock clears and catch up on edits made while watching was paused.
 - Read commands now explain when the index needs recovery after an interruption and how to retry with write access.
 - Reinstalling or refreshing CodeGraph preserves your custom server settings, and uninstalling it leaves the surrounding JSON intact.
