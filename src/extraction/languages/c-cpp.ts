@@ -2953,16 +2953,24 @@ export function blankCDesignatedMacroArgs(source: string): string {
   const callEnd = macroCallEnds(source, false);
   let out: string[] | null = null;
   const re = /^[ \t]*([A-Z_][A-Z0-9_]*)\s*\(/gm;
+  const statementEnd = /\s*;/y;
+  let designatorMissEnd = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source))) {
     const open = m.index + m[0].length - 1;
     const end = callEnd(open);
     if (end === 0) continue;
     const close = end - 1;
+    // A nested call starts after '(' (an allowed designator boundary) and
+    // closes earlier, so it cannot contain a designator missed by its parent.
+    if (close <= designatorMissEnd) continue;
+    statementEnd.lastIndex = end;
+    if (!statementEnd.test(source)) continue;
     const args = source.slice(open + 1, close);
-    // A designator at argument depth: `.name =` or `[index] =`.
-    if (!/(^|[,{(\s])(\.[A-Za-z_]\w*|\[[^\]]+\])\s*=[^=]/.test(args)) continue;
-    if (!/^\s*;/.test(source.slice(close + 1))) continue;
+    if (!/(^|[,{(\s])(\.[A-Za-z_]\w*|\[[^\]]+\])\s*=[^=]/.test(args)) {
+      designatorMissEnd = close;
+      continue;
+    }
     out ??= source.split('');
     for (let k = open + 1; k < close; k++) if (out[k] !== '\n') out[k] = ' ';
     re.lastIndex = close;

@@ -536,6 +536,50 @@ describe.each([['ASCII', ''], ['wide', '/* λ😀 */\r\n']])('unclosed macro cal
   });
 });
 
+it('bounds designated macro argument scans for balanced nested calls', () => {
+  const source = 'OUTER(\n' + 'INNER(\n'.repeat(512) + 'x = 1\n' + ');\n'.repeat(513);
+  let scanned = 0;
+  let result: string;
+  const test = RegExp.prototype.test;
+  RegExp.prototype.test = function (input: string): boolean {
+    if (this.source.startsWith('(^|[,{(')) scanned += input.length;
+    return test.call(this, input);
+  };
+  try {
+    result = blankCDesignatedMacroArgs(source);
+  } finally {
+    RegExp.prototype.test = test;
+  }
+  expect(result).toBe(source);
+  expect(scanned).toBeLessThanOrEqual(source.length);
+});
+
+describe('balanced designated macro arguments', () => {
+  const raw = 'R"tag(\r\nFAKE(.hidden = 5);\r\n)tag"';
+  const first = '.field = /* λ😀 */ 2';
+  const second = '[2] = "café"';
+  const wrapped = '\r\nINNER(.nested = 1);\r\n';
+  const lines = (a: string, b: string, c: string) => [
+    'OUTER(',
+    `RAW(${raw});`,
+    'KEEP(ordinary = 1);',
+    `FIRST(${a});`,
+    `SECOND(${b});`,
+    ') declaration;',
+    `WRAPPED(${c});`,
+  ].join('\r\n');
+  const source = lines(first, second, wrapped);
+  const expected = lines(first.replace(/[^\n]/g, ' '), second.replace(/[^\n]/g, ' '), wrapped.replace(/[^\n]/g, ' '));
+
+  it('keeps exact output for nested and sibling calls in TypeScript', () => {
+    expect(blankCDesignatedMacroArgs(source)).toBe(expected);
+  });
+
+  it.skipIf(!kernelBuilt)('keeps exact output for nested and sibling calls in the kernel', () => {
+    expect(step('blank_c_designated_macro_args', source)).toBe(expected);
+  });
+});
+
 describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
   beforeAll(async () => {
     await initGrammars();
