@@ -607,5 +607,51 @@
       "files": "~3390",
       "question": "How does programs.git.enable produce the final git config file in the user's home directory? Trace the flow from the git program module to the home-files machinery that links generated files into place."
     }
+  ],
+  "Haskell": [
+    {
+      "name": "xmonad",
+      "repo": "https://github.com/xmonad/xmonad",
+      "size": "Small",
+      "files": "~63",
+      "question": "How does a key press turn into a change of window layout on screen? Trace the flow from the X event handler through the key-binding lookup to the operation that updates the window set and the refresh that lays out and maps the windows."
+    },
+    {
+      "name": "postgrest",
+      "repo": "https://github.com/PostgREST/postgrest",
+      "size": "Medium",
+      "files": "~487",
+      "question": "How does an incoming HTTP request become the SQL statement PostgREST runs? Trace the flow from the request handler through parsing the request into an API request and building the query plan, to the code that renders the SQL query and executes it."
+    },
+    {
+      "name": "ghc",
+      "repo": "https://github.com/ghc/ghc",
+      "size": "Large",
+      "files": "~27500",
+      "question": "How does GHC take a single parsed module through renaming and type checking? Trace the flow from the driver's per-module compilation pipeline into the renamer and the typechecker entry points, and show where the typechecked result is handed back to the driver."
+    }
+  ],
+  "Daml": [
+    {
+      "name": "daml-finance-app",
+      "repo": "https://github.com/digital-asset/daml-finance-app",
+      "size": "Small",
+      "files": "~295",
+      "question": "How does the auction service settle a finished auction? Trace the flow from the choice that processes an auction through how the bids are ranked and allocated, to how settlement instructions are generated for the winning bids and the resulting batches are settled."
+    },
+    {
+      "name": "daml-finance",
+      "repo": "https://github.com/digital-asset/daml-finance",
+      "size": "Medium",
+      "files": "~1356",
+      "question": "How does settling a batch move holdings between accounts? Trace the flow from the Settle choice on the settlement batch interface through the batch template's implementation and the execution of each instruction, to where a holding is transferred from one account to another."
+    },
+    {
+      "name": "daml",
+      "repo": "https://github.com/digital-asset/daml",
+      "size": "Large",
+      "files": "~3022",
+      "question": "How does a Daml Script submit turn into a command submission handed to the script runner? Trace the flow from the submit function through the submit options and the internal submission function, through the class that lifts a submission into a script, to the question value the runner receives."
+    }
   ]
 }
