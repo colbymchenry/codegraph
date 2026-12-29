@@ -374,7 +374,7 @@ export interface LanguageExtractor {
    * inner call returns (`Foo::instance().bar()` → resolve `bar` on `Foo`,
    * issue #645). Return undefined for primitives / void / constructors.
    */
-  getReturnType?: (node: SyntaxNode, source: string) => string | undefined;
+  getReturnType?: (node: SyntaxNode, source: string, name?: string) => string | undefined;
 
   /**
    * Resolve the actual node kind for a type alias declaration.

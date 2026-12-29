@@ -696,9 +696,24 @@ function extractCppReturnType(node: SyntaxNode, source: string): string | undefi
   return normalizeCppReturnType(getNodeText(typeNode, source));
 }
 
+/** C parses an implicit-int definition `f(void) { … }` as a type `f` and declarator `(void)`. */
+function implicitCIntFunctionName(node: SyntaxNode, source: string): string | undefined {
+  if (node.type !== 'function_definition') return undefined;
+  const declarator = getChildByField(node, 'declarator');
+  if (declarator?.type !== 'parenthesized_declarator') return undefined;
+  const type = getChildByField(node, 'type');
+  if (type?.type !== 'type_identifier') return undefined;
+  const parts = declarator.namedChildren.filter((child) => child.type !== 'comment');
+  const parameter = parts[0];
+  if (parts.length !== 1 || parameter?.type !== 'identifier' || getNodeText(parameter, source) !== 'void') return undefined;
+  return getNodeText(type, source);
+}
+
 export const cExtractor: LanguageExtractor = {
   resolveName: (node, source) =>
-    recoverSingleArgMacroDefinedName(node, source) ?? unnamedTypeVariableName(node, source),
+    recoverSingleArgMacroDefinedName(node, source) ??
+    implicitCIntFunctionName(node, source) ??
+    unnamedTypeVariableName(node, source),
   // A struct, union or enum defined in a declaration's type is documented by
   // the comment above the declaration.
   getDeclarationWrapper: (node) => definingDeclaration(node) ?? undefined,
@@ -724,7 +739,9 @@ export const cExtractor: LanguageExtractor = {
   bodyField: 'body',
   paramsField: 'parameters',
   isConst: isConstDeclaration,
-  getReturnType: extractCppReturnType,
+  // A proven macro takes precedence even for an invocation spelled MACRO(void).
+  getReturnType: (node, source, name) =>
+    name && implicitCIntFunctionName(node, source) === name ? undefined : extractCppReturnType(node, source),
   resolveTypeAliasKind: (node, _source) => {
     // C typedef: `typedef enum { ... } name;` or `typedef struct { ... } name;`
     // The inner enum_specifier/struct_specifier is anonymous, but we want the typedef name
