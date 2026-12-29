@@ -2782,15 +2782,27 @@ export class ReferenceResolver {
    * liveness-watchdog thread (#850/#1091) and a retry set is unbounded when
    * a large edit lands many popular symbol names at once.
    */
-  async resolveAndPersistListYielding(refs: UnresolvedReference[]): Promise<ResolutionResult> {
+  async resolveAndPersistListYielding(
+    refs: UnresolvedReference[],
+    onProgress?: (current: number, total: number) => void,
+    yieldBudgetMs?: number
+  ): Promise<ResolutionResult> {
     const prerequisites = refs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < refs.length) {
-      const first = await this.resolveAndPersistListYielding(prerequisites);
-      const rest = await this.resolveAndPersistListYielding(refs.filter((ref) => !ReferenceResolver.isPrerequisite(ref)));
+      const first = await this.resolveAndPersistListYielding(
+        prerequisites,
+        onProgress ? (current) => onProgress(current, refs.length) : undefined,
+        yieldBudgetMs
+      );
+      const rest = await this.resolveAndPersistListYielding(
+        refs.filter((ref) => !ReferenceResolver.isPrerequisite(ref)),
+        onProgress ? (current) => onProgress(prerequisites.length + current, refs.length) : undefined,
+        yieldBudgetMs
+      );
       return ReferenceResolver.mergeResults(first, rest);
     }
-    const maybeYield = createYielder();
-    const result = await this.resolveBatchYielding(refs, maybeYield);
+    const maybeYield = createYielder(yieldBudgetMs);
+    const result = await this.resolveBatchYielding(refs, maybeYield, onProgress);
     await this.persistResolutionResult(result, maybeYield);
     return result;
   }
@@ -2923,16 +2935,18 @@ export class ReferenceResolver {
    */
   private async resolveBatchYielding(
     batch: UnresolvedReference[],
-    maybeYield: MaybeYield
+    maybeYield: MaybeYield,
+    onProgress?: (current: number, total: number) => void
   ): Promise<ResolutionResult> {
-    this.warmCaches();
+    await this.warmCachesYielding(maybeYield);
     this.advanceSupertypeGeneration();
 
     const resolved: ResolvedRef[] = [];
     const unresolved: UnresolvedRef[] = [];
     const byMethod: Record<string, number> = {};
 
-    for (const raw of batch) {
+    for (let i = 0; i < batch.length; i++) {
+      const raw = batch[i]!;
       const ref: UnresolvedRef = {
         fromNodeId: raw.fromNodeId,
         referenceName: raw.referenceName,
@@ -2949,6 +2963,9 @@ export class ReferenceResolver {
         byMethod[result.resolvedBy] = (byMethod[result.resolvedBy] || 0) + 1;
       } else {
         unresolved.push(this.parkable(ref));
+      }
+      if (onProgress && (i === 0 || (i + 1) % 100 === 0 || i + 1 === batch.length)) {
+        onProgress(i + 1, batch.length);
       }
       // Fast-path the per-ref yield check: awaiting the async no-op costs a
       // microtask hop per ref, which dominates at ~10⁵ refs (see MaybeYield).
@@ -3181,6 +3198,8 @@ export class ReferenceResolver {
        * never wait on this thread's commits, nor its commits on their reads.
        */
       beforePool?: () => void;
+      /** Override the cooperative yield budget (ms) for live incremental syncs. */
+      yieldBudgetMs?: number;
     },
     synthesize: boolean = true
   ): Promise<ResolutionResult> {
@@ -3190,7 +3209,7 @@ export class ReferenceResolver {
     // below — can exceed that on a large repo, killing a VALID in-progress index
     // (#1091). A shared yielder lets both give the watchdog heartbeat a regular
     // window to fire; see ./cooperative-yield.
-    const maybeYield = createYielder();
+    const maybeYield = createYielder(parallel?.yieldBudgetMs);
 
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
       console.error(`[pool-timing] backpressure hook: ${parallel?.backpressure ? 'present' : 'absent'}`);
