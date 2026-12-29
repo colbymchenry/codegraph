@@ -934,6 +934,8 @@ function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: Syn
   }
 }
 
+type QueueFunctionBody = (body: SyntaxNode, defaults: readonly SyntaxNode[]) => void;
+
 export class TreeSitterExtractor {
   /**
    * The node's prose, from either place it can live: a preceding comment
@@ -973,6 +975,8 @@ export class TreeSitterExtractor {
   private nodeIds = new NodeIdAllocator();
   private edges: Edge[] = [];
   private unresolvedReferences: UnresolvedReference[] = [];
+  // Spans in the append-only reference list, one per parameter list already scanned inside another.
+  private nestedParameterTypeRefs?: Map<number, { start: number; end: number }>;
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
@@ -2504,7 +2508,7 @@ export class TreeSitterExtractor {
   /**
    * Extract a function
    */
-  private extractFunction(node: SyntaxNode, nameOverride?: string, queueBody?: (body: SyntaxNode) => void): void {
+  private extractFunction(node: SyntaxNode, nameOverride?: string, queueBody?: QueueFunctionBody): void {
     if (!this.extractor) return;
 
     // If the language provides getReceiverType and this function has a receiver
@@ -2621,13 +2625,15 @@ export class TreeSitterExtractor {
     this.nodeStack.push(funcNode.id);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
+    if (body && queueBody) {
+      const defaults: SyntaxNode[] = [];
+      this.visitParameterDefaults(node, body, (value) => defaults.push(value));
+      // The body walker keeps this scope active for the defaults and body.
+      queueBody(body, defaults);
+      return;
+    }
     this.visitParameterDefaults(node, body);
     if (body) {
-      if (queueBody) {
-        // The body walker will pop this scope after it finishes the body.
-        queueBody(body);
-        return;
-      }
       this.visitFunctionBody(body, funcNode.id);
     }
     this.nodeStack.pop();
@@ -2712,46 +2718,50 @@ export class TreeSitterExtractor {
    * when the definition does (Python). A function with no body never runs.
    * Mirrored in the kernel (tsjs/extractors.rs visit_parameter_defaults).
    */
-  private visitParameterDefaults(fn: SyntaxNode, body: SyntaxNode | null | undefined): void {
+  private visitParameterDefaults(
+    fn: SyntaxNode,
+    body: SyntaxNode | null | undefined,
+    visit: (value: SyntaxNode) => void = (value) => this.visitFunctionBody(value, ''),
+  ): void {
     if (!body || !TS_JS_CHAIN_LANGUAGES.has(this.language)) return;
     // A class field holds its function: `onPick = (item = first()) => {…}`.
     const owner = fn.type === 'public_field_definition' || fn.type === 'field_definition' ? body.parent : fn;
     const params = owner ? getChildByField(owner, 'parameters') : null;
-    if (params) this.visitPatternDefaults(params);
+    if (params) this.visitPatternDefaults(params, visit);
   }
 
   /** The defaults in a parameter list or a destructuring pattern, in source order. */
-  private visitPatternDefaults(node: SyntaxNode): void {
+  private visitPatternDefaults(node: SyntaxNode, visit: (value: SyntaxNode) => void): void {
     switch (node.type) {
       case 'formal_parameters':
       case 'object_pattern':
       case 'array_pattern':
       case 'rest_pattern':
         for (const child of node.namedChildren) {
-          if (child) this.visitPatternDefaults(child);
+          if (child) this.visitPatternDefaults(child, visit);
         }
         return;
       case 'required_parameter':
       case 'optional_parameter': {
         const pattern = getChildByField(node, 'pattern');
-        if (pattern) this.visitPatternDefaults(pattern);
+        if (pattern) this.visitPatternDefaults(pattern, visit);
         const value = getChildByField(node, 'value');
-        if (value) this.visitFunctionBody(value, '');
+        if (value) visit(value);
         return;
       }
       case 'assignment_pattern':
       case 'object_assignment_pattern': {
         const left = getChildByField(node, 'left');
-        if (left) this.visitPatternDefaults(left);
+        if (left) this.visitPatternDefaults(left, visit);
         const right = getChildByField(node, 'right');
-        if (right) this.visitFunctionBody(right, '');
+        if (right) visit(right);
         return;
       }
       case 'pair_pattern': {
         const key = getChildByField(node, 'key');
-        if (key?.type === 'computed_property_name') this.visitFunctionBody(key, '');
+        if (key?.type === 'computed_property_name') visit(key);
         const value = getChildByField(node, 'value');
-        if (value) this.visitPatternDefaults(value);
+        if (value) this.visitPatternDefaults(value, visit);
         return;
       }
     }
@@ -8292,9 +8302,12 @@ export class TreeSitterExtractor {
 
     const pending: PendingVisit[] = [{ node: body }];
     const queueNamedBodies = this.language === 'typescript' || this.language === 'tsx';
-    const queueBody = queueNamedBodies ? (nestedBody: SyntaxNode): void => {
-      // Restore the enclosing scope before the next sibling.
+    const queueBody: QueueFunctionBody | undefined = queueNamedBodies ? (nestedBody, defaults) => {
+      // Visit defaults and body in the new scope, then restore the enclosing scope.
       pending.push(null, { node: nestedBody });
+      for (let i = defaults.length - 1; i >= 0; i--) {
+        pending.push({ node: defaults[i]! });
+      }
     } : undefined;
     // Return children for the walk to visit when no structural handler owns them.
     const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): SyntaxNode[] | undefined => {
@@ -9229,7 +9242,8 @@ export class TreeSitterExtractor {
     } else {
       const params = getChildByField(node, this.extractor.paramsField || 'parameters');
       if (params) {
-        this.extractTypeRefsFromSubtree(params, nodeId);
+        const cacheNestedParameters = this.language === 'typescript' || this.language === 'tsx';
+        this.extractTypeRefsFromSubtree(params, nodeId, cacheNestedParameters);
       }
     }
 
@@ -9503,28 +9517,53 @@ export class TreeSitterExtractor {
   }
 
   /**
-   * Recursively walk a subtree and extract all type_identifier references.
+   * Walk a subtree in source order and extract all type_identifier references.
    * Handles unions, intersections, generics, arrays, etc.
    */
-  private extractTypeRefsFromSubtree(node: SyntaxNode, fromNodeId: string): void {
-    if (node.type === 'type_identifier') {
-      const typeName = getNodeText(node, this.source);
-      if (typeName && !this.BUILTIN_TYPES.has(typeName)) {
-        this.unresolvedReferences.push({
-          fromNodeId,
-          referenceName: typeName,
-          referenceKind: 'references',
-          line: node.startPosition.row + 1,
-          column: node.startPosition.column,
-        });
+  private extractTypeRefsFromSubtree(root: SyntaxNode, fromNodeId: string, cacheNestedParameters = false): void {
+    const pending: Array<SyntaxNode | { parameterId: number; start: number }> = [root];
+    while (pending.length > 0) {
+      const next = pending.pop()!;
+      if ('parameterId' in next) {
+        this.nestedParameterTypeRefs ??= new Map();
+        this.nestedParameterTypeRefs.set(next.parameterId, { start: next.start, end: this.unresolvedReferences.length });
+        continue;
       }
-      return; // type_identifier is a leaf
-    }
 
-    // Recurse into children (handles union_type, intersection_type, generic_type, etc.)
-    for (const child of node.namedChildren) {
-      if (child) {
-        this.extractTypeRefsFromSubtree(child, fromNodeId);
+      const nodeType = next.type;
+      if (nodeType === 'type_identifier') {
+        const typeName = getNodeText(next, this.source);
+        if (typeName && !this.BUILTIN_TYPES.has(typeName)) {
+          this.unresolvedReferences.push({
+            fromNodeId,
+            referenceName: typeName,
+            referenceKind: 'references',
+            line: next.startPosition.row + 1,
+            column: next.startPosition.column,
+          });
+        }
+        continue;
+      }
+
+      if (cacheNestedParameters && nodeType === 'formal_parameters') {
+        // A named function in a default contributes its parameter types to
+        // the enclosing scan, then gets those same references as its own.
+        const cached = this.nestedParameterTypeRefs?.get(next.id);
+        if (cached) {
+          for (let i = cached.start; i < cached.end; i++) {
+            this.unresolvedReferences.push({ ...this.unresolvedReferences[i]!, fromNodeId });
+          }
+          continue;
+        }
+        if (next !== root) {
+          pending.push({ parameterId: next.id, start: this.unresolvedReferences.length });
+        }
+      }
+
+      const children = next.namedChildren;
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (child) pending.push(child);
       }
     }
   }
