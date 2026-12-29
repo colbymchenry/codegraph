@@ -1258,6 +1258,7 @@ export class CodeGraph {
       }
       let syncComplete = false;
       try {
+        this.resolver.trackSyncCallerReadDenials((filePath) => this.orchestrator.deferProbedCallerRebind(filePath));
         // Captured BEFORE the sync runs: the sync's own incremental writes
         // populate vocab rows for the files it touches, so an end-of-sync
         // emptiness check would see "non-empty" and skip the backfill forever,
@@ -1732,7 +1733,8 @@ export class CodeGraph {
             result.definitionDelta,
             result.changedFilePaths ?? [],
             edgesBeforeRetry,
-            (filePath, fd, stats) => this.resolver.stageCallerSource(filePath, fd, stats)
+            (filePath, fd, stats) => this.resolver.stageCallerSource(filePath, fd, stats),
+            (filePath, ref, edge) => this.resolver.rememberCallerEdge(filePath, ref, edge)
           );
           // And the failed refs under those names: a call that failed only
           // because two definitions shared its name (`x.go()` with `go` in two
@@ -1988,6 +1990,12 @@ export class CodeGraph {
           try { this.queries.setMetadata('index_state', 'complete'); } catch { /* advisory */ }
         }
 
+        const deniedCallers = this.resolver.finishCallerRebinds();
+        if (deniedCallers.size > 0) {
+          for (const file of deniedCallers) this.orchestrator.deferCallerRebind(file);
+          result.failedFilePaths = [...new Set([...(result.failedFilePaths ?? []), ...deniedCallers])];
+          result.permissionDeniedPaths = [...new Set([...(result.permissionDeniedPaths ?? []), ...deniedCallers])];
+        }
         this.orchestrator.finishGitIndexState(gitState, fullReconcile, result.failedFilePaths);
 
         if (fullReconcile && result.filesChecked > 0) this.pendingFullReconcile = false;
@@ -2001,6 +2009,7 @@ export class CodeGraph {
       } finally {
         try {
           this.resolver.clearStagedCallerSources();
+          for (const file of this.resolver.finishCallerRebinds()) this.orchestrator.deferCallerRebind(file);
           this.orchestrator.finishCallerRecovery(syncComplete);
         } finally {
           // Mirror indexAll's teardown: stop the valve, then restore the

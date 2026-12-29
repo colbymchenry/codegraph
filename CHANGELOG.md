@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Sync keeps JavaScript and TypeScript calls linked to their definitions when the calling file loses read access during an update, reports the affected file, and retries when access returns.
 - A restarting CodeGraph daemon keeps its writer lock if its launcher releases the lock at the same time.
 - Live updates can resume after a database write lock clears and catch up on edits made while watching was paused.
 - Read commands now explain when the index needs recovery after an interruption and how to retry with write access.

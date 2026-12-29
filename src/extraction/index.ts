@@ -4140,9 +4140,21 @@ export class ExtractionOrchestrator {
         // A stat alone would accept a file whose contents we cannot open.
       }
     }
+    this.deferCallerRebind(filePath);
+    return false;
+  }
+
+  deferProbedCallerRebind(filePath: string): boolean {
+    if (!this.callerRecovery?.readable.has(filePath)) return false;
+    this.deferCallerRebind(filePath);
+    return true;
+  }
+
+  deferCallerRebind(filePath: string): void {
+    const recovery = this.callerRecovery;
+    if (!recovery || recovery.deferred.has(filePath)) return;
     recovery.deferred.add(filePath);
     recovery.dirty = true;
-    return false;
   }
 
   finishCallerRecovery(complete: boolean): void {
@@ -4195,8 +4207,9 @@ export class ExtractionOrchestrator {
   resurrectStaleResolutionEdges(
     definitionDelta: string[],
     changedFilePaths: string[],
-    countedUpToEdgeId?: number,
-    stageSource?: (filePath: string, fd: number, stats: fs.Stats) => void
+    countedUpToEdgeId: number | undefined,
+    stageSource: (filePath: string, fd: number, stats: fs.Stats) => void,
+    rememberEdge: (filePath: string, ref: UnresolvedReference, edge: Edge) => void
   ): number {
     if (definitionDelta.length === 0) return 0;
     const alreadyFresh = new Set(changedFilePaths);
@@ -4210,6 +4223,7 @@ export class ExtractionOrchestrator {
       if (!ref) continue;
       const mayReadSource = ref.referenceKind === 'calls' || ref.referenceKind === 'instantiates';
       if (!this.canRebindCaller(e.sourceFilePath, e.sourceLanguage, mayReadSource ? stageSource : undefined)) continue;
+      if (RE_EXPORTING_LANGUAGES.has(e.sourceLanguage)) rememberEdge(e.sourceFilePath, ref, e);
       edgeIds.push(e.edgeId);
       refs.push(ref);
     }
