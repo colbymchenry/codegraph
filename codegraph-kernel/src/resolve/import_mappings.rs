@@ -111,7 +111,7 @@ fn import_mappings_list(content: &[u16], language: &str, p: &Props) -> R<Vec<Imp
     match language {
         "typescript" | "javascript" | "tsx" | "jsx" | "arkts" => extract_js_imports(content, p),
         // Svelte/Vue (`<script>`) and Astro (the `---` frontmatter) import with plain ES6.
-        "svelte" | "vue" | "astro" => extract_js_imports(content, p),
+        "svelte" | "vue" | "mpx" | "astro" => extract_js_imports(content, p),
         "python" => extract_python_imports(&strip_comments_for_regex(content, "python")),
         "go" => extract_go_imports(content, p),
         "java" | "kotlin" => extract_java_imports(content),

@@ -168,6 +168,7 @@ export { PathRefusalError } from '../errors';
 import { PathRefusalError } from '../errors';
 import { containedSourceDrift, fileDrift, sourceContentHash } from '../graph/file-drift';
 import { readSourceText } from '../file-limits';
+import { mpxEvidence } from '../graph/mpx-evidence';
 import { resolve as resolvePath, relative as relativePath, dirname } from 'path';
 
 /** Maximum output length to prevent context bloat (characters) */
@@ -1254,7 +1255,7 @@ export function elidedBodyNote(filePath: string, name: string, from: number, to:
  * (`入口`, `로그인`), deduped, at most 16.
  */
 export function exploreQueryTokens(query: string): string[] {
-  const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
+  const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|mpx|svelte|astro|erl|hrl)$/i;
   return [...new Set(
     query.split(/[\s,()[\]]+/)
       .map((t) => t.replace(FILE_EXT, '').trim())
@@ -1789,6 +1790,7 @@ export interface ToolAnnotations {
 }
 
 interface PropertySchema {
+  items?: { type: string };
   type: string;
   description: string;
   enum?: string[];
@@ -1873,6 +1875,32 @@ const READ_ONLY_ANNOTATIONS: ToolAnnotations = {
  * All tools support cross-project queries via the optional `projectPath` parameter.
  */
 export const tools: ToolDefinition[] = [
+  {
+    name: 'codegraph_mpx',
+    description: 'Inspect indexed Mpx scopes or trace a name, path#member or versioned traceKey. Use direction in for callers. Ambiguous names return candidates.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { description: 'Exact path#member or trace key to reach', type: 'string' },
+        page: { description: 'Page path to summarize', type: 'string' },
+        file: { description: 'Physical candidate and excerpt path', type: 'string' },
+        language: { description: 'Candidate and excerpt source language', type: 'string' },
+        maxChars: { description: 'Total source excerpt character budget', type: 'integer' },
+        revision: { description: 'Local Git revision for an isolated index', type: 'string' },
+        compare: { description: 'Local Git baseline for impact comparison', type: 'string' },
+        symbol: { description: 'Name, path#member or traceKey. Omit to list scopes.', type: 'string' },
+        scope: { description: 'Zero-based profile number', type: 'integer' },
+        direction: { description: 'Traversal direction', type: 'string', enum: ['in', 'out', 'both'] },
+        depth: { description: 'Maximum hops', type: 'integer' },
+        limit: { description: 'Maximum candidate or relation count', type: 'integer' },
+        kinds: { description: 'Relation names, or * for all production relations', type: 'array', items: { type: 'string' } },
+        search: { description: 'Partial name match', type: 'boolean' },
+        diagnostics: { description: 'Include profile diagnostics', type: 'boolean' },
+        projectPath: projectPathProperty,
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
   {
     name: 'codegraph_search',
     description: 'Quick symbol search by name. Returns locations only (no code). Use codegraph_explore instead to get the actual source / understand an area in one call.',
@@ -3219,11 +3247,11 @@ export class ToolHandler {
     return this.fileStaleOnDisk(cg, relPath, content, digest) !== false;
   }
 
-  private answerResult(cg: CodeGraph, text: string, paths: Iterable<string>): ToolResult {
+  private answerResult(cg: CodeGraph, text: string, paths: Iterable<string>, evidence?: ReadonlyMap<string, string>): ToolResult {
     const result = this.textResult(text);
     result._cgAnswerFiles = [...new Set(paths)].map(file => ({
       path: file,
-      contentHash: cg.getFile(file)?.contentHash ?? null,
+      contentHash: evidence?.get(file) ?? cg.getFile(file)?.contentHash ?? null,
     }));
     return result;
   }
@@ -3670,6 +3698,20 @@ export class ToolHandler {
    */
   private async dispatchTool(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
     switch (toolName) {
+      case 'codegraph_mpx': {
+        const cg = this.getCodeGraph(args.projectPath as string | undefined);
+        try {
+          const result = args.revision !== undefined || args.compare !== undefined
+            ? await cg.mpxRevision(args)
+            : cg.mpx(args);
+          return this.textResult(JSON.stringify(result));
+        } catch (error) {
+          if (error instanceof Error && /^(Mpx index unavailable|Mpx publication changed|Stale or mismatched Mpx|Invalid Mpx|Unknown Mpx|Trace keys)/.test(error.message)) {
+            return this.textResult(error.message);
+          }
+          throw error;
+        }
+      }
       case 'codegraph_search': return await this.handleSearch(args);
       case 'codegraph_callers': return await this.handleCallers(args);
       case 'codegraph_callees': return await this.handleCallees(args);
@@ -3929,6 +3971,10 @@ export class ToolHandler {
     const fileFilter = typeof args.file === 'string' ? args.file : undefined;
 
     const allMatches = this.findAllSymbols(cg, symbol);
+    if (fileFilter?.endsWith('.mpx') && !allMatches.nodes.some(n => n.filePath === fileFilter && n.name === symbol)) {
+      const extra = mpxEvidence(cg, fileFilter, symbol, 'in', depth, MAX_OUTPUT_LENGTH);
+      if (extra) return this.answerResult(cg, extra.text, extra.paths, extra.hashes);
+    }
     if (allMatches.nodes.length === 0) {
       return this.textResult(`Symbol "${symbol}" not found in the codebase${allMatches.note}`);
     }
@@ -3977,7 +4023,12 @@ export class ToolHandler {
     // Single definition (or same-file overloads): the familiar merged report.
     if (groups.length === 1) {
       const formatted = this.formatImpact(symbol, impactOf(groups[0]!)) + (fileFilter && !filteredOut ? "" : allMatches.note) + filterNote;
-      return this.answerResult(cg, this.truncateOutput(formatted), answerPaths);
+      const def = groups[0]!.length === 1 ? groups[0]![0] : undefined;
+      const extra = def && def.filePath === fileFilter && def.name === symbol
+        ? mpxEvidence(cg, fileFilter, symbol, 'in', depth, MAX_OUTPUT_LENGTH - formatted.length - 2, def.startLine)
+        : undefined;
+      extra?.paths.forEach(p => answerPaths.add(p));
+      return this.answerResult(cg, extra ? formatted + '\n\n' + extra.text : this.truncateOutput(formatted), answerPaths, extra?.hashes);
     }
 
     // Multiple DISTINCT definitions (#764): a blast radius PER definition —
@@ -4531,7 +4582,7 @@ export class ToolHandler {
   ): string {
     const ROOT_CAP = 5; // only the symbols the query actually targeted
     const FILE_CAP = 4; // caller files listed per symbol before "+N more"
-    const TEMPLATE_VIEW_FILE = /\.(?:cshtml|razor|vue|svelte|astro)$/i;
+    const TEMPLATE_VIEW_FILE = /\.(?:cshtml|razor|vue|mpx|svelte|astro)$/i;
     const MEANINGFUL = new Set<string>([
       'function', 'method', 'class', 'interface', 'struct', 'union', 'trait', 'protocol',
       'enum', 'type_alias', 'component', 'constant', 'variable', 'property', 'field',
@@ -5914,6 +5965,13 @@ export class ToolHandler {
       '',
     ];
     const summaryLineIdx = 2;
+    // Count scoped evidence in the normal allocation, before source sections.
+    const pin = pinnedFiles.length === 1 ? pinnedFiles[0] : undefined;
+    const member = matchQuery.trim();
+    const mpx = pin && rawQuery.split(/\s+/).includes(pin)
+      ? mpxEvidence(cg, pin, member, 'both', 4, Math.min(2600, Math.floor(budget.maxOutputChars / 6)))
+      : undefined;
+    if (mpx) lines.push(mpx.text, '');
 
     // Names the query spelled that the index has never seen (#2462): said
     // first, under the summary, because the code below then answers the
@@ -5923,7 +5981,7 @@ export class ToolHandler {
     let unseenNames: string[] = [];
     if (unresolvedNamedTokens.length > 0) {
       try {
-        unseenNames = cg.getUnseenNames(unresolvedNamedTokens);
+        unseenNames = cg.getUnseenNames(unresolvedNamedTokens).filter(name => !mpx || name !== member);
       } catch { /* the note must never fail an explore call */ }
     }
     if (unseenNames.length > 0) lines.push(notInIndexNote(unseenNames, true), '');
@@ -8582,11 +8640,12 @@ export class ToolHandler {
 
     // Include graph-only and omitted/deleted files, not just emitted source.
     const answerPaths = new Set(fileGroups.keys());
+    mpx?.paths.forEach(p => answerPaths.add(p));
     for (const id of [...flow.pathNodeIds, ...flow.namedNodeIds]) {
       const node = cg.getNode(id);
       if (node) answerPaths.add(node.filePath);
     }
-    const result = this.answerResult(cg, finalText, answerPaths);
+    const result = this.answerResult(cg, finalText, answerPaths, mpx?.hashes);
     result[EXPLORE_EMISSION_KEY] = {
       projectRoot,
       query,
@@ -8716,6 +8775,10 @@ export class ToolHandler {
     if (typeof symbol !== 'string') return symbol;
 
     let matches = this.findSymbolMatches(cg, symbol);
+    if (fileHint?.endsWith('.mpx') && !matches.some(n => n.filePath === fileHint && n.name === symbol)) {
+      const extra = mpxEvidence(cg, fileHint, symbol, 'both', 4, MAX_OUTPUT_LENGTH, lineHint);
+      if (extra) return this.answerResult(cg, extra.text, extra.paths, extra.hashes);
+    }
     if (matches.length === 0) {
       return this.textResult(`Symbol "${symbol}" not found in the codebase`);
     }
@@ -8745,7 +8808,13 @@ export class ToolHandler {
 
     // Single definition — the common case.
     if (matches.length === 1) {
-      return this.textResult(this.truncateOutput(await this.renderNodeSection(cg, matches[0]!, includeCode)));
+      const node = matches[0]!;
+      const body = await this.renderNodeSection(cg, node, includeCode);
+      const extra = node.filePath === fileHint && node.name === symbol && (!lineHint || lineHint === node.startLine)
+        ? mpxEvidence(cg, fileHint, symbol, 'both', 4, MAX_OUTPUT_LENGTH - body.length - 2, node.startLine)
+        : undefined;
+      if (extra) return this.answerResult(cg, body + '\n\n' + extra.text, extra.paths, extra.hashes);
+      return this.textResult(this.truncateOutput(body));
     }
 
     // Multiple definitions share this name — overloads, or same-named methods on

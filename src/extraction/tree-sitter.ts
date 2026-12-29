@@ -38,6 +38,7 @@ import { SvelteExtractor } from './svelte-extractor';
 import { AstroExtractor } from './astro-extractor';
 import { DfmExtractor } from './dfm-extractor';
 import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
+import { extractMpx } from './mpx-extractor';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
@@ -573,7 +574,7 @@ const HOST_GLOBAL_ROOTS: ReadonlySet<string> = new Set(['window', 'globalThis'])
  * the component's own path: what a Vue script default-exports is the component
  * (#3393). Mirrored in the kernel (tsjs/extractors.rs), which never sees one.
  */
-const SFC_SCRIPT_HOST_FILE = /\.(?:vue|svelte|astro)$/i;
+const SFC_SCRIPT_HOST_FILE = /\.(?:vue|mpx|svelte|astro)$/i;
 /** The field of a `this.<field>.<method>()` receiver: public or ES private (#1496, #1987). */
 const THIS_FIELD_PROPERTY_TYPES = new Set(['property_identifier', 'private_property_identifier']);
 /** A Swift receiver that is a path of types, `API.PackageController.GetRoute` — two segments or more, each capitalized. */
@@ -11290,6 +11291,8 @@ export function extractFromSource(
   // reference and the fallback when the kernel defers.
   if (detectedLanguage === 'svelte') {
     result = tryKernelExtract(filePath, source, 'svelte') ?? new SvelteExtractor(filePath, source).extract();
+  } else if (detectedLanguage === 'mpx') {
+    result = extractMpx(filePath, source);
   } else if (detectedLanguage === 'vue') {
     // A Vue component: read whole by the native kernel where it routes, and
     // by the VueExtractor otherwise, the reference and the fallback.

@@ -38,6 +38,7 @@ import { nextRouteForFile } from './frameworks/nextjs';
 import { NEXT_PROXY_FILE } from './frameworks/next-proxy';
 import { reactRouterLinkEdges } from './react-router-synthesizer';
 import { tanstackLinkEdges } from './tanstack-router-synthesizer';
+import { mpxEdges } from './mpx-synthesizer';
 import { vueRouterLinkEdges } from './vue-router-synthesizer';
 import { angularTemplateEdges } from './angular-template-synthesizer';
 import { svelteKitLinkEdges, svelteKitPageComponentEdges } from './sveltekit-synthesizer';
@@ -5313,7 +5314,7 @@ export function hasSynthesisPattern(filePath: string, source: string): boolean {
   const content = withoutLongRuns(source);
   // These passes consume declarations/layouts as well as dispatch sites. A
   // header or markup edit can change a channel whose endpoints live elsewhere.
-  if (/\.(?:vue|svelte|dfm|fmx|nix|xml)$/.test(filePath)) return true;
+  if (/\.(?:vue|mpx|svelte|dfm|fmx|nix|xml)$/.test(filePath)) return true;
   // A Next proxy and the routes its matcher covers are joined by path and config, not by any line of code.
   if (NEXT_PROXY_FILE.test(filePath) || nextRouteForFile(filePath) !== null) return true;
   if (/\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc|def|inc|tbl)$/i.test(filePath) &&
@@ -5370,6 +5371,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'emitterEdges', gate: ALWAYS, run: (q, c, y) => eventEmitterEdges(q, c, y) },
   { name: 'renderEdges', gate: ALWAYS, run: (q, c, y) => reactRenderEdges(q, c, y) },
   { name: 'jsxEdges', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => reactJsxChildEdges(c, y) },
+  { name: 'mpxEdges', gate: (has) => has('mpx'), run: mpxEdges },
   { name: 'vueEdges', gate: (has) => has('vue'), run: (_q, c, y) => vueTemplateEdges(c, y) },
   { name: 'svelteKitEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLoadEdges(c, y) },
   { name: 'pascalEdges', gate: ALWAYS, run: (_q, c, y) => pascalFormEdges(c, y) },

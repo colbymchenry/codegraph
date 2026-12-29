@@ -22,3 +22,5 @@ export {
 } from './resolution/module-importers';
 export { manifestStamp, parseManifestStamp, trustedManifestList } from './resolution/workspace-packages';
 export { FileWatcher } from './sync/watcher';
+
+export { refreshMpx, isMpxSideInput } from './mpx/storage';

@@ -401,7 +401,8 @@ export class FileWatcher {
     projectRoot: string,
     syncFn: (paths?: string[]) => Promise<{ filesChanged: number; durationMs: number }>,
     options: WatchOptions = {},
-    isFileStateCurrent?: (relativePath: string) => boolean
+    isFileStateCurrent?: (relativePath: string) => boolean,
+    private readonly isAdditionalInput?: (relativePath: string) => boolean,
   ) {
     this.projectRoot = projectRoot;
     this.syncFn = syncFn;
@@ -664,7 +665,9 @@ export class FileWatcher {
       this.refreshScope(rel);
       return;
     }
-    if (this.isAlwaysIgnored(rel)) return;
+    // The root Mpx profile is a file, despite sharing the data directory prefix.
+    const mpxProfile = rel === '.codegraph-mpx.json' && this.isAdditionalInput?.(rel);
+    if (!mpxProfile && this.isAlwaysIgnored(rel)) return;
     // The two root files the scope matcher is derived from are handled BEFORE
     // the matcher is consulted: a user `exclude` pattern that happens to cover
     // them (`*.json`, `.*`) must not be able to hide their own edits (#1590).
@@ -672,7 +675,7 @@ export class FileWatcher {
       this.refreshScope(rel);
       return;
     }
-    if (this.ignoreMatcher && this.ignoreMatcher.ignores(rel)) return;
+    if (!mpxProfile && this.ignoreMatcher && this.ignoreMatcher.ignores(rel)) return;
     // A nested `.gitignore` (an embedded child repo's own rules, #514, or a
     // subdirectory rule the git-backed full scan honors) is only a scope
     // change when it sits INSIDE the current scope — checked after the matcher
@@ -683,7 +686,8 @@ export class FileWatcher {
       this.refreshScope(rel);
       return;
     }
-    if (!isSourceFile(rel, loadExtensionOverrides(this.projectRoot), this.projectRoot)) {
+    if (!isSourceFile(rel, loadExtensionOverrides(this.projectRoot), this.projectRoot) &&
+        !this.isAdditionalInput?.(rel)) {
       this.maybeScheduleForRemovedDir(rel);
       return;
     }

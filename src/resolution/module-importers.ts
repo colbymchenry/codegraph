@@ -36,7 +36,7 @@ import { withoutObjectDataMembers } from './object-members';
  * An `#include` or a Go package import binds no reference name of its own.
  */
 const BINDING_LANGUAGES = new Set<Language>([
-  'python', 'typescript', 'tsx', 'javascript', 'jsx', 'arkts', 'vue', 'svelte', 'astro',
+  'python', 'typescript', 'tsx', 'javascript', 'jsx', 'arkts', 'vue', 'mpx', 'svelte', 'astro',
 ]);
 
 /**

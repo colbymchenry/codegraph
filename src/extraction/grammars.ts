@@ -13,7 +13,7 @@ import { Parser, Language as WasmLanguage } from 'web-tree-sitter';
 import { ExtractionError, Language } from '../types';
 import { isMissingPathError } from '../utils';
 
-export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'astro' | 'liquid' | 'razor' | 'yaml' | 'twig' | 'xml' | 'properties' | 'unknown'>;
+export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'mpx' | 'astro' | 'liquid' | 'razor' | 'yaml' | 'twig' | 'xml' | 'properties' | 'unknown'>;
 
 /**
  * WASM filename map — maps each language to its .wasm grammar file
@@ -111,6 +111,7 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.liquid': 'liquid',
   '.svelte': 'svelte',
   '.vue': 'vue',
+  '.mpx': 'mpx',
   '.astro': 'astro',
   '.r': 'r',
   '.pas': 'pascal',
@@ -533,7 +534,7 @@ function resolveWasmPath(lang: GrammarLanguage): string {
 
 /**
  * Expand an index set's languages to the grammars actually needed to parse it.
- * SFC languages (svelte/vue/astro) have no grammar of their own — their
+ * SFC languages (svelte/vue/mpx/astro) have no grammar of their own — their
  * extractors delegate <script>/frontmatter content to the TS/JS extractor, so
  * those grammars must be loaded even when no plain .ts/.js file is in the index
  * set (e.g. a pure-.astro content site). A Vue `<script lang="tsx">` is read
@@ -543,7 +544,7 @@ function resolveWasmPath(lang: GrammarLanguage): string {
  * cfscript/cfquery grammars (see injections.scm in tree-sitter-cfml).
  */
 function expandGrammarLanguages(languages: Language[]): Language[] {
-  if (languages.some((l) => l === 'svelte' || l === 'vue' || l === 'astro')) {
+  if (languages.some((l) => l === 'svelte' || l === 'vue' || l === 'mpx' || l === 'astro')) {
     languages = [...languages, 'typescript', 'javascript'];
   }
   if (languages.includes('vue')) {
@@ -1108,7 +1109,7 @@ export function hasTreeSitterGrammar(language: string | undefined | null): boole
  */
 export function isLanguageSupported(language: Language): boolean {
   if (language === 'svelte') return true; // custom extractor (script block delegation)
-  if (language === 'vue') return true; // custom extractor (script block delegation)
+  if (language === 'vue' || language === 'mpx') return true; // custom extractor (script block delegation)
   if (language === 'astro') return true; // custom extractor (frontmatter/script block delegation)
   if (language === 'liquid') return true; // custom regex extractor
   if (language === 'razor') return true; // custom RazorExtractor (.cshtml/.razor markup)
@@ -1124,7 +1125,7 @@ export function isLanguageSupported(language: Language): boolean {
  * Check if a grammar has been loaded and is ready for parsing.
  */
 export function isGrammarLoaded(language: Language): boolean {
-  if (language === 'svelte' || language === 'vue' || language === 'astro' || language === 'liquid' || language === 'razor') return true;
+  if (language === 'svelte' || language === 'vue' || language === 'mpx' || language === 'astro' || language === 'liquid' || language === 'razor') return true;
   if (language === 'yaml' || language === 'twig') return true; // no WASM grammar needed
   if (language === 'xml' || language === 'properties') return true; // no WASM grammar needed
   return languageCache.has(language);
@@ -1156,7 +1157,7 @@ export function yieldsSymbols(language: Language): boolean {
  * Get all supported languages (those with grammar definitions).
  */
 export function getSupportedLanguages(): Language[] {
-  return [...(Object.keys(WASM_GRAMMAR_FILES) as GrammarLanguage[]), 'svelte', 'vue', 'astro', 'liquid'];
+  return [...(Object.keys(WASM_GRAMMAR_FILES) as GrammarLanguage[]), 'svelte', 'vue', 'mpx', 'astro', 'liquid'];
 }
 
 /**
@@ -1238,6 +1239,7 @@ export function getLanguageDisplayName(language: Language): string {
     dart: 'Dart',
     svelte: 'Svelte',
     vue: 'Vue',
+    mpx: 'Mpx',
     astro: 'Astro',
     liquid: 'Liquid',
     pascal: 'Pascal / Delphi',

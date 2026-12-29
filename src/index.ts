@@ -46,6 +46,8 @@ import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } f
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
 import type { ReferenceResolver, ResolutionResult } from './resolution';
 import { engine } from './lazy-engine';
+import { queryMpx, type MpxQuery } from './mpx/query';
+export type { MpxQuery } from './mpx/query';
 import { GraphTraverser, GraphQueryManager } from './graph';
 import type { CallSiteRow } from './graph';
 import { findNamedCopybooks, type NamedCopybook } from './graph/cobol-copybooks';
@@ -935,12 +937,14 @@ export class CodeGraph {
         // engine produces richer extraction than the one on disk. Only on a
         // real full index — a sync touches a subset, so it must NOT advance the
         // extraction stamp (the bulk would still be stale). See extraction-version.ts.
+        if (!result.success) this.invalidateMpx();
         if (result.success) this.stampPythonRootFingerprint();
         if (result.success) this.stampPhpWebRoots();
         if (result.success) this.stampWorkspaceFingerprint();
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
         if (result.success) this.stampIndexedFrameworks();
+        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles());
 
         if (result.success && result.filesIndexed > 0) {
           try {
@@ -990,6 +994,9 @@ export class CodeGraph {
         // as the run's, leaving out resolution and linking (#2334).
         result.durationMs = Date.now() - startedAt;
         return result;
+      } catch (e) {
+        this.invalidateMpx();
+        throw e;
       } finally {
         this.builtResolver?.useIndexedShopifyJsonOwners(false);
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
@@ -1034,8 +1041,14 @@ export class CodeGraph {
         // are stored, as indexAll and sync hold it: returned unawaited, the
         // promise left the `try` at once and the `finally` let the lock go as
         // soon as indexing started, so another process could write meanwhile.
-        return await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
+        const result = await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
           .finally(() => this.resolver.clearCaches());
+        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles());
+        else this.invalidateMpx();
+        return result;
+      } catch (e) {
+        this.invalidateMpx();
+        throw e;
       } finally {
         this.fileLock.release();
       }
@@ -2033,10 +2046,15 @@ export class CodeGraph {
         // The config files this sync's resolution read join the snapshot, and
         // a changed one is recorded as it is now (#2977).
         this.stampModuleConfigSnapshotIfMoved();
+        const mpx = await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles());
+        if (mpx) result.mpx = mpx;
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         syncComplete = true;
         return result;
+      } catch (e) {
+        this.invalidateMpx();
+        throw e;
       } finally {
         try {
           this.resolver.clearStagedCallerSources();
@@ -2213,7 +2231,8 @@ export class CodeGraph {
       options,
       process.platform === 'win32'
         ? (filePath) => this.isIndexedFileStateCurrent(filePath)
-        : undefined
+        : undefined,
+      filePath => engine().isMpxSideInput(filePath) && !!this.queries.getMetadata('mpx_state'),
     );
 
     // A watching graph detects frameworks again as files change: keep what
@@ -3131,6 +3150,39 @@ export class CodeGraph {
    */
   hasFilesUnder(dir: string): boolean {
     return this.queries.hasFilesUnder(dir);
+  }
+
+  private invalidateMpx() {
+    if (this.queries.getMetadata('mpx_snapshot')) this.queries.setMetadata('mpx_state', 'failed');
+  }
+
+  async mpxRevision(options: MpxQuery) {
+    return (await import('./mpx/revision')).queryRevision(this, options);
+  }
+
+  /** Indexed inputs used to guard source edits against stale publication. */
+  getMpxInputs() {
+    const db = this.db.getDb();
+    return db.transaction(() => {
+      this.mpx();
+      return db.prepare('SELECT path,digest FROM mpx_inputs').all()
+        .map(row => ({ path: row.path as string, digest: row.digest as string }));
+    })();
+  }
+
+  /** Compare publications without resolving names from another revision. */
+  getMpxRelations() {
+    const db = this.db.getDb();
+    return db.transaction(() => {
+      this.mpx();
+      return db.prepare('SELECT scope,payload FROM mpx_edges ORDER BY scope,rowid').all()
+        .map(row => ({ scope: row.scope as number, edge: JSON.parse(row.payload) as import('./mpx/types').Relation }));
+    })();
+  }
+
+  /** Trace an Mpx binding within one indexed build profile. */
+  mpx(options: MpxQuery = {}) {
+    return queryMpx(this.db.getDb(), this.projectRoot, options);
   }
 
   /**

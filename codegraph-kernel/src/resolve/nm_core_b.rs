@@ -902,7 +902,7 @@ pub fn is_path_holder(n: &Node) -> bool {
 
 /// `JS_FAMILY`: the languages whose objects and functions resolve as JavaScript does.
 pub fn js_family(language: &str) -> bool {
-    matches!(language, "typescript" | "tsx" | "javascript" | "jsx" | "vue" | "svelte" | "astro")
+    matches!(language, "typescript" | "tsx" | "javascript" | "jsx" | "vue" | "mpx" | "svelte" | "astro")
 }
 
 /// `isObjectLiteralOwner`: a constant or variable that holds an object literal.
@@ -1508,7 +1508,7 @@ fn language_family(language: &str) -> Option<&'static str> {
         "typescript" | "tsx" | "javascript" | "jsx" | "arkts" => "web",
         "c" | "cpp" => "native",
         "csharp" | "razor" | "vbnet" => "dotnet",
-        "svelte" | "vue" | "astro" => "web",
+        "svelte" | "vue" | "mpx" | "astro" => "web",
         "cfml" | "cfscript" => "cfml",
         _ => return None,
     })

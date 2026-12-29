@@ -148,6 +148,7 @@ pub fn extensions(language: &str) -> &'static [&'static str] {
         "tsx" => &[".tsx", ".ts", ".d.ts", ".js", ".jsx", "/index.tsx", "/index.ts", "/index.js", "/index.jsx"],
         "jsx" => &[".jsx", ".js", ".tsx", ".ts", "/index.jsx", "/index.js", "/index.tsx", "/index.ts"],
         "svelte" => &[".ts", ".js", ".svelte", ".tsx", ".jsx", "/index.ts", "/index.js", "/index.svelte"],
+        "mpx" => &[".ts", ".js", ".mpx", "/index.ts", "/index.js", "/index.mpx"],
         "vue" => &[".ts", ".js", ".vue", ".tsx", ".jsx", "/index.ts", "/index.js", "/index.vue"],
         "astro" => &[".ts", ".js", ".astro", ".tsx", ".jsx", "/index.ts", "/index.js", "/index.astro"],
         "python" => &[".py", "/__init__.py"],
@@ -166,15 +167,15 @@ pub fn extensions(language: &str) -> &'static [&'static str] {
 }
 
 /// The languages `EXTENSION_RESOLUTION` has a list for, in its order (the test holds it to the TypeScript table).
-pub const EXTENSION_LANGUAGES: [&str; 19] =
-    ["typescript", "arkts", "javascript", "tsx", "jsx", "svelte", "vue", "astro", "python", "go", "rust", "java", "c", "cpp", "csharp", "php", "ruby", "objc", "nix"];
+pub const EXTENSION_LANGUAGES: [&str; 20] =
+    ["typescript", "arkts", "javascript", "tsx", "jsx", "svelte", "mpx", "vue", "astro", "python", "go", "rust", "java", "c", "cpp", "csharp", "php", "ruby", "objc", "nix"];
 
 /// `ESM_IMPORT_LANGUAGES`.
-pub const ESM_IMPORT_LANGUAGES: [&str; 8] = ["typescript", "tsx", "javascript", "jsx", "arkts", "svelte", "vue", "astro"];
+pub const ESM_IMPORT_LANGUAGES: [&str; 9] = ["typescript", "tsx", "javascript", "jsx", "arkts", "svelte", "vue", "mpx", "astro"];
 /// `FOLDER_MAIN_LANGUAGES`.
 pub const FOLDER_MAIN_LANGUAGES: [&str; 4] = ["javascript", "typescript", "tsx", "jsx"];
 /// `EMITTED_SPECIFIER_LANGUAGES`.
-pub const EMITTED_SPECIFIER_LANGUAGES: [&str; 8] = ["typescript", "tsx", "javascript", "jsx", "vue", "svelte", "astro", "arkts"];
+pub const EMITTED_SPECIFIER_LANGUAGES: [&str; 9] = ["typescript", "tsx", "javascript", "jsx", "vue", "mpx", "svelte", "astro", "arkts"];
 /// `EMITTED_TO_SOURCE_EXTENSIONS`: the emitted extension (`/\.js$/` …) and its sources, in order.
 pub const EMITTED_TO_SOURCE_EXTENSIONS: [(&str, &[&str]); 4] =
     [(".js", &[".ts", ".tsx", ".d.ts"]), (".jsx", &[".tsx"]), (".mjs", &[".mts", ".d.mts"]), (".cjs", &[".cts", ".d.cts"])];

@@ -140,6 +140,7 @@ const TYPE_FROM_FILE = /\.(?:pyi?|[mc]?[jt]sx?)$/;
  * Result of a sync operation
  */
 export interface SyncResult {
+  mpx?: { profilesBuilt: number; inputs: number; scriptReads: number };
   /** References attempted by the pending-reference recovery sweep, if run. */
   pendingRefsProcessed?: number;
   /** Pending references successfully resolved by the recovery sweep. */
@@ -364,7 +365,7 @@ const DEFAULT_IGNORE_PATTERNS: string[] = [
  * C++, PHP and Java are left out: setuptools and frozen apps copy `.py` into
  * `build/`, CMake generates C and C++ there, WordPress builds `build/*.php`.
  */
-const HAND_WRITTEN_SOURCE = /\.(?:[mc]?ts|tsx|ets|jsx|vue|svelte|astro|go|cs|rs)$/i;
+const HAND_WRITTEN_SOURCE = /\.(?:[mc]?ts|tsx|ets|jsx|vue|mpx|svelte|astro|go|cs|rs)$/i;
 /** TypeScript declarations, which `tsc` writes beside its JavaScript. */
 const DECLARATION_FILE = /\.d\.(?:[mc]?ts|ets)$/i;
 /** Matches the JVM packages named `build`, whose whole subtree stays indexed. */
@@ -2295,12 +2296,14 @@ export async function scanDirectoryAsync(
   onManifestEvidence?: (evidence: ManifestEvidence) => void,
   isSource = isSourceFile,
   denials?: ScanAccessDenials,
+  onVisible?: (files: Set<string>) => void,
 ): Promise<string[]> {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
   const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, isSource, denials);
   if (gitFiles) {
+    onVisible?.(gitFiles);
     const files: string[] = [];
     let count = 0;
     for (const filePath of gitFiles) {
@@ -2627,6 +2630,15 @@ export class ExtractionOrchestrator {
    * (see ManifestEvidence): null when it listed no git repository, or before
    * a full index or full sync has scanned. Taken once by the caller.
    */
+  // Reuse the full scan for Mpx templates and companion files that the
+  // normal language filter does not index. Never reuse it on a later sync.
+  private visibleFiles?: Set<string>;
+  takeVisibleFiles() {
+    const files = this.visibleFiles;
+    this.visibleFiles = undefined;
+    return files;
+  }
+
   private manifestEvidence: ManifestEvidence | null = null;
   /**
    * What detection read, by project-relative path, kept between detections: a
@@ -2975,6 +2987,7 @@ export class ExtractionOrchestrator {
     // Phase attribution to stderr (same opt-in as the synthesis timings):
     // early-run 5-10s single stalls were observed on 95k-file repos but never
     // attributed — these labels settle scan vs framework-detect vs grammars.
+    this.visibleFiles = undefined;
     const tScan = Date.now();
     const skipStats: ScanSkipStats = { unsupportedByExtension: new Map() };
     this.manifestEvidence = null;
@@ -2985,7 +2998,9 @@ export class ExtractionOrchestrator {
         total: 0,
         currentFile: file,
       });
-    }, skipStats, (evidence) => { this.manifestEvidence = evidence; });
+    }, skipStats, (evidence) => { this.manifestEvidence = evidence; }, undefined, undefined,
+      visible => { this.visibleFiles = visible; },
+    );
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] scan: ${Date.now() - tScan}ms (${files.length} files)`);
     /** Only meaningful when nothing was indexable — see IndexResult (#1502). */
     const skipSummary = (): Pick<IndexResult, 'filesSkippedUnsupported' | 'topUnsupportedExtensions'> => {
@@ -3064,7 +3079,7 @@ export class ExtractionOrchestrator {
       // parse is worker-side CPU, and 1 worker measured 34% slower than the
       // old oversubscribed pool on the kernel-scale 2-cpuset envelope
       // (493s vs 369s) — main + store-worker don't fill the second core.
-      const poolSize = resolveParsePoolSize(process.env.CODEGRAPH_PARSE_WORKERS, Math.max(3, os.availableParallelism()));
+      const poolSize = resolveParsePoolSize(process.env.CODEGRAPH_PARSE_WORKERS, Math.max(3, os.availableParallelism()), neededLanguages);
       // Read each needed grammar's WASM ONCE here and hand the bytes to every
       // worker, so spawns/respawns load grammars from memory instead of
       // re-reading them from disk (#1231: on an HDD, respawn re-reads amplify
@@ -4628,6 +4643,7 @@ export class ExtractionOrchestrator {
     // whether or not the project uses git, and crucially also catches committed
     // changes from `git pull`/`checkout`/`merge`/`rebase` — which `git status`
     // cannot see, because the working tree is clean afterward.
+    this.visibleFiles = undefined;
     const tSyncScan = Date.now();
     let currentFiles: string[];
     let trackedFiles: FileRecord[];
@@ -4674,6 +4690,7 @@ export class ExtractionOrchestrator {
       scanDenials = new ScanAccessDenials(permissionDeniedPaths);
       currentFiles = await scanDirectoryAsync(
         this.rootDir, undefined, undefined, (evidence) => { this.manifestEvidence = evidence; }, isSource, scanDenials,
+        visible => { this.visibleFiles = visible; },
       );
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-scan: ${Date.now() - tSyncScan}ms (${currentFiles.length} files)`);
       filesChecked = currentFiles.length;

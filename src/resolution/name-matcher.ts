@@ -174,7 +174,7 @@ const LANGUAGE_FAMILY: Record<string, string> = {
   // Razor/Blazor markup names C# types — same family so `@model Foo` /
   // `<MyComponent/>` resolve to their `.cs` class through the cross-family gate.
   csharp: 'dotnet', razor: 'dotnet', vbnet: 'dotnet',
-  svelte: 'web', vue: 'web', astro: 'web',
+  svelte: 'web', vue: 'web', mpx: 'web', astro: 'web',
   cfml: 'cfml', cfscript: 'cfml',
 };
 /**
@@ -2964,7 +2964,7 @@ const ESM_FAMILY = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx', 'a
  * declaring the class an import names (tsImportedTypeFile) is the same
  * signal in each.
  */
-const ES_IMPORT_LANGUAGES = new Set<string>([...ESM_FAMILY, 'vue', 'svelte', 'astro']);
+const ES_IMPORT_LANGUAGES = new Set<string>([...ESM_FAMILY, 'vue', 'mpx', 'svelte', 'astro']);
 
 /**
  * A line-initial `import` statement — the marker that a JS/TS file is a MODULE
@@ -5744,7 +5744,7 @@ export function isVisibleAcrossFiles(candidate: Node, ref: UnresolvedRef, contex
  * scripts and template expressions included: a bare `t('key')` in a `.vue`
  * file resolves lexically exactly as in a `.ts` one.
  */
-const JS_FAMILY = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
+const JS_FAMILY = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'mpx', 'svelte', 'astro']);
 const JS_TS = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx']);
 
 /** Languages whose identifiers resolve regardless of case. */
@@ -18582,7 +18582,7 @@ export function preferCallSiteFile(nodes: Node[], callSiteFile: string): Node[] 
  * api = { call() {…}, get: () => {…} }` used as a namespace (#1573) — including
  * the script blocks of single-file components (#2300).
  */
-const OBJECT_LITERAL_LANGUAGES = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx', 'arkts', 'vue', 'svelte', 'astro']);
+const OBJECT_LITERAL_LANGUAGES = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx', 'arkts', 'vue', 'mpx', 'svelte', 'astro']);
 
 /** True when `inner`'s source range lies within `outer`'s (lines, then columns on a shared line). */
 function rangeWithin(inner: Node, outer: Node): boolean {

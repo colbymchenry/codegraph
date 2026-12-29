@@ -121,7 +121,7 @@ const CHAIN_LANGUAGES = new Set(['java', 'kotlin', 'csharp', 'swift', 'rust', 'g
 const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
-const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
+const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'mpx', 'svelte', 'astro']);
 
 /** The extractor's chained-receiver encoding: `<inner>().<method>`. */
 const CHAIN_SHAPE = /^(.+)\(\)\.(\w+)$/;
@@ -4357,7 +4357,7 @@ export class ReferenceResolver {
     const name = ref.referenceName;
     const isJsTs = ref.language === 'typescript' || ref.language === 'javascript'
       || ref.language === 'tsx' || ref.language === 'jsx' || ref.language === 'arkts'
-      || ref.language === 'vue' || ref.language === 'svelte' || ref.language === 'astro';
+      || ref.language === 'vue' || ref.language === 'mpx' || ref.language === 'svelte' || ref.language === 'astro';
 
     // JavaScript/TypeScript built-ins — unless the file imports its own
     // binding of that name (`import Map from './Map.svelte'`).

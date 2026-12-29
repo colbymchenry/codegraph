@@ -1464,7 +1464,8 @@ program
         const staleIndex = cg.isIndexStale();
         const denied = result.permissionDeniedPaths;
 
-        if (totalChanges === 0 && !result.pendingRefsProcessed) {
+        if (result.mpx?.profilesBuilt) clack.log.success(`Rebuilt ${result.mpx.profilesBuilt} Mpx profile(s)`);
+        if (totalChanges === 0 && !result.pendingRefsProcessed && !result.mpx?.profilesBuilt) {
           clack.log.info(staleIndex || denied?.length ? 'No files changed' : 'Already up to date');
         } else if (totalChanges > 0) {
           clack.log.success(`Synced ${formatNumber(totalChanges)} changed files`);
@@ -2015,6 +2016,60 @@ program
     } catch (err) {
       error(`Explore failed: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
+    }
+  });
+
+program
+  .command('mpx [symbol]')
+  .description('Inspect Mpx profiles, search bindings or trace a name, path#member or versioned trace key')
+  .option('-p, --path <path>', 'Project path')
+  .option('--to <key>', 'Find a path to an exact binding key within the selected profile')
+  .option('--rename-to <name>', 'Rename a verified private JS/TS function by current trace key and sync')
+  .option('--page <file>', 'Summarize an indexed Mpx page and possible requests')
+  .option('--file <path>', 'Limit candidates and excerpts by physical source file')
+  .option('--language <name>', 'Limit candidates and excerpts by source language')
+  .option('--max-chars <count>', 'Total character budget for source excerpts', Number)
+  .option('--revision <ref>', 'Read an isolated index of a local Git revision')
+  .option('--compare <ref>', 'Compare with a local Git baseline')
+  .option('--scope <index>', 'Build profile number', Number)
+  .option('--direction <direction>', 'out, in or both', 'out')
+  .option('--depth <depth>', 'Maximum hops', Number, 4)
+  .option('--limit <limit>', 'Maximum edges or candidates', Number, 500)
+  .option('--kinds <list>', 'Relation kinds, comma-separated. Defaults to calls,binds,emits,listens. Use * for all')
+  .option('--search', 'Find bindings by partial name')
+  .option('--diagnostics', 'Include build diagnostics in the profile summary')
+  .action(async (symbol: string | undefined, options) => {
+    let cg;
+    try {
+      const root = resolveProjectPath(options.path);
+      if (options.renameTo !== undefined) {
+        if (!symbol || options.page || options.search || options.scope !== undefined ||
+            options.revision !== undefined || options.compare !== undefined) {
+          throw new Error('Use mpx <current-trace-key> --rename-to <name> without other selectors.');
+        }
+        const { default: CodeGraph } = await loadCodeGraph();
+        cg = await CodeGraph.open(root);
+        const { renameMpxLocal } = await import('../mpx/rename');
+        const renamed = await renameMpxLocal(cg, symbol, options.renameTo);
+        try { await cg.sync(); }
+        catch { throw new Error('Renamed ' + renamed.path + ' but index refresh failed. Run codegraph sync.'); }
+        console.log(JSON.stringify({ ...renamed, requiresSync: false }));
+        return;
+      }
+      cg = await openIndexToRead(root);
+      const query = { symbol, to: options.to, page: options.page, file: options.file, language: options.language,
+        maxChars: options.maxChars, scope: options.scope, direction: options.direction,
+        depth: options.depth, limit: options.limit, kinds: options.kinds?.split(','),
+        search: options.search, diagnostics: options.diagnostics };
+      const result = options.revision !== undefined || options.compare !== undefined
+        ? await cg.mpxRevision({ ...query, revision: options.revision, compare: options.compare })
+        : cg.mpx(query);
+      console.log(JSON.stringify(result));
+    } catch (err) {
+      error(`Mpx query failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+    } finally {
+      cg?.destroy();
     }
   });
 
@@ -3137,6 +3192,14 @@ program
       try {
         const depth = Math.min(Math.max(parseInt(options.depth || '2', 10), 1), 10);
         const { nodes: targets } = lookupSymbolNodes(cg, symbol, goPackageReaderFor(cg));
+        if (!options.json && options.file?.endsWith('.mpx') && !targets.some(n => n.filePath === options.file && n.name === symbol)) {
+          const { mpxEvidence } = await import('../graph/mpx-evidence');
+          const evidence = mpxEvidence(cg, options.file, symbol, 'in', depth, 15000);
+          if (evidence) {
+            console.log(evidence.text);
+            return;
+          }
+        }
         if (targets.length === 0) {
           info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
           return;
@@ -3144,6 +3207,10 @@ program
 
         const { groups, filteredOut } = groupDefinitions(targets, options.file);
         const ambiguous = groups.length > 1;
+        const def = !ambiguous && groups[0]?.length === 1 ? groups[0][0] : undefined;
+        const extra = !options.json && def && def.name === symbol && def.filePath === options.file && options.file.endsWith('.mpx')
+          ? (await import('../graph/mpx-evidence')).mpxEvidence(cg, options.file, symbol, 'in', depth, 2600, def.startLine)
+          : undefined;
         const note = filteredOut
           ? `no definition of "${symbol}" matches file "${options.file}" — showing all definitions instead.`
           : undefined;
@@ -3225,6 +3292,7 @@ program
               console.log();
             }
           }
+          if (extra) console.log(extra.text);
           if (truncated) warn('Result truncated at the safety limit. Narrow it with --file or a smaller --depth.');
         }
       } finally {

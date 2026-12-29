@@ -157,6 +157,7 @@ const SYNTAX: Partial<Record<string, Syntax>> = {
   erlang: { line: ['%'], block: [], quotes: ['"'] },
   vbnet: { line: ["'"], block: [], quotes: ['"'] },
   vue: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
+  mpx: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
   svelte: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
   astro: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
 };

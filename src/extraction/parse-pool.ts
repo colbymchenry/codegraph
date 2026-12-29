@@ -117,7 +117,7 @@ const CRASH_BUDGET = 100;
  *   - unset / blank / non-numeric → `clamp(cores - 1, 1, 8)` (leave a core for
  *     the main thread + UI; never zero — parsing always needs a worker).
  */
-export function resolveParsePoolSize(envVal: string | undefined, cpuCount: number): number {
+export function resolveParsePoolSize(envVal: string | undefined, cpuCount: number, languages: readonly string[] = []): number {
   if (envVal !== undefined && envVal !== '') {
     const n = Number(envVal);
     if (Number.isFinite(n) && n >= 0) {
@@ -125,7 +125,10 @@ export function resolveParsePoolSize(envVal: string | undefined, cpuCount: numbe
     }
     // non-numeric / negative → fall through to the default
   }
-  return Math.max(1, Math.min(cpuCount - 1, DEFAULT_PARSE_POOL_CAP));
+  // Each SFC worker loads the JS/TS grammar heaps. Leave room for the
+  // scoped Mpx graph built in the main process. Explicit overrides win.
+  const cap = languages.includes('mpx') ? 3 : DEFAULT_PARSE_POOL_CAP;
+  return Math.max(1, Math.min(cpuCount - 1, cap));
 }
 
 /**
