@@ -174,6 +174,32 @@ describe.skipIf(!kernelBuilt)('a text that is not well-formed UTF-16 is the refe
     for (const { language } of CASES) expect(kernelRoutes(language), language).toBe(true);
   });
 
+  it.each([...ILL_FORMED, ['a whole pair', WHOLE_PAIR] as const])('passes a path containing %s losslessly', (what, units) => {
+    const name = `file-${units}.ts`;
+    const filePath = `src/${name}`;
+    const source = 'export function f() { return 42; }\n';
+    const expected = reference(filePath, source, 'typescript');
+    const direct = kernelCalls(() => tryKernelExtract(filePath, source, 'typescript'));
+    const raw = kernelCalls(() => tryKernelExtractRaw(filePath, source, 'typescript'));
+    const routed = kernelCalls(() => extractFromSource(filePath, source, 'typescript'));
+
+    if (units === WHOLE_PAIR) {
+      expect(direct.calls).toBe(1);
+      expect(raw.calls).toBe(1);
+      expect(routed.calls).toBe(1);
+      expectSame(what, direct.value!, expected);
+      expectSame(what, decodeExtractBuffers(raw.value!.buffers as Parameters<typeof decodeExtractBuffers>[0], filePath, 'typescript'), expected);
+    } else {
+      expect(direct, 'tryKernelExtract').toEqual({ value: null, calls: 0 });
+      expect(raw, 'tryKernelExtractRaw').toEqual({ value: null, calls: 0 });
+      expect(routed.calls).toBe(0);
+    }
+    expectSame(what, routed.value, expected);
+    expect(routed.value.nodes.find((node) => node.kind === 'file')).toMatchObject({
+      name, filePath, qualifiedName: filePath, id: `file:${filePath}`,
+    });
+  });
+
   for (const { language, file, text: template } of CASES) {
     describe(language, () => {
       for (const [what, units] of ILL_FORMED) {

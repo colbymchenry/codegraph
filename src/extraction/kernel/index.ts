@@ -986,7 +986,7 @@ export function tryKernelExtractRaw(
 ): KernelRawResult | null {
   if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) || POST_PASSES[language] : !kernelRoutes(language) || POST_PASSES[language] || unreadDocument(filePath, language)) return null;
   const kind = documentKind ?? documentKindOf(filePath, language);
-  if (!source.isWellFormed()) return null; // a lone surrogate half: the reference's (see tryKernelExtract)
+  if (!filePath.isWellFormed() || !source.isWellFormed()) return null; // see tryKernelExtract
   const kernel = getKernel();
   if (!kernel) return null;
   if (kernelDeferred(filePath, source, language, kind)) return null; // already deferred
@@ -1080,11 +1080,10 @@ export function materializeKernelResult(
  * null: per-file fallback keeps indexing correct while a kernel bug costs
  * only that file's speedup.
  *
- * A text that is not well-formed UTF-16 (half a surrogate pair, only from a
- * string made in memory) is never handed over, as the source or as preParsed:
- * N-API gives Rust UTF-8, where that half is U+FFFD; the reference reads it as is.
- * A hook the kernel applies itself is checked the same way there (a `defer:`),
- * though none it applies can write such a text.
+ * Paths and source strings with unpaired UTF-16 surrogates fall back to the
+ * reference. N-API replaces those units with U+FFFD when converting to UTF-8.
+ * This also applies to preParsed source. A hook the kernel applies itself is
+ * checked there (a `defer:`).
  */
 export function tryKernelExtract(
   filePath: string,
@@ -1100,7 +1099,7 @@ export function tryKernelExtract(
 ): ExtractionResult | null {
   if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) : !kernelRoutes(language) || unreadDocument(filePath, language)) return null;
   const kind = documentKind ?? documentKindOf(filePath, language);
-  if (!source.isWellFormed()) return null;
+  if (!filePath.isWellFormed() || !source.isWellFormed()) return null;
   const kernel = getKernel();
   if (!kernel) return null;
   if (kernelDeferred(filePath, source, language, kind)) return null; // already deferred

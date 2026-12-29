@@ -1626,14 +1626,8 @@ describe.skipIf(!kernelBuilt)('kernel document parity: CFML', () => {
     }
 
     it('paths name the component and the file as the reference does', () => {
-      for (const p of CFML_PATHS) assertParity(p, '<cfcomponent><cffunction name="a"><cfset b()></cffunction></cfcomponent>\n');
-      // A bare script's file node is the cfscript walker's, which names it by
-      // the last segment after either separator where TreeSitterExtractor takes
-      // `path.basename` (on POSIX `/` alone, a trailing one dropped): a walker's
-      // difference, in every language, for a path the two name apart (`a\b.cfc`
-      // on POSIX, `dir/`), which a document does not change.
-      const walkerNamesAlike = (q: string) => path.basename(q) === (q.split(/[/\\]/).pop() || q);
-      for (const p of CFML_PATHS.filter(walkerNamesAlike)) {
+      for (const p of CFML_PATHS) {
+        assertParity(p, '<cfcomponent><cffunction name="a"><cfset b()></cffunction></cfcomponent>\n');
         assertParity(p, 'component { function a() { return b(); } }\n');
       }
     });
