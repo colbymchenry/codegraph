@@ -20,7 +20,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { AgentTarget, DetectionResult, InstallOptions, Location, WriteResult } from './types';
+import { AgentTarget, DetectionResult, FileTrackingOptions, InstallOptions, Location, WriteResult } from './types';
 import {
   editJson,
   hasCodegraphServer,
@@ -31,7 +31,7 @@ import {
 import {
   configDirFromEnv,
   getStdioServerConfig,
-  installWithFileTracking,
+  writeWithFileTracking,
   removeInstructionsEntry,
   upsertInstructionsEntry,
 } from './shared';
@@ -91,7 +91,7 @@ class QwenTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    return installWithFileTracking(opts, (files) => {
+    return writeWithFileTracking(opts, (files) => {
       files.push(upsertCodegraphServer(
         settingsJsonPath(loc),
         getStdioServerConfig(),
@@ -102,13 +102,11 @@ class QwenTarget implements AgentTarget {
     });
   }
 
-  uninstall(loc: Location): WriteResult {
-    return {
-      files: [
-        removeCodegraphServer(settingsJsonPath(loc), removeAllowRule),
-        removeInstructionsEntry(instructionsPath(loc)),
-      ],
-    };
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      files.push(removeCodegraphServer(settingsJsonPath(loc), removeAllowRule));
+      files.push(removeInstructionsEntry(instructionsPath(loc)));
+    });
   }
 
   printConfig(loc: Location): string {

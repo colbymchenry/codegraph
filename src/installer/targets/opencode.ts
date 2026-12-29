@@ -52,6 +52,7 @@ import { parse as parseJsonc } from 'jsonc-parser';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
@@ -59,7 +60,7 @@ import {
 import {
   atomicWriteFileSync,
   ConfigNotEditableError,
-  installWithFileTracking,
+  writeWithFileTracking,
   isJsonObject,
   jsonDeepEqual,
   removeMarkedSection,
@@ -182,7 +183,7 @@ class OpencodeTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    return installWithFileTracking(opts, (files) => {
+    return writeWithFileTracking(opts, (files) => {
       const active = configPath(loc);
       const agents = instructionsPath(loc);
       const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
@@ -212,17 +213,18 @@ class OpencodeTarget implements AgentTarget {
     });
   }
 
-  uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
-    const file = configPath(loc);
-    const agents = instructionsPath(loc);
-    const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
-    preflightLegacyWindowsState(legacy, file, true);
-    const notes = leftInPlaceNotes(file, readConfigText(file), 'mcp');
-    files.push(removeMcpEntryAt(file));
-    files.push(removeInstructionsEntry(loc));
-    cleanupLegacyWindowsState(legacy, file, agents, true, files);
-    return { files, notes };
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files, notes) => {
+      const file = configPath(loc);
+      const agents = instructionsPath(loc);
+      const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
+      preflightLegacyWindowsState(legacy, file, true);
+      notes.push(...leftInPlaceNotes(file, readConfigText(file), 'mcp'));
+      files.push(removeMcpEntryAt(file));
+      files.push(removeInstructionsEntry(loc));
+      cleanupLegacyWindowsState(legacy, file, agents, true, files);
+      return notes;
+    });
   }
 
   printConfig(loc: Location): string {

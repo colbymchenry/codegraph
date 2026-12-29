@@ -26,6 +26,7 @@ import * as os from 'os';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
@@ -43,6 +44,7 @@ import {
   removeMarkedSection,
   sameConfigDestination,
   writeJsonFile,
+  writeWithFileTracking,
   upsertInstructionsEntry,
 } from './shared';
 import { hasCodegraphServer, preflightStrictServerRemoval, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
@@ -184,64 +186,62 @@ class ClaudeCodeTarget implements AgentTarget {
     return { files };
   }
 
-  uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      // 1. MCP server entry
+      const mcpPath = mcpJsonPath(loc);
+      const sweepLegacy = loc === 'local' && !sameConfigDestination(mcpPath, legacyLocalMcpPath());
+      if (sweepLegacy) preflightStrictServerRemoval(legacyLocalMcpPath());
+      files.push(removeStrictCodegraphServer(mcpPath));
 
-    // 1. MCP server entry
-    const mcpPath = mcpJsonPath(loc);
-    const sweepLegacy = loc === 'local' && !sameConfigDestination(mcpPath, legacyLocalMcpPath());
-    if (sweepLegacy) preflightStrictServerRemoval(legacyLocalMcpPath());
-    files.push(removeStrictCodegraphServer(mcpPath));
+      // 1b. Also strip the codegraph entry from a legacy ./.claude.json
+      // so uninstall fully reverses a pre-#207 local install.
+      // Recheck after replacement. Two names for the same file can now
+      // point at different files, with the old server still in the second.
+      if (loc === 'local') {
+        const migrated = cleanupLegacyLocalMcp();
+        if (migrated) files.push(migrated);
+      }
 
-    // 1b. Also strip the codegraph entry from a legacy ./.claude.json
-    // so uninstall fully reverses a pre-#207 local install.
-    // Recheck after replacement. Two names for the same file can now
-    // point at different files, with the old server still in the second.
-    if (loc === 'local') {
-      const migrated = cleanupLegacyLocalMcp();
-      if (migrated) files.push(migrated);
-    }
-
-    // 2. Permissions
-    const settingsPath = settingsJsonPath(loc);
-    const settings = readJsonFile(settingsPath);
-    if (Array.isArray(settings.permissions?.allow)) {
-      const before = settings.permissions.allow.length;
-      settings.permissions.allow = settings.permissions.allow.filter(
-        (p: string) => !p.startsWith('mcp__codegraph__'),
-      );
-      if (settings.permissions.allow.length !== before) {
-        if (settings.permissions.allow.length === 0) {
-          delete settings.permissions.allow;
+      // 2. Permissions
+      const settingsPath = settingsJsonPath(loc);
+      const settings = readJsonFile(settingsPath);
+      if (Array.isArray(settings.permissions?.allow)) {
+        const before = settings.permissions.allow.length;
+        settings.permissions.allow = settings.permissions.allow.filter(
+          (p: string) => !p.startsWith('mcp__codegraph__'),
+        );
+        if (settings.permissions.allow.length !== before) {
+          if (settings.permissions.allow.length === 0) {
+            delete settings.permissions.allow;
+          }
+          if (Object.keys(settings.permissions).length === 0) {
+            delete settings.permissions;
+          }
+          writeJsonFile(settingsPath, settings);
+          files.push({ path: settingsPath, action: 'removed' });
+        } else {
+          files.push({ path: settingsPath, action: 'not-found' });
         }
-        if (Object.keys(settings.permissions).length === 0) {
-          delete settings.permissions;
-        }
-        writeJsonFile(settingsPath, settings);
-        files.push({ path: settingsPath, action: 'removed' });
       } else {
         files.push({ path: settingsPath, action: 'not-found' });
       }
-    } else {
-      files.push({ path: settingsPath, action: 'not-found' });
-    }
 
-    // 2b. Strip any stale auto-sync hooks a pre-0.8 install left in
-    // settings.json. The hook-cleanup step was lost when the installer
-    // moved to the per-target architecture; restoring it here means
-    // uninstall — and the npm `preuninstall` hook that drives it — fully
-    // reverses a legacy install.
-    const hookCleanup = cleanupLegacyHooks(loc);
-    if (hookCleanup.action === 'removed') files.push(hookCleanup);
+      // 2b. Strip any stale auto-sync hooks a pre-0.8 install left in
+      // settings.json. The hook-cleanup step was lost when the installer
+      // moved to the per-target architecture; restoring it here means
+      // uninstall — and the npm `preuninstall` hook that drives it — fully
+      // reverses a legacy install.
+      const hookCleanup = cleanupLegacyHooks(loc);
+      if (hookCleanup.action === 'removed') files.push(hookCleanup);
 
-    // 2c. Remove the front-load prompt hook this installer may have written.
-    const promptHookCleanup = removePromptHookEntry(loc);
-    if (promptHookCleanup.action === 'removed') files.push(promptHookCleanup);
+      // 2c. Remove the front-load prompt hook this installer may have written.
+      const promptHookCleanup = removePromptHookEntry(loc);
+      if (promptHookCleanup.action === 'removed') files.push(promptHookCleanup);
 
-    // 3. Instructions — strip the legacy CodeGraph block if present.
-    files.push(removeInstructionsEntry(loc));
-
-    return { files };
+      // 3. Instructions — strip the legacy CodeGraph block if present.
+      files.push(removeInstructionsEntry(loc));
+    });
   }
 
   printConfig(loc: Location): string {

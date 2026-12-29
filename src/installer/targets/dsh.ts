@@ -34,12 +34,12 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { AgentTarget, DetectionResult, InstallOptions, Location, WriteResult } from './types';
+import { AgentTarget, DetectionResult, FileTrackingOptions, InstallOptions, Location, WriteResult } from './types';
 import {
   atomicWriteFileSync,
   configDirFromEnv,
   getMcpServerConfig,
-  installWithFileTracking,
+  writeWithFileTracking,
   joinText,
   removeEmptyConfigFile,
   removeInstructionsEntry,
@@ -250,7 +250,7 @@ function writePatch(): { file: FileResult; note?: string } {
  * profile's own), or emptied through a symbolic link. With comments left, it
  * becomes the empty list, because a comments-only file stops dsh from starting.
  */
-function removeFromPatch(file: string, mayDelete: boolean): { file: FileResult; note?: string } {
+function removeFromPatch(file: string, mayDelete: boolean, notes: string[]): { file: FileResult; note?: string } {
   const text = readLines(file);
   if (!hasServer(text.lines)) return { file: { path: file, action: 'not-found' } };
 
@@ -258,6 +258,7 @@ function removeFromPatch(file: string, mayDelete: boolean): { file: FileResult; 
   const note = hasServer(text.lines)
     ? `${file} sets CodeGraph's server in a form CodeGraph can't edit safely. Remove it from there yourself.`
     : undefined;
+  if (note) notes.push(note);
   if (!removed) return { file: { path: file, action: 'not-found' }, note };
 
   if (layoutOf(text.lines).kind === 'empty') {
@@ -293,7 +294,7 @@ class DshTarget implements AgentTarget {
     if (loc !== 'global') {
       return { files: [], notes: ['DeepSeek Harness keeps its config in $DSH_HOME; re-run with --location=global.'] };
     }
-    return installWithFileTracking(opts, (files) => {
+    return writeWithFileTracking(opts, (files) => {
       const patch = writePatch();
       files.push(patch.file);
       const notes = ['Start a new dsh session to pick up the MCP server, after a restart if dsh-hmr is off.'];
@@ -303,13 +304,27 @@ class DshTarget implements AgentTarget {
     });
   }
 
-  uninstall(loc: Location): WriteResult {
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
     if (loc !== 'global') return { files: [] };
-    const profiles = profilePatchPaths().map((file) => removeFromPatch(file, false));
-    const results = [removeFromPatch(homePatchPath(), true), ...profiles.filter((r) => r.file.action === 'removed' || r.note)];
-    const notes = results.flatMap((r) => (r.note ? [r.note] : []));
-    const files = [...results.map((r) => r.file), removeInstructionsEntry(instructionsPath())];
-    return notes.length > 0 ? { files, notes } : { files };
+    return writeWithFileTracking(opts, (files, notes) => {
+      for (const file of profilePatchPaths()) {
+        const profile = removeFromPatch(file, false, notes);
+        if (profile.file.action === 'removed' || profile.note) files.push(profile.file);
+      }
+      const home = removeFromPatch(homePatchPath(), true, notes);
+      files.push(home.file);
+
+      const instructions = removeInstructionsEntry(instructionsPath());
+      opts.reportUninstallProgress?.({ files: [...files, instructions], notes: [...notes] });
+      // Put the home config first in the usual display once every edit has finished.
+      files.pop();
+      files.unshift(home.file);
+      files.push(instructions);
+      if (home.note) {
+        notes.pop();
+        notes.unshift(home.note);
+      }
+    });
   }
 
   printConfig(loc: Location): string {

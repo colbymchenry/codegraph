@@ -12,7 +12,7 @@ import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import type { InstallOptions, WriteResult } from './types';
+import type { FileTrackingOptions, WriteResult } from './types';
 import {
   CODEGRAPH_INSTRUCTIONS_BLOCK,
   CODEGRAPH_SECTION_START,
@@ -328,7 +328,7 @@ function removeFileOrEmptyLink(filePath: string, emptied: string): 'removed' | '
 
 /** A config file can't be edited safely. */
 export class ConfigNotEditableError extends Error {
-  /** Files changed before the install reached the config it could not edit. */
+  /** Files changed before the operation reached the config it could not edit. */
   changedFiles?: WriteResult['files'];
 
   constructor(fileOrMessage: string, problem?: string) {
@@ -341,18 +341,23 @@ export class ConfigNotEditableError extends Error {
 }
 
 /**
- * Track file changes as they complete, so a later failure can report them
- * through the same path as any other error of its kind.
+ * Track file changes as they complete, so a later failure can report them.
+ * Append each result and any uninstall warnings before attempting the next edit.
  */
-export function installWithFileTracking(
-  opts: InstallOptions,
-  write: (files: WriteResult['files']) => string[] | void,
+export function writeWithFileTracking(
+  opts: FileTrackingOptions,
+  write: (files: WriteResult['files'], uninstallNotes: string[]) => string[] | void,
 ): WriteResult {
   const files: WriteResult['files'] = [];
+  const uninstallNotes: string[] = [];
   try {
-    const notes = write(files);
+    const notes = write(files, uninstallNotes) ?? (uninstallNotes.length > 0 ? uninstallNotes : undefined);
     return notes === undefined ? { files } : { files, notes };
   } catch (err) {
+    if (opts.reportUninstallProgress) {
+      opts.reportUninstallProgress({ files, notes: uninstallNotes });
+      throw err;
+    }
     const changedFiles = files.filter(({ action }) =>
       action === 'created' || action === 'updated' || action === 'removed',
     );

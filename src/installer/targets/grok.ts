@@ -24,11 +24,11 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { AgentTarget, DetectionResult, InstallOptions, Location, WriteResult } from './types';
+import { AgentTarget, DetectionResult, FileTrackingOptions, InstallOptions, Location, WriteResult } from './types';
 import {
   configDirFromEnv,
   getMcpServerConfig,
-  installWithFileTracking,
+  writeWithFileTracking,
   removeInstructionsEntry,
   upsertInstructionsEntry,
 } from './shared';
@@ -74,7 +74,7 @@ class GrokTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    return installWithFileTracking(opts, (files) => {
+    return writeWithFileTracking(opts, (files) => {
       const mcp = writeTomlTable(tomlConfigPath(loc), TOML_HEADER, buildCodegraphBlock(), { keepExisting: true });
       files.push(mcp.file);
       const notes = ['Start a new Grok session, or press r in /mcps, to pick up the MCP server.'];
@@ -85,10 +85,13 @@ class GrokTarget implements AgentTarget {
     });
   }
 
-  uninstall(loc: Location): WriteResult {
-    const mcp = deleteTomlTable(tomlConfigPath(loc), TOML_HEADER);
-    const files = [mcp.file, removeInstructionsEntry(instructionsPath(loc))];
-    return mcp.note ? { files, notes: [mcp.note] } : { files };
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files, notes) => {
+      const mcp = deleteTomlTable(tomlConfigPath(loc), TOML_HEADER);
+      files.push(mcp.file);
+      if (mcp.note) notes.push(mcp.note);
+      files.push(removeInstructionsEntry(instructionsPath(loc)));
+    });
   }
 
   printConfig(loc: Location): string {
