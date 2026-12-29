@@ -7,16 +7,17 @@ the [alex-pinkus/tree-sitter-swift](https://github.com/alex-pinkus/tree-sitter-s
 `docs/design/swift-kernel-port-checklist.md` §Grammar prep for why the
 tarball and not the tag) — with the patch in `tree-sitter-swift.patch`
 applied. The scanner includes upstream's fixes in `0c5444e4` and `40735af9`
-and two local changes for allocation failures and nested interpolation.
-The patch also changes two rules in `src/grammar.json`. The patched rules
-generate `src/parser.c`. Both the kernel's copy and the wasm are built from these
-sources.
+and local changes for allocation failures, nested interpolation and regex
+literals with multiple hashes.
+The patch also changes three rules in `src/grammar.json` and registers one
+existing token as external. Both the kernel and wasm use the resulting
+`src/parser.c` and the same scanner.
 
 | file | upstream sha256 | patched sha256 |
 |---|---|---|
-| `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | `88317a165007d85b979fa6856ca10696872fc6a9b891b894c5adc01ac8d64f4f` |
-| `src/grammar.json` (not vendored) | `d53a541b8aab32c84138a1be8360a9ad2f6e6a6823a79e69c7cc8b957ebbcdb1` | `80d2b795b9cffc4fc04ba90c2ad696ccaa5f54055959dd6d57fe45867fc76b0d` |
-| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `7d653e2bd0fc03f022f48fcbd929a59b41bc159f1f6fe73f9e51bec50caee122` |
+| `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | `7dfb4641179302c2f1781d476460fce8c6226730cfb22e430944a8c7c693e3dd` |
+| `src/grammar.json` (not vendored) | `d53a541b8aab32c84138a1be8360a9ad2f6e6a6823a79e69c7cc8b957ebbcdb1` | `436aba12abc5a92c5377615c5b1a7b45973fddf80342101a65f44a7878b8a08b` |
+| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `e2c5280807dd54a019c01fddef3c575344a4c15befa5e629abd96ee758294c83` |
 
 (sha256 of the files as the tarball ships them, LF line endings. The
 `tree_sitter/` headers and `LICENSE` are the tarball's, unchanged.)
@@ -40,7 +41,7 @@ call wrapper like `try` and `await`). Both engines handle them.
 
 ## What the patch fixes
 
-The patch makes four changes to `src/scanner.c` and two to the grammar rules.
+The patch makes five changes to `src/scanner.c` and three to the grammar rules.
 
 **The out-of-memory report** (CodeGraph's). 0.7.4's
 `tree_sitter_swift_external_scanner_create` reports a failed `calloc` with
@@ -54,7 +55,7 @@ copy carries the same patch so that both are built from one scanner.
 [`0c5444e4f179f34efda0ed2b35958cfabdacfe3d`](https://github.com/alex-pinkus/tree-sitter-swift/commit/0c5444e4f179f34efda0ed2b35958cfabdacfe3d),
 "Fix out-of-bounds read when a compiler directive ends the input",
 2026-10-10). That commit is the first after the 0.7.4 tag and is in no release
-yet; its hunk is the patch's second, byte for byte, comment included.
+yet. The patch keeps its code and comment verbatim.
 Upstream's message covers a file that ends right after `#if`, `#elseif`,
 `#else` or `#endif`. The same lines cover a NUL character in the text right
 after one of them, which is where the fault showed here. After a `#`, the scanner
@@ -113,6 +114,40 @@ line end and `/#`, which is taken with CRLF and refused with LF). The other
 pattern renumbers nearly every lexer state: its `parser.c` and wasm add 116,462
 bytes to the repository as a push sends them, against 34,688.
 
+**An extended regex whose pattern starts with a slash** (CodeGraph's).
+After the `#` of `#// a/#`, both the regex and a line comment start with
+`//`. The lexer accepted the regex at `/#` but could still accept a longer
+comment. A carriage return alone was enough, as was a space or a semicolon
+before more code. The comment took the rest of the line and the next method
+could disappear. Giving the entire regex token higher priority generated
+the same lexer because the pattern could itself keep reading past `/#`.
+
+The first alternative in `_extended_regex_literal` keeps the previous rule
+when the pattern starts with anything other than a slash. The second takes
+a run of slashes followed by groups of text and more slashes. Each group
+consumes a backslash together with the next character. An odd number of
+backslashes before `/#` therefore escapes the slash, and an even number
+leaves it to close the literal. A group cannot start with `#`, so the
+first unescaped `/#` ends the token. In `#//x\/#; let ghost = 18/#` the
+apparent declaration is part of the pattern. The third alternative accepts
+a pattern made entirely of slashes, such as `#///#`. Each pattern still
+needs at least one character. A real `//` after the literal still starts
+a comment.
+
+**Single-line regex literals with multiple hashes** (CodeGraph's).
+In `##//x/#; let ghost = 0/##`, the first `/#` is pattern text. Recovering
+at the second opening hash allowed that shorter delimiter to close the
+regex and exposed a spurious property. The scanner already counts opening
+hashes for raw strings. When two or more precede a slash, it reads up to
+the first unescaped slash followed by that many hashes, consuming each
+backslash with the next character. It stops at a line break or the end
+of the input if no delimiter matches. No count survives the token.
+
+The scanner returns the existing `_oneline_regex_literal` token, now also
+listed in `externals`. All 18 external scanner states that allow it also
+allow the raw string start. Bare regexes and literals with a single hash
+keep their existing lexer rules.
+
 **Raw strings with long delimiters** (upstream's commit `40735af9`).
 The scanner saves the open string's count of `#` as four bytes between
 tokens. Reading those bytes as signed `char` sign-extended any byte from
@@ -134,12 +169,14 @@ interpolation until an existing one closes.
 writes with tree-sitter-cli 0.25.10 from the patched `src/grammar.json`, with
 the tarball's first line kept (the CLI now names its version there). The same
 command on the tarball's own `src/grammar.json` writes the tarball's
-`src/parser.c`, that line aside. Against the tarball's file only the lexer
-differs, which has one state more, so that many states are numbered one higher,
-and the eleven parse actions for that opening token, which are marked not
-reusable. The mark has no effect here: the runtime looks at it only in a parse
-state whose external lexer state is 0, and none of the 17 states that take this
-token is one. No action itself differs.
+`src/parser.c`, that line aside. Compared with the tarball, the lexer has
+two more states, one for the carriage return that can open a multiline
+regex and one for an escape in a slash-leading regex. This renumbers many
+states. The eleven parse actions for the multiline opening token are marked
+as nonreusable. The runtime checks this mark only in a parse state whose
+external lexer state is 0, and none of the 17 states that take this token
+is one. No action itself differs. The external scanner tables also register
+the existing single-line token for literals with multiple hashes.
 
 ## Rebuild
 
@@ -147,6 +184,8 @@ token is one. No action itself differs.
 curl -sL https://crates.io/api/v1/crates/tree-sitter-swift/0.7.4/download -o ts-swift-0.7.4.crate
 tar xzf ts-swift-0.7.4.crate && cd tree-sitter-swift-0.7.4
 git apply /path/to/codegraph/docs/grammars/tree-sitter-swift.patch
+# Copy the original headers before the CLI replaces them.
+cp src/tree_sitter/*.h /path/to/codegraph/codegraph-kernel/grammars/swift/tree_sitter/
 # The crate tarball has no tree-sitter.json (metadata only, no effect on the
 # tables; the build takes the grammar's name from src/grammar.json): write one
 # naming the grammar `swift`, version 0.7.4. Then src/parser.c, its first line kept:
@@ -154,7 +193,6 @@ head -1 src/parser.c > first-line
 npx --package tree-sitter-cli@0.25.10 tree-sitter generate --abi 15 src/grammar.json
 { cat first-line; tail -n +2 src/parser.c; } > parser.c && mv parser.c src/parser.c
 cp src/parser.c src/scanner.c /path/to/codegraph/codegraph-kernel/grammars/swift/
-cp src/tree_sitter/*.h /path/to/codegraph/codegraph-kernel/grammars/swift/tree_sitter/
 # With emsdk 4.0.4 active (emsdk_env):
 npx --package tree-sitter-cli@0.25.10 tree-sitter build --wasm -o tree-sitter-swift.wasm .
 cp tree-sitter-swift.wasm /path/to/codegraph/src/extraction/wasm/
@@ -165,18 +203,26 @@ Then rebuild the kernel (`npm run build:kernel`) and run
 --lang swift --max-deferral 0.3` on a Swift repo: the wasm and the kernel must
 parse the same.
 
-The wasm is built with tree-sitter-cli 0.25.10 and emsdk 4.0.4 (the version
-pinned by the CLI's Docker fallback) on macOS (Apple silicon). Two builds of the
-current artifact produced the same 4,149,623 bytes, sha256
-`af8a1f4224ac17e944658c0a71a89c5b9705e6b8b7550cf1f140b2ac07cdfac5`.
+Two builds with tree-sitter-cli 0.25.10 and emsdk 4.0.4 on macOS (Apple
+silicon) produced identical C and wasm files. The wasm is 4,150,118 bytes,
+sha256 `58a07fe954a0876fae6437b0330b31c37d028438da8923c9def84faf65fd5346`.
+Adding the multi-hash scanner changed only the external token registration
+in `parser.c`. The earlier single-hash fix produced 4,149,738 bytes, sha256
+`7ac2272a9c41ae377eb6b21dd838865bb31c704d31d33d2918c504951ab46212`.
+The same tools reproduced the parser and wasm from before either change
+(4,149,623 bytes, sha256
+`af8a1f4224ac17e944658c0a71a89c5b9705e6b8b7550cf1f140b2ac07cdfac5`).
+The single-hash regex change affects only the generated lexer, which goes
+from 2,125 to 2,126 states.
+
 The preceding unsigned-byte fix without nested interpolation support produced
 4,149,392 bytes, sha256
 `f1e4474985749fbc0ebd8b0c594d838eaca0d076d03ebca0125dbbc7c19a16a9`.
 The same toolchain reproduces the artifact before the unsigned-byte fix byte for byte
 (4,149,386 bytes, sha256
 `e57c47cbfe511e55eded76b137e21437631d5aafccbe2d351a6080a1d3747dbc`).
-The raw-string fix changes only the external scanner. The generated
-`parser.c` matches the previous build byte for byte.
+The raw-string fix changed only the external scanner. Its generated
+`parser.c` matched the previous build byte for byte.
 
 The earlier CRLF regex change replaced a 4,149,243-byte wasm (sha256
 `15fc9924daac06916b9472e28b5e5a5082b7095ab9228fb7fede66d086fc345d`).
@@ -211,6 +257,16 @@ node kinds and flags, fields, supertypes, and next-state entries.
   lines as a field, a local and an argument, and literals on one line, LF
   against CRLF, with the kernel and without it, and no error in any of their
   trees. With the grammar before the regex rule seven of its twelve tests fail.
+- `__tests__/swift-regex-leading-slash.test.ts` checks the literal's exact
+  span, a clean tree and every declaration's line range with both readers.
+  It covers LF and CRLF, a following declaration or line comment and slashes
+  later in the pattern. The Swift compiler accepted all 90 single-hash inputs
+  and all 36 multi-hash inputs, including patterns with consecutive slashes
+  and a comment containing `/#`.
+  With one to six backslashes before `/#`, the tests also check that a
+  declaration inside the pattern stays out of the graph and one after the
+  closing delimiter stays in it. Multi-hash cases check that shorter
+  delimiters and escaped closing slashes stay inside the pattern.
 - `__tests__/swift-crlf-string-continuation.test.ts`: strings continued with a
   backslash, raw strings and the other escapes, LF against CRLF, with the kernel
   and without it, and no error in any of their trees. With the old grammar five
@@ -222,7 +278,8 @@ node kinds and flags, fields, supertypes, and next-state entries.
   same as before, with and without the kernel. With CRLF line endings 18 of the
   594 files had an error the LF text has not, and now none has; the graphs of
   SnapKit, swift-argument-parser and vapor are the same with LF and CRLF.
-- The trees did not move with the scanner's changes. Over every `.swift` file of Alamofire,
+- The earlier raw-string scanner changes preserved the trees. Over every
+  `.swift` file of Alamofire,
   IceCubesApp, GRDB.swift, swift-crypto, swift-composable-architecture,
   swift-protobuf and the Swift compiler's `test` folder, and the 10 such files
   of repositories of other languages, 4,426 files in all, 636 of them with an

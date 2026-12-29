@@ -4,7 +4,7 @@
 #include <string.h>
 #include <wctype.h>
 
-#define TOKEN_COUNT 34
+#define TOKEN_COUNT 35
 
 enum TokenType {
     BLOCK_COMMENT,
@@ -40,7 +40,8 @@ enum TokenType {
     DIRECTIVE_ELSEIF,
     DIRECTIVE_ELSE,
     DIRECTIVE_ENDIF,
-    FAKE_TRY_BANG
+    FAKE_TRY_BANG,
+    ONELINE_REGEX_LITERAL
 };
 
 #define OPERATOR_COUNT 20
@@ -968,6 +969,33 @@ static enum TokenType find_possible_compiler_directive(TSLexer *lexer) {
     return DIRECTIVE_SYMBOLS[full_match];
 }
 
+// The opening hashes have already been counted. A shorter run after a slash
+// belongs to the pattern. Consume escapes in pairs so an escaped slash cannot close it.
+static bool eat_multi_hash_regex(TSLexer *lexer, uint32_t hash_count) {
+    advance(lexer); // Opening slash
+    while (lexer->lookahead != '\0' && lexer->lookahead != '\n' && lexer->lookahead != '\r') {
+        int32_t c = lexer->lookahead;
+        advance(lexer);
+        if (c == '\\') {
+            if (lexer->lookahead == '\0' || lexer->lookahead == '\n' || lexer->lookahead == '\r') {
+                return false;
+            }
+            advance(lexer);
+        } else if (c == '/') {
+            uint32_t count = 0;
+            while (count < hash_count && lexer->lookahead == '#') {
+                advance(lexer);
+                count++;
+            }
+            if (count == hash_count) {
+                lexer->mark_end(lexer);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool eat_raw_str_part(
     struct ScannerState *state,
     TSLexer *lexer,
@@ -1000,6 +1028,9 @@ static bool eat_raw_str_part(
             lexer->mark_end(lexer);
             *symbol_result = find_possible_compiler_directive(lexer);
             return true;
+        } else if (lexer->lookahead == '/' && valid_symbols[ONELINE_REGEX_LITERAL]) {
+            *symbol_result = ONELINE_REGEX_LITERAL;
+            return eat_multi_hash_regex(lexer, hash_count);
         } else {
             return false;
         }

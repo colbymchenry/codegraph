@@ -28,9 +28,36 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
    Its continuation state restores the innermost count when the parser returns
    to that string.
 
+6. Stop a single-line extended regex whose body begins with a slash at the first unescaped /#.
+   Otherwise the two opening slashes also begin a line comment that can take everything
+   after the closing delimiter, even a carriage return. CodeGraph's own change.
+
+7. Scan single-line regex literals with two or more opening hashes as one token.
+   A shorter run after a slash stays in the pattern. The external scanner can emit
+   the existing _oneline_regex_literal token. CodeGraph's own change.
+
 --- a/src/scanner.c
 +++ b/src/scanner.c
-@@ -275,17 +275,15 @@
+@@ -4,7 +4,7 @@
+ #include <string.h>
+ #include <wctype.h>
+
+-#define TOKEN_COUNT 34
++#define TOKEN_COUNT 35
+
+ enum TokenType {
+     BLOCK_COMMENT,
+@@ -40,7 +40,8 @@
+     DIRECTIVE_ELSEIF,
+     DIRECTIVE_ELSE,
+     DIRECTIVE_ENDIF,
+-    FAKE_TRY_BANG
++    FAKE_TRY_BANG,
++    ONELINE_REGEX_LITERAL
+ };
+
+ #define OPERATOR_COUNT 20
+@@ -275,17 +276,15 @@
      STOP_PARSING_END_OF_FILE
  };
 
@@ -53,7 +80,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
  }
 
  void tree_sitter_swift_external_scanner_destroy(void *payload) {
-@@ -294,17 +292,24 @@
+@@ -294,17 +293,24 @@
 
  void tree_sitter_swift_external_scanner_reset(void *payload) {
      struct ScannerState *state = (struct ScannerState *)payload;
@@ -86,7 +113,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
  }
 
  void tree_sitter_swift_external_scanner_deserialize(
-@@ -312,18 +317,21 @@
+@@ -312,18 +318,21 @@
      const char *buffer,
      unsigned length
  ) {
@@ -117,7 +144,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
  }
 
  static void advance(TSLexer *lexer) {
-@@ -924,6 +932,11 @@
+@@ -924,6 +933,11 @@
              if (expected_char == '\0') {
                  full_match = dir_idx;
                  lexer->mark_end(lexer);
@@ -129,7 +156,40 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
              }
 
              if (expected_char != lexer->lookahead) {
-@@ -961,11 +974,17 @@
+@@ -955,17 +969,50 @@
+     return DIRECTIVE_SYMBOLS[full_match];
+ }
+
++// The opening hashes have already been counted. A shorter run after a slash
++// belongs to the pattern. Consume escapes in pairs so an escaped slash cannot close it.
++static bool eat_multi_hash_regex(TSLexer *lexer, uint32_t hash_count) {
++    advance(lexer); // Opening slash
++    while (lexer->lookahead != '\0' && lexer->lookahead != '\n' && lexer->lookahead != '\r') {
++        int32_t c = lexer->lookahead;
++        advance(lexer);
++        if (c == '\\') {
++            if (lexer->lookahead == '\0' || lexer->lookahead == '\n' || lexer->lookahead == '\r') {
++                return false;
++            }
++            advance(lexer);
++        } else if (c == '/') {
++            uint32_t count = 0;
++            while (count < hash_count && lexer->lookahead == '#') {
++                advance(lexer);
++                count++;
++            }
++            if (count == hash_count) {
++                lexer->mark_end(lexer);
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ static bool eat_raw_str_part(
+     struct ScannerState *state,
+     TSLexer *lexer,
      const bool *valid_symbols,
      enum TokenType *symbol_result
  ) {
@@ -150,7 +210,13 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
          while (lexer->lookahead == '#') {
              hash_count += 1;
              advance(lexer);
-@@ -984,14 +1003,6 @@
+@@ -981,17 +1028,12 @@
+             lexer->mark_end(lexer);
+             *symbol_result = find_possible_compiler_directive(lexer);
+             return true;
++        } else if (lexer->lookahead == '/' && valid_symbols[ONELINE_REGEX_LITERAL]) {
++            *symbol_result = ONELINE_REGEX_LITERAL;
++            return eat_multi_hash_regex(lexer, hash_count);
          } else {
              return false;
          }
@@ -165,7 +231,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
      }
 
      // We're in a state where anything other than `hash_count` hash symbols in a row should be eaten
-@@ -1031,14 +1042,21 @@
+@@ -1031,14 +1073,21 @@
          if (current_hash_count == hash_count) {
              if (last_char == '\\' && lexer->lookahead == '(') {
                  // Interpolation case! Don't consume those chars; they get saved for grammar.js.
@@ -200,6 +266,15 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
      },
      "multi_line_str_text": {
        "type": "PATTERN",
+@@ -1146,7 +1146,7 @@
+         },
+         {
+           "type": "PATTERN",
+-          "value": "\\/((\\/[^#])|[^\\n])+\\/#"
++          "value": "\\/([^/\\n]((\\/[^#])|[^\\n])*\\/|\\/+(([^/#\\\\\\n]|\\\\[^\\n])([^/\\\\\\n]|\\\\[^\\n])*\\/+)+|\\/\\/+)#"
+         }
+       ]
+     },
 @@ -1159,7 +1159,7 @@
          },
          {
@@ -209,3 +284,14 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
          },
          {
            "type": "PATTERN",
+@@ -12069,6 +12069,10 @@
+     {
+       "type": "SYMBOL",
+       "name": "_fake_try_bang"
++    },
++    {
++      "type": "SYMBOL",
++      "name": "_oneline_regex_literal"
+     }
+   ],
+   "inline": [
