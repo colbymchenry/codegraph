@@ -67,6 +67,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixes
 
 - Kotlin `super.m()`, `super<Type>.m()`, and `super@Outer.m()` calls now link to the nearest concrete ancestor implementation instead of dropping the link, pointing to the subclass's own override, or falling back to an unrelated class when the superclass is outside the project.
+- The fallback reader indexes deeply nested TypeScript and TSX declarations faster by reusing export checks.
 - Kotlin files with anonymous objects nested deeply in constructor arguments now index all the way to the end.
 - Deeply nested expressions at file scope no longer stop the fallback parser from indexing the rest of the file.
 - When functions share a line and the index records their full column ranges, Explore now shows dynamic calls under the correct function.
@@ -85,6 +86,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Reinstalling or refreshing CodeGraph preserves your custom server settings, and uninstalling it leaves the surrounding JSON intact.
 - `codegraph init` can retry after an early interruption without failing on a duplicate database entry.
 - CodeGraph's fallback reader now indexes deeply nested expressions without dropping calls or later declarations in the file.
+- CodeGraph's fallback reader now indexes deeply nested TypeScript functions and keeps their calls in the right scope.
 - Sync now refreshes links when configuration files used during parallel indexing change.
 - Suggestions for including ignored repositories treat question marks in folder names literally, so similarly named repositories stay excluded.
 - `codegraph index` preserves an existing database when it cannot verify the database or another process is writing to it.
