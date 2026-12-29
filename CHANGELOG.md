@@ -85,6 +85,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Reinstalling or refreshing CodeGraph preserves your custom server settings, and uninstalling it leaves the surrounding JSON intact.
 - `codegraph init` can retry after an early interruption without failing on a duplicate database entry.
 - CodeGraph's fallback reader now indexes deeply nested expressions without dropping calls or later declarations in the file.
+- CodeGraph's fallback reader now indexes deeply nested TypeScript functions and keeps their calls in the right scope.
 - Sync now refreshes links when configuration files used during parallel indexing change.
 - Suggestions for including ignored repositories treat question marks in folder names literally, so similarly named repositories stay excluded.
 - `codegraph index` preserves an existing database when it cannot verify the database or another process is writing to it.

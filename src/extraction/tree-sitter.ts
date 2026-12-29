@@ -921,6 +921,7 @@ interface PascalRoutineCandidate {
 }
 
 type PendingVisit =
+  | null // Leave the function scope after its queued body.
   | { node: SyntaxNode; parent?: SyntaxNode }
   | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] };
 
@@ -2503,7 +2504,7 @@ export class TreeSitterExtractor {
   /**
    * Extract a function
    */
-  private extractFunction(node: SyntaxNode, nameOverride?: string): void {
+  private extractFunction(node: SyntaxNode, nameOverride?: string, queueBody?: (body: SyntaxNode) => void): void {
     if (!this.extractor) return;
 
     // If the language provides getReceiverType and this function has a receiver
@@ -2622,6 +2623,11 @@ export class TreeSitterExtractor {
       ?? getChildByField(node, this.extractor.bodyField);
     this.visitParameterDefaults(node, body);
     if (body) {
+      if (queueBody) {
+        // The body walker will pop this scope after it finishes the body.
+        queueBody(body);
+        return;
+      }
       this.visitFunctionBody(body, funcNode.id);
     }
     this.nodeStack.pop();
@@ -8285,6 +8291,11 @@ export class TreeSitterExtractor {
     if (!this.extractor) return;
 
     const pending: PendingVisit[] = [{ node: body }];
+    const queueNamedBodies = this.language === 'typescript' || this.language === 'tsx';
+    const queueBody = queueNamedBodies ? (nestedBody: SyntaxNode): void => {
+      // Restore the enclosing scope before the next sibling.
+      pending.push(null, { node: nestedBody });
+    } : undefined;
     // Return children for the walk to visit when no structural handler owns them.
     const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): SyntaxNode[] | undefined => {
       const nodeType = node.type;
@@ -8517,11 +8528,11 @@ export class TreeSitterExtractor {
       // helpers). Anonymous arrows/expressions fall through to the default
       // recursion below, keeping their inner calls attributed to the enclosing
       // function: this bounds the new nodes to NAMED functions only (no explosion,
-      // no lost edges). extractFunction walks the nested body itself, so we return.
+      // no lost edges). extractFunction handles the nested body, so we return.
       if (this.extractor!.functionTypes.includes(nodeType)) {
         const nestedName = extractName(node, this.source, this.extractor!);
         if (nestedName && nestedName !== '<anonymous>') {
-          this.extractFunction(node);
+          this.extractFunction(node, undefined, queueBody);
           return;
         }
         // `const handleSubmit = useCallback(() => {…}, [deps])` — React's
@@ -8609,7 +8620,11 @@ export class TreeSitterExtractor {
     visit: (node: SyntaxNode, parent?: SyntaxNode) => SyntaxNode[] | undefined,
   ): void {
     while (pending.length > 0) {
-      const step = pending.pop()!;
+      const step = pending.pop();
+      if (!step) {
+        this.nodeStack.pop();
+        continue;
+      }
       const children = 'body' in step
         ? this.finishKotlinObjectLiteral(step.node, step.body, step.specs)
         : visit(step.node, step.parent);
