@@ -3964,7 +3964,7 @@ export class ExtractionOrchestrator {
           this.reattachCrossFileEdges(crossFileIncomingEdges, priorNodes, validNodes);
         }
       });
-      if (language === 'liquid' && /\.json$/i.test(filePath)) this.reindexedTemplates?.add(filePath);
+      if (language === 'liquid') this.reindexedTemplates?.add(filePath);
       return;
     }
 
@@ -4029,7 +4029,7 @@ export class ExtractionOrchestrator {
       generated,
     };
     this.queries.upsertFile(fileRecord);
-    if (language === 'liquid' && /\.json$/i.test(filePath)) this.reindexedTemplates?.add(filePath);
+    if (language === 'liquid') this.reindexedTemplates?.add(filePath);
   }
 
   /**
@@ -4430,40 +4430,47 @@ export class ExtractionOrchestrator {
       if (written.size > 0) {
         const owners = this.queries.getShopifyJsonOwners();
         const { classify, owner } = createShopifyJsonClassifier(this.rootDir);
+        const callers = this.queries.getLiquidImportingFiles([...written]);
         for (const file of written) {
-          if (classify(file) === undefined) continue;
+          if (/\.json$/i.test(file)) {
+            if (classify(file) === undefined) continue;
+          } else if (!callers.has(file)) {
+            owners.delete(file);
+            continue;
+          }
           const result = owner(file);
           if ('root' in result) owners.set(file, result.root);
           else owners.delete(file);
         }
-        this.saveShopifyJsonOwners(owners);
+        this.saveShopifyOwners(owners);
       }
     }
   }
 
-  /** Seed the owners used to resolve Liquid JSON in a fresh index. */
-  snapshotShopifyJsonOwners(): Map<string, string | null> {
+  /** Seed the owners used to resolve Liquid references in a fresh index. */
+  snapshotShopifyOwners(): Map<string, string | null> {
     const { classify, owner } = createShopifyJsonClassifier(this.rootDir);
     const owners = new Map<string, string | null>();
-    for (const filePath of this.queries.getFilePathsByLanguage('liquid')) {
-      if (classify(filePath) === undefined) continue;
+    const files = this.queries.getFilePathsByLanguage('liquid');
+    const callers = this.queries.getLiquidImportingFiles(files);
+    for (const filePath of files) {
+      if (/\.json$/i.test(filePath) ? classify(filePath) === undefined : !callers.has(filePath)) continue;
       const result = owner(filePath);
       if ('root' in result) owners.set(filePath, result.root);
     }
     return owners;
   }
 
-  saveShopifyJsonOwners(owners: Map<string, string | null>): void {
+  saveShopifyOwners(owners: Map<string, string | null>): void {
     this.queries.setShopifyJsonOwners(owners);
   }
 
-  private refreshShopifyJsonOwners(
+  private refreshShopifyOwners(
+    owners: Map<string, string | null>,
     observed: Map<string, string | null>,
     removed: string[],
     failed: string[],
   ): string[] {
-    if (observed.size === 0 && removed.length === 0) return [];
-    const owners = this.queries.getShopifyJsonOwners();
     let changed = false;
     const unavailable = new Set(failed);
     for (const file of removed) {
@@ -4486,7 +4493,7 @@ export class ExtractionOrchestrator {
     }
     // Re-queued refs are durable before recording the new owner. A stopped
     // sync leaves pending work for the next sync's recovery pass.
-    if (changed) this.saveShopifyJsonOwners(owners);
+    if (changed) this.saveShopifyOwners(owners);
     return reopen;
   }
 
@@ -4570,7 +4577,36 @@ export class ExtractionOrchestrator {
     const liquidOverride = overrides['.json'] === 'liquid';
     const { classify: classifyShopifyJson, owner: shopifyOwner } = createShopifyJsonClassifier(this.rootDir);
     const shopifyOwners = new Map<string, string | null>();
+    let indexedShopifyOwners: Map<string, string | null> | undefined;
+    const getIndexedShopifyOwners = () => indexedShopifyOwners ??= this.queries.getShopifyJsonOwners();
     const removedShopifyFiles: string[] = [];
+    type LiquidOwner = ReturnType<typeof shopifyOwner>;
+    const liquidOwnersToVerify = new Map<string, { owner: LiquidOwner; checkReadable?: string }>();
+    const applyLiquidOwner = (filePath: string, owner: LiquidOwner, checkReadable?: string): void => {
+      if ('failure' in owner) {
+        recordUnavailableFile(filePath, owner.failure);
+        return;
+      }
+      if (getIndexedShopifyOwners().get(filePath) === owner.root) return;
+      if (checkReadable !== undefined) {
+        // The stat fast path did not open the source. Keep its previous owner
+        // and references if it cannot be read, so a later sync can retry.
+        try {
+          fs.closeSync(fs.openSync(checkReadable, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)));
+        } catch (error) {
+          if (!isMissingPathError(error)) recordUnavailableFile(filePath, isPermissionDenied(error) ? 'denied' : 'unknown');
+          return;
+        }
+      }
+      shopifyOwners.set(filePath, owner.root);
+    };
+    const observeLiquidOwner = (filePath: string, checkReadable?: string): void => {
+      const owner = shopifyOwner(filePath);
+      const indexedOwner = getIndexedShopifyOwners().get(filePath);
+      if ('root' in owner && indexedOwner === owner.root) return;
+      if (indexedOwner === undefined) applyLiquidOwner(filePath, owner, checkReadable);
+      else liquidOwnersToVerify.set(filePath, { owner, checkReadable });
+    };
     const shopifyJson = new Map<string, ShopifyJsonClassification>();
     const isSource: typeof isSourceFile = (filePath, extensionOverrides) => {
       const classification = classifyShopifyJson(filePath);
@@ -4652,9 +4688,18 @@ export class ExtractionOrchestrator {
     }
     const currentSet = scopedFileStats ?? new Set(currentFiles);
     const trackedMap = new Map<string, FileRecord>();
+    const unknownLiquidFiles: string[] = [];
     for (const f of trackedFiles) {
       trackedMap.set(f.path, f);
+      // A recorded plain Liquid owner already identifies a caller. Look up
+      // imports only for other files, including those from older indexes.
+      if (f.language === 'liquid' && !/\.json$/i.test(f.path) && !getIndexedShopifyOwners().has(f.path)) {
+        unknownLiquidFiles.push(f.path);
+      }
     }
+    const unrecordedCallers = this.queries.getLiquidImportingFiles(unknownLiquidFiles);
+    const isLiquidCaller = (file: string) =>
+      unrecordedCallers.has(file) || (indexedShopifyOwners?.has(file) && !/\.json$/i.test(file));
 
     // Removals: tracked in the DB but no longer a present source file. Check the
     // filesystem directly — `scanDirectory` (via `git ls-files`) still lists a
@@ -4688,7 +4733,7 @@ export class ExtractionOrchestrator {
       trackedMap.delete(tracked.path);
       if (recovery.deferred.delete(tracked.path)) recovery.dirty = true;
       removedFilePaths.push(tracked.path);
-      if (tracked.language === 'liquid' && /\.json$/i.test(tracked.path)) removedShopifyFiles.push(tracked.path);
+      if (tracked.language === 'liquid') removedShopifyFiles.push(tracked.path);
       filesRemoved++;
     };
     // Only inspect an omitted indexed path when a scan denial covers it.
@@ -4810,7 +4855,10 @@ export class ExtractionOrchestrator {
           initialStat ??= fs.statSync(fullPath);
           unchanged = !initialStat.isDirectory() && initialStat.size === tracked.size &&
             Math.floor(initialStat.mtimeMs) === Math.floor(tracked.modifiedAt);
-          if (unchanged && !retrySynthesisInput) continue;
+          if (unchanged && !retrySynthesisInput) {
+            if (tracked.language === 'liquid' && isLiquidCaller(filePath)) observeLiquidOwner(filePath, fullPath);
+            continue;
+          }
         } catch (error) {
           logDebug('Skipping unstattable file during sync', { filePath, error: String(error) });
           if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
@@ -4858,6 +4906,21 @@ export class ExtractionOrchestrator {
         changedFilePaths.push(filePath);
         if (tracked.nodeCount === 0 && (tracked.errors?.length ?? 0) > 0) indexedFromSkip.push(filePath);
         filesModified++;
+      } else if (tracked.language === 'liquid' && isLiquidCaller(filePath)) {
+        observeLiquidOwner(filePath);
+      }
+    }
+
+    if (liquidOwnersToVerify.size > 0) {
+      // A stopped sync can remove a file's last import before saving owner
+      // metadata. Check changed or uncertain records before acting on them.
+      const callers = this.queries.getLiquidImportingFiles([...liquidOwnersToVerify.keys()]);
+      for (const [file, { owner, checkReadable }] of liquidOwnersToVerify) {
+        if (callers.has(file)) applyLiquidOwner(file, owner, checkReadable);
+        else removedShopifyFiles.push(file);
+        if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
       }
     }
 
@@ -4888,6 +4951,7 @@ export class ExtractionOrchestrator {
 
     // Index changed files
     const total = filesToIndex.length;
+    const reindexedLiquid: string[] = [];
     for (let i = 0; i < filesToIndex.length; i++) {
       const filePath = filesToIndex[i]!;
       onProgress?.({
@@ -4899,19 +4963,30 @@ export class ExtractionOrchestrator {
 
       const retryCaller = recovery.deferred.has(filePath);
       const result = await this.indexFile(filePath, shopifyLiquidJson(filePath), retryCaller);
-      if (result.errors.some(e => e.severity === 'error')) failedFilePaths.push(filePath);
+      const failed = result.errors.some(e => e.severity === 'error');
+      if (failed) failedFilePaths.push(filePath);
       else if (retryCaller && (result.nodes.length > 0 || result.errors.some(e => e.code === 'size_exceeded'))) {
         recovery.reconciled.add(filePath);
       }
       if (!hasGrammarLoadFailure(result.errors)) nodesUpdated += result.nodes.length; // else nothing was stored (#2335)
 
+      if (!failed && !/\.json$/i.test(filePath) &&
+        (isLiquidCaller(filePath) || detectLanguage(filePath, undefined, overrides) === 'liquid')) {
+        reindexedLiquid.push(filePath);
+      }
+
       const pause = backpressure?.();
       if (pause) await pause;
     }
 
-    const shopifyReopenedFiles = this.refreshShopifyJsonOwners(
-      shopifyOwners, removedShopifyFiles, failedFilePaths,
-    );
+    const reindexedCallers = this.queries.getLiquidImportingFiles(reindexedLiquid);
+    for (const file of reindexedLiquid) {
+      if (reindexedCallers.has(file)) applyLiquidOwner(file, shopifyOwner(file));
+      else if (isLiquidCaller(file)) removedShopifyFiles.push(file);
+    }
+    const shopifyReopenedFiles = shopifyOwners.size > 0 || removedShopifyFiles.length > 0
+      ? this.refreshShopifyOwners(getIndexedShopifyOwners(), shopifyOwners, removedShopifyFiles, failedFilePaths)
+      : [];
 
     for (const filePath of indexedFromSkip) {
       if ((this.queries.getFileByPath(filePath)?.nodeCount ?? 0) > 0) addedFilePaths.push(filePath);

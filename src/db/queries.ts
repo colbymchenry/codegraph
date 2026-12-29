@@ -5046,6 +5046,22 @@ export class QueryBuilder {
     return rows.map(({ path }) => path);
   }
 
+  /** Plain Liquid emits an import node for each literal section or snippet reference. */
+  getLiquidImportingFiles(filePaths: string[]): Set<string> {
+    const files = new Set<string>();
+    for (let i = 0; i < filePaths.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const rows = this.db.prepare(
+        `WITH paths(file_path) AS (VALUES ${chunk.map(() => '(?)').join(',')})
+         SELECT file_path FROM paths
+          WHERE EXISTS (SELECT 1 FROM nodes
+                         WHERE kind = 'import' AND file_path = paths.file_path AND language = 'liquid')`
+      ).all(...chunk) as Array<{ file_path: string }>;
+      for (const { file_path } of rows) files.add(file_path);
+    }
+    return files;
+  }
+
   /**
    * Get all distinct node names (lightweight — just name strings for pre-filtering)
    */
@@ -6404,6 +6420,7 @@ export class QueryBuilder {
   }
 
   getShopifyJsonOwners(): Map<string, string | null> {
+    // Keep the metadata key used before plain Liquid owners were recorded.
     const entries = safeJsonParse<unknown>(this.getMetadata('shopify_json_owners') ?? '[]', []);
     const owners = new Map<string, string | null>();
     if (Array.isArray(entries)) {
