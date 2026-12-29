@@ -980,7 +980,7 @@ export class TreeSitterExtractor {
   // (the #1093 crowd-out failure mode). Always empty outside C/C++.
   private namespacePrefix: string[] = [];
   // A C++ file whose tree has errors is walked in the scopes its braces
-  // open (see visitInCppBraceScope): the scan of them, null for every other
+  // open (see enterCppBraceScope): the scan of them, null for every other
   // file, and the class-like nodes extracted so far by the braces of their
   // bodies.
   private cppBraceScopes: CppBraceScopes | null = null;
@@ -1689,8 +1689,24 @@ export class TreeSitterExtractor {
    * Visit a node and extract information
    */
   private visitNode(node: SyntaxNode): void {
-    if (this.cppBraceScopes) this.visitInCppBraceScope(node, this.cppBraceScopes);
-    else this.dispatchNode(node);
+    // Generic descent keeps its own stack. Structural handlers can still
+    // call visitNode synchronously while their scopes are active.
+    const pending: (SyntaxNode | (() => void))[] = [node];
+    const braceScopes = this.cppBraceScopes;
+    while (pending.length > 0) {
+      const next = pending.pop()!;
+      if (typeof next === 'function') {
+        next();
+        continue;
+      }
+      if (braceScopes) pending.push(this.enterCppBraceScope(next, braceScopes));
+      const children = this.dispatchNode(next);
+      if (!children) continue;
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (child) pending.push(child);
+      }
+    }
   }
 
   /**
@@ -1706,7 +1722,7 @@ export class TreeSitterExtractor {
    * class scopes; inside a function (a local class's members) the walk's own
    * stack stands.
    */
-  private visitInCppBraceScope(node: SyntaxNode, scopes: CppBraceScopes): void {
+  private enterCppBraceScope(node: SyntaxNode, scopes: CppBraceScopes): () => void {
     const at = node.startIndex;
     const namespaces = this.namespacePrefix;
     this.namespacePrefix = scopes.namespacesAt(at);
@@ -1721,9 +1737,10 @@ export class TreeSitterExtractor {
         stack.push(...classes);
       }
     }
-    this.dispatchNode(node);
-    if (walked) stack.splice(base, stack.length - base, ...walked);
-    this.namespacePrefix = namespaces;
+    return () => {
+      if (walked) stack.splice(base, stack.length - base, ...walked);
+      this.namespacePrefix = namespaces;
+    };
   }
 
   /**
@@ -1738,7 +1755,7 @@ export class TreeSitterExtractor {
     return { endLine: end.line, endColumn: end.column };
   }
 
-  /** Open a class-like node's body as a scope for visitInCppBraceScope. */
+  /** Open a class-like node's body as a scope for enterCppBraceScope. */
   private openCppClassScope(node: Node, body: SyntaxNode | null | undefined): void {
     if (!body) return;
     const close = this.cppBraceScopes?.closeOf(body.startIndex);
@@ -1747,7 +1764,7 @@ export class TreeSitterExtractor {
     }
   }
 
-  private dispatchNode(node: SyntaxNode): void {
+  private dispatchNode(node: SyntaxNode): readonly (SyntaxNode | null)[] | undefined {
     if (!this.extractor) return;
 
     const nodeType = node.type;
@@ -2220,14 +2237,7 @@ export class TreeSitterExtractor {
     // the member, which is the more precise anchor: `Api::fetch → PageId` says
     // which member wants the type, where `Api → PageId` only said the file did.
 
-    // Visit children (unless the extract method already visited them)
-    if (!skipChildren) {
-      for (const child of node.namedChildren) {
-        if (child) {
-          this.visitNode(child);
-        }
-      }
-    }
+    return skipChildren ? undefined : node.namedChildren;
   }
 
   /**

@@ -15,7 +15,7 @@
  *
  * The braces are rarely what the parser misread, so the walker takes each
  * declaration's namespaces and enclosing classes from them instead
- * (TreeSitterExtractor.visitInCppBraceScope; mirrored in the kernel,
+ * (TreeSitterExtractor.enterCppBraceScope; mirrored in the kernel,
  * ccpp/mod.rs). The scan skips comments, string and character literals (raw
  * strings and digit separators too) and preprocessor lines. Each branch of an
  * `#if` is read from the braces open at the `#if`, and the scan continues
