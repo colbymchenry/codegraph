@@ -920,6 +920,19 @@ interface PascalRoutineCandidate {
   body?: SyntaxNode;
 }
 
+type PendingVisit =
+  | { node: SyntaxNode; parent?: SyntaxNode }
+  | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] };
+
+function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: SyntaxNode[]): void {
+  // Carry parents forward because reading node.parent walks from the tree root.
+  // Push in reverse so the depth-first walk visits siblings in source order.
+  for (let i = children.length - 1; i >= 0; i--) {
+    const node = children[i];
+    if (node) pending.push({ node, parent });
+  }
+}
+
 export class TreeSitterExtractor {
   /**
    * The node's prose, from either place it can live: a preceding comment
@@ -1764,7 +1777,7 @@ export class TreeSitterExtractor {
     }
   }
 
-  private dispatchNode(node: SyntaxNode): readonly (SyntaxNode | null)[] | undefined {
+  private dispatchNode(node: SyntaxNode, pending?: PendingVisit[]): SyntaxNode[] | undefined {
     if (!this.extractor) return;
 
     const nodeType = node.type;
@@ -2215,7 +2228,7 @@ export class TreeSitterExtractor {
     // Kotlin `object : Api.Listener { … }`: an anonymous class, as Java's
     // `new Api.Listener() { … }` is (extractKotlinObjectLiteral).
     else if (this.language === 'kotlin' && nodeType === 'object_literal' &&
-      this.extractKotlinObjectLiteral(node, (header) => this.visitNode(header))) {
+      this.extractKotlinObjectLiteral(node, pending)) {
       skipChildren = true;
     }
     // (Decorator handling lives inside the symbol-creating extractors
@@ -7763,13 +7776,25 @@ export class TreeSitterExtractor {
    * override inside is then reached through the interface it implements,
    * instead of standing as a local function of the code around it. The
    * header (a constructor's arguments, a `by` delegate) runs in the
-   * enclosing scope: `walkHeader` walks it there. False, with nothing done,
-   * for an object expression without a body.
+   * enclosing scope. False for an object expression without a body.
    */
-  private extractKotlinObjectLiteral(node: SyntaxNode, walkHeader: (header: SyntaxNode) => void): boolean {
-    const body = node.namedChildren.find((c: SyntaxNode) => c.type === 'class_body');
+  private extractKotlinObjectLiteral(node: SyntaxNode, pending?: PendingVisit[]): boolean {
+    const children = node.namedChildren;
+    const body = children.find((c) => c.type === 'class_body');
     if (!body) return false;
-    const specs = node.namedChildren.filter((c: SyntaxNode) => c.type === 'delegation_specifier');
+    const specs = children.filter((c) => c.type === 'delegation_specifier');
+
+    // Finish the object after its header. A constructor argument may itself
+    // be an object, so queue it on the same walk instead of recursing. Outside
+    // a function body the header needs the ordinary declaration visitor.
+    const work = pending ?? [];
+    work.push({ node, body, specs });
+    pushChildren(work, node, specs);
+    if (!pending) this.walkPending(work, (child) => this.dispatchNode(child, work));
+    return true;
+  }
+
+  private finishKotlinObjectLiteral(node: SyntaxNode, body: SyntaxNode, specs: SyntaxNode[]): SyntaxNode[] | undefined {
     const supertypes: Array<{ name: string; at: SyntaxNode; built: boolean }> = [];
     for (const spec of specs) {
       const holder = spec.namedChildren.find((c: SyntaxNode) => c.type === 'constructor_invocation' || c.type === 'explicit_delegation');
@@ -7783,7 +7808,6 @@ export class TreeSitterExtractor {
         });
       }
     }
-    for (const spec of specs) walkHeader(spec);
     // The class it builds (`object : Base(), Runnable`), else its first
     // supertype, names the object and is what the code around instantiates —
     // as written (`mockwebserver3.Dispatcher`, `Detector.Listener`), which
@@ -7801,10 +7825,7 @@ export class TreeSitterExtractor {
       });
     }
     const classNode = this.createNode('class', `<${shortName}$anon@${node.startPosition.row + 1}>`, node, {});
-    if (!classNode) {
-      for (const child of body.namedChildren) walkHeader(child);
-      return true;
-    }
+    if (!classNode) return body.namedChildren;
     for (const supertype of supertypes) {
       this.unresolvedReferences.push({
         fromNodeId: classNode.id,
@@ -7817,7 +7838,7 @@ export class TreeSitterExtractor {
     this.nodeStack.push(classNode.id);
     for (const child of body.namedChildren) this.visitNode(child);
     this.nodeStack.pop();
-    return true;
+    return undefined;
   }
 
   /**
@@ -8263,6 +8284,7 @@ export class TreeSitterExtractor {
   private visitFunctionBody(body: SyntaxNode, _functionId: string): void {
     if (!this.extractor) return;
 
+    const pending: PendingVisit[] = [{ node: body }];
     // Return children for the walk to visit when no structural handler owns them.
     const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): SyntaxNode[] | undefined => {
       const nodeType = node.type;
@@ -8485,7 +8507,7 @@ export class TreeSitterExtractor {
       // `new Listener() { … }` (extractKotlinObjectLiteral). Its header
       // (constructor arguments, a delegate) is still this body's code.
       if (this.language === 'kotlin' && nodeType === 'object_literal' &&
-        this.extractKotlinObjectLiteral(node, (header) => walk(header, node))) {
+        this.extractKotlinObjectLiteral(node, pending)) {
         return;
       }
 
@@ -8579,22 +8601,20 @@ export class TreeSitterExtractor {
       return node.namedChildren;
     };
 
-    const walk = (root: SyntaxNode, parent?: SyntaxNode): void => {
-      // Carry parents forward because reading node.parent walks from the tree root.
-      const pending: Array<{ node: SyntaxNode; parent?: SyntaxNode }> = [{ node: root, parent }];
-      while (pending.length > 0) {
-        const { node, parent } = pending.pop()!;
-        const children = visitForCallsAndStructure(node, parent);
-        if (!children) continue;
-        // Push in reverse so the depth-first walk visits siblings in source order.
-        for (let i = children.length - 1; i >= 0; i--) {
-          const child = children[i];
-          if (child) pending.push({ node: child, parent: node });
-        }
-      }
-    };
+    this.walkPending(pending, visitForCallsAndStructure);
+  }
 
-    walk(body);
+  private walkPending(
+    pending: PendingVisit[],
+    visit: (node: SyntaxNode, parent?: SyntaxNode) => SyntaxNode[] | undefined,
+  ): void {
+    while (pending.length > 0) {
+      const step = pending.pop()!;
+      const children = 'body' in step
+        ? this.finishKotlinObjectLiteral(step.node, step.body, step.specs)
+        : visit(step.node, step.parent);
+      if (children) pushChildren(pending, step.node, children);
+    }
   }
 
   /**

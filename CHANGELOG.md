@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Kotlin files with anonymous objects nested deeply in constructor arguments now index all the way to the end.
 - Deeply nested expressions at file scope no longer stop the fallback parser from indexing the rest of the file.
 - When functions share a line and the index records their full column ranges, Explore now shows dynamic calls under the correct function.
 - Explore no longer reports a dynamic call under the wrong function after its source file changes.
