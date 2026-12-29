@@ -60,13 +60,19 @@ function requireModule(callNode: SyntaxNode, source: string): string | null {
   return null;
 }
 
+// The native walker still flattens anonymous functions. Route possible
+// function values (including Luau generics and intervening comments) to wasm.
+export function mayHaveLuaFunctionValue(language: string, source: string): boolean {
+  return (language === 'lua' || language === 'luau') && /\bfunction\s*(?:[(<]|--)/.test(source);
+}
+
 export const luaExtractor: LanguageExtractor = {
   // function_declaration covers global (`function f`), table (`function t.f`),
   // method (`function t:m`), and local (`local function f`) forms — the form is
   // distinguished by the `name:` child (identifier / dot_index_expression /
   // method_index_expression) and a `local` token, not by separate node types.
   // Anonymous `function() ... end` (function_definition) has no name and is
-  // captured via its enclosing variable instead.
+  // handled by extractLuaFunctionValue, with an assignment name when available.
   functionTypes: ['function_declaration'],
   classTypes: [], // Lua has no classes/structs/interfaces/enums — tables are used for everything
   methodTypes: [],

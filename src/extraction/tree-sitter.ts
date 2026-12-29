@@ -43,6 +43,7 @@ import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
 import { cfmlQueryExpressions, maskCfmlQueryCommentHashes } from './cfml-interpolation';
 import { extractObjcpp } from './objcpp-extractor';
+import { mayHaveLuaFunctionValue } from './languages/lua';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { kernelMintedCppMacroMethods } from './kernel';
 import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
@@ -1932,6 +1933,11 @@ export class TreeSitterExtractor {
     // `window.App = {…}` / `App.utils = {…}`: the object's functions are the
     // path's members (#2300). Its whole subtree is handled there.
     if (nodeType === 'assignment_expression' && this.extractAssignedObjectOwner(node, true)) return;
+
+    if (nodeType === 'function_definition' && (this.language === 'lua' || this.language === 'luau')) {
+      this.extractLuaFunctionValue(node);
+      return;
+    }
 
     // Check for function declarations
     // For Python/Ruby, function_definition inside a class should be treated as method
@@ -4990,24 +4996,26 @@ export class TreeSitterExtractor {
       targets.forEach((nameNode, i) => {
         const valueNode = values[i];
         const target = this.luaAssignmentTarget(nameNode);
-        if (!target) return;
-
-        if (valueNode?.type === 'function_definition') {
+        if (target && valueNode?.type === 'function_definition') {
           this.extractLuaFunctionValue(valueNode, target.name, target.receiver, docstring);
           return;
         }
 
-        if (valueNode?.type === 'table_constructor') {
+        if (target && valueNode?.type === 'table_constructor') {
           this.extractLuaTableFunctions(valueNode, target.fullName);
+        } else if (valueNode) {
+          this.extractLuaCallbacks(valueNode);
         }
 
         // A dotted assignment updates a table member; it is not a standalone
         // variable node. Function-valued members were handled above.
-        if (target.receiver || node.type === 'assignment_statement') return;
+        if (!target || target.receiver || node.type === 'assignment_statement') return;
 
         const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
         this.createNode(kind, target.name, nameNode, { docstring, signature: initSignature, isExported });
       });
+      // Lua evaluates surplus expressions even when no variable receives them.
+      for (let i = targets.length; i < values.length; i++) this.extractLuaCallbacks(values[i]!);
     } else if (this.language === 'c' || this.language === 'objc') {
       // C and Objective-C: a `declaration` node's name nests inside the `declarator` field —
       // `init_declarator` (with value) or bare/pointer/array declarators (no
@@ -5141,10 +5149,10 @@ export class TreeSitterExtractor {
     return '';
   }
 
-  /** Extract an anonymous Lua function using the name supplied by its assignment target. */
+  /** Unbound callbacks need a distinct caller even when several share a line. */
   private extractLuaFunctionValue(
     node: SyntaxNode,
-    name: string,
+    name = `<anonymous@${node.startPosition.row + 1}:${node.startPosition.column + 1}>`,
     receiver?: string,
     docstring?: string
   ): void {
@@ -5162,20 +5170,29 @@ export class TreeSitterExtractor {
     this.nodeStack.pop();
   }
 
+  // The variable walker normally skips initializer expressions. A callback
+  // inside one (e.g. local h = register(function() ... end)) still owns its body.
+  private extractLuaCallbacks(value: SyntaxNode): void {
+    if (mayHaveLuaFunctionValue(this.language, getNodeText(value, this.source))) {
+      this.visitFunctionBody(value, '');
+    }
+  }
+
   /** Extract function-valued keyed fields from a Lua table, including nested tables. */
   private extractLuaTableFunctions(table: SyntaxNode, receiver: string): void {
     for (const field of table.namedChildren) {
       if (field.type !== 'field') continue;
       const nameNode = getChildByField(field, 'name');
       const valueNode = getChildByField(field, 'value');
-      if (!nameNode || !valueNode) continue;
+      if (!valueNode) continue;
       const bracketed = getNodeText(field, this.source).trimStart().startsWith('[');
-      const name = this.luaStaticFieldName(nameNode, bracketed);
-      if (!name) continue;
-      if (valueNode.type === 'function_definition') {
+      const name = nameNode && this.luaStaticFieldName(nameNode, bracketed);
+      if (name && valueNode.type === 'function_definition') {
         this.extractLuaFunctionValue(valueNode, name, receiver);
-      } else if (valueNode.type === 'table_constructor') {
+      } else if (name && valueNode.type === 'table_constructor') {
         this.extractLuaTableFunctions(valueNode, `${receiver}.${name}`);
+      } else {
+        this.extractLuaCallbacks(valueNode);
       }
     }
   }
@@ -8682,6 +8699,11 @@ export class TreeSitterExtractor {
         return;
       }
 
+      if (nodeType === 'function_definition' && (this.language === 'lua' || this.language === 'luau')) {
+        this.extractLuaFunctionValue(node);
+        return;
+      }
+
       // Nested NAMED functions inside a body — function declarations and named
       // function expressions like `.on('mount', function onmount(){})` — become
       // their own nodes so the graph can link to them (callback handlers, local
@@ -11253,7 +11275,9 @@ function extractWithGrammar(
   // its own macros define, never for an Objective-C++ file's C++ part.
   mintCppMacroMethods = false
 ): ExtractionResult {
-  const kernelResult = tryKernelExtract(filePath, source, language, undefined, mintCppMacroMethods);
+  const kernelResult = mayHaveLuaFunctionValue(language, source)
+    ? null
+    : tryKernelExtract(filePath, source, language, undefined, mintCppMacroMethods);
   if (kernelResult) return kernelResult;
   // A kernel-deferred file already paid the (offset-preserving) preParse
   // at the route point — reuse those bytes instead of blanking again.
