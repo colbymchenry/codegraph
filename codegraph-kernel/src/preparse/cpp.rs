@@ -1124,12 +1124,16 @@ fn annotation_name_at<T: Unit>(v: &[T], p: usize, prefix_only: bool) -> Option<u
     None
 }
 
-/// The first place at or after `from` where `UMETA`, `UPARAM` or
-/// `UE_DEPRECATED` is written (each looked for by its first two units
-/// together): the only places a match of the pattern, or of its first test,
-/// can start.
-fn next_annotation_name<T: Unit>(v: &[T], from: usize) -> Option<usize> {
-    [&b"UMETA"[..], b"UPARAM", b"UE_DEPRECATED"].iter().filter_map(|w| find_ascii(v, from, w)).min()
+/// The next annotation name's start and end. All three names start with
+/// `U`, so a single forward search can find candidates for any of them.
+fn next_annotation_name<T: Unit>(v: &[T], mut from: usize, prefix_only: bool) -> Option<(usize, usize)> {
+    while let Some(p) = find(v, from, |c| c == 0x55) {
+        if let Some(end) = annotation_name_at(v, p, prefix_only) {
+            return Some((p, end));
+        }
+        from = p + 1;
+    }
+    None
 }
 
 /// `blankCppInlineAnnotationMacros(source)` on the buffer: whether it changed
@@ -1141,32 +1145,20 @@ fn next_annotation_name<T: Unit>(v: &[T], from: usize) -> Option<usize> {
 /// does not close leaves the next to be looked for after its `(`. Matches
 /// are found before any write (the reference writes into a copy).
 pub fn blank_cpp_inline_annotation_macros<T: Unit>(v: &mut Vec<T>) -> bool {
-    let mut i = 0;
-    let mut hinted = false;
-    while let Some(k) = next_annotation_name(v, i) {
-        if annotation_name_at(v, k, true).is_some() {
-            hinted = true;
-            break;
-        }
-        i = k + 1;
-    }
-    if !hinted {
+    if next_annotation_name(v, 0, true).is_none() {
         return false;
     }
     with_raw_strings_masked(v, |v, _| {
         let mut spans = Vec::new();
+        let mut ends = MacroCallEnds::<true>::new(v.len());
         let mut li = 0;
-        while let Some(p) = next_annotation_name(v, li) {
-            let Some(e) = annotation_name_at(v, p, false) else {
-                li = p + 1;
-                continue;
-            };
+        while let Some((p, e)) = next_annotation_name(v, li, false) {
             let o = skip_space(v, e);
             if !is(v, o, b'(') {
                 li = p + 1;
                 continue;
             }
-            match balanced_call_end_at(v, o) {
+            match ends.after(v, o) {
                 Some(end) => {
                     spans.push((p, end));
                     li = end;

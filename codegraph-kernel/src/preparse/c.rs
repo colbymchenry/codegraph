@@ -453,7 +453,7 @@ pub fn blank_c_designated_macro_args<T: Unit>(v: &mut Vec<T>) -> bool {
         return false;
     }
     with_raw_strings_masked(v, |v, _| {
-        let n = v.len();
+        let mut ends = MacroCallEnds::<false>::new(v.len());
         let mut spans = Vec::new();
         let mut p = 0;
         loop {
@@ -463,18 +463,8 @@ pub fn blank_c_designated_macro_args<T: Unit>(v: &mut Vec<T>) -> bool {
                 let o = skip_space(v, skip_caps(v, s + 1));
                 if is(v, o, b'(') {
                     next_from = o + 1;
-                    let mut depth = 1i64;
-                    let mut i = o + 1;
-                    while i < n && depth > 0 {
-                        match v[i].u() {
-                            0x28 => depth += 1,
-                            0x29 => depth -= 1,
-                            _ => {}
-                        }
-                        i += 1;
-                    }
-                    if depth == 0 {
-                        let close = i - 1;
+                    if let Some(end) = ends.after(v, o) {
+                        let close = end - 1;
                         if holds_designator(v, o + 1, close) && is(v, skip_space(v, close + 1), b';') {
                             spans.push((o + 1, close));
                             next_from = close;
