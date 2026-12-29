@@ -4270,7 +4270,9 @@ export class ExtractionOrchestrator {
    * The edges go back to pending refs; returns the files they come from, whose
    * pending rows the caller resolves.
    */
-  resurrectTypeDependentEdges(touchedPaths: string[], changedFilePaths: string[]): string[] {
+  resurrectTypeDependentEdges(
+    touchedPaths: string[], changedFilePaths: string[], resolvePythonModule?: (source: string, importer: string) => string | null | undefined,
+  ): string[] {
     const touched = new Set(touchedPaths.filter((p) => TYPE_FROM_FILE.test(p)));
     if (touched.size === 0) return [];
     const alreadyFresh = new Set(changedFilePaths);
@@ -4278,10 +4280,30 @@ export class ExtractionOrchestrator {
     const edgeIds: number[] = [];
     const refs: UnresolvedReference[] = [];
     const files = new Set<string>();
+    const changedModules = new Set<string>();
+    if (resolvePythonModule) for (const file of touched) {
+      const parts = file.split('/');
+      const name = parts.pop();
+      if (name === '__init__.py' || name === '__init__.pyi') changedModules.add(parts.pop() ?? '');
+      else if (name && /\.pyi?$/.test(name)) changedModules.add(name.replace(/\.pyi?$/, ''));
+    }
+    const resolvedModules = new Map<string, boolean>();
+    const classImportNowUsesTouchedFile = (source: unknown, importer: string): boolean => {
+      if (!resolvePythonModule || typeof source !== 'string' || !changedModules.has(source.split('.').pop() ?? '')) return false;
+      const key = `${importer}\0${source}`;
+      let resolved = resolvedModules.get(key);
+      if (resolved === undefined) {
+        const target = resolvePythonModule(source, importer);
+        resolved = !!target && touched.has(target);
+        resolvedModules.set(key, resolved);
+      }
+      return resolved;
+    };
     for (const e of this.queries.getEdgesWithTypeFrom()) {
       if (alreadyFresh.has(e.sourceFilePath)) continue;
       const from = e.metadata?.typeFrom;
-      if (!Array.isArray(from) || !from.some((f) => typeof f === 'string' && touched.has(f))) continue;
+      if ((!Array.isArray(from) || !from.some((f) => typeof f === 'string' && touched.has(f))) &&
+        !classImportNowUsesTouchedFile(e.metadata?.missingClassImport, e.sourceFilePath)) continue;
       const ref = resurrectRefFromDroppedEdge(e);
       if (!ref) continue;
       edgeIds.push(e.edgeId);

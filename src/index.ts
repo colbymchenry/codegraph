@@ -1941,7 +1941,9 @@ export class CodeGraph {
           const touchedPy = touched.filter((p) => /\.pyi?$/.test(p));
           if (touched.length > 0) {
             const tTypes = Date.now();
-            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? []);
+            const { resolveModuleFile } = this.resolver.getResolutionContext();
+            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? [],
+              resolveModuleFile ? (source, importer) => resolveModuleFile(source, importer, 'python') : undefined);
             // CODEGRAPH_PY_ATTR_RETRY_CEILING overrides the candidate ceiling (tests).
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;
             const failed = touchedPy.length > 0 ? this.resolver.pythonAttrRetryCandidates(touchedPy, ceiling) : [];
