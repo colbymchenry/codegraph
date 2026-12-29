@@ -4157,17 +4157,32 @@ export class ExtractionOrchestrator {
     recovery.dirty = true;
   }
 
-  finishCallerRecovery(complete: boolean): void {
+  persistCallerRecovery(deniedFiles?: ReadonlySet<string>): void {
     const recovery = this.callerRecovery;
-    this.callerRecovery = undefined;
     if (!recovery) return;
-    if (complete) {
-      for (const file of recovery.reconciled) {
-        if (recovery.deferred.delete(file)) recovery.dirty = true;
+    if (deniedFiles) {
+      for (const file of deniedFiles) {
+        recovery.reconciled.delete(file);
+        this.deferCallerRebind(file);
       }
     }
-    if (recovery.dirty) {
-      this.queries.setMetadata(DEFERRED_CALLER_REBINDS, JSON.stringify([...recovery.deferred]));
+    if (!recovery.dirty) return;
+    this.queries.setMetadata(DEFERRED_CALLER_REBINDS, JSON.stringify([...recovery.deferred]));
+    recovery.dirty = false;
+  }
+
+  finishCallerRecovery(complete: boolean): void {
+    const recovery = this.callerRecovery;
+    if (!recovery) return;
+    try {
+      if (complete) {
+        for (const file of recovery.reconciled) {
+          if (recovery.deferred.delete(file)) recovery.dirty = true;
+        }
+      }
+      this.persistCallerRecovery();
+    } finally {
+      this.callerRecovery = undefined;
     }
   }
 
@@ -4284,10 +4299,15 @@ export class ExtractionOrchestrator {
    * conservatism as {@link resurrectStaleResolutionEdges}: an edge without a
    * refName stamp is never deleted.
    */
-  resurrectResolutionEdgesForLanguage(language: Language): number {
+  resurrectResolutionEdgesForLanguage(
+    language: Language,
+    rememberCallerEdge?: (filePath: string, ref: UnresolvedReference, edge: Edge) => void
+  ): number {
     return (
-      this.reopenEdges(this.queries.getResolutionEdgesBySourceLanguage(language)) +
-      this.queries.requeueFailedReferencesByLanguage(language)
+      this.reopenEdges(
+        this.queries.getResolutionEdgesBySourceLanguage(language),
+        RE_EXPORTING_LANGUAGES.has(language) ? rememberCallerEdge : undefined
+      ) + this.queries.requeueFailedReferencesByLanguage(language)
     );
   }
 
@@ -4351,12 +4371,16 @@ export class ExtractionOrchestrator {
     return [...moved.keys()];
   }
 
-  private reopenEdges(edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>): number {
+  private reopenEdges(
+    edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>,
+    rememberCallerEdge?: (filePath: string, ref: UnresolvedReference, edge: Edge) => void
+  ): number {
     const edgeIds: number[] = [];
     const refs: UnresolvedReference[] = [];
     for (const e of edges) {
       const ref = resurrectRefFromDroppedEdge(e);
       if (!ref) continue;
+      rememberCallerEdge?.(e.sourceFilePath, ref, e);
       edgeIds.push(e.edgeId);
       refs.push(ref);
     }
