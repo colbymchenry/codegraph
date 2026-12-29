@@ -60,6 +60,9 @@ typedef enum {
     HEREDOC_IN_LITERAL,
     HEREDOC_RESUMED,
     HEREDOC_AT_END_WORD,
+    HEREDOC_CONTINUED_AFTER_CHILD,
+    HEREDOC_ESCAPED_AFTER_CHILD,
+    HEREDOC_EXPRESSION_CONTINUED_AFTER_CHILD,
 } HeredocState;
 
 typedef enum {
@@ -209,9 +212,44 @@ static inline void deserialize(Scanner *scanner, const char *buffer, unsigned le
     assert(size == length);
 }
 
+// Pending children precede their started parent, in opener order. Siblings
+// of that parent remain behind it until its body ends.
+static inline uint32_t first_started_heredoc(const Scanner *scanner) {
+    uint32_t index = 0;
+    while (index < scanner->open_heredocs.size && scanner->open_heredocs.contents[index].state == HEREDOC_PENDING) {
+        index++;
+    }
+    return index;
+}
+
+static inline bool start_heredoc_body(Scanner *scanner, TSLexer *lexer) {
+    scanner->open_heredocs.contents[0].state = HEREDOC_NEW_BODY;
+    lexer->result_symbol = HEREDOC_BODY_START;
+    return true;
+}
+
+static inline bool at_line_ending(const TSLexer *lexer) {
+    return lexer->lookahead == '\n' || lexer->lookahead == '\r';
+}
+
+static inline bool scan_pending_heredoc_line(Scanner *scanner, TSLexer *lexer, TokenType content, bool has_content) {
+    // Keep the line ending available for a zero-width body start. A bare CR
+    // is literal text and does not start the child.
+    lexer->mark_end(lexer);
+    if (lexer->lookahead == '\r') {
+        advance(lexer);
+        if (lexer->lookahead != '\n') return false;
+    }
+    if (!has_content) return start_heredoc_body(scanner, lexer);
+    lexer->result_symbol = content;
+    return true;
+}
+
 static inline bool scan_whitespace(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
     bool heredoc_body_start_is_valid = scanner->open_heredocs.size > 0 && scanner->open_heredocs.contents[0].state == HEREDOC_PENDING &&
                                        valid_symbols[HEREDOC_BODY_START];
+    uint32_t parent_index = heredoc_body_start_is_valid ? first_started_heredoc(scanner) : scanner->open_heredocs.size;
+    bool nested_body_start_is_valid = parent_index < scanner->open_heredocs.size;
     bool crossed_newline = false;
 
     for (;;) {
@@ -227,19 +265,16 @@ static inline bool scan_whitespace(Scanner *scanner, TSLexer *lexer, const bool 
                 skip(scanner, lexer);
                 break;
             case '\r':
-                if (heredoc_body_start_is_valid) {
-                    lexer->result_symbol = HEREDOC_BODY_START;
-                    scanner->open_heredocs.contents[0].state = HEREDOC_NEW_BODY;
-                    return true;
-                } else {
-                    skip(scanner, lexer);
-                    break;
+                if (heredoc_body_start_is_valid && !nested_body_start_is_valid) {
+                    return start_heredoc_body(scanner, lexer);
                 }
+                // A nested opener in Ruby code can be followed by a bare
+                // carriage return before the actual line ending.
+                skip(scanner, lexer);
+                break;
             case '\n':
                 if (heredoc_body_start_is_valid) {
-                    lexer->result_symbol = HEREDOC_BODY_START;
-                    scanner->open_heredocs.contents[0].state = HEREDOC_NEW_BODY;
-                    return true;
+                    return start_heredoc_body(scanner, lexer);
                 } else if (!valid_symbols[NO_LINE_BREAK] && valid_symbols[LINE_BREAK] && !crossed_newline) {
                     lexer->mark_end(lexer);
                     advance(lexer);
@@ -249,9 +284,19 @@ static inline bool scan_whitespace(Scanner *scanner, TSLexer *lexer, const bool 
                 }
                 break;
             case '\\':
-                advance(lexer);
+                if (nested_body_start_is_valid) {
+                    skip(scanner, lexer);
+                } else {
+                    advance(lexer);
+                }
                 if (lexer->lookahead == '\r') {
                     skip(scanner, lexer);
+                }
+                // Ruby reads the child at this physical newline even
+                // when the surrounding expression continues.
+                if (nested_body_start_is_valid && lexer->lookahead == '\n') {
+                    scanner->open_heredocs.contents[parent_index].state = HEREDOC_EXPRESSION_CONTINUED_AFTER_CHILD;
+                    return start_heredoc_body(scanner, lexer);
                 }
                 if (iswspace(lexer->lookahead)) {
                     skip(scanner, lexer);
@@ -861,15 +906,35 @@ static inline bool scan_heredoc_continuation(Heredoc *heredoc, TSLexer *lexer, b
     return true;
 }
 
-static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer) {
-    Heredoc *heredoc = array_get(&scanner->open_heredocs, 0);
+static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+    uint32_t index = first_started_heredoc(scanner);
+    if (index == scanner->open_heredocs.size) index = 0;
+    Heredoc *heredoc = array_get(&scanner->open_heredocs, index);
+    bool can_start_child = index > 0 && valid_symbols[HEREDOC_BODY_START];
     size_t position_in_word = 0;
     // Body tokens can resume after an escape or interpolation in the middle of a line.
-    bool look_for_heredoc_end = heredoc->state == HEREDOC_AT_END_WORD;
+    bool look_for_heredoc_end = !can_start_child && heredoc->state == HEREDOC_AT_END_WORD;
     bool has_word = heredoc->word.size > 0;
     bool has_content = false;
 
+    if (index == 0 && at_line_ending(lexer) &&
+        (heredoc->state == HEREDOC_CONTINUED_AFTER_CHILD || heredoc->state == HEREDOC_ESCAPED_AFTER_CHILD)) {
+        bool control_escape = heredoc->state == HEREDOC_ESCAPED_AFTER_CHILD;
+        heredoc->state = HEREDOC_RESUMED;
+        // The last child's terminator substitutes for the escaped newline
+        // on its opener line. Resume without testing the next line as a
+        // fresh parent terminator.
+        if (scan_heredoc_continuation(heredoc, lexer, control_escape)) return true;
+    }
+
     for (;;) {
+        if (can_start_child && at_line_ending(lexer)) {
+            if (scan_pending_heredoc_line(scanner, lexer, HEREDOC_CONTENT, has_content)) return true;
+            has_content = true;
+            lexer->mark_end(lexer);
+            continue;
+        }
+
         if (has_word && position_in_word == heredoc->word.size) {
             if (!has_content) {
                 lexer->mark_end(lexer);
@@ -888,8 +953,21 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer) {
                     heredoc->state = HEREDOC_AT_END_WORD;
                     lexer->result_symbol = HEREDOC_CONTENT;
                 } else {
+                    if (index + 1 < scanner->open_heredocs.size) {
+                        Heredoc *next = array_get(&scanner->open_heredocs, index + 1);
+                        if (next->state == HEREDOC_EXPRESSION_CONTINUED_AFTER_CHILD) {
+                            // Carry the escaped newline through to the last
+                            // child. The expression can then resume without a
+                            // line-break token between its operands.
+                            next->state = HEREDOC_RESUMED;
+                            if (lexer->lookahead == '\n') {
+                                advance(lexer);
+                                lexer->mark_end(lexer);
+                            }
+                        }
+                    }
                     array_delete(&heredoc->word);
-                    array_erase(&scanner->open_heredocs, 0);
+                    array_erase(&scanner->open_heredocs, index);
                     lexer->result_symbol = HEREDOC_BODY_END;
                 }
                 return true;
@@ -906,7 +984,7 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer) {
                 lexer->result_symbol = HEREDOC_CONTENT;
             } else {
                 array_delete(&heredoc->word);
-                array_erase(&scanner->open_heredocs, 0);
+                array_erase(&scanner->open_heredocs, index);
                 lexer->result_symbol = HEREDOC_BODY_END;
             }
             return true;
@@ -933,6 +1011,10 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer) {
             look_for_heredoc_end = false;
 
             if (heredoc->allows_interpolation && lexer->lookahead == '\\') {
+                if (can_start_child && has_content) {
+                    lexer->result_symbol = HEREDOC_CONTENT;
+                    return true;
+                }
                 HeredocEscape prefix = HEREDOC_ESCAPE_SLASH;
                 advance(lexer);
                 bool control_escape = false;
@@ -943,8 +1025,17 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer) {
                     prefix = next;
                     advance(lexer);
                 }
-                if ((prefix == HEREDOC_ESCAPE_SLASH || prefix == HEREDOC_ESCAPE_OPERAND) &&
-                    scan_heredoc_continuation(heredoc, lexer, control_escape)) return true;
+                if (prefix == HEREDOC_ESCAPE_SLASH || prefix == HEREDOC_ESCAPE_OPERAND) {
+                    if (can_start_child) {
+                        if (at_line_ending(lexer) &&
+                            scan_pending_heredoc_line(scanner, lexer, HEREDOC_CONTENT, true)) {
+                            heredoc->state = control_escape ? HEREDOC_ESCAPED_AFTER_CHILD : HEREDOC_CONTINUED_AFTER_CHILD;
+                            return true;
+                        }
+                    } else if (scan_heredoc_continuation(heredoc, lexer, control_escape)) {
+                        return true;
+                    }
+                }
                 if (has_content) {
                     lexer->result_symbol = HEREDOC_CONTENT;
                     return true;
@@ -986,12 +1077,21 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer) {
     }
 }
 
-static inline bool scan_literal_content(Scanner *scanner, TSLexer *lexer) {
+static inline bool scan_literal_content(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
     Literal *literal = array_back(&scanner->literal_stack);
     bool has_content = false;
     bool stop_on_space = literal->type == SYMBOL_ARRAY_START || literal->type == STRING_ARRAY_START;
+    bool can_start_child = valid_symbols[HEREDOC_BODY_START] &&
+                           scanner->open_heredocs.size > 0 &&
+                           scanner->open_heredocs.contents[0].state == HEREDOC_PENDING &&
+                           first_started_heredoc(scanner) < scanner->open_heredocs.size;
 
     for (;;) {
+        if (can_start_child && at_line_ending(lexer)) {
+            if (scan_pending_heredoc_line(scanner, lexer, STRING_CONTENT, has_content)) return true;
+            has_content = true;
+            continue;
+        }
         if (stop_on_space && iswspace(lexer->lookahead)) {
             if (has_content) {
                 lexer->mark_end(lexer);
@@ -1044,10 +1144,18 @@ static inline bool scan_literal_content(Scanner *scanner, TSLexer *lexer) {
                     lexer->result_symbol = STRING_CONTENT;
                     return true;
                 }
+                if (can_start_child) {
+                    advance(lexer);
+                    return at_line_ending(lexer) && scan_pending_heredoc_line(scanner, lexer, STRING_CONTENT, true);
+                }
                 return false;
             }
             advance(lexer);
-            advance(lexer);
+            if (can_start_child && at_line_ending(lexer)) {
+                if (scan_pending_heredoc_line(scanner, lexer, STRING_CONTENT, true)) return true;
+            } else {
+                advance(lexer);
+            }
 
         } else if (lexer->eof(lexer)) {
             advance(lexer);
@@ -1067,10 +1175,10 @@ static inline bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symb
     // Contents of literals, which match any character except for some close delimiter
     if (!valid_symbols[STRING_START]) {
         if ((valid_symbols[STRING_CONTENT] || valid_symbols[STRING_END]) && scanner->literal_stack.size > 0) {
-            return scan_literal_content(scanner, lexer);
+            return scan_literal_content(scanner, lexer, valid_symbols);
         }
         if ((valid_symbols[HEREDOC_CONTENT] || valid_symbols[HEREDOC_BODY_END]) && scanner->open_heredocs.size > 0) {
-            return scan_heredoc_content(scanner, lexer);
+            return scan_heredoc_content(scanner, lexer, valid_symbols);
         }
     }
 
@@ -1287,7 +1395,7 @@ static inline bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symb
                 array_delete(&heredoc.word);
                 return false;
             }
-            array_push(&scanner->open_heredocs, heredoc);
+            array_insert(&scanner->open_heredocs, first_started_heredoc(scanner), heredoc);
             lexer->result_symbol = HEREDOC_START;
             return true;
         }
