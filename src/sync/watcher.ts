@@ -134,6 +134,14 @@ function isInotifyWatchExhaustion(err: unknown): boolean {
   return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOSPC';
 }
 
+/** The low byte of node:sqlite's extended result code is the primary code. */
+function isSqliteBusy(err: unknown): boolean {
+  const error = err as { code?: unknown; errcode?: unknown } | null | undefined;
+  return error?.code === 'ERR_SQLITE_ERROR'
+    && typeof error.errcode === 'number'
+    && (error.errcode & 0xff) === 5; // SQLITE_BUSY
+}
+
 /**
  * Native recursive `fs.watch` is only reliable on macOS and Windows; on Linux
  * (and AIX) it throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. We branch on this
@@ -1120,7 +1128,7 @@ export class FileWatcher {
       this.callHost('onSyncComplete', () => this.onSyncComplete?.(result));
     } catch (err) {
       if (!scoped) this.needsFullScan = true;
-      if (err instanceof LockUnavailableError) {
+      if (err instanceof LockUnavailableError || isSqliteBusy(err)) {
         this.lockRetryCount += 1;
         // Lock-failure no-op (another writer holds the lock). pendingFiles
         // stays intact and the `finally` block reschedules with backoff. Keep
