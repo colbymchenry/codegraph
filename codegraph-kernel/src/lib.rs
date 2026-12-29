@@ -63,6 +63,8 @@ mod panic_guard;
 mod parse_budget;
 mod php;
 mod preparse;
+#[cfg(target_os = "macos")]
+mod process_birth;
 mod resolve;
 mod rlang;
 mod ruby;
@@ -90,6 +92,16 @@ mod timing;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+
+/// Optional OS birth identity used to distinguish owners of a reused PID.
+#[cfg(target_os = "macos")]
+#[napi]
+pub fn process_birth_identity(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    process_birth::identity(pid)
+}
 
 // Windows: a failed C assertion (tree-sitter's runtime, a grammar's scanner)
 // prints to stderr and ends the process instead of opening a modal dialog

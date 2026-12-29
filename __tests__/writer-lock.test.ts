@@ -3,25 +3,36 @@
  * stale-dead-pid / live-holder refusal.
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'child_process';
+import { once } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { setTimeout as delay } from 'timers/promises';
 import { MCPEngine } from '../src/mcp/engine';
+import * as processBirth from '../src/mcp/process-birth';
 import {
   decodeWriterLockInfo,
   getWriterPidPath,
+  isRebuildInProgress,
+  isRebuildRunning,
   markWriterReady,
   readWriterLock,
+  rebuildBlocksFreshness,
   releaseWriterLock,
   tryAcquireWriterLock,
+  writerBlockingRebuild,
   writerLockHeldMessage,
 } from '../src/mcp/writer-lock';
 
 describe('writer lock (#1740)', () => {
   let dir: string;
   let holder: ChildProcess | null = null;
+  const birthAvailable = processBirth.readProcessBirth(process.pid) !== undefined;
+  const exampleBirth = process.platform === 'linux' ? 'linux:12345678-abcd-1234-9abc-123456789abc:4026531836:4026531834:1'
+    : process.platform === 'darwin' ? 'darwin:12345678-abcd-1234-9abc-123456789abc:1'
+    : 'win32:1';
 
   afterEach(() => {
     try { holder?.kill('SIGKILL'); } catch { /* already gone */ }
@@ -38,6 +49,213 @@ describe('writer lock (#1740)', () => {
     return dir;
   }
 
+  function observedBirth(pid: number): string {
+    const birth = processBirth.readProcessBirth(pid);
+    if (!birth) throw new Error(`Birth identity unavailable for fixture PID ${pid}`);
+    return birth;
+  }
+
+  async function withParkedChild<T>(check: (pid: number) => T): Promise<T> {
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    const closed = once(child, 'close');
+    try {
+      await once(child, 'spawn');
+      if (!child.pid) throw new Error('Failed to spawn an unrelated process');
+      return check(child.pid);
+    } finally {
+      child.stdin.end();
+      await closed;
+    }
+  }
+
+  it.runIf(birthAvailable)(
+    'clears a stale birth identity while its reused PID remains alive',
+    async () => {
+      const root = makeProject();
+      const earlierBirth = await withParkedChild(observedBirth);
+      // Leave a tick between the processes even on systems reporting coarse
+      // times. Model reuse by pairing the departed child's birth with the live PID.
+      await delay(30);
+      await withParkedChild((pid) => {
+        expect(observedBirth(pid)).not.toBe(earlierBirth);
+        const stale = JSON.stringify({ pid, mode: 'rebuild', startedAt: Date.now(), processBirth: earlierBirth });
+        const rebuild = getWriterPidPath(root, 'rebuild.pid');
+        fs.writeFileSync(rebuild, stale);
+        fs.writeFileSync(getWriterPidPath(root), stale);
+
+        expect.soft(isRebuildInProgress(root)).toBe(false);
+        expect.soft(rebuildBlocksFreshness(root)).toBe(false);
+        expect.soft(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('acquired');
+        fs.unlinkSync(rebuild);
+        expect.soft(isRebuildRunning(root)).toBe(false);
+        expect.soft(tryAcquireWriterLock(root, 'rebuild').kind).toBe('acquired');
+        expect(() => process.kill(pid, 0)).not.toThrow();
+      });
+    },
+  );
+
+  it.each([
+    birthAvailable ? 'matching' : 'unavailable installation',
+    'inaccessible', 'unavailable', 'unknown', 'malformed', 'legacy',
+  ] as const)(
+    'preserves a live rebuild with a %s birth identity',
+    async (identity) => {
+      const root = makeProject();
+      let departedBirth = exampleBirth;
+      if (birthAvailable && (identity === 'inaccessible' || identity === 'unavailable')) {
+        departedBirth = await withParkedChild(observedBirth);
+        await delay(30);
+      }
+      await withParkedChild((pid) => {
+        const liveBirth = birthAvailable ? observedBirth(pid) : exampleBirth;
+        if (birthAvailable && (identity === 'inaccessible' || identity === 'unavailable')) {
+          expect(liveBirth).not.toBe(departedBirth);
+        }
+        const birth = {
+          matching: liveBirth,
+          'unavailable installation': exampleBirth,
+          inaccessible: departedBirth,
+          unavailable: departedBirth,
+          unknown: 'unsupported-provider:123',
+          malformed: 123,
+          legacy: undefined,
+        }[identity];
+        const record = JSON.stringify({ pid, mode: 'rebuild', startedAt: 1, processBirth: birth });
+        const lock = getWriterPidPath(root, 'rebuild.pid');
+        fs.writeFileSync(lock, record);
+
+        const realKill = process.kill.bind(process);
+        const kill = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
+          if (identity === 'inaccessible' && target === pid && signal === 0) {
+            throw Object.assign(new Error('Process access denied'), { code: 'EPERM' });
+          }
+          return realKill(target, signal);
+        });
+        const readBirth = processBirth.readProcessBirth;
+        const verify = vi.spyOn(processBirth, 'readProcessBirth').mockImplementation((target) =>
+          identity === 'unavailable' && target === pid ? undefined : readBirth(target));
+        try {
+          expect(isRebuildInProgress(root)).toBe(true);
+          expect(isRebuildRunning(root)).toBe(true);
+          expect(rebuildBlocksFreshness(root)).toBe(true);
+          expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('taken');
+          expect(fs.readFileSync(lock, 'utf8')).toBe(record);
+          if (identity === 'inaccessible') expect(verify).not.toHaveBeenCalledWith(pid);
+        } finally {
+          verify.mockRestore();
+          kill.mockRestore();
+        }
+      });
+    },
+  );
+
+  const foreignDomains = process.platform === 'linux'
+    ? ['boot', 'PID namespace', 'time namespace'] as const : ['boot'] as const;
+  it.runIf(birthAvailable).each(foreignDomains)(
+    'preserves a live PID with a birth identity from a different %s',
+    async (domain) => {
+      const root = makeProject();
+      const lock = getWriterPidPath(root, 'rebuild.pid');
+      await withParkedChild((pid) => {
+        const fields = observedBirth(pid).split(':');
+        if (domain === 'boot') {
+          fields[1] = (fields[1].startsWith('a') ? 'b' : 'a') + fields[1].slice(1);
+        } else {
+          const index = domain === 'PID namespace' ? 2 : 3;
+          fields[index] = fields[index] === '1' ? '2' : '1';
+        }
+        const record = JSON.stringify({ pid, mode: 'rebuild', startedAt: 1, processBirth: fields.join(':') });
+        fs.writeFileSync(lock, record);
+
+        expect(isRebuildInProgress(root)).toBe(true);
+        expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('taken');
+        expect(fs.readFileSync(lock, 'utf8')).toBe(record);
+      });
+    },
+  );
+
+  it.runIf(process.platform === 'win32')('uses PID-only liveness when Windows has no birth provider', async () => {
+    const root = makeProject();
+    const acquired = tryAcquireWriterLock(root, 'direct');
+    expect(acquired).toMatchObject({ kind: 'acquired' });
+    expect(readWriterLock(root)?.processBirth).toBeUndefined();
+    releaseWriterLock(root);
+
+    await withParkedChild((pid) => {
+      const record = JSON.stringify({ pid, mode: 'direct', startedAt: 1 });
+      const lock = getWriterPidPath(root);
+      fs.writeFileSync(lock, record);
+      expect(tryAcquireWriterLock(root, 'rebuild').kind).toBe('taken');
+      expect(fs.readFileSync(lock, 'utf8')).toBe(record);
+    });
+  });
+
+  it.runIf(birthAvailable).each(['replaced record', 'unavailable verification'] as const)(
+    'preserves a writer when stale cleanup sees a %s under the guard',
+    async (change) => {
+      const root = makeProject();
+      const lock = getWriterPidPath(root);
+      const earlierBirth = await withParkedChild(observedBirth);
+      await delay(30);
+      await withParkedChild((pid) => {
+        const birth = observedBirth(pid);
+        expect(birth).not.toBe(earlierBirth);
+        const record = { pid, mode: 'direct', startedAt: 1 };
+        const stale = JSON.stringify({ ...record, processBirth: earlierBirth });
+        const live = JSON.stringify({ ...record, processBirth: birth });
+        fs.writeFileSync(lock, stale);
+        expect(writerBlockingRebuild(root)).toBeNull();
+        const readBirth = processBirth.readProcessBirth;
+        let probes = 0;
+        const verify = vi.spyOn(processBirth, 'readProcessBirth').mockImplementation((target) => {
+          if (target !== pid) return readBirth(target);
+          if (++probes === 1) {
+            if (change === 'replaced record') fs.writeFileSync(lock, live);
+            return birth;
+          }
+          return change === 'replaced record' ? birth : undefined;
+        });
+        try {
+          expect(tryAcquireWriterLock(root, 'rebuild').kind).toBe('taken');
+          expect(probes).toBeGreaterThanOrEqual(change === 'replaced record' ? 1 : 2);
+          expect(fs.readFileSync(lock, 'utf8')).toBe(change === 'replaced record' ? live : stale);
+        } finally {
+          verify.mockRestore();
+        }
+      });
+    },
+  );
+
+  it.runIf(birthAvailable)('replaces a stale lease even when it names the calling PID', async () => {
+    const root = makeProject();
+    const lock = getWriterPidPath(root);
+    const birth = observedBirth(process.pid);
+    await delay(30);
+    const foreignBirth = await withParkedChild(observedBirth);
+    expect(foreignBirth).not.toBe(birth);
+    const record = { pid: process.pid, mode: 'direct', startedAt: 1, processBirth: foreignBirth };
+    fs.writeFileSync(lock, JSON.stringify(record));
+
+    expect(tryAcquireWriterLock(root, 'rebuild')).toMatchObject({
+      kind: 'acquired',
+      info: { pid: process.pid, processBirth: birth, mode: 'rebuild' },
+    });
+  });
+
+  it('preserves an unverified record even when it names the calling PID', () => {
+    const root = makeProject();
+    const lock = getWriterPidPath(root);
+    const record = JSON.stringify({ pid: process.pid, mode: 'direct', startedAt: 1, processBirth: 123 });
+    fs.writeFileSync(lock, record);
+
+    expect(tryAcquireWriterLock(root, 'rebuild').kind).toBe('taken');
+    expect(markWriterReady(root)).toBe(false);
+    releaseWriterLock(root);
+    expect(fs.readFileSync(lock, 'utf8')).toBe(record);
+  });
+
   it('acquires and releases writer.pid', () => {
     const root = makeProject();
     const r = tryAcquireWriterLock(root, 'direct');
@@ -46,6 +264,7 @@ describe('writer lock (#1740)', () => {
     const info = decodeWriterLockInfo(fs.readFileSync(getWriterPidPath(root), 'utf8'));
     expect(info?.pid).toBe(process.pid);
     expect(info?.mode).toBe('direct');
+    expect(info?.processBirth).toBe(processBirth.readProcessBirth(process.pid));
     releaseWriterLock(root);
     expect(fs.existsSync(getWriterPidPath(root))).toBe(false);
   });

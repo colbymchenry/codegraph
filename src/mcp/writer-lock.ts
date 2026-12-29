@@ -19,19 +19,38 @@ import * as path from 'path';
 import { readRegularFileSync } from '../file-limits';
 import { getCodeGraphDir } from '../directory';
 import { FileLock, linkLockFile, releaseOwnedFileSync } from '../utils';
+import { processBirthDomain, readProcessBirth } from './process-birth';
 
-/** Signal-0 liveness (EPERM ⇒ alive). Local copy to avoid a daemon↔writer cycle. */
-function isProcessAlive(pid: number): boolean {
+type WriterOwner = 'current' | 'occupied' | 'stale';
+
+/** Signal-0 liveness, with a birth check only for comparable records. */
+function writerOwner(lock: WriterLockInfo): WriterOwner {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err: unknown) {
-    const e = err as NodeJS.ErrnoException;
-    if (e.code === 'EPERM') return true;
-    return false;
+    process.kill(lock.pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'stale' : 'occupied';
   }
+  if (lock.processBirth !== undefined) {
+    const domain = processBirthDomain(lock.processBirth);
+    if (!domain) return 'occupied';
+    const observed = readProcessBirth(lock.pid);
+    // Another boot or namespace, or an unavailable check, leaves ownership
+    // uncertain.
+    if (processBirthDomain(observed) !== domain) return 'occupied';
+    if (observed !== lock.processBirth) return 'stale';
+  }
+  return lock.pid === process.pid ? 'current' : 'occupied';
 }
 
+function isOwnWriterLock(lock: WriterLockInfo | null): lock is WriterLockInfo {
+  return lock !== null && lock.pid === process.pid && writerOwner(lock) === 'current';
+}
+
+function withOwnBirth(lock: WriterLockInfo): WriterLockInfo {
+  if (lock.pid !== process.pid || lock.processBirth !== undefined) return lock;
+  const processBirth = readProcessBirth(process.pid);
+  return processBirth === undefined ? lock : { ...lock, processBirth };
+}
 
 /** Absolute path to the writer pid lockfile for `projectRoot`. */
 export function getWriterPidPath(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): string {
@@ -46,6 +65,8 @@ export interface WriterLockInfo {
   /** `direct` | `daemon` | `fallback` — for actionable error text only. */
   mode: string;
   startedAt: number;
+  /** Optional OS identity. Null means a record supplied a malformed value. */
+  processBirth?: string | null;
   /** False until the MCP owner has finished its initial catch-up. */
   ready?: boolean;
 }
@@ -70,6 +91,9 @@ export function decodeWriterLockInfo(raw: string): WriterLockInfo | null {
       pid: parsed.pid,
       mode: parsed.mode,
       startedAt: typeof parsed.startedAt === 'number' ? parsed.startedAt : 0,
+      ...('processBirth' in parsed
+        ? { processBirth: typeof parsed.processBirth === 'string' ? parsed.processBirth : null }
+        : {}),
       ...(typeof parsed.ready === 'boolean' ? { ready: parsed.ready } : {}),
     };
   } catch {
@@ -79,7 +103,7 @@ export function decodeWriterLockInfo(raw: string): WriterLockInfo | null {
 
 /**
  * Atomically create `writer.pid` (link-into-place, O_EXCL fallback). If held
- * by a dead PID, clear and retry once. Does not steal from a live holder.
+ * by a dead owner, clear and retry once. Does not steal from a live holder.
  */
 export function tryAcquireWriterLock(
   projectRoot: string,
@@ -118,7 +142,7 @@ function claimWriterLock(
   const blockedByRemoval = (requireReadable = false): WriterAcquireResult | undefined => {
     try {
       const removal = readLockAt(rebuildPath, requireReadable);
-      if (removal?.mode === 'uninit' && isProcessAlive(removal.pid)) {
+      if (removal?.mode === 'uninit' && writerOwner(removal) !== 'stale') {
         return { kind: 'taken', existing: removal, pidPath };
       }
     } catch {
@@ -183,22 +207,17 @@ function readLockAt(file: string, requireReadable = false): WriterLockInfo | nul
 }
 
 function matchesLease(current: WriterLockInfo | null, expected: WriterLockInfo): boolean {
-  return current?.pid === expected.pid && current.mode === expected.mode && current.startedAt === expected.startedAt;
+  return current?.pid === expected.pid && current.mode === expected.mode && current.startedAt === expected.startedAt &&
+    current.processBirth === expected.processBirth;
 }
 
 function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: StaleWriterRetry): SlotAcquireResult {
-  const info: WriterLockInfo = {
-    pid: process.pid,
-    mode,
-    startedAt: Date.now(),
-    ready: false,
-  };
-
   const withSlotGuard = <T>(operation: () => T): T => writerSlot
     ? withWriterGuard(pidPath, operation)
     : new FileLock(`${pidPath}.break`).withLock(operation);
   const taken = (): WriterAcquireResult => ({ kind: 'taken', existing: readLockAt(pidPath), pidPath });
   const attempt = (): WriterAcquireResult => {
+    const info = withOwnBirth({ pid: process.pid, mode, startedAt: Date.now(), ready: false });
     const tmp = `${pidPath}.${process.pid}.tmp`;
     const record = encode(info);
     const acquired = (): WriterAcquireResult => ({ kind: 'acquired', pidPath, info });
@@ -224,49 +243,67 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: 
     }
   };
 
-  const result = attempt();
+  let result: WriterAcquireResult;
+  let attempted = false;
+  try {
+    // Existing legacy or opaque locks do not need an identity lookup. Only
+    // look up our birth when there is a slot we can try to publish into.
+    const raw = readRegularFileSync(pidPath, 'utf8', 4096);
+    result = { kind: 'taken', existing: decodeWriterLockInfo(raw), pidPath };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { kind: 'taken', existing: null, pidPath };
+    attempted = true;
+    result = attempt();
+  }
   if (result.kind === 'acquired') return result;
   const { existing } = result;
-  if (retry?.record && (!existing || existing.pid === process.pid)) return result;
-  if (existing?.pid === process.pid) {
-    // Same process already holds it (daemon acquired before engine watch).
+  const owner = existing ? writerOwner(existing) : 'stale';
+  // A retry may find a new lease published by this same process.
+  if (retry?.record && (!existing || owner === 'current')) return result;
+  if (existing && owner === 'current') {
+    // A daemon handover can finish while we verify our own process.
+    // The synchronous claim still competes for the slot. A waiting caller
+    // can reread it without loading a birth provider for a legacy lease.
+    if (writerSlot) {
+      const claim = retry || attempted ? taken() : attempt();
+      if (claim.kind === 'acquired' || !claim.existing || !matchesLease(claim.existing, existing)) return claim;
+      return { kind: 'reentered', pidPath, info: claim.existing };
+    }
     return { kind: 'reentered', pidPath, info: existing };
   }
-  if (existing && existing.pid > 0 && isProcessAlive(existing.pid)) return result;
+  if (owner === 'occupied') return result;
 
-  // Two readers can both see a dead writer. Serialize the recheck and unlink
+  // Two readers can both see a stale writer. Serialize the recheck and unlink
   // so a late reader cannot delete the winner's live record (#2979).
   try {
-    withSlotGuard(() => {
-      const entry = retry && existing ? statWriterEntry(pidPath) : undefined;
+    const cleared = withSlotGuard(() => {
+      const entry = existing ? statWriterEntry(pidPath) : undefined;
       const raw = readRegularFileSync(pidPath, 'utf8', 4096);
       const current = decodeWriterLockInfo(raw);
-      if (retry && existing) {
-        // A replacement can have the same PID or even identical bytes. Never
-        // carry permission to remove a record across a wait on that basis.
-        if (!entry?.isFile() || !matchesLease(current, existing) ||
-            (retry.record && (retry.record.raw !== raw || !isSameWriterEntry(entry, retry.record.entry)))) return;
-        try {
-          process.kill(existing.pid, 0);
-          return;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return;
-        }
-        if (!isSameWriterEntry(statWriterEntry(pidPath), entry)) return;
-        try {
-          fs.unlinkSync(pidPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'EBUSY') {
-            retry.record = { entry, raw };
-            retry.busy = true;
-          }
-        }
-      } else {
-        if (current && (current.pid !== existing?.pid || (current.pid > 0 && isProcessAlive(current.pid)))) return;
-        fs.unlinkSync(pidPath);
+      if (current && (!existing || !matchesLease(current, existing) || writerOwner(current) !== 'stale')) return false;
+      if (!current && existing) return false;
+      if (existing) {
+        // Checking a process can take time. A replacement file belongs to
+        // a new lease, even on the first attempt or with identical contents.
+        if (!entry?.isFile() || !isSameWriterEntry(statWriterEntry(pidPath), entry) ||
+            (retry?.record && (retry.record.raw !== raw || !isSameWriterEntry(entry, retry.record.entry)))) return false;
       }
+      try {
+        fs.unlinkSync(pidPath);
+      } catch (error) {
+        if (retry && entry && (error as NodeJS.ErrnoException).code === 'EBUSY') {
+          retry.record = { entry, raw };
+          retry.busy = true;
+          return false;
+        }
+        throw error;
+      }
+      return true;
     });
-  } catch { /* another contender is clearing it, or it is already gone */ }
+    if (!cleared) return taken();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return taken();
+  }
   return attempt();
 }
 
@@ -293,7 +330,7 @@ export function markWriterReady(projectRoot: string): boolean {
   const pidPath = getWriterPidPath(projectRoot);
   try {
     const info = readWriterLock(projectRoot);
-    if (!info || info.pid !== process.pid) return false;
+    if (!isOwnWriterLock(info)) return false;
     return publishWriterRecord(pidPath, 'ready', { ...info, ready: true },
       () => matchesLease(readLockAt(pidPath), info));
   } catch {
@@ -316,7 +353,8 @@ export function swapWriterLock(projectRoot: string, fromPid: number, next: Write
   try {
     const current = readLockAt(pidPath);
     if (!current || current.pid !== fromPid) return false;
-    return publishWriterRecord(pidPath, 'swap', next,
+    if (fromPid === process.pid && !isOwnWriterLock(current)) return false;
+    return publishWriterRecord(pidPath, 'swap', withOwnBirth(next),
       () => matchesLease(readLockAt(pidPath), current));
   } catch {
     return false;
@@ -540,7 +578,7 @@ function cancelReenteredWriterRelease(pidPath: string, lease: WriterLockInfo): b
 function releaseSlot(pidPath: string, expected?: WriterLockInfo): void {
   releaseOwnedFileSync(pidPath, () => {
     const info = readLockAt(pidPath);
-    return info?.pid === process.pid && (!expected || matchesLease(info, expected));
+    return isOwnWriterLock(info) && (!expected || matchesLease(info, expected));
   });
 }
 
@@ -555,7 +593,7 @@ function releaseWriterSlot(pidPath: string, expected?: WriterLockInfo): void {
     try {
       if (!isSameWriterEntry(statWriterEntry(pidPath), originalEntry)) return true;
       original ??= readLockAt(pidPath, true);
-      if (!original || original.pid !== process.pid || (expected && !matchesLease(original, expected))) return true;
+      if (!isOwnWriterLock(original) || (expected && !matchesLease(original, expected))) return true;
       const lease = original;
       withWriterGuard(pidPath, () => {
         if (isSameWriterEntry(statWriterEntry(pidPath), originalEntry) && matchesLease(readLockAt(pidPath, true), lease)) {
@@ -577,7 +615,7 @@ function releaseWriterSlot(pidPath: string, expected?: WriterLockInfo): void {
   }
 }
 
-/** Release if we still own the lock (pid match). */
+/** Release if this process still owns the lock. */
 export function releaseWriterLock(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): void {
   const pidPath = getWriterPidPath(projectRoot, lockName);
   if (lockName === 'writer.pid') releaseWriterSlot(pidPath);
@@ -602,7 +640,7 @@ export function holdIndexForRemoval(indexDir: string): () => void {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       holder = null;
     }
-    if (holder && isProcessAlive(holder.pid)) {
+    if (holder && writerOwner(holder) !== 'stale') {
       throw new Error(`CodeGraph writer PID ${holder.pid} is still running. Close it and retry.`);
     }
     return release;
@@ -640,7 +678,7 @@ function lockBlocksFreshness(directory: string, name: 'rebuild.pid' | 'writer.pi
     if (!lock || !Number.isSafeInteger(lock.pid) || lock.pid <= 0 || lock.pid > 0x7fffffff ||
         !lock.mode.trim() || !Number.isSafeInteger(lock.startedAt) || lock.startedAt <= 0) return true;
 
-    return (name === 'rebuild.pid' || lock.mode === 'rebuild') && isProcessAlive(lock.pid);
+    return (name === 'rebuild.pid' || lock.mode === 'rebuild') && writerOwner(lock) !== 'stale';
   } finally {
     fs.closeSync(fd);
   }
@@ -723,13 +761,13 @@ export function writerBlockingRebuild(root: string): WriterLockInfo | null {
   // A daemon is stopped by the rebuild; 'rebuild', 'cleanup' and 'handover'
   // are short-lived holders, not a server that stays.
   if (lock.mode !== 'direct' && lock.mode !== 'fallback') return null;
-  return lock.pid === process.pid || isProcessAlive(lock.pid) ? lock : null;
+  return writerOwner(lock) === 'stale' ? null : lock;
 }
 
 /** Whether another live process holds the project's rebuild lock (`codegraph index`, or a first `codegraph init`). */
 export function isRebuildInProgress(root: string): boolean {
   const lock = readWriterLock(root, 'rebuild.pid');
-  return !!lock && lock.mode !== 'uninit' && lock.pid !== process.pid && isProcessAlive(lock.pid);
+  return !!lock && lock.mode !== 'uninit' && writerOwner(lock) === 'occupied';
 }
 
 /**
@@ -742,7 +780,7 @@ export function isRebuildInProgress(root: string): boolean {
 export function isRebuildRunning(root: string): boolean {
   if (isRebuildInProgress(root)) return true;
   const writer = readWriterLock(root);
-  return !!writer && writer.mode === 'rebuild' && writer.pid !== process.pid && isProcessAlive(writer.pid);
+  return !!writer && writer.mode === 'rebuild' && writerOwner(writer) === 'occupied';
 }
 
 /**
