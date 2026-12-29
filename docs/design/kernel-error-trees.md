@@ -484,7 +484,7 @@ policy requires:
 | `All` | a scanner that asks the platform nothing, or answers from the wasm runtime's tables | the same |
 
 Scanners that ask the platform nothing: c, go, java, pascal, python, erlang,
-nix, objc, solidity. Answered from the wasm runtime's tables (`cg_wctype.h`):
+nix, objc, solidity, gdscript. Answered from the wasm runtime's tables (`cg_wctype.h`):
 cobol, cfscript, cfquery. Every other grammar asks the platform: typescript,
 tsx, javascript, jsx, arkts, cpp, csharp, ruby, php, rust, r, luau, and the
 vendored dart, kotlin, lua, scala, swift, terraform, vbnet. Those can take
@@ -492,7 +492,7 @@ vendored dart, kotlin, lua, scala, swift, terraform, vbnet. Those can take
 
 ### What still defers
 
-Every one of the 31 language ids is on `All` or `Ascii`. `Defer` is the
+Every one of the 32 language ids is on `All` or `Ascii`. `Defer` is the
 table's last arm, the policy of an id the table does not know (a language
 added to the kernel later starts there), and a policy the test-support
 override can set: section 3 of `kernel-error-tree-parity.test.ts` puts each
@@ -5907,6 +5907,61 @@ the same way), and on one repository of each language landed before (29 ids in
 before), and the reference's own totals are macOS's in every sweep macOS ran.
 The full suite: 1,037 files passed and 2 skipped, 14,578 tests passed, 0
 failed. Speed was not measured on Linux.
+
+## GDScript (policy `All`)
+
+tree-sitter-gdscript's scanner (indentation, newlines, strings and the
+bracket state) compares the lexer's characters with ASCII and asks the
+platform nothing, and its identifier characters come from a table in
+parser.c, so its UTF-16 tree is the reference's for every text. GDScript was
+added to the kernel on `All` from the start: the walker was written against
+`languages/gdscript.ts` and every path of `tree-sitter.ts` and
+`tree-sitter-helpers.ts` a GDScript node reaches, each of them with the
+reference's fallbacks, so no shape needed a change once the policy was set.
+The grammar lets a function body hold any statement a script holds, so the
+body walk's nested `function_definition` (a function of its own) and
+`class_definition` (the generic `extractClass`) are reachable on clean trees
+too; both are ported.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; the script's class is a symbol, named by the file, so only a path that names it with nothing (`/`) is left without one | `extract` | the same | none |
+| a declaration named by a zero-width MISSING node (`class :`, `func (`, `signal s(`, `var`) | `createNode` returns null for an empty name; a class definition without a `name` field makes nothing and walks nothing | `createNode`, the `class_definition` hook | the same | none |
+| a `function_definition` or `class_definition` in a body without a name | `extractName`: the `name` field's text (empty: no node, and a body function is then walked as any node), else the first identifier-like child, else `<anonymous>` | `visitFunctionBody`, `extractFunction`, `extractClass` | the same | none |
+| `extends`, `class_name`, a quoted `extends` path cut short | the literal's value only when the whole text is one (`stringValue`), else the type's text with a leading quoted run unquoted | `baseName` | the same | none |
+| calls, attributes and node paths with a missing callee, receiver or argument (`super(`, `self.call_deferred(`, `$`, `Bullet.new(`) | each test of `expression` reads what is there: an empty or absent text is no name | `expression`, `receiverName`, `callableMethod` | the same | none |
+| accessors, enums and initializers that never close | walked as the hook walks them; an enum member without a `left` field makes nothing | the member and enum hooks | the same | none |
+| annotations before a declaration, broken (`@`, `@tool(`) | `annotation` siblings decorate the next function or body class, nearest first; the docstring steps over them | `extractDecoratorsFor`, `getPrecedingDocstring` | the same | none |
+| an `ERROR` child anywhere | recursed into like any node; the hook runs on every node the declaration walk meets, `visitBodyNode` on every node of a body | `dispatchNode`, `visitFunctionBody` | the same | none |
+| characters outside ASCII, U+FEFF and U+0085 beside an error | `trim()` and `\s` are JavaScript's | `addNodePathRef`, `getPrecedingDocstring`, `extractDecoratorsFor` | `js_trim`, `is_js_space` | none |
+
+Shapes left deferring: none. No GDScript file defers for a parse error; a
+file nested past the thread's stack defers as in every language (the depth
+guard).
+
+### Results for GDScript
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang gdscript`): Lorien
+(`17e32227`) 50 files, Pixelorama (`3bfdc273`) 249 (1 with an error tree),
+godot-demo-projects (`b761b4cd`) 461 (2): every file compared, none deferred,
+0 differences, 0 kernel failures.
+
+**Parity, damaged and scrambled code** (the same 760 files): `--damage 15
+--scramble 70` with seeds 101 and 202, 22,800 damaged and 106,400 scrambled
+texts (130,720 compares with the files as written), 114,463 on a tree with an
+error; earlier rounds with seeds 11 and 23 (the fixtures included, 20,742
+compares, 13,869 on a tree with an error): 0 differences, 0 kernel failures,
+0 timeouts. Hand-built shapes (the table above): 0 differences. The crash
+check (the walker and the Godot resource reader fed cut and damaged GDScript,
+scene and resource files and TypeScript files, through `extractFile` and
+`extractDocument`): 17,480 cases, 0 crashes, 0 errors that were neither
+`defer:` nor `timeout:` (7 depth-guard deferrals, all on copies of one Godot
+theme resource read as GDScript, and 3 `negative-column` documents).
+
+**Graphs:** full-init dumps (`scripts/dump-graph.mjs`) with the kernel and
+with `CODEGRAPH_KERNEL=0` byte-identical on all three projects.
 
 ## The recipe: moving one more language off `Defer`
 

@@ -42,6 +42,7 @@ import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
 import { extractObjcpp } from './objcpp-extractor';
+import { GodotResourceExtractor } from './godot-resource-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { kernelMintedCppMacroMethods } from './kernel';
 import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
@@ -2679,12 +2680,12 @@ export class TreeSitterExtractor {
    * Each default, and a computed key in a destructured parameter, is walked as
    * the body is, with the same scope on the stack, so its calls and `new`
    * attribute to the function. The names a parameter binds and its type
-   * annotation are not walked. TS/JS only: elsewhere a default may run once,
-   * when the definition does (Python). A function with no body never runs.
-   * Mirrored in the kernel (tsjs/extractors.rs visit_parameter_defaults).
+   * annotation are not walked. TS/JS and GDScript only: elsewhere a default may
+   * run once, when the definition does (Python). A function with no body never
+   * runs. Mirrored in the kernel for TS/JS (tsjs/extractors.rs visit_parameter_defaults).
    */
   private visitParameterDefaults(fn: SyntaxNode, body: SyntaxNode | null | undefined): void {
-    if (!body || !TS_JS_CHAIN_LANGUAGES.has(this.language)) return;
+    if (!body || (!TS_JS_CHAIN_LANGUAGES.has(this.language) && this.language !== 'gdscript')) return;
     // A class field holds its function: `onPick = (item = first()) => {…}`.
     const owner = fn.type === 'public_field_definition' || fn.type === 'field_definition' ? body.parent : fn;
     const params = owner ? getChildByField(owner, 'parameters') : null;
@@ -2725,6 +2726,15 @@ export class TreeSitterExtractor {
         if (value) this.visitPatternDefaults(value);
         return;
       }
+      // GDScript: `func f(a = make(), b := Wall.new(), c: int = 1)`.
+      case 'parameters':
+        if (this.language !== 'gdscript') return;
+        for (const child of node.namedChildren) {
+          const value = child.type === 'default_parameter' || child.type === 'typed_default_parameter'
+            ? getChildByField(child, 'value') : null;
+          if (value) this.visitFunctionBody(value, '');
+        }
+        return;
     }
   }
 
@@ -8274,6 +8284,13 @@ export class TreeSitterExtractor {
       if (nodeType === 'variable_declarator' && this.extractLocalObjectOwner(node)) return;
       if (nodeType === 'assignment_expression' && this.extractAssignedObjectOwner(node, false)) return;
 
+      // Language-specific body hook (see LanguageExtractor.visitBodyNode):
+      // a claimed node skips the generic call/instantiation handling below;
+      // its children are still walked.
+      const bodyHandled = this.extractor!.visitBodyNode
+        ? this.extractor!.visitBodyNode(node, this.makeExtractorContext())
+        : false;
+
       // Rocket route-registration macros (`routes![…]` / `catchers![…]`): the
       // handler paths live in a raw token tree the call walker can't see. So
       // do the calls in an expression macro's arguments (`format!`, #3251).
@@ -8292,7 +8309,9 @@ export class TreeSitterExtractor {
         this.extractImport(node);
       }
 
-      if (this.extractor!.callTypes.includes(nodeType)) {
+      if (bodyHandled) {
+        // claimed by the language hook — no generic handling
+      } else if (this.extractor!.callTypes.includes(nodeType)) {
         this.extractCall(node);
       } else if (INSTANTIATION_KINDS.has(nodeType) || this.isVbnetConstructorShapedArrayCreation(node)) {
         // `new Foo()` inside a function body — emit an `instantiates`
@@ -11074,6 +11093,13 @@ export function extractFromSource(
     // LiquidExtractor otherwise, the reference and the fallback when the
     // kernel defers.
     result = tryKernelExtract(filePath, source, 'liquid') ?? new LiquidExtractor(filePath, source).extract();
+  } else if (detectedLanguage === 'godot_resource') {
+    // Use custom extractor for Godot text scenes/resources (.tscn/.tres/project.godot):
+    // scene nodes, script attachments and signal connections. Read whole by
+    // the native kernel where it routes (a document of kind `godot_resource`,
+    // kernel/index.ts), and by the GodotResourceExtractor otherwise, the
+    // reference and the fallback when the kernel defers.
+    result = tryKernelExtract(filePath, source, 'godot_resource') ?? new GodotResourceExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'razor') {
     // ASP.NET Razor (.cshtml) / Blazor (.razor) markup: read whole by the
     // native kernel where it routes (a document, kernel/index.ts), and by the

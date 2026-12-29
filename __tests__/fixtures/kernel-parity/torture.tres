@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="ItemData" load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://items/item_data.gd" id="1_item"]
+[ext_resource type="Texture2D" path="res://items/sword.png" id="2"]
+
+[sub_resource type="AtlasTexture" id="AtlasTexture_x"]
+atlas = ExtResource("2")
+region = Rect2(0, 0, 16, 16)
+
+[resource]
+script = ExtResource("1_item")
+name = "Sword"
+description = "A sharp \"blade\" with [b]bold[/b]
+spanning lines
+[resource]
+done"
+icon = SubResource("AtlasTexture_x")
+next = "res://items/shield.tres"
+alt = 'res://items/alt.tres'

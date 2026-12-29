@@ -1,0 +1,32 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; "since the parameters" that go here are not all obvious.
+
+config_version=5
+
+[application]
+
+config/name="Torture"
+run/main_scene="res://main.tscn"
+config/icon="res://icon.svg"
+config/description="A multi-line
+[autoload]
+not a section"
+
+[autoload]
+
+GameState="*res://autoload/game_state.gd"
+Events="*res://autoload/events.tscn"
+Disabled="res://autoload/disabled.gd"
+UidLoad="*uid://abc123"
+
+[input]
+
+jump={
+"deadzone": 0.5,
+"events": []
+}
+
+[rendering]
+
+textures/default="res://😀/é.png" ; trailing "res://comment.png"
