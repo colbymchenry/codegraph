@@ -259,13 +259,80 @@ const DECLARATOR_NON_NAME_PARTS: ReadonlySet<string> = new Set([
   'parameter_list', 'trailing_return_type', 'noexcept', 'throw_specifier', 'requires_clause',
 ]);
 
-/**
- * Single-argument macros are ambiguous without their definition (#1373).
- * Require a preceding local #define whose replacement uses its sole parameter
- * as the function declarator; registration, token-pasting, and K&R forms stay
- * untouched. Walk enclosing scopes, but never guess across conditional macros.
- */
+/** Recover only when a preceding local #define uses its parameter as the function name. */
 function recoverSingleArgMacroDefinedName(node: SyntaxNode, source: string): string | undefined {
+  const cached = SINGLE_ARG_MACRO_NAMES.get(node.tree);
+  if (cached instanceof Map) return cached.get(node.id);
+  const call = singleArgMacroCall(node);
+  if (!call) return undefined;
+
+  if (cached) {
+    if (cached.nodeId === node.id) return cached.name;
+    const names = singleArgMacroNames(node.tree.rootNode, source);
+    SINGLE_ARG_MACRO_NAMES.set(node.tree, names);
+    return names.get(node.id);
+  }
+
+  // C and C++ grammars use this token for both kinds of #define.
+  if (!/#[ \t]*define/.test(source)) {
+    SINGLE_ARG_MACRO_NAMES.set(node.tree, new Map());
+    return undefined;
+  }
+  const definition = singleArgMacroDefinitionBefore(node, getNodeText(call.macro, source));
+  const name = definition && definesSingleArgMacroName(definition, source)
+    ? getNodeText(call.argument, source)
+    : undefined;
+  SINGLE_ARG_MACRO_NAMES.set(node.tree, { nodeId: node.id, name });
+  return name;
+}
+
+const SINGLE_ARG_MACRO_NAMES = new WeakMap<
+  SyntaxNode['tree'], Map<number, string> | { nodeId: number; name: string | undefined }
+>();
+
+/** Read the first invocation's preceding siblings in each enclosing scope, skipping their subtrees. */
+function singleArgMacroDefinitionBefore(node: SyntaxNode, macroName: string): SyntaxNode | undefined {
+  const start = node.startIndex;
+  const end = node.endIndex;
+  const cursor = node.tree.rootNode.walk();
+  let definition: SyntaxNode | undefined;
+  try {
+    scopes: while (cursor.gotoFirstChild()) {
+      do {
+        if (cursor.endIndex >= end) {
+          const type = cursor.nodeType;
+          if (cursor.nodeId === node.id) return definition;
+          if (cursor.startIndex > start) break scopes;
+          if (type === 'preproc_else' || type.startsWith('preproc_elif')) definition = undefined;
+          continue scopes;
+        }
+        if (!cursor.nodeIsNamed) continue;
+        const type = cursor.nodeType;
+        if (type.startsWith('preproc_if')) {
+          definition = undefined;
+        } else if (type === 'preproc_function_def' || type === 'preproc_def' || type === 'preproc_call') {
+          const directive = cursor.currentNode;
+          if (singleArgMacroDirectiveName(directive, type) === macroName) {
+            definition = type === 'preproc_function_def' ? directive : undefined;
+          }
+        }
+      } while (cursor.gotoNextSibling());
+      break;
+    }
+    return undefined;
+  } finally {
+    cursor.delete();
+  }
+}
+
+/** The binding affected by #define or #undef. Other preprocessor calls have no binding. */
+function singleArgMacroDirectiveName(node: SyntaxNode, type: string): string | undefined {
+  if (type !== 'preproc_call') return getChildByField(node, 'name')?.text;
+  if (getChildByField(node, 'directive')?.text !== '#undef') return undefined;
+  return getChildByField(node, 'argument')?.text.trim();
+}
+
+function singleArgMacroCall(node: SyntaxNode): { macro: SyntaxNode; argument: SyntaxNode } | undefined {
   if (node.type !== 'function_definition') return undefined;
   const declarator = getChildByField(node, 'declarator');
   let macro: SyntaxNode | null = null;
@@ -285,27 +352,92 @@ function recoverSingleArgMacroDefinedName(node: SyntaxNode, source: string): str
     argument = param.namedChild(0);
     if (argument?.type !== 'type_identifier') return undefined;
   }
-  if (!macro || !argument) return undefined;
-  const macroName = getNodeText(macro, source);
-  for (let scope: SyntaxNode | null = node; scope; scope = scope.parent) {
-    if (scope.type === 'preproc_else' || scope.type.startsWith('preproc_elif')) return undefined;
-    for (let prev = scope.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
-      if (prev.type.startsWith('preproc_if')) return undefined;
-      if (prev.type === 'preproc_call' && getChildByField(prev, 'directive')?.text === '#undef' &&
-          getChildByField(prev, 'argument')?.text.trim() === macroName) return undefined;
-      if (prev.type !== 'preproc_function_def' && prev.type !== 'preproc_def') continue;
-      if (getChildByField(prev, 'name')?.text !== macroName) continue;
-      const params = getChildByField(prev, 'parameters');
-      const param = params?.namedChild(0);
-      const value = getChildByField(prev, 'value');
-      if (params?.namedChildCount !== 1 || param?.type !== 'identifier' || !value) return undefined;
-      const replacement = getNodeText(value, source).replace(/\\\r?\n/g, ' ').trim();
-      const match = replacement.match(/^(?:[A-Za-z_][A-Za-z0-9_:]*\s+)+[*&\s]*([A-Za-z_]\w*)\s*\([^(){};#]*\)\s*$/);
-      if (!match || /\btypedef\b/.test(replacement) || match[1] !== param.text) return undefined;
-      return getNodeText(argument, source);
+  return macro && argument ? { macro, argument } : undefined;
+}
+
+function definesSingleArgMacroName(node: SyntaxNode, source: string): boolean {
+  const params = getChildByField(node, 'parameters');
+  const param = params?.namedChild(0);
+  const value = getChildByField(node, 'value');
+  if (params?.namedChildCount !== 1 || param?.type !== 'identifier' || !value) return false;
+  const replacement = getNodeText(value, source).replace(/\\\r?\n/g, ' ').trim();
+  const match = replacement.match(/^(?:[A-Za-z_][A-Za-z0-9_:]*\s+)+[*&\s]*([A-Za-z_]\w*)\s*\([^(){};#]*\)\s*$/);
+  return !!match && !/\btypedef\b/.test(replacement) && match[1] === param.text;
+}
+
+/**
+ * Read each scope in source order. A binding is usable only in the branch epoch
+ * that saw it. An #else or #elif hides outer bindings inside that branch, and an
+ * earlier #if hides them from following siblings. Undo a scope's own writes on
+ * exit so its definitions cannot reach other scopes.
+ */
+function singleArgMacroNames(root: SyntaxNode, source: string): Map<number, string> {
+  const names = new Map<number, string>();
+  type Binding = { epoch: number; definition: SyntaxNode; valid?: boolean };
+  const bindings = new Map<string, Binding>();
+  let nextEpoch = 0;
+
+  type Scope = { epoch: number; saved?: Map<string, Binding | undefined> };
+  const scopes: Scope[] = [{ epoch: 0 }];
+  const cursor = root.walk();
+  let leaving = false;
+  try {
+    if (!cursor.gotoFirstChild()) return names;
+    while (scopes.length) {
+      const scope = scopes[scopes.length - 1]!;
+      if (cursor.nodeIsNamed) {
+        const type = cursor.nodeType;
+        if (!leaving) {
+          if (bindings.size && type === 'function_definition') {
+            const child = cursor.currentNode;
+            const call = singleArgMacroCall(child);
+            if (call) {
+              const binding = bindings.get(getNodeText(call.macro, source));
+              if (binding?.epoch === scope.epoch &&
+                  (binding.valid ??= definesSingleArgMacroName(binding.definition, source))) {
+                names.set(child.id, getNodeText(call.argument, source));
+              }
+            }
+          }
+          if (cursor.gotoFirstChild()) {
+            const alternative = type === 'preproc_else' || type.startsWith('preproc_elif');
+            scopes.push({ epoch: alternative ? ++nextEpoch : scope.epoch });
+            continue;
+          }
+        }
+
+        // A directive or conditional affects the siblings after it.
+        if (type.startsWith('preproc_if')) {
+          scope.epoch = ++nextEpoch;
+        } else if (type === 'preproc_function_def' || type === 'preproc_def' || type === 'preproc_call') {
+          const child = cursor.currentNode;
+          const name = singleArgMacroDirectiveName(child, type);
+          if (name !== undefined) {
+            scope.saved ??= new Map();
+            if (!scope.saved.has(name)) scope.saved.set(name, bindings.get(name));
+            // Even an invalid redefinition masks an earlier one. Read its replacement if used.
+            if (type === 'preproc_function_def') bindings.set(name, { epoch: scope.epoch, definition: child });
+            else bindings.delete(name);
+          }
+        }
+      }
+
+      leaving = !cursor.gotoNextSibling();
+      if (leaving) {
+        scopes.pop();
+        if (scope.saved) {
+          for (const [name, previous] of scope.saved) {
+            if (previous === undefined) bindings.delete(name);
+            else bindings.set(name, previous);
+          }
+        }
+        cursor.gotoParent();
+      }
     }
+  } finally {
+    cursor.delete();
   }
-  return undefined;
+  return names;
 }
 
 /**

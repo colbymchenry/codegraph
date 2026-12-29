@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Large C and C++ files with implicit return types now index faster.
 - Indexing stays responsive when Python, Go, Java, Kotlin, C, or C++ files contain long runs of unfinished imports or block comments.
 - C and C++ files with many unclosed macro calls no longer stall indexing.
 - C files with deeply nested macro calls index faster.
