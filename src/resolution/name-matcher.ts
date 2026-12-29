@@ -541,14 +541,10 @@ export function isPythonNameFromOutside(name: string, filePath: string, target: 
   if (target?.filePath === filePath) return false;
   const bindings = context.getImportMappings(filePath, 'python')
     .filter((imp) => imp.localName === name || (imp.isNamespace && imp.source.split('.')[0] === name));
-  return bindings.length > 0 && bindings.every((imp) => isPythonModuleOutside(imp.source, filePath, target, context));
-}
-
-/** Whether Python's search finds no project module for `source`, imported in `filePath`, and `target` isn't in it either. */
-function isPythonModuleOutside(source: string, filePath: string, target: Node | null | undefined, context: ResolutionContext): boolean {
-  return !source.startsWith('.') &&
-    context.resolveModuleFile?.(source, filePath, 'python') === null &&
-    !(target && isInPythonModulePath(target.filePath, source));
+  return bindings.length > 0 && bindings.every((imp) =>
+    !imp.source.startsWith('.') &&
+    context.resolveModuleFile?.(imp.source, filePath, 'python') === null &&
+    !(target && isInPythonModulePath(target.filePath, imp.source)));
 }
 
 /** Whether `file` is the module `dotted` or inside it, under any root: `lib/x/helpers/base.py` for `helpers.base`. */
@@ -898,30 +894,6 @@ function pythonFileLeadsTo(filePath: string, decl: Node, context: ResolutionCont
 }
 
 /**
- * Whether what `filePath` imports as `name` comes from outside the project
- * through modules of the project: `from app.db import Base`, where `app/db.py`
- * has `from acme import Base`. Each module on the way has to do nothing with
- * the name but import it: one that also assigns or declares it, star-imports,
- * or looks things up while it runs could give the project's `decl`.
- */
-function isPythonImportPassedOn(name: string, filePath: string, decl: Node, context: ResolutionContext, seen = new Set<string>()): boolean {
-  if (seen.has(`${filePath}\0${name}`)) return false;
-  seen.add(`${filePath}\0${name}`);
-  const { scopes, looksUp } = pythonBindScopes(filePath, context);
-  const { imports, names, star } = scopes[0]!;
-  if (star || looksUp || (seen.size > 1 && (!imports.has(name) || names.has(name)))) return false;
-  const bindings = importsBoundTo(context.getImportMappings(filePath, 'python'), name);
-  return bindings.length > 0 && bindings.every((imp) => {
-    if (isPythonModuleOutside(imp.source, filePath, decl, context)) return true;
-    if (imp.isNamespace) return false;
-    const member = `${imp.source}${imp.source.endsWith('.') ? '' : '.'}${imp.exportedName}`;
-    const file = context.resolveModuleFile?.(imp.source, filePath, 'python');
-    return !!file && !context.resolveModuleFile?.(member, filePath, 'python')
-      && isPythonImportPassedOn(imp.exportedName, file, decl, context, seen);
-  });
-}
-
-/**
  * Whether the base `name` of Python class `cls`, written bare, is something
  * the file binds itself, so that `decl`, a class of that name in another file,
  * isn't it: `Base = declarative_base()`, `Base = Row`, or `def build(Base):`
@@ -932,7 +904,6 @@ function isPythonImportPassedOn(name: string, filePath: string, decl: Node, cont
  * lookup by string), and each takes a file that can get at `decl`: one that
  * can't is the only one to lose the link. A name only ever bound by a `class`
  * or `def` of the file's own is `declared`'s to say.
- * An imported name loses it only as {@link isPythonImportPassedOn} says.
  */
 export function isPythonBaseRebound(name: string, cls: Node, decl: Node, context: ResolutionContext, declared = true): boolean {
   if (cls.language !== 'python' || decl.filePath === cls.filePath || !/^[A-Za-z_]\w*$/.test(name)) return false;
@@ -944,11 +915,8 @@ export function isPythonBaseRebound(name: string, cls: Node, decl: Node, context
     if (at !== own && scopes[at]!.kind === 'class') continue;
     at = scopes[at]!.elsewhere.get(name) ?? at;
     const { imports, names, star } = scopes[at]!;
+    if (imports.has(name)) return false;
     const bound = names.get(name);
-    if (imports.has(name)) {
-      return !bound && pythonNameScan(context, `passedon\0${cls.filePath}\0${name}\0${decl.filePath}`, () =>
-        isPythonImportPassedOn(name, cls.filePath, decl, context));
-    }
     if (!bound) continue;
     // Once per name, for however many classes extend it.
     const first = pythonNameScan(context, `basebound\0${cls.filePath}\0${at}\0${name}`, () => {
