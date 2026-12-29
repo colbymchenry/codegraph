@@ -53,9 +53,12 @@ describe('framework changes since the last full index, from package.json alone',
     cg.close();
     cg = CodeGraph.openSync(root);
     await cg.sync();
-    // The unchanged layout's goto is still unlinked: only a re-index links it...
-    expect(navigates()).toBe(0);
-    // ...which is what status must now say.
+    // The changed `@sveltejs/kit` entry re-opens the files importing its
+    // modules, `$app/navigation` among them, and the router links goto.
+    expect(navigates()).toBe(1);
+    // Nothing was extracted again: what the framework adds to files, and the
+    // references that import nothing of it, still wait for a re-index, which is
+    // what status must now say.
     expect(cg.getFrameworkChangesSinceIndex()?.added).toContain('sveltekit-router');
 
     cg.close();

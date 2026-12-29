@@ -44,7 +44,7 @@ import {
 } from './directory';
 import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } from './extraction';
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
-import type { ReferenceResolver, ResolutionResult } from './resolution';
+import type { ModuleConfigSnapshot, ReferenceResolver, ResolutionResult } from './resolution';
 import { engine } from './lazy-engine';
 import { GraphTraverser, GraphQueryManager } from './graph';
 import type { CallSiteRow } from './graph';
@@ -148,6 +148,8 @@ const PYTHON_ROOTS_METADATA_KEY = 'python_root_fingerprint';
 const PHP_WEB_ROOTS_METADATA_KEY = 'php_web_roots';
 /** Metadata key: the digest of the workspace packages and path dependencies the index was resolved by. */
 const WORKSPACE_METADATA_KEY = 'js_workspace_fingerprint';
+/** Metadata key: those packages, and what resolution reads from each package.json, to tell what an edit moved (see packageRecordText). */
+const PACKAGE_RECORD_METADATA_KEY = 'js_package_record';
 /** Metadata key: where the walk that read those packages found their manifests (see ManifestStamp); '' for none. */
 const WORKSPACE_MANIFESTS_METADATA_KEY = 'js_workspace_manifests';
 /** The tsconfig / jsconfig and go.mod files the index was resolved by, with a digest of each (#2977). */
@@ -795,6 +797,8 @@ export class CodeGraph {
         if (result.success && result.filesIndexed > 0) {
           const tReinit = Date.now();
           this.resolver.initialize();
+          // Before anything resolves by them: an edit made while it does is the next sync's to see.
+          this.resolver.getPackageRecord();
           // Cross-file finalization (e.g. NestJS RouterModule prefixes). Runs
           // before resolution so updated names show up in subsequent reads.
           this.resolver.runPostExtract();
@@ -1065,19 +1069,30 @@ export class CodeGraph {
     } catch { /* metadata is advisory */ }
   }
 
-  /** The same, only when the snapshot differs from the stored one: a config changed, or resolution read one the index had not recorded. */
-  private stampModuleConfigSnapshotIfMoved(): void {
+  /**
+   * The same, only when the snapshot differs from the stored one: a config
+   * changed, or resolution read one the index had not recorded. `decided` is what
+   * the sync chose by. A config that says something else by now was edited while
+   * the sync ran, which may have resolved by either text: it is recorded as
+   * settled by neither, so the next sync takes it for changed whatever it says.
+   */
+  private stampModuleConfigSnapshotIfMoved(decided: ModuleConfigSnapshot): void {
     try {
       const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
-      const now = JSON.stringify(this.resolver.getModuleConfigSnapshot(stored));
+      const snapshot = this.resolver.getModuleConfigSnapshot(stored);
+      for (const rel of engine().changedModuleConfigs(decided, snapshot)) if (rel in decided) snapshot[rel] = 'unsettled';
+      const now = JSON.stringify(snapshot);
       if (now !== stored) this.queries.setMetadata(MODULE_CONFIG_METADATA_KEY, now);
     } catch { /* metadata is advisory */ }
   }
 
   /** Record the workspace-package digest a later sync compares against (see sync). */
-  private stampWorkspaceFingerprint(fingerprint = this.resolver.getWorkspaceFingerprint()): void {
+  private stampWorkspaceFingerprint(
+    now = { fingerprint: this.resolver.getWorkspaceFingerprint(), record: this.resolver.getPackageRecord() }
+  ): void {
     try {
-      this.queries.setMetadata(WORKSPACE_METADATA_KEY, fingerprint);
+      this.queries.setMetadata(WORKSPACE_METADATA_KEY, now.fingerprint);
+      this.queries.setMetadata(PACKAGE_RECORD_METADATA_KEY, now.record);
     } catch { /* metadata is advisory */ }
   }
 
@@ -1145,9 +1160,10 @@ export class CodeGraph {
    *
    * A sync that only finds a manifest changed (`express` or `@sveltejs/kit`
    * added to `package.json`, no source file edited) extracts nothing, so it
-   * never detects again and records nothing: the files indexed before it still
-   * lack the framework. The resolver's set as detected on open, against the
-   * one the last full index had, covers that.
+   * never records anything: the files indexed before it still lack what the
+   * framework adds to them, though a reference that imports it is linked again.
+   * The resolver's set as last detected, against the one the last full index
+   * had, covers that.
    */
   getFrameworkChangesSinceIndex(): { added: string[]; removed: string[] } | null {
     const names = (list: unknown): string[] => (Array.isArray(list) ? list.filter((n): n is string => typeof n === 'string') : []);
@@ -1175,6 +1191,7 @@ export class CodeGraph {
   async sync(options: IndexOptions = {}): Promise<SyncResult> {
     const {
       ESM_IMPORT_LANGUAGES,
+      aliasConfigReach,
       aliasMayName,
       changedModuleConfigs,
       changedRoutes,
@@ -1183,6 +1200,7 @@ export class CodeGraph {
       isJsxChildCandidate,
       moduleConfigLanguages,
       parseManifestStamp,
+      parsePackageRecord,
       parseModuleConfigSnapshot,
       reopenNameMatchedImports,
       reopenReferencesThroughAddedFiles,
@@ -1377,14 +1395,17 @@ export class CodeGraph {
         // `file:` dependency — moves what an import of the package resolves to
         // in files it never touched, and no indexed file changes with it. A
         // full reconcile (`codegraph sync`, a git hook, the watcher's catch-up)
-        // reads the manifests again; when what they declare moved, every
-        // JavaScript-family reference is re-opened, as a moved Python root set
-        // re-opens Python's below, and the orphan sweep resolves them by the
-        // new map exactly as a fresh index would. Package.json edits that leave
-        // the map alone (a version bump, a new registry dependency) cost one
-        // read. The watcher's scoped syncs follow source files only and skip
+        // reads the manifests again; when what they declare moved, the files
+        // with an import that can land elsewhere and the files importing those
+        // are re-opened (see packageChanges), and the orphan sweep resolves them
+        // by the new map exactly as a fresh index would. So is a dependency that
+        // came, went or turned local, which decides whether its name is a
+        // package or the project's own. A version bump costs one read. The
+        // watcher's scoped syncs follow source files only and skip
         // the read: a monorepo's manifests take a walk of the tree to find.
-        // An index stamped by an older engine has no digest: record one.
+        // An index stamped by an older engine has no digest: record one. One
+        // with a digest and no record can tell that the map moved, not what
+        // moved: every JavaScript-family reference is re-opened, once.
         // tsconfig / jsconfig `paths` and `baseUrl`, and go.mod's module path
         // (#2977). The resolver reads them once and keeps the maps for its
         // lifetime, and the watcher follows source files only, so an edit to
@@ -1393,21 +1414,38 @@ export class CodeGraph {
         // The index carries a digest of every config file resolution read
         // (`extends` chains included) plus the root's candidates; when one
         // differs, the maps are dropped and every import the file governs is
-        // re-opened for the sweep below, as a moved workspace map re-opens
-        // the ES-module imports. Cargo manifests and a compile database count
-        // too. Looked at on every sync, read only when one's stamp moved.
+        // re-opened for the sweep below. A nested tsconfig / jsconfig governs its own
+        // folder and the files importing from it (see `aliasConfigReach`).
+        // Cargo manifests and a compile database count too. Looked at on every
+        // sync, read only when one's stamp moved.
         // An index stamped by an older engine has no snapshot: record one.
+        let moduleConfigs: ModuleConfigSnapshot;
+        // Every import is pending already, for the package.json step below too.
+        let reopenedAll = false;
         {
           const tConfig = Date.now();
           const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
           const snapshot = this.resolver.getModuleConfigSnapshot(stored, result.filesAdded > 0 || result.filesRemoved > 0);
-          const changed = stored === null ? [] : changedModuleConfigs(parseModuleConfigSnapshot(stored), snapshot);
+          moduleConfigs = snapshot;
+          const was = parseModuleConfigSnapshot(stored);
+          const changed = stored === null ? [] : changedModuleConfigs(was, snapshot);
           if (changed.length > 0) {
+            const reach = aliasConfigReach(this.projectRoot, was, snapshot, changed);
+            const aliasDirs = reach === 'all' ? [] : reach.dirs;
+            const governed = reach === 'all' ? reach : await this.resolver.aliasGovernedFiles(aliasDirs, result.removedFilePaths);
             this.resolver.resetModuleConfig();
+            const languages = moduleConfigLanguages(changed);
+            if (governed === 'all') for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
+            reopenedAll = [...ESM_IMPORT_LANGUAGES].every((language) => languages.has(language));
             let reopened = 0;
-            for (const language of moduleConfigLanguages(changed)) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
-            refreshSynthesis = true;
-            this.queries.setMetadata('synthesis_pending', '1');
+            for (const language of languages) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            if (governed !== 'all' && governed.length > 0) {
+              reopened += this.orchestrator.resurrectResolutionEdgesInFiles(ESM_IMPORT_LANGUAGES, governed);
+            }
+            if (languages.size > 0 || governed.length > 0) {
+              refreshSynthesis = true;
+              this.queries.setMetadata('synthesis_pending', '1');
+            }
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(`[phase-timing] sync-module-config: ${Date.now() - tConfig}ms (${changed.join(', ')} changed, ${reopened} refs re-opened)`);
             }
@@ -1430,16 +1468,29 @@ export class CodeGraph {
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
             console.error(`[phase-timing] sync-workspace-manifests: ${Date.now() - tWorkspace}ms (${known ? `${known.length} read where the last walk found them` : 'walked'})`);
           }
-          if (before !== null && before !== now) {
+          const recorded = this.queries.getMetadata(PACKAGE_RECORD_METADATA_KEY);
+          const mapMoved = before !== now.fingerprint;
+          const recordMoved = recorded !== now.record;
+          const was = mapMoved || recordMoved ? parsePackageRecord(recorded, before) : null;
+          if (recordMoved || now.moved) this.resolver.redetectFrameworks();
+          if (before !== null && (mapMoved || was)) {
+            const governed = reopenedAll ? [] : was ? await this.resolver.packageGovernedFiles(was) : 'all';
             let reopened = 0;
-            for (const language of ESM_IMPORT_LANGUAGES) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
-            refreshSynthesis = true;
-            this.queries.setMetadata('synthesis_pending', '1');
+            if (governed === 'all') {
+              for (const language of ESM_IMPORT_LANGUAGES) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            } else if (governed.length > 0) {
+              reopened = this.orchestrator.resurrectResolutionEdgesInFiles(ESM_IMPORT_LANGUAGES, governed);
+            }
+            if (mapMoved || governed.length > 0) {
+              refreshSynthesis = true;
+              this.queries.setMetadata('synthesis_pending', '1');
+            }
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
-              console.error(`[phase-timing] sync-workspace-packages: ${Date.now() - tWorkspace}ms (${reopened} refs re-opened)`);
+              const files = governed === 'all' ? 'every file' : `${governed.length} files`;
+              console.error(`[phase-timing] sync-workspace-packages: ${Date.now() - tWorkspace}ms (${files}, ${reopened} refs re-opened)`);
             }
           }
-          if (before !== now) this.stampWorkspaceFingerprint(now);
+          if (mapMoved || recordMoved) this.stampWorkspaceFingerprint(now);
         }
 
         // Resolve references if files were updated
@@ -1992,8 +2043,9 @@ export class CodeGraph {
 
         if (fullReconcile && result.filesChecked > 0) this.pendingFullReconcile = false;
         // The config files this sync's resolution read join the snapshot, and
-        // a changed one is recorded as it is now (#2977).
-        this.stampModuleConfigSnapshotIfMoved();
+        // a changed one is recorded as it is now (#2977), or as unsettled when
+        // it changed again while this ran.
+        this.stampModuleConfigSnapshotIfMoved(moduleConfigs);
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         syncComplete = true;

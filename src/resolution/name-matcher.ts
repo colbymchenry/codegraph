@@ -2497,7 +2497,7 @@ function isTsTypeInScope(n: Node, ref: UnresolvedRef, context: ResolutionContext
  * no import written: Nuxt's auto-imports of `composables/` and `utils/`, and
  * unplugin-auto-import's.
  */
-const JS_AUTO_IMPORT_PACKAGES = ['nuxt', 'nuxt3', '@nuxt/kit', 'unplugin-auto-import'];
+export const JS_AUTO_IMPORT_PACKAGES = ['nuxt', 'nuxt3', '@nuxt/kit', 'unplugin-auto-import'];
 
 /**
  * Whether `ref` calls or constructs a standard global (JS_STANDARD_GLOBALS)

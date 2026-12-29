@@ -4278,6 +4278,17 @@ export class ExtractionOrchestrator {
   }
 
   /**
+   * {@link resurrectResolutionEdgesForLanguage} for the references `languages`
+   * wrote in `files` only.
+   */
+  resurrectResolutionEdgesInFiles(languages: ReadonlySet<Language>, files: string[]): number {
+    return (
+      this.reopenEdges(this.queries.getResolutionEdgesFromFiles(languages, files)) +
+      this.queries.requeueFailedReferencesInFiles(languages, files)
+    );
+  }
+
+  /**
    * The narrow form, for modules or packages that appeared or vanished below
    * an unchanged set of roots: re-open the edges whose target lies in
    * `targetFiles` or whose source lies under `sourceDirs`, and re-queue the

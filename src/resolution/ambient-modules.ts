@@ -30,6 +30,7 @@
 import type { Node } from '../types';
 import type { ResolutionContext, UnresolvedRef } from './types';
 import { isTestFile } from '../search/query-utils';
+import { DEPENDENCY_FIELDS } from './package-changes';
 
 /** One `declare module '<name>' { … }` statement. */
 export interface AmbientModuleBlock {
@@ -666,6 +667,11 @@ function scanned(context: ResolutionContext): NonNullable<Memo['scanned']> {
   return memo.scanned;
 }
 
+/** The declaration files that hold a `declare module`. */
+export function ambientModuleFiles(context: ResolutionContext): string[] {
+  return [...scanned(context).byFile.keys()];
+}
+
 /** Kinds a statement in a module body declares. */
 const DECLARATION_KINDS = new Set<Node['kind']>(['function', 'class', 'interface', 'type_alias', 'enum', 'constant', 'variable', 'component']);
 
@@ -714,8 +720,6 @@ interface PackageManifest {
   name: string | null;
   dependencies: Set<string>;
 }
-
-const DEPENDENCY_FIELDS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 
 /** The package whose package.json is `text`; null for none, as for a `{"type":"module"}`, which says how Node reads a folder. */
 function parseManifest(text: string | null): PackageManifest | null {

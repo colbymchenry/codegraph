@@ -825,17 +825,29 @@ function exportedTargets(exports: Map<string, string[]>, key: string): string[] 
  * the index was built with to see a package.json edit (#2456, #2502).
  */
 export function workspaceFingerprint(ws: WorkspacePackages | null): string {
-  if (!ws) return 'none';
+  return ws ? createHash('sha256').update(JSON.stringify(canonicalWorkspace(ws))).digest('hex') : 'none';
+}
+
+/** {@link WorkspacePackages} as plain arrays in a fixed order. */
+export interface CanonicalWorkspace {
+  byName: Array<[string, string]>;
+  entryByName: Array<[string, string]>;
+  scoped: Array<[string, Array<[string, string]>]>;
+  /** Each package folder's `exports`, their `browser` targets, and its `main`-style fields. */
+  entries: Array<[string, Array<[string, string[]]>, Array<[string, string[]]>, string[]]>;
+  nested: string[];
+}
+
+export function canonicalWorkspace(ws: WorkspacePackages): CanonicalWorkspace {
   const sorted = <V>(map: Map<string, V> | undefined): Array<[string, V]> =>
     map ? [...map.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) : [];
-  const canonical = JSON.stringify({
+  return {
     byName: sorted(ws.byName),
     entryByName: sorted(ws.entryByName),
     scoped: sorted(ws.scopedByName).map(([dir, names]) => [dir, sorted(names)]),
     entries: sorted(ws.entriesByDir).map(([dir, e]) => [dir, sorted(e.exports), sorted(e.browser), e.main ?? []]),
     nested: ws.nestedRoots ?? [],
-  });
-  return createHash('sha256').update(canonical).digest('hex');
+  };
 }
 
 /** Each map's package folders, outermost first. */

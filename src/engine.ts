@@ -6,7 +6,7 @@
  */
 
 export { ExtractionOrchestrator, extractFromSource } from './extraction';
-export { changedModuleConfigs, changedRoutes, createResolver, moduleConfigLanguages, parseModuleConfigSnapshot } from './resolution';
+export { aliasConfigReach, changedModuleConfigs, changedRoutes, createResolver, moduleConfigLanguages, parseModuleConfigSnapshot } from './resolution';
 export { hasSynthesisPattern, isJsxChildCandidate } from './resolution/callback-synthesizer';
 export { aliasMayName } from './resolution/const-alias-synthesizer';
 export { ESM_IMPORT_LANGUAGES } from './resolution/import-resolver';
@@ -20,5 +20,6 @@ export {
   reopenReferencesThroughObjectMembers,
   reopenReferencesThroughRetargetedModules,
 } from './resolution/module-importers';
+export { parsePackageRecord } from './resolution/package-changes';
 export { manifestStamp, parseManifestStamp, trustedManifestList } from './resolution/workspace-packages';
 export { FileWatcher } from './sync/watcher';

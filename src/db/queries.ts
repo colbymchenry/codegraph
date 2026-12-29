@@ -5887,7 +5887,7 @@ export class QueryBuilder {
    * edited). The caller narrows them by the names each file binds.
    */
   getResolutionEdgesFromFiles(
-    language: Language,
+    language: Language | ReadonlySet<Language>,
     files: string[]
   ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
     const ids: number[] = [];
@@ -5910,11 +5910,12 @@ export class QueryBuilder {
    * language index and one rename took 18 s).
    */
   private loadResolutionEdges(
-    language: Language,
+    language: Language | ReadonlySet<Language>,
     ids: number[]
   ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
     type Row = EdgeRow & { source_file_path: string; source_language: Language };
     const out: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> = [];
+    const languages = typeof language === 'string' ? [language] : [...language];
     for (let i = 0; i < ids.length; i += SQLITE_PARAM_CHUNK_SIZE) {
       const chunk = ids.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const rows = this.db
@@ -5924,11 +5925,11 @@ export class QueryBuilder {
              CROSS JOIN nodes src ON src.id = e.source
              CROSS JOIN nodes tgt ON tgt.id = e.target
             WHERE e.id IN (${chunk.map(() => '?').join(',')})
-              AND src.language = ?
+              AND src.language IN (${languages.map(() => '?').join(',')})
               AND e.kind != 'contains'
               AND (e.provenance IS NULL OR e.provenance != 'heuristic')`
         )
-        .all(...chunk, language) as Row[];
+        .all(...chunk, ...languages) as Row[];
       for (const row of rows) {
         out.push({ ...rowToEdge(row), edgeId: row.id, sourceFilePath: row.source_file_path, sourceLanguage: row.source_language });
       }
@@ -5962,6 +5963,47 @@ export class QueryBuilder {
         changed += this.db
           .prepare(`UPDATE unresolved_refs SET status = 'pending' WHERE id IN (${chunk.map(() => '?').join(',')})`)
           .run(...chunk).changes;
+      }
+    })();
+    return changed;
+  }
+
+  /** What the import statements of `languages` name, once per file. */
+  getImportSpecifiers(languages: ReadonlySet<Language>): Array<{ name: string; filePath: string; language: Language }> {
+    return (this.db
+      .prepare(
+        `SELECT DISTINCT name, file_path, language FROM nodes
+          WHERE kind = 'import' AND language IN (${[...languages].map(() => '?').join(',')})`
+      )
+      .all(...languages) as Array<{ name: string; file_path: string; language: Language }>)
+      .map((row) => ({ name: row.name, filePath: row.file_path, language: row.language }));
+  }
+
+  /** Every import statement of `languages` still to be resolved: it has no edge yet. */
+  getPendingImports(languages: ReadonlySet<Language>): Array<{ name: string; filePath: string; language: Language }> {
+    return (this.db
+      .prepare(
+        `SELECT reference_name AS name, file_path, language FROM unresolved_refs
+          WHERE status = 'pending' AND reference_kind = 'imports'
+            AND language IN (${[...languages].map(() => '?').join(',')})`
+      )
+      .all(...languages) as Array<{ name: string; file_path: string; language: Language }>)
+      .map((row) => ({ name: row.name, filePath: row.file_path, language: row.language }));
+  }
+
+  /** Return the parked failures that `languages` wrote in `files` to the pending set. */
+  requeueFailedReferencesInFiles(languages: ReadonlySet<Language>, files: string[]): number {
+    const inLanguages = [...languages].map(() => '?').join(',');
+    let changed = 0;
+    this.db.transaction(() => {
+      for (let i = 0; i < files.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+        const chunk = files.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+        changed += this.db
+          .prepare(
+            `UPDATE unresolved_refs SET status = 'pending' WHERE status = 'failed'
+              AND language IN (${inLanguages}) AND file_path IN (${chunk.map(() => '?').join(',')})`
+          )
+          .run(...languages, ...chunk).changes;
       }
     })();
     return changed;
