@@ -64,6 +64,8 @@ const PYTHON_BARRELS = ['app/shop/__init__.py', 'lib/api.py', 'app/orm/__init__.
 const TS: Files = {
   'package.json': '{"name":"app"}',
   'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@app/widgets': ['./src/components/index.ts'] } } }),
+  'src/Screen.mpx':
+    "<script>\nimport { Button } from './components';\ncreatePage({ methods: { show() { Button(); } } });\n</script>\n",
   'src/View.vue':
     "<script setup lang=\"ts\">\nimport { Button } from './components';\nconst label = Button();\n</script>\n<template><div>{{ label }}</div></template>\n",
   'src/aliased.ts': "import { Button } from '@app/widgets';\nexport function aliased() { return Button(); }\n",

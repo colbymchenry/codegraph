@@ -107,6 +107,11 @@ describe('resolveParseBudgetMs', () => {
 });
 
 describe('resolveParsePoolSize', () => {
+  it('leaves room for Mpx analysis unless a worker count was requested', () => {
+    expect(resolveParsePoolSize(undefined, 8, ['typescript', 'mpx'])).toBe(3);
+    expect(resolveParsePoolSize('5', 8, ['mpx'])).toBe(5);
+    expect(resolveParsePoolSize(undefined, 8, ['vue'])).toBe(7);
+  });
   it('treats explicit 0 and 1 as a single worker (the rollback path)', () => {
     expect(resolveParsePoolSize('0', 8)).toBe(1);
     expect(resolveParsePoolSize('1', 8)).toBe(1);
