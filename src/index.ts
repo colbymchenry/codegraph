@@ -3118,6 +3118,14 @@ export class CodeGraph {
   }
 
   /**
+   * Verify a selected node's range against an already-read source digest.
+   * Null means the source does not match the indexed file.
+   */
+  isIndexedNodeSourceCurrent(node: Node, contentHash: string): boolean | null {
+    return this.queries.isIndexedNodeSourceCurrent(node, contentHash);
+  }
+
+  /**
    * Whether the index holds any file under `dir`, a project-relative POSIX
    * directory (e.g. `packages/api`).
    */
