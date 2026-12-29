@@ -3,20 +3,20 @@
 The kernel's vendored C (`codegraph-kernel/grammars/ruby/`) is the `src/` of the
 [tree-sitter/tree-sitter-ruby](https://github.com/tree-sitter/tree-sitter-ruby) (MIT) **0.23.1
 crates.io tarball** (tag `v0.23.1`, commit `71bd32fb7607035768799732addba884a37a6210`). The
-five scanner changes are recorded in `tree-sitter-ruby.patch`. The first is upstream's
+six scanner changes are recorded in `tree-sitter-ruby.patch`. The first is upstream's
 heredoc serialization fix at commit
 [`ad907a69da0c8a4f7a943a7fe012712208da6dee`](https://github.com/tree-sitter/tree-sitter-ruby/commit/ad907a69da0c8a4f7a943a7fe012712208da6dee)
 (2026-03-10). The second fixes Unicode heredoc end words. The third reads nested heredocs
 in the order Ruby processes their bodies. The fourth matches leading spaces
 and tabs in plain quoted end markers. The fifth preserves interpolations after
-literal hashes. `LICENSE` is upstream's from
+literal hashes. The sixth recognizes empty quoted markers. `LICENSE` is upstream's from
 the same commit. `src/extraction/wasm/tree-sitter-ruby.wasm` uses the same scanner as the
 native kernel.
 
 | file | upstream sha256 (the 0.23.1 tarball) | as vendored |
 |---|---|---|
 | `src/parser.c` | `4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15` | unchanged |
-| `src/scanner.c` | `e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58` | `eb3994010f2cd283059880bdcb8f70099a9852b180f187fdc3148d5dfbadd75c` |
+| `src/scanner.c` | `e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58` | `3cdabc1c4fe74b45cef266635f59eddb249f95fd2b84724d4698a4da29649eff` |
 | `src/tree_sitter/alloc.h` | `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea` | unchanged |
 | `src/tree_sitter/array.h` | `4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1` | unchanged |
 | `src/tree_sitter/parser.h` | `a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a` | unchanged |
@@ -131,6 +131,32 @@ text. The scanner marks the end of that text so the parser can start the next
 interpolation at the following hash. This also applies while a nested heredoc
 is waiting for the line to end.
 
+## Empty quoted markers
+
+A pair of quotes after `<<`, as in `<<''` or `<<""`, names an empty end
+word. The body ends on an empty line. With `<<-` or `<<~` the line may
+contain indentation. The scanner tests for that line only where it would
+start matching a nonempty word, so the newline after the opener or after
+an interpolation does not end the body.
+
+Assignments such as `text = <<""` and parenthesized calls such as
+`render(<<'')` allow a heredoc at the start of the expression. After an
+identifier, Ruby uses local variable bindings to decide whether `<<`
+appends to a value or starts a heredoc argument. The scanner sees the
+same valid tokens for `out <<""` and `puts <<""`. Where a binary operator
+is possible (`BINARY_STAR` is valid), it keeps the existing binary reading
+for an empty quoted string so an append cannot swallow later methods.
+
+This leaves empty markers in bare calls such as `puts <<""`, receiver
+calls without parentheses and `return <<""` unresolved. Method-like text
+in those bodies can still appear in the index. Nonempty markers retain
+their earlier behavior, including the ambiguity of `out <<"ABC"` when
+`out` is a local variable.
+
+The saved state records an empty word with a normal heredoc entry and
+a zero byte length. The separate zero-count state for oversized Unicode
+markers still keeps the rest of the body opaque through EOF.
+
 ## Building it
 
 The kernel compiles `parser.c` and `scanner.c` in `codegraph-kernel/build.rs` (`std c11` and
@@ -151,8 +177,8 @@ cp src/parser.c src/scanner.c path/to/codegraph/codegraph-kernel/grammars/ruby/
 cp src/tree_sitter/*.h path/to/codegraph/codegraph-kernel/grammars/ruby/tree_sitter/
 ```
 
-Two builds produce the same 2,110,043 bytes with sha256
-`df2b5ff31f7e8b520350f8f6f3a576ee638af71848404f3387d791ce1bd11d28`. The earlier build,
+Two builds produce the same 2,110,173 bytes with sha256
+`d1a9803dc6fa58d82a676242cefeb7889c06ec53dc61d8dc3b5ef8b7ea6c0208`. The earlier build,
 with the serialization overflow fix alone, reproduces as
 `9d3e452753d7767495a48fd464fc73660268f725c901c21866acf9d8304ee3c0` (2,106,313 bytes).
 The parser tables come from the same ABI 14 `parser.c` with 5,989 states. A reproducible
@@ -184,6 +210,10 @@ made with a different one.
 - `__tests__/ruby-heredoc-adjacent.test.ts` checks interpolation positions and
   calls across literal hashes, including a pending nested heredoc, escaped
   text and single-quoted heredocs with LF and CRLF.
+- `__tests__/ruby-heredoc-empty.test.ts` checks empty quoted markers, ordinary
+  markers, shifts and appends, interpolation, nested and queued bodies, and the oversized
+  Unicode fallback with LF and CRLF. It checks which methods are indexed and
+  the lines where the parser closes each heredoc.
 - For the earlier serialization overflow fix, a corpus comparison covered every `.rb` and `.rake`
   file of 17 Ruby repositories (rails, discourse, ruby/ruby, truffleruby, sorbet, ruby/spec,
   rubocop and ten more, 47,644 files) and
@@ -199,7 +229,7 @@ made with a different one.
 
 ## When the patch can go
 
-When an upstream release contains all five fixes, the kernel can take the crate again
+When an upstream release contains all six fixes, the kernel can take the crate again
 (`=` the new version in `codegraph-kernel/Cargo.toml`, `tree_sitter_ruby::LANGUAGE` in
 `src/langs.rs`, the vendored `ruby` block out of `build.rs`). Rebuild the wasm from that
 release's tarball in the same change, as `kernel-grammar-parity.test.ts` demands. A

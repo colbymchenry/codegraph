@@ -9,7 +9,7 @@
 
  typedef struct {
      TokenType type;
-@@ -54,11 +54,30 @@
+@@ -54,11 +54,31 @@
      bool allows_interpolation;
  } Literal;
 
@@ -40,10 +40,11 @@
      bool allows_interpolation;
 -    bool started;
 +    HeredocState state;
++    bool unmatchable; // Oversized Unicode marker, distinct from a quoted empty word.
  } Heredoc;
 
  typedef struct {
-@@ -87,6 +106,25 @@
+@@ -87,6 +107,25 @@
      array_delete(&scanner->open_heredocs);
  }
 
@@ -69,7 +70,7 @@
  static inline unsigned serialize(Scanner *scanner, char *buffer) {
      unsigned size = 0;
 
-@@ -104,16 +142,21 @@
+@@ -104,18 +143,25 @@
          buffer[size++] = (char)literal->allows_interpolation;
      }
 
@@ -79,7 +80,7 @@
          Heredoc *heredoc = array_get(&scanner->open_heredocs, i);
 -        if (size + 2 + heredoc->word.size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
 -            return 0;
-+        if (heredoc->word.size == 0) {
++        if (heredoc->unmatchable) {
 +            return serialize_unmatchable_heredoc(heredoc->state, buffer, heredoc_offset);
          }
 -        buffer[size++] = (char)heredoc->end_word_indentation_allowed;
@@ -90,18 +91,25 @@
          buffer[size++] = (char)heredoc->allows_interpolation;
 -        buffer[size++] = (char)heredoc->started;
 -        buffer[size++] = (char)heredoc->word.size;
+-        memcpy(&buffer[size], heredoc->word.contents, heredoc->word.size);
+-        size += heredoc->word.size;
 +        buffer[size++] = (char)heredoc->state;
 +        memcpy(&buffer[size], &heredoc->word.size, sizeof(uint32_t));
 +        size += sizeof(uint32_t);
-         memcpy(&buffer[size], heredoc->word.contents, heredoc->word.size);
-         size += heredoc->word.size;
++        if (heredoc->word.size > 0) {
++            memcpy(&buffer[size], heredoc->word.contents, heredoc->word.size);
++            size += heredoc->word.size;
++        }
      }
-@@ -142,27 +185,71 @@
+
+     return size;
+@@ -142,27 +188,72 @@
      }
 
      uint8_t open_heredoc_count = buffer[size++];
 +    if (open_heredoc_count == 0 && size < length) {
 +        Heredoc heredoc = {0};
++        heredoc.unmatchable = true;
 +        heredoc.state = (HeredocState)buffer[size++];
 +        array_push(&scanner->open_heredocs, heredoc);
 +    }
@@ -178,7 +186,7 @@
      bool crossed_newline = false;
 
      for (;;) {
-@@ -178,19 +265,16 @@
+@@ -178,19 +269,16 @@
                  skip(scanner, lexer);
                  break;
              case '\r':
@@ -205,7 +213,7 @@
                  } else if (!valid_symbols[NO_LINE_BREAK] && valid_symbols[LINE_BREAK] && !crossed_newline) {
                      lexer->mark_end(lexer);
                      advance(lexer);
-@@ -200,9 +284,19 @@
+@@ -200,9 +288,19 @@
                  }
                  break;
              case '\\':
@@ -226,13 +234,12 @@
                  }
                  if (iswspace(lexer->lookahead)) {
                      skip(scanner, lexer);
-@@ -591,11 +685,52 @@
+@@ -594,8 +692,49 @@
+     }
+ }
 
-         default:
-             return false;
-+    }
-+}
-+
+-static inline void scan_heredoc_word(TSLexer *lexer, Heredoc *heredoc) {
+-    String word = array_new();
 +// Encode a non-ASCII code point. ASCII stays one byte per character.
 +static inline size_t encode_heredoc_character(uint32_t character, uint8_t bytes[4]) {
 +    if (character <= 0x7ff) {
@@ -245,14 +252,14 @@
 +        bytes[1] = 0x80 | ((character >> 6) & 0x3f);
 +        bytes[2] = 0x80 | (character & 0x3f);
 +        return 3;
-     }
++    }
 +    bytes[0] = 0xf0 | (character >> 18);
 +    bytes[1] = 0x80 | ((character >> 12) & 0x3f);
 +    bytes[2] = 0x80 | ((character >> 6) & 0x3f);
 +    bytes[3] = 0x80 | (character & 0x3f);
 +    return 4;
- }
-
++}
++
 +static inline void append_heredoc_character(HeredocWord *word, uint32_t character) {
 +    if (character <= 0x7f) {
 +        array_push(word, character);
@@ -274,13 +281,12 @@
 +    return length <= word->size - position && memcmp(suffix, bytes, length) == 0 ? length : 0;
 +}
 +
- static inline void scan_heredoc_word(TSLexer *lexer, Heredoc *heredoc) {
--    String word = array_new();
++static inline bool scan_heredoc_word(TSLexer *lexer, Heredoc *heredoc) {
 +    HeredocWord word = array_new();
      int32_t quote = 0;
 
      switch (lexer->lookahead) {
-@@ -605,7 +740,7 @@
+@@ -605,18 +744,22 @@
              quote = lexer->lookahead;
              advance(lexer);
              while (lexer->lookahead != quote && !lexer->eof(lexer)) {
@@ -288,8 +294,13 @@
 +                append_heredoc_character(&word, lexer->lookahead);
                  advance(lexer);
              }
-             advance(lexer);
-@@ -613,10 +748,10 @@
+-            advance(lexer);
++            if (lexer->lookahead == quote) {
++                advance(lexer);
++            } else if (word.size == 0) {
++                return false;
++            }
+             break;
 
          default:
              if (iswalnum(lexer->lookahead) || lexer->lookahead == '_') {
@@ -302,7 +313,15 @@
                      advance(lexer);
                  }
              }
-@@ -664,32 +799,179 @@
+@@ -625,6 +768,7 @@
+
+     heredoc->word = word;
+     heredoc->allows_interpolation = quote != '\'';
++    return quote != 0 || word.size > 0;
+ }
+
+ static inline bool scan_short_interpolation(TSLexer *lexer, const bool has_content, const TSSymbol content_symbol) {
+@@ -664,32 +808,180 @@
      return false;
  }
 
@@ -420,7 +439,6 @@
 -    bool look_for_heredoc_end = true;
 +    // Body tokens can resume after an escape or interpolation in the middle of a line.
 +    bool look_for_heredoc_end = !can_start_child && heredoc->state == HEREDOC_AT_END_WORD;
-+    bool has_word = heredoc->word.size > 0;
      bool has_content = false;
 
 +    if (index == 0 && at_line_ending(lexer) &&
@@ -442,7 +460,9 @@
 +            continue;
 +        }
 +
-+        if (has_word && position_in_word == heredoc->word.size) {
++        // An empty word matches only at the start of a candidate end line,
++        // never on the opener's newline or just after an interpolation.
++        if (look_for_heredoc_end && !heredoc->unmatchable && position_in_word == heredoc->word.size) {
              if (!has_content) {
                  lexer->mark_end(lexer);
              }
@@ -489,7 +509,7 @@
          }
 
          if (lexer->eof(lexer)) {
-@@ -698,20 +980,58 @@
+@@ -698,20 +990,58 @@
                  lexer->result_symbol = HEREDOC_CONTENT;
              } else {
                  array_delete(&heredoc->word);
@@ -501,7 +521,7 @@
          }
 
 -        if (lexer->lookahead == *array_get(&heredoc->word, position_in_word) && look_for_heredoc_end) {
-+        size_t matched = look_for_heredoc_end && has_word
++        size_t matched = look_for_heredoc_end && position_in_word < heredoc->word.size
 +            ? match_heredoc_character(&heredoc->word, position_in_word, lexer->lookahead)
 +            : 0;
 +        if (matched > 0) {
@@ -551,7 +571,7 @@
                  if (has_content) {
                      lexer->result_symbol = HEREDOC_CONTENT;
                      return true;
-@@ -722,33 +1042,32 @@
+@@ -722,33 +1052,32 @@
              if (heredoc->allows_interpolation && lexer->lookahead == '#') {
                  lexer->mark_end(lexer);
                  advance(lexer);
@@ -601,7 +621,7 @@
                  lexer->mark_end(lexer);
              } else {
                  has_content = true;
-@@ -759,12 +1078,21 @@
+@@ -759,12 +1088,21 @@
      }
  }
 
@@ -624,7 +644,7 @@
          if (stop_on_space && iswspace(lexer->lookahead)) {
              if (has_content) {
                  lexer->mark_end(lexer);
-@@ -817,10 +1145,18 @@
+@@ -817,10 +1155,18 @@
                      lexer->result_symbol = STRING_CONTENT;
                      return true;
                  }
@@ -644,7 +664,7 @@
 
          } else if (lexer->eof(lexer)) {
              advance(lexer);
-@@ -840,10 +1176,10 @@
+@@ -840,10 +1186,10 @@
      // Contents of literals, which match any character except for some close delimiter
      if (!valid_symbols[STRING_START]) {
          if ((valid_symbols[STRING_CONTENT] || valid_symbols[STRING_END]) && scanner->literal_stack.size > 0) {
@@ -657,7 +677,7 @@
          }
      }
 
-@@ -1051,8 +1387,8 @@
+@@ -1051,16 +1397,18 @@
 
              Heredoc heredoc = {0};
              if (lexer->lookahead == '-' || lexer->lookahead == '~') {
@@ -666,12 +686,17 @@
 -                heredoc.end_word_indentation_allowed = true;
              }
 
-             scan_heredoc_word(lexer, &heredoc);
-@@ -1060,7 +1396,7 @@
-                 array_delete(&heredoc.word);
+-            scan_heredoc_word(lexer, &heredoc);
+-            if (heredoc.word.size == 0) {
+-                array_delete(&heredoc.word);
++            if (!scan_heredoc_word(lexer, &heredoc)) {
                  return false;
              }
 -            array_push(&scanner->open_heredocs, heredoc);
++            // Where a binary operator is valid, the scanner cannot tell
++            // a local append (out <<"") from a command argument (puts <<"").
++            // Preserve the binary reading for ambiguous empty strings.
++            if (heredoc.word.size == 0 && valid_symbols[BINARY_STAR]) return false;
 +            array_insert(&scanner->open_heredocs, first_started_heredoc(scanner), heredoc);
              lexer->result_symbol = HEREDOC_START;
              return true;
