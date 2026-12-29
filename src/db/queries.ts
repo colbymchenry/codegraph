@@ -19,6 +19,7 @@ import {
   NODE_KINDS,
 } from '../types';
 import { safeJsonParse } from '../utils';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { isTestFile, kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
 import { parseQuery, boundedEditDistance, type ParsedQuery } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
@@ -540,6 +541,7 @@ export class QueryBuilder {
     updateFile?: SqliteStatement;
     deleteFile?: SqliteStatement;
     getFileByPath?: SqliteStatement;
+    isIndexedNodeSourceCurrent?: SqliteStatement;
     getAllFiles?: SqliteStatement;
     hasFilesUnder?: SqliteStatement;
     insertUnresolved?: SqliteStatement;
@@ -4694,6 +4696,38 @@ export class QueryBuilder {
     }
     const row = this.stmts.getFileByPath.get(filePath) as FileRow | undefined;
     return row ? rowToFileRecord(row) : null;
+  }
+
+  /**
+   * Compare a selected node's range and the source digest in one SQLite read.
+   * Methods on different classes or overloads can share an id and range
+   * after a sync. Check the reindex identity fields and distinguish
+   * static and instance methods with the same signature.
+   * Both lookups use primary keys and bypass the node LRU, which may have
+   * cached the selection before another connection synced the file.
+   * Null means the source does not match the indexed file.
+   */
+  isIndexedNodeSourceCurrent(node: Node, contentHash: string): boolean | null {
+    if (!this.stmts.isIndexedNodeSourceCurrent) {
+      this.stmts.isIndexedNodeSourceCurrent = this.db.prepare(`
+        SELECT EXISTS (
+          SELECT 1 FROM nodes
+          WHERE id = ? AND file_path = files.path AND language = ?
+            AND kind = ? AND name = ? AND qualified_name = ? AND signature IS ?
+            AND COALESCE(is_static, 0) = ?
+            AND start_line = ? AND end_line = ?
+            AND start_column = ? AND end_column = ?
+        ) AS matches
+        FROM files
+        WHERE path = ? AND content_hash = ? AND size <= ?
+      `);
+    }
+    const row = this.stmts.isIndexedNodeSourceCurrent.get(
+      node.id, node.language, node.kind, node.name, node.qualifiedName, node.signature ?? null, node.isStatic ? 1 : 0,
+      node.startLine, node.endLine, node.startColumn, node.endColumn,
+      node.filePath, contentHash, MAX_SOURCE_FILE_SIZE_BYTES
+    ) as { matches: number } | undefined;
+    return row ? row.matches === 1 : null;
   }
 
   /**
