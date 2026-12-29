@@ -566,6 +566,77 @@ describe('codegraph index with an explicit project path', () => {
     expect(readRows(graphNames)).toEqual([{ name: 'beta' }, { name: 'committedWal' }]);
   }, timeout);
 
+  // The layout a later version writes: edges and references live in other
+  // tables, and `edges` and `unresolved_refs` are views.
+  function execSql(sql: string) {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+  }
+
+  function plantLaterLayoutWithoutItsTables() {
+    fs.mkdirSync(indexDir);
+    fs.writeFileSync(path.join(project, 'a.py'), 'def replacement():\n    return 42\n');
+    execSql(`
+      CREATE TABLE schema_versions (version, applied_at);
+      CREATE TABLE nodes (num, id, kind, name, qualified_name, file_path, start_line);
+      CREATE TABLE files (path, content_hash, indexed_at);
+      CREATE VIEW edges AS SELECT 1 AS source, 2 AS target, 'calls' AS kind;
+      CREATE VIEW unresolved_refs AS SELECT 1 AS from_node_id, 'x' AS reference_name, 'calls' AS reference_kind;
+    `);
+  }
+
+  function addLaterTables() {
+    execSql(`
+      CREATE TABLE edge_rows (source, target, kind);
+      CREATE TABLE unresolved_ref_rows (from_node, name_id, reference_kind);
+      CREATE TABLE ref_names (reference_name);
+    `);
+  }
+
+  it('rebuilds an index a later version wrote, but not one without its tables', () => {
+    plantLaterLayoutWithoutItsTables();
+    const identity = databaseIdentity();
+    expectRefusal(run(root, ['index', project]), identity);
+
+    addLaterTables();
+    const result = run(root, ['index', project]);
+    expect(result.status, result.out).toBe(0);
+    expect(readRows(graphNames)).toEqual([{ name: 'replacement' }]);
+    expect(readRows("SELECT type FROM sqlite_master WHERE name = 'edges'")).toEqual([{ type: 'table' }]);
+    expectReleasedLocks();
+  }, timeout);
+
+  it.each([
+    ['without `files`', 'DROP TABLE files'],
+    ['without `ref_names`', 'DROP TABLE ref_names'],
+  ])('uninit refuses a later layout %s', (_label, drop) => {
+    plantLaterLayoutWithoutItsTables();
+    addLaterTables();
+    execSql(drop);
+    const identity = databaseIdentity();
+    const result = run(root, ['uninit', '--force', project]);
+    expect(result.status, result.out).toBe(1);
+    expect(result.out).toMatch(/could not verify .* removal cancelled/i);
+    expect(databaseIdentity()).toEqual(identity);
+  }, timeout);
+
+  it('uninit removes an index a later version wrote, but not one without its tables', () => {
+    plantLaterLayoutWithoutItsTables();
+    const refused = run(root, ['uninit', '--force', project]);
+    expect(refused.status, refused.out).toBe(1);
+    expect(refused.out).toMatch(/could not verify .* removal cancelled/i);
+    expect(fs.existsSync(dbPath)).toBe(true);
+
+    addLaterTables();
+    const result = run(root, ['uninit', '--force', project]);
+    expect(result.status, result.out).toBe(0);
+    expect(fs.existsSync(indexDir)).toBe(false);
+  }, timeout);
+
   it('rebuilds a healthy graph from the current source', async () => {
     await prepareGraph();
     expect(readRows(graphNames)).toEqual(originalGraph);
