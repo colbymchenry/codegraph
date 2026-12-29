@@ -67,6 +67,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixes
 
 - Kotlin `super.m()`, `super<Type>.m()`, and `super@Outer.m()` calls now link to the nearest concrete ancestor implementation instead of dropping the link, pointing to the subclass's own override, or falling back to an unrelated class when the superclass is outside the project.
+- Kotlin files with anonymous objects nested deeply in constructor arguments now index all the way to the end.
 - Deeply nested expressions at file scope no longer stop the fallback parser from indexing the rest of the file.
 - When functions share a line and the index records their full column ranges, Explore now shows dynamic calls under the correct function.
 - Explore no longer reports a dynamic call under the wrong function after its source file changes.
