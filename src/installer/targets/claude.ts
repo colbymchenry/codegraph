@@ -140,7 +140,7 @@ class ClaudeCodeTarget implements AgentTarget {
       // (one dead) MCP configs.
       if (loc === 'local') {
         const migrated = cleanupLegacyLocalMcp();
-        if (migrated) files.push(migrated);
+        if (migrated?.action === 'removed') files.push(migrated);
       }
 
       // 2. Permissions and hooks share a settings file and are written together.
@@ -279,7 +279,7 @@ function cleanupLegacyLocalMcp(): WriteResult['files'][number] | null {
   const legacy = legacyLocalMcpPath();
   if (sameConfigDestination(mcpJsonPath('local'), legacy)) return null;
   const result = removeStrictCodegraphServer(legacy, true);
-  return result.action === 'removed' ? result : null;
+  return result.action === 'not-found' ? null : result;
 }
 
 /**
