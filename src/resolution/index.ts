@@ -48,6 +48,7 @@ import { pythonSelfCallReaches } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
+import { isShopifyThemeMarkerFile } from '../extraction/grammars';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
@@ -562,7 +563,7 @@ export class ReferenceResolver {
   private fileExistsMemo = new Map<string, boolean>();
   private useIndexedShopifyOwners = false;
   private shopifyOwners?: Map<string, string | null>;
-  private readonly shopifyOwnerContexts = new Map<string | null, ResolutionContext>();
+  private readonly shopifyContexts = new Map<ResolutionContext, Map<string | null | undefined, ResolutionContext>>();
   /** By file and needle, whether the file holds the needle (fileContains); dropped with the content cache. */
   private fileContainsMemo = new Map<string, boolean>();
   /** Set only on the resolver staging a sync's synthesis. */
@@ -908,6 +909,7 @@ export class ReferenceResolver {
     this.supertypeGen++;
     this.nodesByKindCache.clear();
     this.fileExistsMemo.clear();
+    this.shopifyContexts.clear();
     this.fileContainsMemo.clear();
     this.manifestScopes.clear();
     this.installedPackages.clear();
@@ -1933,27 +1935,53 @@ export class ReferenceResolver {
   useIndexedShopifyJsonOwners(enabled: boolean): void {
     this.useIndexedShopifyOwners = enabled;
     this.shopifyOwners = undefined;
-    if (this.shopifyOwnerContexts.size > 0) {
-      this.shopifyOwnerContexts.clear();
+    if (this.shopifyContexts.size > 0) {
+      this.shopifyContexts.clear();
       advanceKernelEpoch(this.kernelSession);
     }
   }
 
   private shopifyContextFor(ref: UnresolvedRef): ResolutionContext {
-    if (!this.useIndexedShopifyOwners || ref.language !== 'liquid' || !/\.json$/i.test(ref.filePath)) return this.context;
-    this.shopifyOwners ??= this.queries.getShopifyJsonOwners();
-    const root = this.shopifyOwners.get(ref.filePath);
-    if (root === undefined) return this.context;
-    const cached = this.shopifyOwnerContexts.get(root);
+    if (ref.language !== 'liquid') return this.context;
+    let root: string | null | undefined;
+    if (this.useIndexedShopifyOwners && /\.json$/i.test(ref.filePath)) {
+      this.shopifyOwners ??= this.queries.getShopifyJsonOwners();
+      root = this.shopifyOwners.get(ref.filePath);
+    }
+    // Each marker view delegates node lookups to the active resolution
+    // context, which can filter mocks from production references.
+    const base = this.context;
+    let views = this.shopifyContexts.get(base);
+    if (!views) {
+      views = new Map();
+      this.shopifyContexts.set(base, views);
+    }
+    const cached = views.get(root);
     if (cached) return cached;
 
-    // The matcher asks only about theme markers. Expose the confirmed owner
-    // from reconciliation to both resolvers, even for an indirect rebind
-    // outside the sync scope or while a marker is temporarily unreadable.
-    const marker = root === null ? null : root === '' ? 'layout/theme.liquid' : `${root}/layout/theme.liquid`;
-    const context = { ...this.context, fileExists: (file: string) => file === marker };
+    let fileExists: ResolutionContext['fileExists'];
+    if (root === undefined) {
+      // The Shopify matcher only probes markers. Give both resolvers real
+      // file checks even when an indexed path now names a directory.
+      const markers = new Map<string, boolean>();
+      fileExists = (file) => {
+        const cachedMarker = markers.get(file);
+        if (cachedMarker !== undefined) return cachedMarker;
+        const fullPath = lexicalPathWithinRoot(this.projectRoot, file);
+        const present = fullPath !== null && isShopifyThemeMarkerFile(fullPath);
+        if (markers.size >= 200_000) markers.clear();
+        markers.set(file, present);
+        return present;
+      };
+    } else {
+      // Expose the confirmed owner even for an indirect rebind outside the
+      // sync scope or while a marker is temporarily unreadable.
+      const marker = root === null ? null : root === '' ? 'layout/theme.liquid' : `${root}/layout/theme.liquid`;
+      fileExists = (file) => file === marker;
+    }
+    const context = { ...base, fileExists };
     if (this.kernelSession) bindKernelContext(context, this.kernelSession);
-    this.shopifyOwnerContexts.set(root, context);
+    views.set(root, context);
     return context;
   }
 

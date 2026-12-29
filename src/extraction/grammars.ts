@@ -291,6 +291,15 @@ export function shopifyThemeRoot(
   return undefined;
 }
 
+/** Whether a marker path leads to a regular file, following symlinks. */
+export function isShopifyThemeMarkerFile(fullPath: string): boolean {
+  try {
+    return fs.statSync(fullPath, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Shopify OS 2.0 JSON template (`templates/*.json`) or section group
  * (`sections/*.json`) — these reference sections by `"type"`, so the Liquid
@@ -305,8 +314,8 @@ export function shopifyThemeRoot(
  */
 export function isShopifyLiquidJson(filePath: string, rootDir?: string): boolean {
   if (rootDir === undefined || !SHOPIFY_JSON_PATH.test(filePath)) return false;
-  const exists = (relativePath: string): boolean => fs.existsSync(path.join(rootDir, relativePath));
-  return shopifyThemeRoot(filePath, exists, SHOPIFY_JSON_FOLDERS) !== undefined;
+  const isMarkerFile = (relativePath: string): boolean => isShopifyThemeMarkerFile(path.join(rootDir, relativePath));
+  return shopifyThemeRoot(filePath, isMarkerFile, SHOPIFY_JSON_FOLDERS) !== undefined;
 }
 
 export type ShopifyJsonClassification = 'theme' | 'outside-theme' | 'unknown' | 'denied';
@@ -320,7 +329,7 @@ export function createShopifyJsonClassifier(rootDir: string) {
     if (cached !== undefined) return cached;
     let observed: MarkerStatus;
     try {
-      observed = fs.statSync(path.join(rootDir, relativePath), { throwIfNoEntry: false }) ? 'present' : 'absent';
+      observed = fs.statSync(path.join(rootDir, relativePath), { throwIfNoEntry: false })?.isFile() ? 'present' : 'absent';
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
       if (code === 'EACCES' || code === 'EPERM') observed = 'denied';
