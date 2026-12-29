@@ -1058,6 +1058,9 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer, const 
                     heredoc->state = HEREDOC_RESUMED;
                     return true;
                 }
+                // A literal '#' can be the only content between two interpolations.
+                has_content = true;
+                lexer->mark_end(lexer);
             } else if (lexer->lookahead == '\n') {
                 advance(lexer);
                 has_content = true;
