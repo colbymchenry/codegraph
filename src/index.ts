@@ -808,9 +808,9 @@ export class CodeGraph {
           // file row. Record the confirmed owners before resolution so both
           // the main resolver and its workers use the same owners as sync.
           // If resolution stops, pending references remain for sync to retry.
-          const shopifyJsonOwners = freshDb ? this.orchestrator.snapshotShopifyJsonOwners() : undefined;
-          if (shopifyJsonOwners?.size) this.orchestrator.saveShopifyJsonOwners(shopifyJsonOwners);
-          this.resolver.useIndexedShopifyJsonOwners(!freshDb || Boolean(shopifyJsonOwners?.size));
+          const shopifyOwners = freshDb ? this.orchestrator.snapshotShopifyOwners() : undefined;
+          if (shopifyOwners?.size) this.orchestrator.saveShopifyOwners(shopifyOwners);
+          this.resolver.useIndexedShopifyJsonOwners(!freshDb || Boolean(shopifyOwners?.size));
           // Get count without loading all refs into memory
           const unresolvedCount = this.queries.getUnresolvedReferencesCount();
 

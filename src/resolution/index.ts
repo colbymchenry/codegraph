@@ -1944,7 +1944,7 @@ export class ReferenceResolver {
   private shopifyContextFor(ref: UnresolvedRef): ResolutionContext {
     if (ref.language !== 'liquid') return this.context;
     let root: string | null | undefined;
-    if (this.useIndexedShopifyOwners && /\.json$/i.test(ref.filePath)) {
+    if (this.useIndexedShopifyOwners) {
       this.shopifyOwners ??= this.queries.getShopifyJsonOwners();
       root = this.shopifyOwners.get(ref.filePath);
     }
