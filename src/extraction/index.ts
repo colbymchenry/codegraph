@@ -5197,12 +5197,19 @@ export class ExtractionOrchestrator {
       for (const filePath of candidates) {
         const tracked = this.queries.getFileByPath(filePath);
         const fullPath = path.join(this.rootDir, filePath);
-        if (!isSourceFile(filePath, overrides, this.rootDir) || scope.ignores(filePath) || !fs.existsSync(fullPath)) {
+        if (!isSourceFile(filePath, overrides, this.rootDir) || scope.ignores(filePath)) {
           if (tracked) removed.push(filePath);
           continue;
         }
+        // Sync can retain an indexed file after an access failure, so only a
+        // confirmed absence counts as a removal here.
+        const status = probeSyncFile(fullPath);
+        if (typeof status === 'string') {
+          if (status === 'absent' && tracked) removed.push(filePath);
+          continue;
+        }
         let content: string | null;
-        try { content = readSourceOrStamp(fullPath); }
+        try { content = readSourceOrStamp(fullPath, status); }
         catch (error) {
           logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
           continue;
