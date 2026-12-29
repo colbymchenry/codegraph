@@ -500,6 +500,7 @@ export class ReferenceResolver {
   }>();
   private deniedCallerRebinds = new Set<string>();
   private deferProbedCallerRebind?: (filePath: string) => boolean;
+  private persistRestoredCallerRetries?: (files: ReadonlySet<string>) => void;
   private workerReadDenials?: Set<string>;
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
@@ -1039,12 +1040,17 @@ export class ReferenceResolver {
     this.workerReadDenials = new Set();
   }
 
-  trackSyncCallerReadDenials(deferProbedCallerRebind: (filePath: string) => boolean): void {
+  trackSyncCallerReadDenials(
+    deferProbedCallerRebind: (filePath: string) => boolean,
+    persistRestoredCallerRetries: (files: ReadonlySet<string>) => void
+  ): void {
     this.deferProbedCallerRebind = deferProbedCallerRebind;
+    this.persistRestoredCallerRetries = persistRestoredCallerRetries;
   }
 
   finishCallerRebinds(): Set<string> {
     this.deferProbedCallerRebind = undefined;
+    this.persistRestoredCallerRetries = undefined;
     const denied = this.deniedCallerRebinds;
     this.deniedCallerRebinds = new Set();
     this.priorCallerEdges.clear();
@@ -2512,8 +2518,8 @@ export class ReferenceResolver {
   /**
    * Create edges from resolved references
    */
-  createEdges(resolved: ResolvedRef[], unresolved?: UnresolvedRef[]): Edge[] {
-    const edges: Edge[] = resolved.flatMap((ref) => {
+  createEdges(resolved: ResolvedRef[]): Edge[] {
+    return resolved.flatMap((ref) => {
       // `function_ref` (#756) is internal-only: it persists as a `references`
       // edge (the registration site depends on the callback), distinguishable
       // by metadata.resolvedBy === 'function-ref'. callers/impact already
@@ -2607,19 +2613,36 @@ export class ReferenceResolver {
         },
       }));
     });
-    if (this.deniedCallerRebinds.size > 0 && unresolved) {
-      // Keep the last answer for any rebind whose caller could no longer be
-      // read. Its file will be re-extracted once it can be read again.
-      for (const ref of unresolved) {
-        if (this.deniedCallerRebinds.has(ref.filePath)) {
-          const previous = this.priorEdgesForDeniedRef(ref);
-          if (previous) {
-            for (const edge of previous) edges.push(edge);
-          }
-        }
-      }
+  }
+
+  private prepareResolutionPersistence(result: ResolutionResult): {
+    edges: Edge[];
+    restoredRowIds?: number[];
+    unresolvedForCleanup: UnresolvedRef[];
+  } {
+    this.rejectDeniedRebinds(result);
+    const edges = this.createEdges(result.resolved);
+    let restoredRowIds: number[] | undefined;
+    let restoredCallers: Set<string> | undefined;
+    let unresolvedForCleanup = result.unresolved;
+    if (this.deniedCallerRebinds.size > 0) {
+      unresolvedForCleanup = result.unresolved.filter((ref) => {
+        if (!this.deniedCallerRebinds.has(ref.filePath)) return true;
+        const previous = this.priorEdgesForDeniedRef(ref);
+        if (!previous) return true;
+        for (const edge of previous) edges.push(edge);
+
+        // A restored edge already represents this site. Consume only its
+        // exact row after writing the edge, so another config change cannot
+        // requeue both. Caller recovery still retries the file itself.
+        if (ref.rowId == null || !this.persistRestoredCallerRetries) return true;
+        (restoredCallers ??= new Set()).add(ref.filePath);
+        (restoredRowIds ??= []).push(ref.rowId);
+        return false;
+      });
     }
-    return edges;
+    if (restoredCallers) this.persistRestoredCallerRetries?.(restoredCallers);
+    return { edges, restoredRowIds, unresolvedForCleanup };
   }
 
   /**
@@ -2631,11 +2654,10 @@ export class ReferenceResolver {
    * when a batch boundary split a caller's same-named call sites, the later
    * sites' edges were silently never created (#1269).
    */
-  private static partitionResolvedCleanup(resolved: ResolvedRef[]): {
+  private static partitionResolvedCleanup(resolved: ResolvedRef[], rowIds: number[] = []): {
     rowIds: number[];
     legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string }>;
   } {
-    const rowIds: number[] = [];
     const legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string }> = [];
     for (const r of resolved) {
       if (r.original.rowId != null) rowIds.push(r.original.rowId);
@@ -2719,8 +2741,7 @@ export class ReferenceResolver {
     const result = this.resolveAll(unresolvedRefs, onProgress);
 
     // Create edges from resolved references
-    this.rejectDeniedRebinds(result);
-    const edges = this.createEdges(result.resolved, result.unresolved);
+    const { edges, restoredRowIds, unresolvedForCleanup } = this.prepareResolutionPersistence(result);
 
     // Insert edges into database
     if (edges.length > 0) {
@@ -2728,8 +2749,8 @@ export class ReferenceResolver {
     }
 
     // Clean up resolved refs from unresolved_refs table so metrics are accurate
-    if (result.resolved.length > 0) {
-      const { rowIds, legacyKeys } = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+    if (result.resolved.length > 0 || restoredRowIds) {
+      const { rowIds, legacyKeys } = ReferenceResolver.partitionResolvedCleanup(result.resolved, restoredRowIds);
       this.queries.deleteReferencesByRowIds(rowIds);
       this.queries.deleteSpecificResolvedReferences(legacyKeys);
     }
@@ -2743,8 +2764,8 @@ export class ReferenceResolver {
     // invariant in status form: after a COMPLETED pass nothing it processed
     // is still 'pending', so any pending row at rest belongs to an
     // interrupted run and the sweep can key off the pending count.
-    if (result.unresolved.length > 0) {
-      const { byRowId, legacyKeys } = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(result.unresolved));
+    if (unresolvedForCleanup.length > 0) {
+      const { byRowId, legacyKeys } = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(unresolvedForCleanup));
       this.queries.markReferencesFailedByRowIds(byRowId);
       this.queries.markReferencesFailed(legacyKeys);
     }
@@ -2776,14 +2797,13 @@ export class ReferenceResolver {
 
   private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield): Promise<number> {
     const PERSIST_CHUNK = 1000;
-    this.rejectDeniedRebinds(result);
-    const edges = this.createEdges(result.resolved, result.unresolved);
+    const { edges, restoredRowIds, unresolvedForCleanup } = this.prepareResolutionPersistence(result);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
       this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
     }
 
-    const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+    const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved, restoredRowIds);
     for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
       this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
@@ -2793,7 +2813,7 @@ export class ReferenceResolver {
       await maybeYield();
     }
 
-    const failedCleanup = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(result.unresolved));
+    const failedCleanup = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(unresolvedForCleanup));
     for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
       this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
@@ -3506,8 +3526,7 @@ export class ReferenceResolver {
       // next batch out now and inserts while it resolves: the same writes in
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
-      this.rejectDeniedRebinds(result);
-      const edges = this.createEdges(result.resolved, result.unresolved);
+      const { edges, restoredRowIds, unresolvedForCleanup } = this.prepareResolutionPersistence(result);
       lp('createEdges', tLp);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
@@ -3532,7 +3551,7 @@ export class ReferenceResolver {
       // attempt instead of being swept out with this batch's rows (#1269).
       tLp = Date.now();
       let removedThisBatch = 0;
-      const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+      const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved, restoredRowIds);
       for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
         removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
         await maybeYield();
@@ -3548,8 +3567,8 @@ export class ReferenceResolver {
       // only see pending rows) but stay retryable when a later sync adds a
       // symbol that could satisfy them (#1240).
       tLp = Date.now();
-      const failures = this.nonDeferredFailures(result.unresolved);
-      const deferredCount = result.unresolved.length - failures.length;
+      const failures = this.nonDeferredFailures(unresolvedForCleanup);
+      const deferredCount = unresolvedForCleanup.length - failures.length;
       const failedCleanup = ReferenceResolver.partitionFailedCleanup(failures);
       for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
         removedThisBatch += this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));

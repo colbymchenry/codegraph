@@ -1258,7 +1258,10 @@ export class CodeGraph {
       }
       let syncComplete = false;
       try {
-        this.resolver.trackSyncCallerReadDenials((filePath) => this.orchestrator.deferProbedCallerRebind(filePath));
+        this.resolver.trackSyncCallerReadDenials(
+          (filePath) => this.orchestrator.deferProbedCallerRebind(filePath),
+          (files) => this.orchestrator.persistCallerRecovery(files)
+        );
         // Captured BEFORE the sync runs: the sync's own incremental writes
         // populate vocab rows for the files it touches, so an end-of-sync
         // emptiness check would see "non-empty" and skip the backfill forever,
@@ -1406,7 +1409,14 @@ export class CodeGraph {
           if (changed.length > 0) {
             this.resolver.resetModuleConfig();
             let reopened = 0;
-            for (const language of moduleConfigLanguages(changed)) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            for (const language of moduleConfigLanguages(changed)) {
+              // Even an unchanged caller can lose read access during the sweep.
+              // Keep its previous answer available to the caller recovery path.
+              reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(
+                language,
+                (filePath, ref, edge) => this.resolver.rememberCallerEdge(filePath, ref, edge)
+              );
+            }
             refreshSynthesis = true;
             this.queries.setMetadata('synthesis_pending', '1');
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
