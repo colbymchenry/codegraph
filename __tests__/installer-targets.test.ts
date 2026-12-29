@@ -2749,6 +2749,45 @@ describe('Installer — refreshTargets sweep (codegraph install --refresh)', () 
     });
   });
 
+  it.each([
+    ['ConfigNotEditableError', ConfigNotEditableError, 'instructions cannot be edited'],
+    ['Error', Error, 'instructions could not be read'],
+  ] as const)('reports partial Claude refresh for %s and continues', (_name, ErrorType, message) => {
+    const claude = getTarget('claude')!;
+    const [mcpPath, , instructionsPath] = claude.describePaths('global');
+    claude.install('global', { autoAllow: false });
+    fs.writeFileSync(mcpPath, JSON.stringify({ mcpServers: { codegraph: { command: 'codegraph' } } }));
+    const instructions = fs.readFileSync(instructionsPath, 'utf-8');
+
+    const opencode = getTarget('opencode')!;
+    const [, opencodeInstructions] = opencode.describePaths('global');
+    opencode.install('global', { autoAllow: false });
+    fs.writeFileSync(opencodeInstructions, LEGACY_BLOCK + '\n');
+
+    const readFile = fs.readFileSync;
+    const read = vi.spyOn(fs, 'readFileSync').mockImplementation(((
+      source: fs.PathOrFileDescriptor,
+      options?: Parameters<typeof fs.readFileSync>[1],
+    ) => {
+      if (source === instructionsPath) throw new ErrorType(message);
+      return readFile(source, options);
+    }) as typeof fs.readFileSync);
+    try {
+      const [failed, refreshed] = refreshTargets([claude, opencode], 'global');
+      expect(refreshed).toMatchObject({ id: 'opencode', status: 'refreshed', changedPaths: [opencodeInstructions] });
+      expect(JSON.parse(fs.readFileSync(mcpPath, 'utf-8')).mcpServers.codegraph.args).toEqual(['serve', '--mcp']);
+      expect(refreshTargets([claude], 'global')[0]).toMatchObject({
+        status: 'failed', changedPaths: [], error: message,
+      });
+      expect(failed).toMatchObject({
+        id: 'claude', status: 'failed', changedPaths: [mcpPath], error: message,
+      });
+    } finally {
+      read.mockRestore();
+    }
+    expect(fs.readFileSync(instructionsPath, 'utf-8')).toBe(instructions);
+  });
+
   it('rewrites a stale instructions block a previous version left, and reports refreshed', () => {
     const claude = getTarget('claude')!;
     claude.install('global', { autoAllow: true });

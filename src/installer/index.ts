@@ -448,8 +448,8 @@ export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsu
  * Per-target outcome of a refresh sweep. `refreshed` means at least one
  * filesystem entry was created, updated, or removed; `unchanged` means the target was
  * already current (every write reported byte-identical). A `failed` report
- * explains why detection or installation threw. The other two statuses
- * mirror `UninstallStatus`.
+ * explains why detection or installation threw and includes any completed
+ * changes reported by the target. The other two statuses mirror `UninstallStatus`.
  */
 export interface RefreshReport {
   id: TargetId;
@@ -471,6 +471,12 @@ export function promptHookQuestion(targets: readonly AgentTarget[]): string | nu
   if (names.length === 0) return null;
   const where = names.length === 1 ? `${names[0]} only` : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
   return `Front-load CodeGraph on “how / where / trace” prompts? Auto-injects structural context so answers need fewer steps (adds a moment to those prompts; ${where}).`;
+}
+
+function changedFilePaths(files: WriteResult['files']): string[] {
+  return files
+    .filter((file) => file.action === 'created' || file.action === 'updated' || file.action === 'removed')
+    .map((file) => file.path);
 }
 
 /**
@@ -514,20 +520,28 @@ export function refreshTargets(
       return { ...base, status: 'unsupported' as const, changedPaths: [] };
     }
     let result: WriteResult;
+    const completedChanges: WriteResult['files'] = [];
     try {
       if (noProjectHere || !target.detect(location).alreadyConfigured) {
         return { ...base, status: 'not-configured' as const, changedPaths: [] };
       }
-      result = target.install(location, { autoAllow: false, promptHook: undefined });
+      result = target.install(location, {
+        autoAllow: false,
+        promptHook: undefined,
+        reportCompletedChanges(files) {
+          completedChanges.push(...files);
+        },
+      });
     } catch (err) {
       // An agent's file that can't be read or written must not stop the
       // rest of the sweep `codegraph upgrade` runs.
+      if (err instanceof ConfigNotEditableError && err.changedFiles) {
+        completedChanges.push(...err.changedFiles);
+      }
       const error = err instanceof Error ? err.message : String(err);
-      return { ...base, status: 'failed' as const, changedPaths: [], error };
+      return { ...base, status: 'failed' as const, changedPaths: changedFilePaths(completedChanges), error };
     }
-    const changedPaths = result.files
-      .filter((f) => f.action === 'created' || f.action === 'updated' || f.action === 'removed')
-      .map((f) => f.path);
+    const changedPaths = changedFilePaths(result.files);
     return {
       ...base,
       status: changedPaths.length > 0 ? ('refreshed' as const) : ('unchanged' as const),
