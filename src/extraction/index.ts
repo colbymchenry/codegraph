@@ -2254,7 +2254,7 @@ function scanDirectoryWithAccess(
   const overrides = loadExtensionOverrides(rootDir);
 
   // Fast path: use git to get all visible files (respects .gitignore everywhere)
-  const gitFiles = getGitVisibleFiles(rootDir, undefined, isSource);
+  const gitFiles = getGitVisibleFiles(rootDir, undefined, isSource, denials);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
@@ -5235,12 +5235,13 @@ export class ExtractionOrchestrator {
         trackedMap.get(filePath)?.language === 'liquid' &&
         probeSyncFile(path.join(this.rootDir, filePath)) !== 'absent';
     };
-    const scanDenials = new ScanAccessDenials(new Set());
+    const permissionDeniedPaths = new Set<string>();
+    const scanDenials = new ScanAccessDenials(permissionDeniedPaths);
     const currentFiles = new Set(scanDirectoryWithAccess(this.rootDir, undefined, isSource, scanDenials));
 
     const added: string[] = [];
     const modified: string[] = [];
-    const removed: string[] = [];
+    let removed: string[] = [];
 
     // As in sync, check an omitted indexed path directly only if a scan denial
     // covers it. Current ignore and exclude rules still decide eligibility.
@@ -5253,9 +5254,14 @@ export class ExtractionOrchestrator {
     };
     for (const tracked of trackedFiles) {
       if (!currentFiles.has(tracked.path) && !scanDenials.retains(tracked.path, checkOmittedSource)) {
+        scanDenials.gitOmissions?.consider(tracked.path, checkOmittedSource, permissionDeniedPaths);
         removed.push(tracked.path);
       }
     }
+    // Git can omit a whole directory without reporting an error. Resolve
+    // nested ignore rules in batches before accepting those removals.
+    const retained = scanDenials.gitOmissions?.retained();
+    if (retained?.size) removed = removed.filter(filePath => !retained.has(filePath));
 
     // Find added and modified files
     for (const filePath of currentFiles) {

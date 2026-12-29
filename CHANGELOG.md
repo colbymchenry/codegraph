@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Full status scans no longer report indexed files as removed when Git lacks permission to list their folder.
 - Full status scans no longer report unchanged Shopify templates and section groups as removed when CodeGraph cannot read the theme marker.
 - ColdFusion now keeps calls inside nested SQL queries when arguments contain comments or quotes that match the SQL string.
 - Uninstall now finishes writing its report and error message to a pipe before exiting.
