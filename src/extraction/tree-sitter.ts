@@ -8582,7 +8582,7 @@ export class TreeSitterExtractor {
         // the declarator; a destructuring or otherwise unnamed binding stays
         // anonymous and falls through.
         if (this.declaratorBoundFunction(node)) {
-          this.extractFunction(node);
+          this.extractFunction(node, undefined, nodeType === 'arrow_function' ? queueBody : undefined);
           return;
         }
         // `Ctor.prototype.m = function () {…}` in a body — a module wrapper,
