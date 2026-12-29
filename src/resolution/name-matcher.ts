@@ -775,11 +775,35 @@ function pythonExplicitClassParameterInScope(ranges: PythonTypeParameterRange[] 
 interface PythonExplicitBindings {
   wildcard: boolean;
   names: Set<string>;
+  scopedFromImports: Set<string>;
+  simpleFromImportLines: Set<number>;
+  functionAssignments: Set<string>;
+  decoratedDefinitions: Set<number>;
   definitions: Map<number, Set<string>>;
   locals: Map<number, Set<string>>;
   expressions: Map<number, Set<string>>;
   classTypeParameters: Map<string, PythonTypeParameterRange[]>;
   formattedBinders: boolean;
+}
+
+const PYTHON_EXPLICIT_SIMPLE_FROM_IMPORT = /^from[ \t]+([\w.]+)[ \t]+import(?=[ \t]|\()([\w\s(),]+)$/;
+
+/** The statement scan and AST import index must recognize the same complete list. */
+function pythonExplicitFromImport(statement: string): { source: string; items: RegExpExecArray[] } | undefined {
+  const match = PYTHON_EXPLICIT_SIMPLE_FROM_IMPORT.exec(statement);
+  if (!match) return undefined;
+  let list = match[2]!.trim();
+  if (list.startsWith('(')) {
+    if (!list.endsWith(')')) return undefined;
+    list = list.slice(1, -1).trimEnd().replace(/,$/, '');
+  }
+  const items: RegExpExecArray[] = [];
+  for (const part of list.split(',')) {
+    const item = PYTHON_FROM_IMPORT_ITEM.exec(part.trim());
+    if (!item) return undefined;
+    items.push(item);
+  }
+  return { source: match[1]!, items };
 }
 
 /** Conservative binding evidence for the explicit-parent path, indexed once per file. */
@@ -795,7 +819,9 @@ function pythonExplicitBindingWrites(file: string, context: ResolutionContext): 
     const { functions, innermost, parent } = pythonFunctionIndex(file, context);
     const classDefinitions = new Map<number, Set<string>>();
     const result: PythonExplicitBindings = {
-      wildcard: false, names: new Set(), definitions: new Map(), locals: new Map(), expressions: new Map(),
+      wildcard: false, names: new Set(), scopedFromImports: new Set(), simpleFromImportLines: new Set(),
+      functionAssignments: new Set(), decoratedDefinitions: new Set(),
+      definitions: new Map(), locals: new Map(), expressions: new Map(),
       classTypeParameters: new Map(),
       formattedBinders: /\b(?:fr?|rf)["']/i.test(source) && PYTHON_EXPLICIT_EXPRESSION_BINDER.test(source),
     };
@@ -819,6 +845,7 @@ function pythonExplicitBindingWrites(file: string, context: ResolutionContext): 
         }
       }
     }
+    let previousDecorator = false;
     for (let start = 0, end = 0; start < lines.length; start = end) {
       end = start + 1;
       while (end < lines.length && !starts[end]) end++;
@@ -831,6 +858,10 @@ function pythonExplicitBindingWrites(file: string, context: ResolutionContext): 
       const scope = innermost[start + 1] ?? -1;
       const head = line.trimStart();
       const definition = PYTHON_EXPLICIT_DEFINITION.exec(head);
+      if (head) {
+        if (definition && previousDecorator) result.decoratedDefinitions.add(start + 1);
+        previousDecorator = head.startsWith('@');
+      }
       if (definition) {
         const [prefix, kind, spelling] = definition;
         const params = pythonExplicitDefinitionParameters(head, prefix.length, kind!);
@@ -848,9 +879,17 @@ function pythonExplicitBindingWrites(file: string, context: ResolutionContext): 
 
       // Import mappings cover ordinary module-level from-imports, but can omit
       // imports in one-line suites or after semicolons.
-      if (/(?:^|[^\p{ID_Continue}])import(?:$|[^\p{ID_Continue}])/u.test(line) && !/^from[ \t]+[\w.]+[ \t]+import\b[\w \t(),]+$/.test(line)) {
+      if (/(?:^|[^\p{ID_Continue}])import(?:$|[^\p{ID_Continue}])/u.test(line) && !PYTHON_EXPLICIT_SIMPLE_FROM_IMPORT.test(line)) {
         if (line.includes('*')) { result.wildcard = true; return result; }
-        pythonExplicitAddNames(line, result.names);
+        // The import nodes can distinguish these statements by their owner.
+        // The existing receiver and parent checks still treat them as writes.
+        const suite = definition?.[1] === 'class' ? pythonExplicitSuiteBody(head).trim() : head.trimEnd();
+        if (pythonExplicitFromImport(suite)) {
+          result.simpleFromImportLines.add(start + 1);
+          pythonExplicitAddNames(suite, result.scopedFromImports);
+        } else {
+          pythonExplicitAddNames(line, result.names);
+        }
         continue;
       }
       for (const part of line.split(';')) {
@@ -863,7 +902,9 @@ function pythonExplicitBindingWrites(file: string, context: ResolutionContext): 
             // A bare lambda on the right can itself have an equals sign.
             if (/^\s*lambda(?:$|[^\p{ID_Continue}])/u.test(target)) break;
             const colon = pythonExplicitTopLevelColon(target);
-            pythonExplicitAddNames(colon < 0 ? target : target.slice(0, colon), result.names);
+            const lhs = (colon < 0 ? target : target.slice(0, colon)).trim();
+            const isFunctionLocal = scope >= 0 && /^[\p{ID_Start}_]\p{ID_Continue}*$/u.test(lhs);
+            pythonExplicitAddNames(lhs, isFunctionLocal ? result.functionAssignments : result.names);
           }
         }
         const binder = /^(?:(?:async\s+)?(?:for|with)|case|except|del|global|nonlocal)(?:$|[^\p{ID_Continue}])/u;
@@ -890,15 +931,16 @@ function pythonExplicitReceiverMayBeLocal(name: string, ref: UnresolvedRef, scop
 
 function pythonExplicitNameMayBeRebound(name: string, file: string, context: ResolutionContext): boolean {
   const writes = pythonExplicitBindingWrites(file, context);
-  return writes.wildcard || writes.names.has(name);
+  return writes.wildcard || writes.names.has(name) || writes.scopedFromImports.has(name) || writes.functionAssignments.has(name);
 }
 
-function pythonExplicitMemberMayBeRebound(cls: Node, name: string, context: ResolutionContext): boolean {
-  if (pythonExplicitNameMayBeRebound(name, cls.filePath, context)) return true;
-  const members = pythonNameScan(context, `explicitnonmethods\0${cls.filePath}\0${name}`, () => {
+function pythonExplicitMemberMayBeRebound(cls: Node, name: string, context: ResolutionContext, directImport = false): boolean {
+  const writes = pythonExplicitBindingWrites(cls.filePath, context);
+  if (directImport ? (writes.wildcard || writes.names.has(name)) : pythonExplicitNameMayBeRebound(name, cls.filePath, context)) return true;
+  const members = pythonNameScan(context, `explicitnonmethods\0${cls.filePath}\0${name}\0${directImport}`, () => {
     const qualifiedNames = new Set<string>();
     for (const node of nodesNamed(context, cls.filePath, name)) {
-      if (node.kind !== 'method') qualifiedNames.add(node.qualifiedName);
+      if (node.kind !== 'method' && (!directImport || node.kind !== 'import')) qualifiedNames.add(node.qualifiedName);
     }
     return qualifiedNames;
   });
@@ -932,8 +974,8 @@ function pythonExplicitImportDates(file: string, context: ResolutionContext): Ma
 }
 
 /** The one class a module-level from-import directly binds as this class's sole base. */
-function pythonExplicitParent(cls: Node, context: ResolutionContext): Node | undefined {
-  return pythonNameScan(context, `explicitparent\0${cls.id}`, () => {
+function pythonExplicitBase(cls: Node, context: ResolutionContext): { file: string; parent?: Node } | undefined {
+  return pythonNameScan(context, `explicitbase\0${cls.id}`, () => {
     const base = /^\s*([A-Za-z_]\w*)\s*,?\s*$/.exec(pythonBaseList(cls, context) ?? '')?.[1];
     if (!base || base === 'object') return undefined;
     const params = pythonExplicitBindingWrites(cls.filePath, context).definitions.get(cls.startLine);
@@ -949,8 +991,9 @@ function pythonExplicitParent(cls: Node, context: ResolutionContext): Node | und
     if (imported === undefined || imported >= cls.startLine) return undefined;
     if (pythonExplicitNameMayBeRebound(base, cls.filePath, context)) return undefined;
     const file = context.resolveModuleFile?.(binding.source, cls.filePath, 'python');
-    const parent = file ? pythonTopLevelClass(binding.exportedName, file, context) : undefined;
-    return parent && !pythonExplicitNameMayBeRebound(parent.name, parent.filePath, context) ? parent : undefined;
+    if (!file) return undefined;
+    const parent = pythonTopLevelClass(binding.exportedName, file, context);
+    return { file, parent: parent && !pythonExplicitNameMayBeRebound(parent.name, file, context) ? parent : undefined };
   });
 }
 
@@ -965,6 +1008,68 @@ function pythonExplicitClassIndent(cls: Node, context: ResolutionContext): numbe
       if (line.trim()) return line.length - line.trimStart().length;
     }
     return undefined;
+  });
+}
+
+interface PythonClassMemberImport {
+  node: Node;
+  exportedName: string;
+}
+
+/** Index from-imports by their declaring class and local name. A duplicate is uncertain. */
+function pythonClassMemberImports(file: string, context: ResolutionContext): Map<string, PythonClassMemberImport | null> {
+  return pythonNameScan(context, `classmemberimports\0${file}`, () => {
+    const imports = new Map<string, PythonClassMemberImport | null>();
+    for (const node of context.getNodesInFile(file)) {
+      if (node.kind !== 'import') continue;
+      const separator = node.qualifiedName.indexOf('::');
+      if (separator < 0 || node.qualifiedName.slice(separator + 2) !== node.name) continue;
+      const signature = node.signature ?? '';
+      const statement = signature.includes('#') ? stripCommentsForRegex(signature, 'python') : signature;
+      const from = pythonExplicitFromImport(statement.replace(/\\[ \t\f]*\r?\n/g, ' '));
+      if (!from || from.source !== node.name) continue;
+      const owner = node.qualifiedName.slice(0, separator);
+      for (const item of from.items) {
+        const exportedName = item[1]!;
+        const key = `${owner}::${item[2] ?? exportedName}`;
+        imports.set(key, imports.has(key) ? null : { node, exportedName });
+      }
+    }
+    return imports;
+  });
+}
+
+/** A direct member import, with its module retained as a dependency even on a miss. */
+function pythonExplicitClassMemberImport(cls: Node, name: string, context: ResolutionContext): { file?: string; target?: Node; missingSource?: string } | undefined {
+  return pythonNameScan(context, `explicitclassmemberimport\0${cls.id}\0${name}`, () => {
+    // Reuse the statement scan to avoid reading every indexed node in files
+    // with no candidate import for this member.
+    const writes = pythonExplicitBindingWrites(cls.filePath, context);
+    if (!writes.scopedFromImports.has(name) || writes.decoratedDefinitions.has(cls.startLine)) return undefined;
+    const binding = pythonClassMemberImports(cls.filePath, context).get(`${cls.qualifiedName}::${name}`);
+    if (!binding || !writes.simpleFromImportLines.has(binding.node.startLine) || pythonExplicitMemberMayBeRebound(cls, name, context, true)) return undefined;
+    const { node, exportedName } = binding;
+    const inlineLine = node.startLine === cls.startLine ? cls.startLine : undefined;
+    if (inlineLine !== undefined) {
+      const header = pythonMemberLines(cls.filePath, context)[cls.startLine - 1] ?? '';
+      if (pythonExplicitSuiteBody(header).trim() !== node.signature) return undefined;
+    } else if (node.startColumn !== pythonExplicitClassIndent(cls, context)) return undefined;
+
+    const file = context.resolveModuleFile?.(node.name, cls.filePath, 'python');
+    if (!file) return { missingSource: node.name };
+    if (file === cls.filePath) return undefined;
+    const target = pythonNameScan(context, `explicitimportedfunction\0${file}\0${exportedName}`, () => {
+      const declarations = nodesNamed(context, file, exportedName)
+        .filter(candidate => candidate.qualifiedName === exportedName && candidate.kind !== 'import');
+      const declaration = declarations[0];
+      if (declarations.length !== 1 || declaration?.language !== 'python' || declaration.kind !== 'function' ||
+        declaration.startColumn !== 0 || declaration.decorators?.length ||
+        pythonExplicitBindingWrites(file, context).decoratedDefinitions.has(declaration.startLine) ||
+        pythonExplicitNameMayBeRebound(exportedName, file, context) ||
+        importsBoundTo(context.getImportMappings(file, 'python'), exportedName).length) return undefined;
+      return declaration;
+    });
+    return { file, target };
   });
 }
 
@@ -1040,21 +1145,26 @@ function pythonExplicitCallInCode(ref: UnresolvedRef, receiver: string, scope: n
   return code.startsWith(receiver, ref.column);
 }
 
-/**
- * A class-name call through explicitly bound bases. Null rules out a call.
- * Undefined leaves the fallback unchanged. A list of consulted files asks
- * the caller to retain those dependencies on any fallback edge.
- */
-function matchPythonExplicitParentCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | string[] | null | undefined {
+interface PythonClassCallFallback {
+  typeFrom: string[];
+  missingClassImport?: string;
+}
+
+/** A class-name call through explicitly bound bases, or dependencies to keep on its fallback edge. */
+function matchPythonExplicitParentCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | PythonClassCallFallback | null | undefined {
   const call = /^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/.exec(ref.referenceName);
   if (!call) return undefined;
   const receiver = call[1]!;
   const name = call[2]!;
   const cls = pythonTopLevelClass(receiver, ref.filePath, context);
   if (!cls || cls.startLine >= ref.line) return undefined;
-  let parent = pythonExplicitParent(cls, context);
+  const base = pythonExplicitBase(cls, context);
+  if (!base) return undefined;
   // findOwnMethod also recognizes a nested owner with the same final name.
-  if (!parent || pythonExplicitMethodGroups(cls.filePath, name, context).innermostOwners.has(`${cls.name}::${name}`)) return undefined;
+  if (pythonExplicitMethodGroups(cls.filePath, name, context).innermostOwners.has(`${cls.name}::${name}`)) return undefined;
+  const memberImport = pythonExplicitClassMemberImport(cls, name, context);
+  let parent = base.parent;
+  if (!parent && !memberImport) return undefined;
   // The line index already holds the caller when the reference belongs to its
   // innermost function or method. Other source nodes still need the ID lookup.
   const { functions, innermost } = pythonFunctionIndex(ref.filePath, context);
@@ -1063,10 +1173,19 @@ function matchPythonExplicitParentCall(ref: UnresolvedRef, context: ResolutionCo
   const inScope = scope?.id === ref.fromNodeId;
   if (!inScope && context.getNodeById?.(ref.fromNodeId)?.kind === 'class') return undefined;
   const writes = pythonExplicitBindingWrites(cls.filePath, context);
-  if (writes.wildcard || writes.names.has(receiver) ||
+  if (pythonExplicitNameMayBeRebound(receiver, cls.filePath, context) ||
     pythonExplicitReceiverMayBeLocal(receiver, ref, scopeIndex, context) ||
-    (writes.formattedBinders && !pythonExplicitCallInCode(ref, receiver, scopeIndex, context)) ||
-    pythonExplicitMemberMayBeRebound(cls, name, context)) return undefined;
+    (writes.formattedBinders && !pythonExplicitCallInCode(ref, receiver, scopeIndex, context))) return undefined;
+
+  if (parent && memberImport?.target) {
+    return withTypeFrom({ original: ref, targetNodeId: memberImport.target.id, confidence: 0.85, resolvedBy: 'qualified-name' },
+      [memberImport.target.filePath, base.file]);
+  }
+  if (memberImport) {
+    const typeFrom = memberImport.file ? [base.file, memberImport.file] : [base.file];
+    return { typeFrom, missingClassImport: memberImport.missingSource };
+  }
+  if (pythonExplicitMemberMayBeRebound(cls, name, context)) return undefined;
 
   const seen = new Set([cls.id]);
   const typeFrom: string[] = [];
@@ -1080,15 +1199,15 @@ function matchPythonExplicitParentCall(ref: UnresolvedRef, context: ResolutionCo
     const header = pythonMemberLines(parent.filePath, context)[parent.startLine - 1] ?? '';
     // A plain root class completes the walk. A missing method here must not be guessed on a namesake.
     if (/^class\s+\w+\s*(?:\(\s*\))?\s*:/.test(header)) return null;
-    parent = pythonExplicitParent(parent, context);
+    parent = pythonExplicitBase(parent, context)?.parent;
   }
-  return typeFrom.length ? typeFrom : undefined;
+  return typeFrom.length ? { typeFrom } : undefined;
 }
 
 /** Whether a failed two-part call now resolves using one of the files changed by a sync. */
 export function pythonExplicitParentCallUsesFiles(ref: UnresolvedRef, files: ReadonlySet<string>, context: ResolutionContext): boolean {
   const match = matchPythonExplicitParentCall(ref, context);
-  const typeFrom = Array.isArray(match) ? undefined : match?.metadata?.typeFrom;
+  const typeFrom = match && 'targetNodeId' in match ? match.metadata?.typeFrom : undefined;
   return Array.isArray(typeFrom) && typeFrom.some(file => typeof file === 'string' && files.has(file));
 }
 
@@ -40395,10 +40514,10 @@ function matchReferenceInner(
     return nmTimed('storeAccessorChain', ref, () => matchStoreAccessorChain(ref, context));
   }
 
-  let fallbackTypeFrom: string[] | undefined;
+  let classFallback: PythonClassCallFallback | undefined;
   if (ref.language === 'python' && ref.referenceKind === 'calls') {
     const explicitParent = matchPythonExplicitParentCall(ref, context);
-    if (Array.isArray(explicitParent)) fallbackTypeFrom = explicitParent;
+    if (explicitParent && 'typeFrom' in explicitParent) classFallback = explicitParent;
     else if (explicitParent !== undefined) return explicitParent;
   }
 
@@ -40407,9 +40526,11 @@ function matchReferenceInner(
   result ??= nmTimed('exactName', ref, () => matchByExactName(ref, context));
   result ??= nmTimed('fuzzy', ref, () => matchFuzzy(ref, context));
   if (result) {
-    if (!fallbackTypeFrom) return result;
+    if (!classFallback) return result;
+    const { typeFrom, missingClassImport } = classFallback;
     const existing = result.metadata?.typeFrom;
-    return withTypeFrom(result, Array.isArray(existing) ? [...existing, ...fallbackTypeFrom] : fallbackTypeFrom);
+    if (missingClassImport) result = { ...result, metadata: { ...result.metadata, missingClassImport } };
+    return withTypeFrom(result, Array.isArray(existing) ? [...existing, ...typeFrom] : typeFrom);
   }
 
   // 5. A C / C++ name qualified by a namespace the project opens with a macro
