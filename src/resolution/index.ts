@@ -22,7 +22,7 @@ import {
   CPP_DEFINE_SIGNATURE,
 } from './types';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
-import { isPythonImportStatementModule } from './name-matcher';
+import { isPythonImportStatementModule, JS_AUTO_IMPORT_PACKAGES } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
 import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
@@ -46,7 +46,7 @@ import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
-import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
+import { clearAmbientModuleMemos, ambientModuleDeclarations, ambientModuleFiles } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
@@ -71,7 +71,8 @@ const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
 import { ALIAS_CONFIG_NAMES, aliasConfigExtends, aliasConfigFields, loadProjectAliases, type AliasMap } from './path-aliases';
 import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
-import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
+import { loadWorkspacePackagesAndManifests, manifestWalkReaches, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
+import { DEPENDENCY_FIELDS, LOCAL_DEPENDENCY_SPEC, PROTOCOL_DEPENDENCY_SPEC, isInFolders, packageChanges, packageNameOf, packageRecordText, parsePackageRecord, virtualModuleProvider, type PackageRecord } from './package-changes';
 import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
 import { lexicalPathWithinRoot, safeJsonParse } from '../utils';
@@ -407,9 +408,6 @@ function readPackageJson(abs: string): Record<string, unknown> | null {
   }
 }
 
-/** A dependency spec that takes the package from the project: a protocol, or npm's bare local path. */
-const LOCAL_DEPENDENCY_SPEC = /^(?:(?:workspace|file|link|portal):|\.{1,2}\/|~\/|\/)/;
-
 /** A folder's `package.json` `main`, which a relative import of the folder loads (see `relativeDirectoryMain`). */
 function packageJsonMainOf(abs: string): string {
   try {
@@ -474,6 +472,13 @@ const LOADED_SPECIFIER = (() => {
   return new RegExp(String.raw`(?<![\w$.])(?:import|require)\s*\(${gap}${literal}${gap}[),]`, 'g');
 })();
 const LOADS_MODULES = /(?:import|require)\s*\(/;
+
+/** An import as `filePath` writes it: `name` is the specifier. */
+interface WrittenImport {
+  name: string;
+  filePath: string;
+  language: Language;
+}
 
 /** What changed alias configs can move: the files under `dirs` and those importing them, or every ES-module reference. */
 export type AliasConfigReach = { dirs: string[] } | 'all';
@@ -668,6 +673,8 @@ export class ReferenceResolver {
   // The walk that found the manifests the map above was read from, or null
   // when it was read from a list a sync knew (see refreshWorkspacePackages).
   private workspaceDiscovery: ManifestDiscovery | null = null;
+  // What the package.json files said when the map was read (see packageRecordText).
+  private packageRecord: string | null = null;
   // The tsconfig / jsconfig files (their `extends` chains included) and go.mod
   // files the maps above were read from, as absolute paths. A sync compares
   // what they say now with what the index was resolved by (#2977).
@@ -737,6 +744,16 @@ export class ReferenceResolver {
     this.frameworks = frameworks
       ? getAllFrameworkResolvers().filter((f) => frameworks.includes(f.name))
       : detectFrameworks(this.context);
+    this.frameworksByLanguage.clear();
+  }
+
+  /**
+   * Detect the frameworks again after refreshWorkspacePackages saw a
+   * package.json change: one this process has had open since before it would
+   * resolve what the change re-opens without the framework it adds.
+   */
+  redetectFrameworks(): void {
+    this.frameworks = detectFrameworks(this.context);
     this.frameworksByLanguage.clear();
   }
 
@@ -1581,6 +1598,7 @@ export class ReferenceResolver {
           const { packages, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot);
           this.workspacePackages = packages;
           this.workspaceDiscovery = discovery;
+          this.packageRecord = null;
         }
         return this.workspacePackages;
       },
@@ -3733,24 +3751,58 @@ export class ReferenceResolver {
 
   /**
    * The workspace packages and path dependencies as package.json files
-   * declare them now, read again from disk, and their fingerprint (see
-   * `workspaceFingerprint`). The resolver keeps the map for its lifetime, so
-   * a sync calls this to see a manifest edit; when the map moved, the
-   * resolver takes the new one and drops every memo resolved through the old
-   * one, and the caller re-opens what was linked by it.
+   * declare them now, read again from disk: their fingerprint (see
+   * `workspaceFingerprint`) and the record of them (see `packageRecordText`).
+   * The resolver keeps the map for its lifetime, so a sync calls this to see a
+   * manifest edit; when one moved, the resolver takes the new map and drops
+   * every memo resolved through the old one, and the caller re-opens what was
+   * linked by it. `moved`: one says something else than when this process last
+   * read them, whoever synced since.
    */
-  refreshWorkspacePackages(knownManifests?: readonly string[]): string {
+  refreshWorkspacePackages(knownManifests?: readonly string[]): { fingerprint: string; record: string; moved: boolean } {
     // `knownManifests`: where the manifests are, when the caller can tell that
     // a walk would find the ones it found last time (see trustedManifestList).
     // Each is read again all the same, so an edit to one is seen.
     const { packages: fresh, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot, knownManifests);
     if (discovery) this.workspaceDiscovery = discovery;
     const fingerprint = workspaceFingerprint(fresh);
-    if (this.workspacePackages === undefined || workspaceFingerprint(this.workspacePackages) !== fingerprint) {
+    const record = this.readPackageRecord(fresh, knownManifests ?? discovery!.manifests, discovery?.truncated);
+    const moved = this.packageRecord !== null && this.packageRecord !== record;
+    if (this.workspacePackages === undefined || this.packageRecord !== record) {
       this.workspacePackages = fresh;
+      this.packageRecord = record;
       this.clearCaches();
     }
-    return fingerprint;
+    return { fingerprint, record, moved };
+  }
+
+  /** The record of the package.json files this resolver resolves by. A full index takes it before it resolves. */
+  getPackageRecord(): string {
+    const packages = this.context.getWorkspacePackages?.() ?? null;
+    this.packageRecord ??= this.readPackageRecord(packages, this.workspaceDiscovery?.manifests ?? [], this.workspaceDiscovery?.truncated);
+    return this.packageRecord;
+  }
+
+  /**
+   * See packageRecordText. Resolution reads the package.json of every folder
+   * above a file, so those the walk leaves out (too deep, in a folder it skips,
+   * past its budget) are looked for above each indexed file. Only an ES-module
+   * file's imports go by them.
+   */
+  private readPackageRecord(packages: WorkspacePackages | null, walked: readonly string[], truncated = false): string {
+    const manifests = new Set(walked);
+    const aboveSource = new Set(['']);
+    const files = this.queries.getAllFiles();
+    const hasModules = files.some(({ language }) => ESM_IMPORT_LANGUAGES.has(language));
+    for (const { path: file } of files) {
+      for (let dir = folderOf(file); !aboveSource.has(dir); dir = folderOf(dir)) {
+        aboveSource.add(dir);
+        if (!hasModules) continue;
+        const manifest = `${dir}/package.json`;
+        if ((truncated || !manifestWalkReaches(manifest)) && fs.existsSync(path.join(this.projectRoot, manifest))) manifests.add(manifest);
+      }
+    }
+    return packageRecordText(this.projectRoot, packages, manifests, (dir) => aboveSource.has(dir));
   }
 
   /** The walk the workspace map was last read by (see ManifestDiscovery), or null before any. */
@@ -3828,57 +3880,106 @@ export class ReferenceResolver {
    */
   async aliasGovernedFiles(dirs: readonly string[], removed: readonly string[] = []): Promise<string[] | 'all'> {
     if (dirs.length === 0) return [];
-    const prefixes = dirs.map((dir) => `${dir}/`);
-    const under = (file: string): boolean => prefixes.some((prefix) => file.startsWith(prefix));
-    if (removed.some(under)) return 'all';
+    if (removed.some((file) => dirs.some((dir) => file.startsWith(`${dir}/`)))) return 'all';
+    return this.filesReading(new Set(dirs));
+  }
+
+  /**
+   * The files whose references can land elsewhere now that the package.json
+   * files say what this resolver last read, not `was`: those with an import that
+   * can, those in a folder where any reference can, and every file that imports
+   * one of them, directly or through others. `'all'` when that is most of the
+   * ES-module files, or when the change can't be placed. Called after refreshWorkspacePackages
+   * and before anything is re-opened.
+   */
+  async packageGovernedFiles(was: PackageRecord): Promise<string[] | 'all'> {
+    const now = parsePackageRecord(this.getPackageRecord(), this.getWorkspaceFingerprint());
+    if (!now) return 'all';
+    const changes = packageChanges(was, now, ambientModuleFiles(this.context), JS_AUTO_IMPORT_PACKAGES);
+    if (changes === 'all') return changes;
+    const { movesImport } = changes;
+    if (!movesImport) return this.filesReading(changes.dirs);
+    // An installed copy of a package of the project's own can go by another name (see isProjectPackageCopy).
+    const namesOwnCopy = (file: string, specifier: string): boolean => changes.ownNames.size > 0 &&
+      !/^[./]/.test(specifier) && changes.ownNames.has(this.installedAs(packageNameOf(specifier), folderOf(file)));
+    return this.filesReading(changes.dirs, (file, specifier) => movesImport(file, specifier) || namesOwnCopy(file, specifier));
+  }
+
+  /**
+   * The files under `dirs` ('' for the project), those with an import that
+   * `movesImport` names, and every file that imports one of them, directly or
+   * through others; `'all'` when that is most of the ES-module files.
+   */
+  private async filesReading(
+    dirs: ReadonlySet<string>, movesImport?: (file: string, specifier: string) => boolean
+  ): Promise<string[] | 'all'> {
     const files = this.queries.getAllFiles();
+    const esm = files.filter((file) => ESM_IMPORT_LANGUAGES.has(file.language));
+    const maybeYield = createYielder();
     const governed = new Set<string>();
-    for (const file of files) if (under(file.path)) governed.add(file.path);
+    for (const file of files) if (isInFolders(file.path, dirs)) governed.add(file.path);
+    const written = governed.size > 0 || movesImport ? this.queries.getImportSpecifiers(ESM_IMPORT_LANGUAGES) : [];
+    /** What the files not governed so far load by `import('…')` and `require('…')`. */
+    const readLoaded = async (): Promise<WrittenImport[]> => {
+      const loaded: WrittenImport[] = [];
+      for (const file of esm) {
+        const due = maybeYield();
+        if (due) await due;
+        if (governed.has(file.path)) continue;
+        // A cached text is UTF-8; one scanFile reads is latin1, a specifier's bytes to decode.
+        const cached = this.fileCache.has(file.path);
+        const source = this.scanFile(file.path);
+        if (source === null || !LOADS_MODULES.test(source)) continue;
+        for (const match of source.matchAll(LOADED_SPECIFIER)) {
+          const specifier = (match[1] ?? match[2] ?? match[3])!;
+          loaded.push({ name: cached ? specifier : Buffer.from(specifier, 'latin1').toString('utf8'), filePath: file.path, language: file.language });
+        }
+      }
+      return loaded;
+    };
+    let loaded: WrittenImport[] | undefined;
+    if (movesImport) {
+      loaded = await readLoaded();
+      for (const imports of [written, loaded]) {
+        for (const { name, filePath } of imports) {
+          const due = maybeYield();
+          if (due) await due;
+          if (!governed.has(filePath) && movesImport(filePath, name)) governed.add(filePath);
+        }
+      }
+    }
     if (governed.size === 0) return [];
+
     const importers = new Map<string, string[]>();
     const link = (source: string, target: string): void => {
       const list = importers.get(target);
       if (list) list.push(source);
       else importers.set(target, [source]);
     };
-    const linkSpecifier = (source: string, specifier: string, language: Language): void => {
-      let target = this.resolveModuleFile(specifier, source, language);
-      // A Vue app's bundler also finds a folder's `index.vue` from a script.
-      if (target === null || !this.isIndexedFile(target)) target = this.resolveModuleFile(specifier, source, 'vue') ?? target;
-      if (target !== null) link(source, target);
+    const linkImports = async (imports: WrittenImport[]): Promise<void> => {
+      for (const { name, filePath, language } of imports) {
+        const due = maybeYield();
+        if (due) await due;
+        if (governed.has(filePath)) continue;
+        let target = this.resolveModuleFile(name, filePath, language);
+        // A Vue app's bundler also finds a folder's `index.vue` from a script.
+        if (target === null || !this.isIndexedFile(target)) target = this.resolveModuleFile(name, filePath, 'vue') ?? target;
+        if (target !== null) link(filePath, target);
+      }
     };
     for (const { source, target } of this.queries.getFileImportPairs()) link(source, target);
-    const unlinked = this.queries.getPendingImports(ESM_IMPORT_LANGUAGES);
+    await linkImports(this.queries.getPendingImports(ESM_IMPORT_LANGUAGES));
     // A one-word specifier has no edge to its module when a binding shares its
     // name (`import { ui } from 'ui'`) or the statement binds none (`export * from 'ui'`).
-    for (const { name, filePath, language } of this.queries.iterateNodesByKindIn('import', [...ESM_IMPORT_LANGUAGES])) {
-      if (/^[^./][^/]*$/.test(name)) unlinked.push({ name, filePath, language });
-    }
-    const maybeYield = createYielder();
-    for (const { name, filePath, language } of unlinked) {
-      await maybeYield();
-      if (!under(filePath)) linkSpecifier(filePath, name, language);
-    }
-    const esm = files.filter((file) => ESM_IMPORT_LANGUAGES.has(file.language));
+    await linkImports(written.filter(({ name }) => /^[^./][^/]*$/.test(name)));
     // A Set visits what is added while it is walked, so this runs to a fixed point.
     const follow = (): boolean => {
       for (const file of governed) for (const importer of importers.get(file) ?? []) governed.add(importer);
       return esm.filter((file) => governed.has(file.path)).length * 2 > esm.length;
     };
-    // Before every other file is read for what it loads.
+    // Before every other file is read for what it loads, unless that was read above.
     if (follow()) return 'all';
-    for (const file of esm) {
-      await maybeYield();
-      if (governed.has(file.path)) continue;
-      // A cached text is UTF-8; one scanFile reads is latin1, a specifier's bytes to decode.
-      const cached = this.fileCache.has(file.path);
-      const source = this.scanFile(file.path);
-      if (source === null || !LOADS_MODULES.test(source)) continue;
-      for (const match of source.matchAll(LOADED_SPECIFIER)) {
-        const specifier = (match[1] ?? match[2] ?? match[3])!;
-        linkSpecifier(file.path, cached ? specifier : Buffer.from(specifier, 'latin1').toString('utf8'), file.language);
-      }
-    }
+    await linkImports(loaded ?? await readLoaded());
     return follow() ? 'all' : [...governed];
   }
 
@@ -5321,14 +5422,14 @@ export class ReferenceResolver {
   private isDeclaredOutsidePackage(source: string, fromFile: string): boolean {
     // Deno's standard library is `@std/…` from JSR.
     if (/^(?:node|bun|jsr|npm|https?):/.test(source) || source.startsWith('@std/') || NODE_BUILTINS.has(source)) return true;
-    const name = source.startsWith('@') ? source.split('/').slice(0, 2).join('/') : source.split('/')[0]!;
+    const name = packageNameOf(source);
     const normalized = fromFile.replace(/\\/g, '/');
     const scope = this.manifestScope(normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '');
     if (scope.own.has(name)) return false;
     if (scope.deps.has(name)) return true;
     // SvelteKit's `$app/…` and Astro's `astro:…` belong to the framework —
     // unless this repository is that framework.
-    const provider = source.startsWith('astro:') ? 'astro' : /^\$(?:app|env|service-worker)(?:\/|$)/.test(source) ? '@sveltejs/kit' : null;
+    const provider = virtualModuleProvider(source);
     return provider !== null && !scope.own.has(provider) && !this.context.getWorkspacePackages?.()?.byName.has(provider);
   }
 
@@ -5344,8 +5445,7 @@ export class ReferenceResolver {
    * qualifies, so `$lib/…`, `~/…`, `@/…` and `#…` keep the project's.
    */
   private isInstalledPackage(source: string, fromFile: string): boolean {
-    const segments = source.split('/');
-    const name = source.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]!;
+    const name = packageNameOf(source);
     // Capitals only in a name npm accepted before it stopped, like `JSONStream`:
     // the folder listing below matches the spelling exactly.
     if (!/^(?:@[A-Za-z0-9][\w.~-]*\/)?[A-Za-z0-9][\w.~-]*$/.test(name)) return false;
@@ -5372,6 +5472,20 @@ export class ReferenceResolver {
   private isProjectPackageCopy(modules: string, name: string): boolean {
     const own = this.projectPackageNames();
     if (own.has(name)) return true;
+    const installedAs = this.installedNameIn(modules, name);
+    return installedAs !== '' && own.has(installedAs);
+  }
+
+  /** The name the package `name` that `fromDir` finds installed gives itself; '' for none. */
+  private installedAs(name: string, fromDir: string): string {
+    for (const modules of this.modulesSearchedFrom(fromDir)) {
+      if (this.listing(modules) !== null && this.isRegistryCopy(modules, name) !== undefined) return this.installedNameIn(modules, name);
+    }
+    return '';
+  }
+
+  /** The name the package `name` in the `modules` folder gives itself in its package.json; '' for none. */
+  private installedNameIn(modules: string, name: string): string {
     const key = modules + '\0' + name;
     let installedAs = this.installedNames.get(key);
     if (installedAs === undefined) {
@@ -5379,7 +5493,7 @@ export class ReferenceResolver {
       installedAs = typeof json?.name === 'string' ? json.name : '';
       this.installedNames.set(key, installedAs);
     }
-    return installedAs !== '' && own.has(installedAs);
+    return installedAs;
   }
 
   /**
@@ -5409,7 +5523,7 @@ export class ReferenceResolver {
       const json = readPackageJson(path.join(this.projectRoot, dir, 'package.json'));
       if (!json) continue;
       if (typeof json.name === 'string') names.add(json.name);
-      for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+      for (const field of DEPENDENCY_FIELDS) {
         const deps = json[field];
         if (!deps || typeof deps !== 'object') continue;
         for (const [dep, version] of Object.entries(deps)) {
@@ -5492,12 +5606,12 @@ export class ReferenceResolver {
       if (json && typeof json === 'object') {
         scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
         if (typeof json.name === 'string' && json.name.length > 0) scope.own.add(json.name);
-        for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+        for (const field of DEPENDENCY_FIELDS) {
           const deps = json[field];
           if (!deps || typeof deps !== 'object') continue;
           for (const [dep, version] of Object.entries(deps)) {
             // `workspace:*`, `file:../shared`, `link:…`: a package in this repository.
-            if (typeof version === 'string' && /^(?:workspace|file|link|portal):/.test(version)) scope.own.add(dep);
+            if (typeof version === 'string' && PROTOCOL_DEPENDENCY_SPEC.test(version)) scope.own.add(dep);
             else scope.deps.add(dep);
           }
         }

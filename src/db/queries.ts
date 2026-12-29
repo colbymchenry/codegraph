@@ -5968,6 +5968,17 @@ export class QueryBuilder {
     return changed;
   }
 
+  /** What the import statements of `languages` name, once per file. */
+  getImportSpecifiers(languages: ReadonlySet<Language>): Array<{ name: string; filePath: string; language: Language }> {
+    return (this.db
+      .prepare(
+        `SELECT DISTINCT name, file_path, language FROM nodes
+          WHERE kind = 'import' AND language IN (${[...languages].map(() => '?').join(',')})`
+      )
+      .all(...languages) as Array<{ name: string; file_path: string; language: Language }>)
+      .map((row) => ({ name: row.name, filePath: row.file_path, language: row.language }));
+  }
+
   /** Every import statement of `languages` still to be resolved: it has no edge yet. */
   getPendingImports(languages: ReadonlySet<Language>): Array<{ name: string; filePath: string; language: Language }> {
     return (this.db
