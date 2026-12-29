@@ -28,6 +28,7 @@ import { AgentTarget, DetectionResult, InstallOptions, Location, WriteResult } f
 import {
   configDirFromEnv,
   getMcpServerConfig,
+  installWithFileTracking,
   removeInstructionsEntry,
   upsertInstructionsEntry,
 } from './shared';
@@ -72,12 +73,16 @@ class GrokTarget implements AgentTarget {
     return { installed: fs.existsSync(configDir(loc)), alreadyConfigured, configPath: file };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const mcp = writeTomlTable(tomlConfigPath(loc), TOML_HEADER, buildCodegraphBlock(), { keepExisting: true });
-    const notes = ['Start a new Grok session, or press r in /mcps, to pick up the MCP server.'];
-    if (mcp.note) notes.unshift(mcp.note);
-    if (loc === 'local') notes.push(`Grok applies ${tomlConfigPath('local')} only in a trusted folder: run /hooks-trust there, or start grok with --trust.`);
-    return { files: [mcp.file, upsertInstructionsEntry(instructionsPath(loc))], notes };
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return installWithFileTracking(opts, (files) => {
+      const mcp = writeTomlTable(tomlConfigPath(loc), TOML_HEADER, buildCodegraphBlock(), { keepExisting: true });
+      files.push(mcp.file);
+      const notes = ['Start a new Grok session, or press r in /mcps, to pick up the MCP server.'];
+      if (mcp.note) notes.unshift(mcp.note);
+      if (loc === 'local') notes.push(`Grok applies ${tomlConfigPath('local')} only in a trusted folder: run /hooks-trust there, or start grok with --trust.`);
+      files.push(upsertInstructionsEntry(instructionsPath(loc)));
+      return notes;
+    });
   }
 
   uninstall(loc: Location): WriteResult {

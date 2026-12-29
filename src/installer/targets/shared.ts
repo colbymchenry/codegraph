@@ -12,7 +12,7 @@ import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import type { WriteResult } from './types';
+import type { InstallOptions, WriteResult } from './types';
 import {
   CODEGRAPH_INSTRUCTIONS_BLOCK,
   CODEGRAPH_SECTION_START,
@@ -327,6 +327,33 @@ export class ConfigNotEditableError extends Error {
       'so the file was not changed: fix it, or move it aside, then run `codegraph install` again.',
     );
     this.name = 'ConfigNotEditableError';
+  }
+}
+
+/**
+ * Track file changes as they complete, so a later failure can report them
+ * through the same path as any other error of its kind.
+ */
+export function installWithFileTracking(
+  opts: InstallOptions,
+  write: (files: WriteResult['files']) => string[] | void,
+): WriteResult {
+  const files: WriteResult['files'] = [];
+  try {
+    const notes = write(files);
+    return notes === undefined ? { files } : { files, notes };
+  } catch (err) {
+    const changedFiles = files.filter(({ action }) =>
+      action === 'created' || action === 'updated' || action === 'removed',
+    );
+    if (changedFiles.length > 0) {
+      if (err instanceof ConfigNotEditableError) {
+        err.changedFiles = changedFiles;
+      } else {
+        opts.reportCompletedChanges?.(changedFiles);
+      }
+    }
+    throw err;
   }
 }
 

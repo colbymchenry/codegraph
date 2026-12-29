@@ -59,6 +59,7 @@ import {
 import {
   atomicWriteFileSync,
   ConfigNotEditableError,
+  installWithFileTracking,
   isJsonObject,
   jsonDeepEqual,
   removeMarkedSection,
@@ -180,26 +181,35 @@ class OpencodeTarget implements AgentTarget {
     return { installed, alreadyConfigured, configPath: file };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const files: WriteResult['files'] = [];
-    const active = configPath(loc);
-    const agents = instructionsPath(loc);
-    const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
-    preflightLegacyWindowsState(legacy, active, false);
-    files.push(writeMcpEntry(active));
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return installWithFileTracking(opts, (files) => {
+      const active = configPath(loc);
+      const agents = instructionsPath(loc);
+      const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
+      preflightLegacyWindowsState(legacy, active, false);
+      files.push(writeMcpEntry(active));
 
-    // AGENTS.md gets the short marker-fenced CodeGraph block (#704):
-    // subagents and non-MCP harnesses read AGENTS.md but never the MCP
-    // initialize instructions. Upsert self-heals a stale pre-#529 block, and
-    // the plain block an earlier install wrote. OpenCode's block names the
-    // tool as OpenCode lists it, `codegraph_codegraph_explore` (#1267).
-    files.push(upsertInstructionsEntry(agents, OPENCODE_INSTRUCTIONS_BLOCK));
+      // AGENTS.md gets the short marker-fenced CodeGraph block (#704):
+      // subagents and non-MCP harnesses read AGENTS.md but never the MCP
+      // initialize instructions. Upsert self-heals a stale pre-#529 block, and
+      // the plain block an earlier install wrote. OpenCode's block names the
+      // tool as OpenCode lists it, `codegraph_codegraph_explore` (#1267).
+      files.push(upsertInstructionsEntry(agents, OPENCODE_INSTRUCTIONS_BLOCK));
 
-    // Self-heal a pre-#535 install that wrote to %APPDATA%/opencode —
-    // opencode never reads it, so anything of ours there is stale.
-    files.push(...cleanupLegacyWindowsState(legacy, active, agents, false));
-
-    return { files };
+      // Self-heal a pre-#535 install that wrote to %APPDATA%/opencode —
+      // opencode never reads it, so anything of ours there is stale.
+      const beforeCleanup = files.length;
+      try {
+        cleanupLegacyWindowsState(legacy, active, agents, false, files);
+      } catch (err) {
+        // The failure report describes completed file changes. Removing an
+        // MCP entry rewrites the legacy JSON or JSONC file in place.
+        for (const file of files.slice(beforeCleanup)) {
+          if (file.action === 'removed' && /\.jsonc?$/.test(file.path)) file.action = 'updated';
+        }
+        throw err;
+      }
+    });
   }
 
   uninstall(loc: Location): WriteResult {
@@ -211,7 +221,7 @@ class OpencodeTarget implements AgentTarget {
     const notes = leftInPlaceNotes(file, readConfigText(file), 'mcp');
     files.push(removeMcpEntryAt(file));
     files.push(removeInstructionsEntry(loc));
-    files.push(...cleanupLegacyWindowsState(legacy, file, agents, true));
+    cleanupLegacyWindowsState(legacy, file, agents, true, files);
     return { files, notes };
   }
 
@@ -388,21 +398,20 @@ function cleanupLegacyWindowsState(
   active: string,
   activeAgents: string,
   removing: boolean,
-): WriteResult['files'] {
-  if (!dir) return [];
-  const out: WriteResult['files'] = [];
+  files: WriteResult['files'],
+): void {
+  if (!dir) return;
   for (const file of legacyWindowsFiles(dir)) {
     if (sameConfigDestination(active, file)) continue;
     assertLegacyWindowsConfig(file, removing);
     const result = removeMcpEntryAt(file);
-    if (result.action === 'removed') out.push(result);
+    if (result.action === 'removed') files.push(result);
   }
   const agents = path.join(dir, 'AGENTS.md');
   if (!sameConfigDestination(activeAgents, agents)) {
     const action = removeMarkedSection(agents, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    if (action === 'removed') out.push({ path: agents, action });
+    if (action === 'removed') files.push({ path: agents, action });
   }
-  return out;
 }
 
 /**

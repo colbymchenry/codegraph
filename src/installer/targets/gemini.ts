@@ -34,6 +34,7 @@ import {
 } from './types';
 import {
   getMcpServerConfig,
+  installWithFileTracking,
   removeMarkedSection,
   upsertInstructionsEntry,
 } from './shared';
@@ -78,16 +79,15 @@ class GeminiTarget implements AgentTarget {
     return { installed, alreadyConfigured, configPath: file };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const files: WriteResult['files'] = [];
-    files.push(writeMcpEntry(loc));
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return installWithFileTracking(opts, (files) => {
+      files.push(writeMcpEntry(loc));
 
-    // GEMINI.md gets the short marker-fenced CodeGraph block (#704):
-    // subagents and non-MCP harnesses read GEMINI.md but never the MCP
-    // initialize instructions. Upsert self-heals a stale pre-#529 block.
-    files.push(upsertInstructionsEntry(instructionsPath(loc)));
-
-    return { files };
+      // GEMINI.md gets the short marker-fenced CodeGraph block (#704):
+      // subagents and non-MCP harnesses read GEMINI.md but never the MCP
+      // initialize instructions. Upsert self-heals a stale pre-#529 block.
+      files.push(upsertInstructionsEntry(instructionsPath(loc)));
+    });
   }
 
   uninstall(loc: Location): WriteResult {

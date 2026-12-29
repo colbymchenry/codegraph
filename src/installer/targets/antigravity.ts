@@ -64,7 +64,7 @@ import {
   Location,
   WriteResult,
 } from './types';
-import { sameConfigDestination } from './shared';
+import { installWithFileTracking, sameConfigDestination } from './shared';
 import { hasCodegraphServer, preflightStrictServerRemoval, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 
 function unifiedConfigDir(): string {
@@ -180,24 +180,22 @@ class AntigravityTarget implements AgentTarget {
     return { installed, alreadyConfigured, configPath: file };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
+  install(loc: Location, opts: InstallOptions): WriteResult {
     if (loc !== 'global') {
       return {
         files: [],
         notes: ['Antigravity IDE has no project-local config — re-run with --location=global.'],
       };
     }
-    const files: WriteResult['files'] = [];
-    files.push(writeMcpEntry());
-    // If the user originally installed on the legacy path and Antigravity
-    // has since migrated, strip the stale legacy entry so they don't
-    // wind up with two competing codegraph configs.
-    const legacyCleanup = cleanupLegacyEntry();
-    if (legacyCleanup) files.push(legacyCleanup);
-    return {
-      files,
-      notes: ['Restart Antigravity for MCP changes to take effect.'],
-    };
+    return installWithFileTracking(opts, (files) => {
+      files.push(writeMcpEntry());
+      // If the user originally installed on the legacy path and Antigravity
+      // has since migrated, strip the stale legacy entry so they don't
+      // wind up with two competing codegraph configs.
+      const legacyCleanup = cleanupLegacyEntry();
+      if (legacyCleanup) files.push(legacyCleanup);
+      return ['Restart Antigravity for MCP changes to take effect.'];
+    });
   }
 
   uninstall(loc: Location): WriteResult {

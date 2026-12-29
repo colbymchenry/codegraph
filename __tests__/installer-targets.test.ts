@@ -5558,6 +5558,226 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
     expect(r.status, r.stdout + r.stderr).toBe(1);
   });
 
+  describe('Installer reports completed writes on partial setup', () => {
+    function expectFileReport(stdout: string, targetName: string, action: string, file: string) {
+      const shownPath = file.startsWith(dirs.home() + path.sep)
+        ? '~' + file.slice(dirs.home().length)
+        : file;
+      const reports = stdout.split('\n').filter((line) =>
+        line.includes(`${targetName}: `) && line.endsWith(` ${shownPath}`),
+      );
+      expect(reports).toEqual([expect.stringContaining(`${targetName}: ${action} ${shownPath}`)]);
+    }
+
+    function expectFatalError(result: ReturnType<typeof run>, diagnostic: string) {
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).toContain(diagnostic);
+      expect(result.stdout).not.toMatch(/Done!|Installed for|Partially set up:|Left alone:/);
+    }
+
+    function runWithRenameHook(location: string, targets: string, beforeRename: string) {
+      const preload = path.join(dirs.home(), 'fixture-rename-hook.cjs');
+      fs.writeFileSync(preload, `
+        const fs = require('node:fs');
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          ${beforeRename}
+          rename(from, to);
+        };
+      `);
+      return runWithNodeArgs([...WASM_RUNTIME_FLAGS, '--require', preload],
+        ['install', '--yes', '--location', location, '--target', targets]);
+    }
+
+    it.each([
+      ['codex', 'local'],
+      ['opencode', 'local'],
+      ['gemini', 'local'],
+      ['droid', 'local'],
+      ['qwen', 'local'],
+      ['dsh', 'global'],
+      ['grok', 'local'],
+      ['kimi', 'local'],
+      ['pi', 'local'],
+    ] as const)('%s reports its MCP config when reading instructions fails', (id, location) => {
+      const target = getTarget(id)!;
+      const [config, instructions] = target.describePaths(location);
+      fs.mkdirSync(instructions!, { recursive: true });
+
+      const r = run('install', '--yes', '--location', location, '--target', `${id},cursor`);
+
+      expect(target.detect(location).alreadyConfigured).toBe(true);
+      expect(fs.statSync(instructions!).isDirectory()).toBe(true);
+      expect(getTarget('cursor')!.detect(location).alreadyConfigured).toBe(false);
+      expectFatalError(r, 'EISDIR');
+      expectFileReport(r.stdout, target.displayName, 'Created', config!);
+    });
+
+    it('omits the unchanged MCP config when reading instructions fails on re-install', () => {
+      const target = getTarget('qwen')!;
+      const [config, instructions] = target.describePaths('local');
+      const args = ['install', '--yes', '--location', 'local', '--target', 'qwen'];
+      const initial = run(...args);
+      expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+      const original = fs.readFileSync(config!, 'utf-8');
+      fs.rmSync(instructions!);
+      fs.mkdirSync(instructions!);
+
+      const r = run(...args);
+
+      expect(fs.readFileSync(config!, 'utf-8')).toBe(original);
+      expectFatalError(r, 'EISDIR');
+      expect(r.stdout).not.toContain('Qwen Code:');
+    });
+
+    it('refresh reports the Qwen config update completed before the instructions read error', () => {
+      const target = getTarget('qwen')!;
+      const [config, instructions] = target.describePaths('local');
+      fs.mkdirSync(path.dirname(config!), { recursive: true });
+      fs.writeFileSync(config!, '{"mcpServers":{"codegraph":{"command":"codegraph"}}}');
+      fs.mkdirSync(instructions!);
+
+      const r = run('install', '--refresh', '--location', 'local');
+
+      expect(JSON.parse(fs.readFileSync(config!, 'utf-8')).mcpServers.codegraph.args).toEqual(['serve', '--mcp']);
+      expect(fs.statSync(instructions!).isDirectory()).toBe(true);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stderr).toContain('Qwen Code: could not refresh — EISDIR');
+      expect(r.stdout).toContain(`Qwen Code: refreshed ${config}`);
+      expect(r.stdout).not.toContain('All configured agent surfaces are already current.');
+    });
+
+    it.each(['cursor', 'antigravity'] as const)('%s reports its MCP config when a legacy cleanup write fails', (id) => {
+      const target = getTarget(id)!;
+      const location = id === 'cursor' ? 'local' : 'global';
+      const legacy = id === 'cursor'
+        ? path.join(dirs.cwd(), '.cursor', 'rules', 'codegraph.mdc')
+        : path.join(dirs.home(), '.gemini', 'antigravity', 'mcp_config.json');
+      const original = id === 'cursor'
+        ? `${LEGACY_BLOCK}\n\nKeep the user's rules.\n`
+        : JSON.stringify({ mcpServers: { codegraph: { command: 'codegraph' }, other: { command: 'other' } } });
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.writeFileSync(legacy, original);
+      if (id === 'antigravity') {
+        const migrated = path.join(dirs.home(), '.gemini', 'config', '.migrated');
+        fs.mkdirSync(path.dirname(migrated), { recursive: true });
+        fs.writeFileSync(migrated, '');
+      }
+      const [config] = target.describePaths(location);
+
+      const r = runWithRenameHook(location, id, `
+        if (to === ${JSON.stringify(legacy)}) {
+          throw Object.assign(new Error('Fixture denied legacy config write: ' + to), { code: 'EACCES' });
+        }
+      `);
+
+      expect(JSON.parse(fs.readFileSync(config!, 'utf-8')).mcpServers.codegraph).toBeDefined();
+      expect(fs.readFileSync(legacy, 'utf-8')).toBe(original);
+      expectFatalError(r, `Fixture denied legacy config write: ${legacy}`);
+      expectFileReport(r.stdout, target.displayName, 'Created', config!);
+      expect(r.stdout).not.toContain('Removed ');
+    });
+
+    it('Codex reports the TOML and instructions files when the hook write fails', () => {
+      const target = getTarget('codex')!;
+      const [config, instructions, hooks] = target.describePaths('local');
+      const original = '{"hooks":{"Stop":[]}}\n';
+      fs.mkdirSync(path.dirname(hooks!), { recursive: true });
+      fs.writeFileSync(hooks!, original);
+
+      const r = runWithRenameHook('local', 'codex', `
+        if (to === ${JSON.stringify(hooks)}) {
+          throw Object.assign(new Error('Fixture denied hook config write: ' + to), { code: 'EIO' });
+        }
+      `);
+
+      expect(fs.readFileSync(config!, 'utf-8')).toContain('[mcp_servers.codegraph]');
+      expect(fs.readFileSync(instructions!, 'utf-8')).toContain(CODEGRAPH_INSTRUCTIONS_BLOCK);
+      expect(fs.readFileSync(hooks!, 'utf-8')).toBe(original);
+      expectFatalError(r, `Fixture denied hook config write: ${hooks}`);
+      expectFileReport(r.stdout, target.displayName, 'Created', config!);
+      expectFileReport(r.stdout, target.displayName, 'Created', instructions!);
+      expect(r.stdout).not.toContain(hooks!);
+    });
+
+    it('OpenCode reports completed legacy cleanup and continues after a recoverable refusal', () => {
+      const target = getTarget('opencode')!;
+      process.env.APPDATA = path.join(dirs.home(), 'legacy-appdata');
+      const legacyDir = path.join(process.env.APPDATA, 'opencode');
+      const legacyJsonc = path.join(legacyDir, 'opencode.jsonc');
+      const legacyJson = path.join(legacyDir, 'opencode.json');
+      const sibling = { mcp: { other: { command: ['other'] } } };
+      const oldServer = { type: 'local', command: ['codegraph', 'serve', '--mcp'], enabled: true };
+      const changedByUser = JSON.stringify({ mcp: { codegraph: { ...oldServer, command: ['custom'] } } });
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(legacyJsonc, JSON.stringify({ mcp: { ...sibling.mcp, codegraph: oldServer } }));
+      fs.writeFileSync(legacyJson, JSON.stringify({ mcp: { codegraph: oldServer } }));
+      const [config, instructions] = target.describePaths('global');
+
+      const r = runWithRenameHook('global', 'opencode,cursor', `
+        if (to === ${JSON.stringify(legacyJsonc)}) {
+          // Simulate an edit between preflight and the second legacy cleanup.
+          rename(from, to);
+          fs.writeFileSync(${JSON.stringify(legacyJson)}, ${JSON.stringify(changedByUser)});
+          return;
+        }
+      `);
+
+      expect(target.detect('global').alreadyConfigured).toBe(true);
+      expect(fs.readFileSync(instructions!, 'utf-8')).toContain(OPENCODE_INSTRUCTIONS_BLOCK);
+      expect(parseJsonc(fs.readFileSync(legacyJsonc, 'utf-8'))).toEqual(sibling);
+      expect(fs.readFileSync(legacyJson, 'utf-8')).toBe(changedByUser);
+      expect(getTarget('cursor')!.detect('global').alreadyConfigured).toBe(true);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain(`opencode: partially set up — ${legacyJson} may contain custom CodeGraph settings`);
+      expect(r.stdout).toContain('Installed for Cursor.');
+      expect(r.stdout).toContain('Partially set up: opencode.');
+      expect(r.stdout).not.toMatch(/Done!|Left alone: opencode/);
+      expectFileReport(r.stdout, target.displayName, 'Created', config!);
+      expectFileReport(r.stdout, target.displayName, 'Created', instructions!);
+      expect(r.stdout).not.toContain(`opencode: Removed ~${legacyJsonc.slice(dirs.home().length)}`);
+      expectFileReport(r.stdout, target.displayName, 'Updated', legacyJsonc);
+    });
+
+    it('OpenCode reports both surviving legacy config files after a fatal cleanup write error', () => {
+      const target = getTarget('opencode')!;
+      process.env.APPDATA = path.join(dirs.home(), 'legacy-appdata');
+      const legacyDir = path.join(process.env.APPDATA, 'opencode');
+      const legacyFiles = ['opencode.jsonc', 'opencode.json'].map((name) => path.join(legacyDir, name));
+      const legacyInstructions = path.join(legacyDir, 'AGENTS.md');
+      const originalInstructions = `Keep the user's instructions.\n\n${LEGACY_BLOCK}\n`;
+      const sibling = { mcp: { other: { command: ['other'] } } };
+      const oldServer = { type: 'local', command: ['codegraph', 'serve', '--mcp'], enabled: true };
+      fs.mkdirSync(legacyDir, { recursive: true });
+      for (const legacyFile of legacyFiles) {
+        fs.writeFileSync(legacyFile, JSON.stringify({ mcp: { ...sibling.mcp, codegraph: oldServer } }));
+      }
+      fs.writeFileSync(legacyInstructions, originalInstructions);
+      const [config, instructions] = target.describePaths('global');
+
+      const r = runWithRenameHook('global', 'opencode,cursor', `
+        if (to === ${JSON.stringify(legacyInstructions)}) {
+          throw Object.assign(new Error('Fixture denied legacy instructions write: ' + to), { code: 'EIO' });
+        }
+      `);
+
+      expect(target.detect('global').alreadyConfigured).toBe(true);
+      expect(fs.readFileSync(instructions!, 'utf-8')).toContain(OPENCODE_INSTRUCTIONS_BLOCK);
+      expect(fs.readFileSync(legacyInstructions, 'utf-8')).toBe(originalInstructions);
+      expect(getTarget('cursor')!.detect('global').alreadyConfigured).toBe(false);
+      expectFatalError(r, `Fixture denied legacy instructions write: ${legacyInstructions}`);
+      expectFileReport(r.stdout, target.displayName, 'Created', config!);
+      expectFileReport(r.stdout, target.displayName, 'Created', instructions!);
+      for (const legacyFile of legacyFiles) {
+        expect(parseJsonc(fs.readFileSync(legacyFile, 'utf-8'))).toEqual(sibling);
+      }
+      for (const legacyFile of legacyFiles) {
+        expect(r.stdout).not.toContain(`opencode: Removed ~${legacyFile.slice(dirs.home().length)}`);
+        expectFileReport(r.stdout, target.displayName, 'Updated', legacyFile);
+      }
+    });
+  });
+
   describe('Installer partial setup', () => {
     const brokenSettings = '{ "permissions": {';
     const backupText = 'previous backup';

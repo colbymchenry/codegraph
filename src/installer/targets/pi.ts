@@ -28,6 +28,7 @@ import { hasCodegraphServer, removeCodegraphServer, upsertCodegraphServer } from
 import {
   configDirFromEnv,
   getStdioServerConfig,
+  installWithFileTracking,
   removeInstructionsEntry,
   upsertInstructionsEntry,
 } from './shared';
@@ -68,16 +69,14 @@ class PiTarget implements AgentTarget {
     };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const notes = ['Run /reload in Pi, or restart it, to pick up the MCP server.'];
-    if (loc === 'local') notes.push(`Pi reads ${mcpJsonPath('local')} only after you trust this project.`);
-    return {
-      files: [
-        upsertCodegraphServer(mcpJsonPath(loc), buildPiEntry()),
-        upsertInstructionsEntry(instructionsPath(loc)),
-      ],
-      notes,
-    };
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return installWithFileTracking(opts, (files) => {
+      const notes = ['Run /reload in Pi, or restart it, to pick up the MCP server.'];
+      if (loc === 'local') notes.push(`Pi reads ${mcpJsonPath('local')} only after you trust this project.`);
+      files.push(upsertCodegraphServer(mcpJsonPath(loc), buildPiEntry()));
+      files.push(upsertInstructionsEntry(instructionsPath(loc)));
+      return notes;
+    });
   }
 
   uninstall(loc: Location): WriteResult {
