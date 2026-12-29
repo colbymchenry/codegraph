@@ -146,6 +146,9 @@ pub fn fingerprint_of(index: &PythonModuleIndex) -> String {
     let mut roots: Vec<String> = index.project_roots.iter().cloned().collect();
     crate::jsstring::sort_strings(&mut roots);
     let mut local: Vec<String> = index.local_roots.keys().map(|r| format!("{r}\t{}", index.local_roots.get(r).unwrap_or(""))).collect();
+    for (root, packages) in &index.named_packages {
+        local.extend(packages.iter().map(|(name, dir)| format!("{root}\t{name}\t{dir}")));
+    }
     crate::jsstring::sort_strings(&mut local);
     // hash.update(a); hash.update('\0'); hash.update(b): one stream, as UTF-8.
     let mut bytes: Vec<u8> = roots.join("\n").into_bytes();

@@ -129,6 +129,8 @@ pub struct PythonModuleIndex {
     pub dirs: Ordered,
     pub project_roots: Ordered,
     pub local_roots: OrderedMap,
+    /// setuptools package-dir, by service and slash-separated import prefix.
+    pub named_packages: HashMap<String, HashMap<String, String>>,
     /// `headsByName`: per top-level name, the roots providing it (concrete, namespace).
     pub heads_by_name: RefCell<HashMap<String, Rc<(Vec<String>, Vec<String>)>>>,
 }
@@ -142,6 +144,7 @@ impl PythonModuleIndex {
             + self.dirs.iter().map(s).sum::<usize>()
             + self.project_roots.iter().map(s).sum::<usize>()
             + self.local_roots.keys().map(|k| 2 * s(k)).sum::<usize>()
+            + self.named_packages.iter().map(|(root, pkgs)| s(root) + pkgs.iter().map(|(k, v)| s(k) + s(v)).sum::<usize>()).sum::<usize>()
             + self.heads_by_name.borrow().iter().map(|(k, v)| s(k) + v.0.iter().chain(v.1.iter()).map(s).sum::<usize>()).sum::<usize>()
     }
 }
@@ -226,6 +229,7 @@ pub(crate) fn build_python_module_index(run: &Run) -> X<PythonModuleIndex> {
     };
 
     let mut project_roots = Ordered::default();
+    let mut named_packages = HashMap::new();
     project_roots.add(String::new());
     let mut local_roots = OrderedMap::default();
     let add_local = |local_roots: &mut OrderedMap, root: String, reach: String| {
@@ -277,13 +281,12 @@ pub(crate) fn build_python_module_index(run: &Run) -> X<PythonModuleIndex> {
                 return t.clone();
             }
             let file = join_rel(service, name);
-            let text = if name == "pyproject.toml" || name == "setup.cfg" {
-                if is_service { ctx.read_file(&file).map(|t| Rc::new(t.to_vec())) } else { None }
-            } else if ctx.file_exists(&file) {
-                ctx.read_file(&file).map(|t| Rc::new(t.to_vec()))
-            } else {
-                None
+            let read_file = match name {
+                "pyproject.toml" | "setup.cfg" => is_service,
+                "setup.py" => files.contains(&file),
+                _ => ctx.file_exists(&file),
             };
+            let text = if read_file { ctx.read_file(&file).map(|t| Rc::new(t.to_vec())) } else { None };
             texts.borrow_mut().insert(name, text.clone());
             text
         };
@@ -294,12 +297,17 @@ pub(crate) fn build_python_module_index(run: &Run) -> X<PythonModuleIndex> {
             if dirs.has(&src) && !package_dirs.has(&src) {
                 roots.push(src);
             }
-            for declared in declared_python_roots(run, &read, service)? {
+            let mut packages = HashMap::new();
+            for declared in declared_python_roots(run, &read, service, &mut packages)? {
                 if let Ok(declared) = String::from_utf16(&declared) {
                     if dirs.has(&declared) {
                         roots.push(declared);
                     }
                 }
+            }
+            packages.retain(|_, dir| dirs.has(dir));
+            if !packages.is_empty() {
+                named_packages.insert(service.clone(), packages);
             }
             for root in roots {
                 match &reach {
@@ -325,7 +333,7 @@ pub(crate) fn build_python_module_index(run: &Run) -> X<PythonModuleIndex> {
     for root in project_roots.iter() {
         local_roots.delete(root);
     }
-    Ok(PythonModuleIndex { files, file_order, package_dirs, dirs, project_roots, local_roots, heads_by_name: RefCell::new(HashMap::new()) })
+    Ok(PythonModuleIndex { files, file_order, package_dirs, dirs, project_roots, local_roots, named_packages, heads_by_name: RefCell::new(HashMap::new()) })
 }
 
 fn re(r: Option<&'static JsRegex>) -> X<&'static JsRegex> {
@@ -367,8 +375,13 @@ fn join_rel_u(dir: &str, rel: &[u16]) -> Vec<u16> {
     if dir.is_empty() { rel.to_vec() } else { concat(&format!("{dir}/"), rel) }
 }
 
-/// `declaredPythonRoots(read, service)`.
-fn declared_python_roots(run: &Run, read: &dyn Fn(&'static str) -> Option<Rc<Vec<u16>>>, service: &str) -> X<Vec<Vec<u16>>> {
+/// `declaredPythonRoots(read, service, named)`.
+fn declared_python_roots(
+    run: &Run,
+    read: &dyn Fn(&'static str) -> Option<Rc<Vec<u16>>>,
+    service: &str,
+    named: &mut HashMap<String, String>,
+) -> X<Vec<Vec<u16>>> {
     let env = run.env();
     let mut out: Vec<Vec<u16>> = Vec::new();
     let mut add = |raw: &[u16]| {
@@ -387,6 +400,17 @@ fn declared_python_roots(run: &Run, read: &dyn Fn(&'static str) -> Option<Rc<Vec
         }
         out.push(join_rel_u(service, dir));
     };
+    let mut packages = |body: &[u16], pattern: &JsRegex| -> X<()> {
+        let text = JsText::from_units(body);
+        for m in pattern.match_all(&text, 0).map_err(|e| e.0.to_string())? {
+            let (Some((a, b)), Some((c, d))) = (m.get(1), m.get(2)) else { continue };
+            let Some((dir, _)) = python_import_root_at(service, &body[c..d])? else { continue };
+            if let (Ok(name), Ok(dir)) = (String::from_utf16(&body[a..b]), String::from_utf16(&dir)) {
+                named.insert(name.replace('.', "/"), dir);
+            }
+        }
+        Ok(())
+    };
     if let Some(toml) = read("pyproject.toml").filter(|t| !t.is_empty()) {
         for (table, body) in ini_tables(&toml)? {
             let is = |s: &str| table.iter().copied().eq(s.encode_utf16());
@@ -402,10 +426,14 @@ fn declared_python_roots(run: &Run, read: &dyn Fn(&'static str) -> Option<Rc<Vec
                 if let Some(m) = group1(re(crate::jsre_try!(r#"^\s*["']{2}\s*=\s*["']([^"']+)["']"#, "m"))?, &body) {
                     add(&m);
                 }
+                packages(&body, re(crate::jsre_try!(r#"^[ \t]*["']?([\w.]+)["']?[ \t]*=[ \t]*["']([^"'\r\n]+)["']"#, "gm"))?)?;
             } else if is("tool.setuptools") {
                 // /package-dir\s*=\s*\{[^}]*?["']{2}\s*=\s*["']([^"']+)["']/
                 if let Some(m) = group1(re(crate::jsre_try!(r#"package-dir\s*=\s*\{[^}]*?["']{2}\s*=\s*["']([^"']+)["']"#, ""))?, &body) {
                     add(&m);
+                }
+                if let Some(inline) = group1(re(crate::jsre_try!(r"^[ \t]*package-dir\s*=\s*\{([^}]*)\}", "m"))?, &body) {
+                    packages(&inline, re(crate::jsre_try!(r#"(?:^|,)\s*["']?([\w.]+)["']?[ \t]*=[ \t]*["']([^"'\r\n]+)["']"#, "g"))?)?;
                 }
             } else if is("tool.poetry") {
                 // /^\s*packages\s*=\s*\[([\s\S]*?)\]\s*$/m, then /\bfrom\s*=\s*["']([^"']+)["']/g
@@ -439,12 +467,20 @@ fn declared_python_roots(run: &Run, read: &dyn Fn(&'static str) -> Option<Rc<Vec
                 if let Some(m) = group1(re(crate::jsre_try!(r"^\s*package_dir\s*=\s*(?:\n\s+)?=\s*(\S+)\s*$", "m"))?, &body) {
                     add(&m);
                 }
+                if let Some(value) = group1(re(crate::jsre_try!(r"^package_dir[ \t]*=(.*(?:\r?\n[ \t]+.*)*)", "m"))?, &body) {
+                    packages(&value, re(crate::jsre_try!(r"(?:^|,)[ \t]*([\w.]+)[ \t]*=[ \t]*([^\s,]+)", "gm"))?)?;
+                }
             } else if is("options.packages.find") {
                 // /^\s*where\s*=\s*(\S+)\s*$/m
                 if let Some(m) = group1(re(crate::jsre_try!(r"^\s*where\s*=\s*(\S+)\s*$", "m"))?, &body) {
                     add(&m);
                 }
             }
+        }
+    }
+    if let Some(setup) = read("setup.py") {
+        if let Some(value) = group1(re(crate::jsre_try!(r"^(?:[ \t]*(?:setuptools\.)?setup\([^\r\n#]*?\b|[ \t]+)package_dir\s*=\s*\{([^}]*)\}", "m"))?, &setup) {
+            packages(&value, re(crate::jsre_try!(r#"(?:^|,)\s*["']([\w.]+)["']\s*:\s*["']([^"'\r\n]+)["']"#, "g"))?)?;
         }
     }
     Ok(out)
@@ -727,6 +763,24 @@ fn python_module_under(root: &str, rel_path: &str, index: &PythonModuleIndex) ->
     python_module_at(&join_rel(root, rel_path), index)
 }
 
+/// `pythonModuleFromRoot`: only absolute imports see a named package-dir.
+fn python_module_from_root(root: &str, rel_path: &str, index: &PythonModuleIndex) -> Option<String> {
+    if let Some(packages) = index.named_packages.get(root) {
+        let mut name = rel_path;
+        while !name.is_empty() {
+            if let Some(dir) = packages.get(name) {
+                if name != rel_path {
+                    return python_module_under(dir, &rel_path[name.len() + 1..], index);
+                }
+                let init = join_rel(dir, "__init__.py");
+                return index.files.contains(&init).then_some(init);
+            }
+            name = parent_dir(name);
+        }
+    }
+    python_module_under(root, rel_path, index)
+}
+
 #[derive(PartialEq)]
 enum HeadKind {
     Concrete,
@@ -735,9 +789,16 @@ enum HeadKind {
 
 /// `pythonHeadKind(root, head, index)`.
 fn python_head_kind(root: &str, head: &str, index: &PythonModuleIndex) -> Option<HeadKind> {
+    let packages = index.named_packages.get(root);
+    if let Some(dir) = packages.and_then(|p| p.get(head)) {
+        return Some(if index.package_dirs.has(dir) { HeadKind::Concrete } else { HeadKind::Namespace });
+    }
     let base = join_rel(root, head);
     if python_module_at(&base, index).is_some() {
         return Some(HeadKind::Concrete);
+    }
+    if packages.is_some_and(|p| p.keys().any(|name| name.split_once('/').is_some_and(|(h, _)| h == head))) {
+        return Some(HeadKind::Namespace);
     }
     index.dirs.has(&base).then_some(HeadKind::Namespace)
 }
@@ -810,7 +871,7 @@ pub fn resolve_python_module(run: &Run, specifier: &str, from_file: &str) -> X<O
 
     let mut head_is_local = false;
     for root in &containing {
-        if let Some(hit) = python_module_under(root, &rel_path, &index) {
+        if let Some(hit) = python_module_from_root(root, &rel_path, &index) {
             return Ok(Some(hit));
         }
         if python_head_kind(root, head, &index) == Some(HeadKind::Concrete) {
@@ -827,14 +888,14 @@ pub fn resolve_python_module(run: &Run, specifier: &str, from_file: &str) -> X<O
     };
     let concrete: Vec<&String> = heads.0.iter().filter(|r| reaches(r)).collect();
     if !concrete.is_empty() {
-        return Ok(if concrete.len() == 1 { python_module_under(concrete[0], &rel_path, &index) } else { None });
+        return Ok(if concrete.len() == 1 { python_module_from_root(concrete[0], &rel_path, &index) } else { None });
     }
     let mut found: Option<String> = None;
     for root in &heads.1 {
         if !reaches(root) {
             continue;
         }
-        let Some(hit) = python_module_under(root, &rel_path, &index) else { continue };
+        let Some(hit) = python_module_from_root(root, &rel_path, &index) else { continue };
         if found.as_ref().is_some_and(|f| *f != hit) {
             return Ok(None);
         }
@@ -944,7 +1005,7 @@ fn debug_one(name: &str, text: &[u16], arg: &str) -> Option<Result<String, Strin
                 let memos = Rc::new(super::import_path::ImportMemos::default());
                 let mut run = Run::new(&ctx, memos);
                 run.set_platform(flavour == "win32");
-                out(declared_python_roots(&run, &read, service).map(|v| list(&v)))
+                out(declared_python_roots(&run, &read, service, &mut HashMap::new()).map(|v| list(&v)))
             }
         }
         _ => return None,

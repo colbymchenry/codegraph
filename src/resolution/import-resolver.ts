@@ -640,6 +640,8 @@ interface PythonModuleIndex {
   /** Every directory that holds a `.py` file at any depth — namespace candidates. */
   dirs: Set<string>;
   projectRoots: Set<string>;
+  /** A named setuptools package-dir maps an import prefix to a folder, not a new sys.path root. */
+  namedPackages: Map<string, Map<string, string>>;
   /** Local roots, each with the directory whose importers it may answer. */
   localRoots: Map<string, string>;
   /**
@@ -757,6 +759,7 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
   };
 
   const projectRoots = new Set<string>(['']);
+  const namedPackages = new Map<string, Map<string, string>>();
   const localRoots = new Map<string, string>();
   const addLocal = (root: string, reach: string): void => {
     const prior = localRoots.get(root);
@@ -800,6 +803,7 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
       if (text === undefined) {
         const file = joinRel(service, name);
         if (name === 'pyproject.toml' || name === 'setup.cfg') text = isService ? context.readFile(file) : null;
+        else if (name === 'setup.py') text = files.has(file) ? context.readFile(file) : null;
         else text = context.fileExists(file) ? context.readFile(file) : null;
         texts.set(name, text);
       }
@@ -810,9 +814,12 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
       const roots = [service];
       const src = joinRel(service, 'src');
       if (dirs.has(src) && !packageDirs.has(src)) roots.push(src);
-      for (const declared of declaredPythonRoots(read, service)) {
+      const packages = new Map<string, string>();
+      for (const declared of declaredPythonRoots(read, service, packages)) {
         if (dirs.has(declared)) roots.push(declared);
       }
+      for (const [name, dir] of packages) if (!dirs.has(dir)) packages.delete(name);
+      if (packages.size) namedPackages.set(service, packages);
       for (const root of roots) {
         if (reach === null) projectRoots.add(root);
         else addLocal(root, reach);
@@ -826,7 +833,7 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
     }
   }
   for (const root of projectRoots) localRoots.delete(root);
-  return { files, packageDirs, dirs, projectRoots, localRoots, headsByName: new Map() };
+  return { files, packageDirs, dirs, projectRoots, localRoots, namedPackages, headsByName: new Map() };
 }
 
 /**
@@ -838,14 +845,21 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
  * `packages = ["src/pkg"]`, and `setup.cfg`'s `[options] package_dir` and
  * `[options.packages.find] where`. A miss only costs the namespace-package
  * case, which the `__init__.py` chain can't see either. `read` gives a file
- * of the service by name, or null.
+ * of the service by name, or null. Named package directories go into `named`
+ * instead: `acme = "lib"` exposes `acme.jobs`, not a bare `jobs`.
  */
-function declaredPythonRoots(read: (name: string) => string | null, service: string): string[] {
+function declaredPythonRoots(read: (name: string) => string | null, service: string, named = new Map<string, string>()): string[] {
   const out: string[] = [];
   const add = (raw: string): void => {
     const dir = raw.trim().replace(/^["']|["']$/g, '').replace(/^\.(?:\/|$)/, '').replace(/\/+$/, '');
     if (!dir || dir.startsWith('..') || path.isAbsolute(dir)) return;
     out.push(joinRel(service, dir));
+  };
+  const packages = (body: string, pattern: RegExp): void => {
+    for (const m of body.matchAll(pattern)) {
+      const dir = pythonImportRootAt(service, m[2]!);
+      if (dir) named.set(m[1]!.replace(/\./g, '/'), dir.root);
+    }
   };
   const toml = read('pyproject.toml');
   if (toml) {
@@ -856,9 +870,12 @@ function declaredPythonRoots(read: (name: string) => string | null, service: str
       } else if (table === 'tool.setuptools.package-dir') {
         const m = body.match(/^\s*["']{2}\s*=\s*["']([^"']+)["']/m);
         if (m) add(m[1]!);
+        packages(body, /^[ \t]*["']?([\w.]+)["']?[ \t]*=[ \t]*["']([^"'\r\n]+)["']/gm);
       } else if (table === 'tool.setuptools') {
         const m = body.match(/package-dir\s*=\s*\{[^}]*?["']{2}\s*=\s*["']([^"']+)["']/);
         if (m) add(m[1]!);
+        const inline = body.match(/^[ \t]*package-dir\s*=\s*\{([^}]*)\}/m);
+        if (inline) packages(inline[1]!, /(?:^|,)\s*["']?([\w.]+)["']?[ \t]*=[ \t]*["']([^"'\r\n]+)["']/g);
       } else if (table === 'tool.poetry') {
         const pkgs = body.match(/^\s*packages\s*=\s*\[([\s\S]*?)\]\s*$/m);
         if (pkgs) for (const m of pkgs[1]!.matchAll(/\bfrom\s*=\s*["']([^"']+)["']/g)) add(m[1]!);
@@ -879,12 +896,17 @@ function declaredPythonRoots(read: (name: string) => string | null, service: str
       if (table === 'options') {
         const m = body.match(/^\s*package_dir\s*=\s*(?:\n\s+)?=\s*(\S+)\s*$/m);
         if (m) add(m[1]!);
+        const value = body.match(/^package_dir[ \t]*=(.*(?:\r?\n[ \t]+.*)*)/m);
+        if (value) packages(value[1]!, /(?:^|,)[ \t]*([\w.]+)[ \t]*=[ \t]*([^\s,]+)/gm);
       } else if (table === 'options.packages.find') {
         const m = body.match(/^\s*where\s*=\s*(\S+)\s*$/m);
         if (m) add(m[1]!);
       }
     }
   }
+  // A literal argument on the setup() line or on its own indented line.
+  const setup = read('setup.py')?.match(/^(?:[ \t]*(?:setuptools\.)?setup\([^\r\n#]*?\b|[ \t]+)package_dir\s*=\s*\{([^}]*)\}/m);
+  if (setup) packages(setup[1]!, /(?:^|,)\s*["']([\w.]+)["']\s*:\s*["']([^"'\r\n]+)["']/g);
   return out;
 }
 
@@ -1129,10 +1151,31 @@ function pythonModuleUnder(root: string, relPath: string, index: PythonModuleInd
   return pythonModuleAt(joinRel(root, relPath), index);
 }
 
+/** Absolute imports take the longest package-dir prefix. Relative imports already start in the physical package. */
+function pythonModuleFromRoot(root: string, relPath: string, index: PythonModuleIndex): string | null {
+  const packages = index.namedPackages.get(root);
+  if (packages) {
+    for (let name = relPath; name; name = parentDir(name)) {
+      const dir = packages.get(name);
+      if (dir === undefined) continue;
+      if (name !== relPath) return pythonModuleUnder(dir, relPath.slice(name.length + 1), index);
+      const init = joinRel(dir, '__init__.py');
+      return index.files.has(init) ? init : null;
+    }
+  }
+  return pythonModuleUnder(root, relPath, index);
+}
+
 /** How `root` provides the top-level name `head`: concretely, as a namespace portion, or not at all. */
 function pythonHeadKind(root: string, head: string, index: PythonModuleIndex): 'concrete' | 'namespace' | null {
+  const packages = index.namedPackages.get(root);
+  const dir = packages?.get(head);
+  if (dir !== undefined) return index.packageDirs.has(dir) ? 'concrete' : 'namespace';
   const base = joinRel(root, head);
   if (pythonModuleAt(base, index)) return 'concrete';
+  if (packages) {
+    for (const name of packages.keys()) if (name.startsWith(head + '/')) return 'namespace';
+  }
   return index.dirs.has(base) ? 'namespace' : null;
 }
 
@@ -1206,7 +1249,7 @@ function resolvePythonModule(
   // module but not the rest of the path, Python stops there too.
   let headIsLocal = false;
   for (const root of containing) {
-    const hit = pythonModuleUnder(root, relPath, index);
+    const hit = pythonModuleFromRoot(root, relPath, index);
     if (hit) return hit;
     if (pythonHeadKind(root, head, index) === 'concrete') headIsLocal = true;
   }
@@ -1221,12 +1264,12 @@ function resolvePythonModule(
     (index.projectRoots.has(root) || isWithin(importerDir, index.localRoots.get(root)!));
   const concrete = heads.concrete.filter(reaches);
   if (concrete.length > 0) {
-    return concrete.length === 1 ? pythonModuleUnder(concrete[0]!, relPath, index) : null;
+    return concrete.length === 1 ? pythonModuleFromRoot(concrete[0]!, relPath, index) : null;
   }
   let found: string | null = null;
   for (const root of heads.namespace) {
     if (!reaches(root)) continue;
-    const hit = pythonModuleUnder(root, relPath, index);
+    const hit = pythonModuleFromRoot(root, relPath, index);
     if (!hit) continue;
     if (found !== null && found !== hit) return null;
     found = hit;
@@ -1289,7 +1332,11 @@ export function pythonRootFingerprintReference(context: ResolutionContext): stri
   const hash = crypto.createHash('sha1');
   hash.update([...index.projectRoots].sort().join('\n'));
   hash.update('\0');
-  hash.update([...index.localRoots].map(([root, reach]) => `${root}\t${reach}`).sort().join('\n'));
+  const local = [...index.localRoots].map(([root, reach]) => `${root}\t${reach}`);
+  for (const [root, packages] of index.namedPackages) {
+    for (const [name, dir] of packages) local.push(`${root}\t${name}\t${dir}`);
+  }
+  hash.update(local.sort().join('\n'));
   return hash.digest('hex');
 }
 
