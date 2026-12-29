@@ -21,7 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
-import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
+import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, pythonExplicitParentCallUsesFiles, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
@@ -1825,7 +1825,19 @@ export class ReferenceResolver {
     };
     const candidates = this.queries.getFailedPythonAttrRefKeys(closure);
     const load = (keys: typeof candidates) => this.queries.getUnresolvedReferencesByIds(keys.map((k) => k.id));
-    if (new Set(candidates.map(keyOf)).size <= ceiling) return resolvable(load(candidates));
+    const withExplicitParentCalls = (attrs: UnresolvedReference[] | null): UnresolvedReference[] | null => {
+      // Keep the existing attribute budget. Two-part calls are bounded
+      // separately by importer files and reference rows, including positions
+      // sharing a caller and spelling but with different lexical bindings.
+      const limit = Math.floor(Math.min(ceiling, 2000));
+      if (limit < 1 || closure.length === 0 || closure.length > limit) return attrs;
+      const ids = this.queries.getFailedPythonExplicitParentCallIds(closure, limit + 1);
+      if (ids.length === 0 || ids.length > limit) return attrs;
+      const calls = this.queries.getUnresolvedReferencesByIds(ids).filter(ref =>
+        ref.filePath && ref.language && pythonExplicitParentCallUsesFiles(ref as UnresolvedRef, touchedSet, this.context));
+      return calls.length > 0 ? [...(attrs ?? []), ...calls] : attrs;
+    };
+    if (new Set(candidates.map(keyOf)).size <= ceiling) return withExplicitParentCalls(resolvable(load(candidates)));
 
     const assigned = new Set<string>();
     const defined = new Set<string>();
@@ -1875,7 +1887,7 @@ export class ReferenceResolver {
       if (subclassing.has(ref.filePath) && (segs[0] === 'self' || segs[0] === 'cls')) return true;
       return calling.has(ref.filePath) && [...assignedCallees(ref.filePath, attr)].some((c) => defined.has(c));
     });
-    return new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null;
+    return withExplicitParentCalls(new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null);
   }
 
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
