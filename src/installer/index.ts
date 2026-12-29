@@ -394,7 +394,7 @@ export interface UninstallReport {
   status: UninstallStatus;
   /** Absolute paths we actually edited/removed (action === 'removed'). */
   removedPaths: string[];
-  /** Verbatim notes from the target (rare for uninstall). */
+  /** Notes about config or instructions left in place (rare for uninstall). */
   notes: string[];
 }
 
@@ -429,15 +429,20 @@ export function uninstallTargets(
       if (!(error instanceof AmbiguousConfigPathError)) throw error;
       result = { files: [], notes: [error.message] };
     }
-    const removedPaths = result.files
-      .filter((f) => f.action === 'removed')
-      .map((f) => f.path);
+    const removedPaths: string[] = [];
+    const notes = [...(result.notes ?? [])];
+    for (const file of result.files) {
+      if (file.action === 'removed') removedPaths.push(file.path);
+      if (file.action === 'remove-failed') {
+        notes.push(`Could not remove CodeGraph instructions from ${file.path}. Remove the CodeGraph section there or check permissions and retry \`codegraph uninstall\`.`);
+      }
+    }
     return {
       id: target.id,
       displayName: target.displayName,
       status: removedPaths.length > 0 ? ('removed' as const) : ('not-configured' as const),
       removedPaths,
-      notes: result.notes ?? [],
+      notes,
     };
   });
 }
@@ -621,8 +626,8 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
       clack.log.info(`${r.displayName}: skipped — ${r.notes[0] ?? 'unsupported location'}`);
       continue;
     }
-    // What a target couldn't remove on its own (e.g. a Codex entry inside
-    // an inline table, #2562).
+    // What a target couldn't remove on its own, such as a server entry in
+    // an inline table (#2562) or an instructions block in a protected file.
     for (const note of r.notes) clack.log.warn(`${r.displayName}: ${note}`);
   }
 
@@ -694,10 +699,9 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
 }
 
 /**
- * The closing line of an uninstall. An agent with a note is one whose config
- * still has CodeGraph's server in it: the target couldn't take it out, and the
- * note, printed above, says how to. So it doesn't count as removed, whatever
- * else of its was (opencode's AGENTS.md block, say).
+ * The closing line of an uninstall. An agent with a note still has a
+ * CodeGraph entry in its config or instructions. The note explains how to
+ * remove the leftover entry, so the agent doesn't count as fully removed.
  */
 export function uninstallSummary(
   reports: readonly UninstallReport[],

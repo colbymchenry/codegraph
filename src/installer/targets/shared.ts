@@ -304,15 +304,19 @@ function linkWriteError(link: string, target: string, cause: unknown): Error {
  * (#2721). Returns false if unlinking the file failed.
  */
 export function removeFileUnlessLinked(filePath: string, emptied: string): boolean {
+  return removeFileOrEmptyLink(filePath, emptied) === 'removed';
+}
+
+function removeFileOrEmptyLink(filePath: string, emptied: string): 'removed' | 'not-found' | 'remove-failed' {
   if (isSymbolicLink(filePath)) {
     atomicWriteFileSync(filePath, emptied);
-    return true;
+    return 'removed';
   }
   try {
     fs.unlinkSync(filePath);
-    return true;
-  } catch {
-    return false;
+    return 'removed';
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ? 'not-found' : 'remove-failed';
   }
 }
 
@@ -681,7 +685,7 @@ function blockToWrite(file: string, block: string): string {
 }
 
 /** Inverse of `upsertInstructionsEntry`: strip the CodeGraph block from `file`, if it has one. */
-export function removeInstructionsEntry(file: string): { path: string; action: 'removed' | 'not-found' | 'kept' } {
+export function removeInstructionsEntry(file: string): { path: string; action: ReturnType<typeof removeMarkedSection> } {
   return { path: file, action: removeMarkedSection(file, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END) };
 }
 
@@ -703,14 +707,16 @@ export function stripMarkedSections(content: string, startMarker: string, endMar
  * uninstall behavior) — unless it is a symbolic link, which is kept
  * and emptied through.
  *
- * Returns `removed` when content was stripped, `not-found` when
- * the markers weren't present, `kept` when the file didn't exist.
+ * Returns `removed` when content was stripped, `not-found` when the
+ * markers weren't present or the file disappeared before unlink, `kept` when
+ * the file was initially missing or unreadable, and `remove-failed` for
+ * other unlink errors.
  */
 export function removeMarkedSection(
   filePath: string,
   startMarker: string,
   endMarker: string,
-): 'removed' | 'not-found' | 'kept' {
+): 'removed' | 'not-found' | 'kept' | 'remove-failed' {
   if (!fs.existsSync(filePath)) return 'kept';
 
   let content: string;
@@ -724,9 +730,8 @@ export function removeMarkedSection(
   if (rest === null) return 'not-found';
 
   if (isBlank(rest)) {
-    removeFileUnlessLinked(filePath, rest);
-  } else {
-    atomicWriteFileSync(filePath, rest);
+    return removeFileOrEmptyLink(filePath, rest);
   }
+  atomicWriteFileSync(filePath, rest);
   return 'removed';
 }
