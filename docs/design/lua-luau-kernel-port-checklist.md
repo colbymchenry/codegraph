@@ -18,6 +18,11 @@ tracker, §5 gates) and the format precedents
 (`kotlin-kernel-port-checklist.md` — the depth bar — plus
 `swift-kernel-port-checklist.md`, `ruby-kernel-port-checklist.md`).
 
+**Superseded by #3946:** the calls in a top-level value are now walked, for a
+`local` declaration and a plain assignment alike, and belong to the declared
+variable or else the enclosing scope (`walkLuaValue`). The statements below that
+an initializer is never walked describe the survey's HEAD.
+
 **Blocking findings: none.** Three eyes-open items. (1) **No grammar bump at
 all** — both languages are already in `VENDORED_WASM_LANGS` (grammars.ts:292)
 and the vendored wasms are the exact port-target revisions

@@ -9,8 +9,8 @@
 //! Load-bearing oddities preserved on purpose: the require/visitNode-hook
 //! ASYMMETRIES (top-level requires — including inside top-level if/for/while
 //! blocks — mint import nodes, while the identical statement in a function
-//! body emits `calls "require"`; a top-level `local x = foo()` initializer
-//! emits NO calls ref while a top-level global `x = foo()` does), the BFS
+//! body emits `calls "require"`; the calls in a top-level value are the
+//! declared variable's, or the enclosing scope's with none, #3946), the BFS
 //! string-win inside require args (`require(script:WaitForChild("Kid"))` →
 //! import "Kid"; `require("a".."b")` → import "a"), raw-text callees verbatim
 //! (colon forms `M:render` with `self` never stripped, brackets `t2[k2]`,
@@ -456,7 +456,7 @@ impl<'t> Walker<'t> {
             if let Some(module) = self.require_module(node) {
                 self.emit_require(node, &module);
                 // Consumed → scanFnRefSubtree (tree-sitter.ts:951).
-                self.scan_fn_ref_subtree(node, 0);
+                self.scan_fn_ref_subtree(node, 0, &HashSet::new());
                 return;
             }
             // falls through — extractCall claims it below
@@ -499,9 +499,9 @@ impl<'t> Walker<'t> {
             // plain path returns false → children re-visited (the
             // typeof(require(...)) alias+import pair rides this).
         } else if matches!(kind, "variable_declaration" | "assignment_statement") {
-            self.extract_variable(node);
-            // Initializer subtrees are never walked — candidates only.
-            self.scan_fn_ref_subtree(node, 0);
+            let walked = self.extract_variable(node);
+            // Candidates only, outside what extract_variable walked.
+            self.scan_fn_ref_subtree(node, 0, &walked);
             return; // skipChildren
         } else if kind == "function_call" {
             self.extract_call(node);
@@ -585,7 +585,9 @@ impl<'t> Walker<'t> {
 
     // --- extractVariable — the lua/luau branch (2538-2549, 2789-2805) -----
 
-    fn extract_variable(&mut self, node: Node<'t>) {
+    /// Returns the ids of the value subtrees it walked.
+    fn extract_variable(&mut self, node: Node<'t>) -> HashSet<usize> {
+        let mut walked = HashSet::new();
         // isConst absent → kind is ALWAYS `variable`; docstring from the
         // DECLARATION node; isExported = hook ?? false → false for BOTH
         // dialects (luau's slice sees `local …`).
@@ -611,47 +613,110 @@ impl<'t> Walker<'t> {
         let targets: Vec<Node<'t>> = match var_list {
             Some(vl) => {
                 let mut c = vl.walk();
-                vl.named_children(&mut c).collect()
+                // An attribute (`<const>`) takes no value of its own.
+                vl.named_children(&mut c).filter(|n| n.kind() != "attribute").collect()
             }
             None => Vec::new(),
         };
-        for (i, name_node) in targets.iter().enumerate() {
-            let Some((name, receiver, full_name)) = self.lua_assignment_target(*name_node) else {
-                continue;
-            };
+        for i in 0..targets.len().max(values.len()) {
             let value = values.get(i).copied();
-            if let Some(value) = value {
-                if value.kind() == "function_definition" {
-                    self.extract_lua_function_value(
-                        value,
-                        name,
-                        receiver,
-                        docstring.clone(),
+            let mut named = false;
+            let mut declared = false;
+            let target = targets
+                .get(i)
+                .and_then(|n| self.lua_assignment_target(*n).map(|t| (*n, t)));
+            if let Some((name_node, (name, receiver, full_name))) = target {
+                named = true;
+                if let Some(value) = value {
+                    if value.kind() == "function_definition" {
+                        self.extract_lua_function_value(
+                            value,
+                            name,
+                            receiver,
+                            docstring.clone(),
+                        );
+                        continue;
+                    }
+                    if value.kind() == "table_constructor" {
+                        self.extract_lua_table_functions(value, full_name);
+                    }
+                }
+                // Dotted assignments update table members, not standalone vars.
+                if receiver.is_none() && node.kind() != "assignment_statement" {
+                    // Positional value pairing; a missing value → NO signature key.
+                    let signature = value.and_then(|v| util::init_signature(self.text(v)));
+                    let row = self.create_node(
+                        "variable",
+                        &name,
+                        name_node, // positioned at the IDENTIFIER
+                        Extra {
+                            docstring: docstring.clone(),
+                            signature,
+                            is_exported: Some(is_exported),
+                            ..Default::default()
+                        },
                     );
-                    continue;
-                }
-                if value.kind() == "table_constructor" {
-                    self.extract_lua_table_functions(value, full_name);
+                    if let Some(row) = row {
+                        declared = true;
+                        self.stack.push(Scope { row, kind: "variable", name });
+                    }
                 }
             }
-            // Dotted assignments update table members, not standalone vars.
-            if receiver.is_some() || node.kind() == "assignment_statement" {
-                continue;
+            // The rest of the value belongs to the declared name, or to the
+            // enclosing scope when it declares none.
+            if let Some(value) = value {
+                self.walk_lua_value(value, named, &mut walked);
             }
-            // Positional value pairing; a missing value → NO signature key.
-            let signature = value.and_then(|v| util::init_signature(self.text(v)));
-            self.create_node(
-                "variable",
-                &name,
-                *name_node, // positioned at the IDENTIFIER
-                Extra {
-                    docstring: docstring.clone(),
-                    signature,
-                    is_exported: Some(is_exported),
-                    ..Default::default()
-                },
-            );
+            if declared {
+                self.stack.pop();
+            }
         }
+        walked
+    }
+
+    /// walkLuaValue (tree-sitter.ts).
+    fn walk_lua_value(&mut self, value: Node<'t>, named: bool, walked: &mut HashSet<usize>) {
+        stack_guard!();
+        if named && value.kind() == "table_constructor" {
+            let mut cursor = value.walk();
+            let fields: Vec<Node<'t>> = value.named_children(&mut cursor).collect();
+            for field in fields {
+                let name_node =
+                    if field.kind() == "field" { field.child_by_field_name("name") } else { None };
+                if let (Some(name_node), Some(field_value)) =
+                    (name_node, field.child_by_field_name("value"))
+                {
+                    let is_table = field_value.kind() == "table_constructor";
+                    if is_table || field_value.kind() == "function_definition" {
+                        let bracketed =
+                            self.text(field).trim_start_matches(util::is_js_space).starts_with('[');
+                        if !self.lua_static_field_name(name_node, bracketed).is_empty() {
+                            if is_table {
+                                self.walk_lua_value(field_value, true, walked);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                self.visit_body(field);
+                walked.insert(field.id());
+            }
+            return;
+        }
+        if value.kind() == "function_call" {
+            if let Some(callee) = value.child_by_field_name("name") {
+                if callee.kind() == "identifier" && self.text(callee) == "require" {
+                    // Only the arguments: the require itself loads a module.
+                    if let Some(args) = value.child_by_field_name("arguments") {
+                        self.visit_body(args);
+                        walked.insert(args.id());
+                    }
+                    return;
+                }
+            }
+        }
+        self.visit_body(value);
+        walked.insert(value.id());
     }
 
     /// luaAssignmentTarget (tree-sitter.ts). Every `trim()` is JavaScript's:
@@ -946,9 +1011,9 @@ impl<'t> Walker<'t> {
         }
     }
 
-    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32) {
+    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32, walked: &HashSet<usize>) {
         stack_guard!();
-        if depth > 12 {
+        if depth > 12 || walked.contains(&node.id()) {
             return;
         }
         // Halt at nested function definitions (their bodies are walked — and
@@ -967,7 +1032,7 @@ impl<'t> Walker<'t> {
         let mut cursor = node.walk();
         let children: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
         for c in children {
-            self.scan_fn_ref_subtree(c, depth + 1);
+            self.scan_fn_ref_subtree(c, depth + 1, walked);
         }
     }
 
