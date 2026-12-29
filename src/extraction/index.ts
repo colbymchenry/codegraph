@@ -2238,18 +2238,19 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
  */
 export function scanDirectory(
   rootDir: string,
-  onProgress?: (current: number, file: string) => void
+  onProgress?: (current: number, file: string) => void,
+  isSource = isSourceFile,
 ): string[] {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
   // Fast path: use git to get all visible files (respects .gitignore everywhere)
-  const gitFiles = getGitVisibleFiles(rootDir);
+  const gitFiles = getGitVisibleFiles(rootDir, undefined, isSource);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
     for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides, rootDir)) {
+      if (isSource(filePath, overrides, rootDir)) {
         files.push(filePath);
         count++;
         onProgress?.(count, filePath);
@@ -2259,7 +2260,7 @@ export function scanDirectory(
   }
 
   // Fallback: walk filesystem for non-git projects
-  return scanDirectoryWalk(rootDir, onProgress);
+  return scanDirectoryWalk(rootDir, onProgress, undefined, isSource);
 }
 
 /**
@@ -5205,7 +5206,6 @@ export class ExtractionOrchestrator {
     }
 
     // === Fallback: full scan (non-git project or git failure) ===
-    const currentFiles = new Set(scanDirectory(this.rootDir));
     const trackedFiles = this.queries.getAllFiles();
 
     // Build Map for O(1) lookups
@@ -5213,6 +5213,20 @@ export class ExtractionOrchestrator {
     for (const f of trackedFiles) {
       trackedMap.set(f.path, f);
     }
+
+    const { classify: classifyShopifyJson } = createShopifyJsonClassifier(this.rootDir);
+    const isSource: typeof isSourceFile = (filePath, overrides) => {
+      if (isSourceFile(filePath, overrides)) return true;
+      const classification = classifyShopifyJson(filePath);
+      if (classification === 'theme') return true;
+      // Keep an indexed Liquid template eligible for content comparison while
+      // its marker is inaccessible. A git listing can still name a deleted
+      // template, so confirm its absence separately from the marker's status.
+      return (classification === 'denied' || classification === 'unknown') &&
+        trackedMap.get(filePath)?.language === 'liquid' &&
+        probeSyncFile(path.join(this.rootDir, filePath)) !== 'absent';
+    };
+    const currentFiles = new Set(scanDirectory(this.rootDir, undefined, isSource));
 
     const added: string[] = [];
     const modified: string[] = [];
@@ -5228,15 +5242,24 @@ export class ExtractionOrchestrator {
     // Find added and modified files
     for (const filePath of currentFiles) {
       const fullPath = path.join(this.rootDir, filePath);
+      const tracked = trackedMap.get(filePath);
       let content: string | null;
       try {
         content = readSourceOrStamp(fullPath);
       } catch (error) {
+        // Git can still list a deleted template whose extension override kept
+        // it eligible for the scan while its marker was inaccessible.
+        if (isMissingPathError(error) && tracked?.language === 'liquid') {
+          const classification = classifyShopifyJson(filePath);
+          if (classification === 'denied' || classification === 'unknown') {
+            removed.push(filePath);
+            continue;
+          }
+        }
         logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
         continue;
       }
 
-      const tracked = trackedMap.get(filePath);
       // Directories and MPEG transport streams named `.ts` (#1910) are ineligible.
       if (content === null) {
         if (tracked) removed.push(filePath);
