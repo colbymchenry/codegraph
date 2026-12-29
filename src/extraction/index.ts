@@ -4558,6 +4558,7 @@ export class ExtractionOrchestrator {
     // `reconcileChecks` drives the cooperative yield shared with the adds/mods loop
     // below (see SYNC_RECONCILE_YIELD_INTERVAL / issue #905).
     let reconcileChecks = 0;
+    const yieldReconcile = createYielder(50);
     const removeTracked = (tracked: FileRecord): void => {
       // Before the cascade deletes them, resurrect incoming cross-file
       // resolution edges as their original refs (#1240 removal case): the
@@ -4632,12 +4633,16 @@ export class ExtractionOrchestrator {
       const tImporters = Date.now();
       const reopened = reopenReferencesThroughRemovedFiles(this.queries, importReader, removed);
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-removed-module-importers: ${Date.now() - tImporters}ms (${reopened} refs re-opened)`);
+      const y = yieldReconcile();
+      if (y) await y;
     }
     for (const tracked of removed) {
       removeTracked(tracked);
-      if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      }
+      // Each removal cascades across nodes/edges/FTS5 and resurrects incoming
+      // refs, so time-bounded yielding keeps MCP catch-up timers responsive
+      // during large directory moves/deletions instead of waiting 1000 files.
+      const y = yieldReconcile();
+      if (y) await y;
     }
 
     // Adds / modifications.
@@ -4715,6 +4720,8 @@ export class ExtractionOrchestrator {
         continue;
       }
       const contentHash = hashContent(content);
+      const yHash = yieldReconcile();
+      if (yHash) await yHash;
 
       if (!tracked) {
         onFileChange?.(filePath, content);

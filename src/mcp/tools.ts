@@ -2328,6 +2328,11 @@ export class ToolHandler {
   // (see {@link resolveCatchUpGateTimeoutMs}) so a minutes-long reconcile on a
   // huge repo can't hang a call (#905); cleared when the reconcile settles.
   private catchUpGate: Promise<void> | null = null;
+  // Catch-up gates that have already tripped the time-box and moved into
+  // background completion. Subsequent calls arriving while the same gate is
+  // still running skip re-waiting another full timeout window; concurrent
+  // calls that arrived before the first timeout still share that initial wait.
+  private timedOutGates: WeakSet<Promise<void>> = new WeakSet();
   // Engine hook fired when `freshen` reopened a replaced database (#1902), so
   // the engine can reconcile the new file with a catch-up sync.
   private onDatabaseReopened: ((cg: CodeGraph) => void) | null = null;
@@ -2517,6 +2522,7 @@ export class ToolHandler {
       try { await gate; } catch { /* engine already logged */ }
       return;
     }
+    if (this.timedOutGates.has(gate)) return;
     let timer: NodeJS.Timeout | undefined;
     const timedOut = new Promise<'timeout'>((resolve) => {
       timer = setTimeout(() => resolve('timeout'), timeoutMs);
@@ -2528,6 +2534,7 @@ export class ToolHandler {
         timedOut,
       ]);
       if (outcome === 'timeout') {
+        this.timedOutGates.add(gate);
         process.stderr.write(
           `[CodeGraph MCP] Catch-up reconcile still running after ${timeoutMs}ms; serving this tool call now and finishing the reconcile in the background (#905). ` +
           `Set CODEGRAPH_CATCHUP_GATE_TIMEOUT_MS=0 to always wait for it.\n`
@@ -4498,10 +4505,21 @@ export class ToolHandler {
     ]);
     const rel = (p: string) => p.replace(/\\/g, '/');
     const isTest = this.testCodeReading(cg);
+    const projectRoot = cg.getProjectRoot();
+    const fileExistsCache = new Map<string, boolean>();
+    const pathExists = (fp: string): boolean => {
+      let ok = fileExistsCache.get(fp);
+      if (ok === undefined) {
+        const abs = validatePathWithinRoot(projectRoot, fp);
+        ok = Boolean(abs && existsSync(abs));
+        fileExistsCache.set(fp, ok);
+      }
+      return ok;
+    };
 
     const roots = [...new Set([...leadingIds, ...subgraph.roots])]
       .map((id) => subgraph.nodes.get(id))
-      .filter((n): n is Node => !!n && MEANINGFUL.has(n.kind))
+      .filter((n): n is Node => !!n && MEANINGFUL.has(n.kind) && pathExists(n.filePath))
       .slice(0, ROOT_CAP);
     if (roots.length === 0) return '';
 
@@ -6004,11 +6022,27 @@ export class ToolHandler {
       });
     }
 
+    // Skip indexed paths that no longer exist on disk (e.g. moved or deleted
+    // files during a background catch-up sync after a bulk directory rename)
+    // BEFORE reserving maxFiles slots and byte shares. Otherwise dead paths
+    // consume top admission slots, get skipped as unreadable during render,
+    // and starve live files ranked behind them.
+    const missingIndexedFiles = new Set<string>();
+    const allocatableFiles = sortedFiles.filter(([fp]) => {
+      const abs = validatePathWithinRoot(projectRoot, fp);
+      if (!abs || !existsSync(abs)) {
+        missingIndexedFiles.add(fp);
+        diag?.recordSkip(fp, 'unreadable');
+        return false;
+      }
+      return true;
+    });
+
     // Score-proportional byte allocation (CG-12). Every file's share of the
     // envelope is reserved HERE, before a single byte renders, so the render loop
     // spends a reservation instead of racing for whatever the files above it left.
     const allocation = allocateExploreBudget(
-      sortedFiles.map(([fp, group]) => ({
+      allocatableFiles.map(([fp, group]) => ({
         path: fp,
         score: group.score,
         // A pinned file's bytes are worth full price by definition — the agent
@@ -6297,8 +6331,8 @@ export class ToolHandler {
      */
     const owedInFullBelow = (fileIndex: number): number => {
       let owed = 0;
-      for (let j = fileIndex + 1; j < sortedFiles.length; j++) {
-        const [path, g] = sortedFiles[j]!;
+      for (let j = fileIndex + 1; j < allocatableFiles.length; j++) {
+        const [path, g] = allocatableFiles[j]!;
         const r = allocation.allowances.get(path);
         if (r !== undefined) owed += guaranteedOf(path, r) + sectionOverhead(path, g.nodes);
       }
@@ -6306,13 +6340,13 @@ export class ToolHandler {
     };
     const owedPayableBelow = (fileIndex: number, budgetLeft: number): number => {
       let held = 0;
-      for (let j = fileIndex + 1; j < sortedFiles.length; j++) {
-        const path = sortedFiles[j]![0];
+      for (let j = fileIndex + 1; j < allocatableFiles.length; j++) {
+        const path = allocatableFiles[j]![0];
         const reservedBelow = allocation.allowances.get(path);
         if (reservedBelow === undefined) continue;
         // Only what that file is guaranteed is owed to it (see `guaranteedOf`).
         const r = guaranteedOf(path, reservedBelow);
-        const overhead = sectionOverhead(path, sortedFiles[j]![1].nodes);
+        const overhead = sectionOverhead(path, allocatableFiles[j]![1].nodes);
         const need = r + overhead;
         if (held + need > budgetLeft) {
           // PART of a reservation is still a delivered file (CG-26). Holding
@@ -6332,7 +6366,7 @@ export class ToolHandler {
       return held;
     };
 
-    for (let fileIndex = 0; fileIndex < sortedFiles.length; fileIndex++) {
+    for (let fileIndex = 0; fileIndex < allocatableFiles.length; fileIndex++) {
       // Settle the soft share of the file the loop just left: what it spent past
       // its guarantee becomes a promise it kept; the rest was never available.
       // Here rather than after its render, because every exit path below —
@@ -6343,7 +6377,7 @@ export class ToolHandler {
         reservedTotal += settled;
         unsettledSoft = 0;
       }
-      const [filePath, group] = sortedFiles[fileIndex]!;
+      const [filePath, group] = allocatableFiles[fileIndex]!;
       // SECURITY (#383): whatever brought a file this far, one that holds a
       // config key is not rendered. The grouping above never adds such a node;
       // this is for the path that is written next and forgets to ask.
@@ -6352,7 +6386,7 @@ export class ToolHandler {
         continue;
       }
       if (filesIncluded >= maxFiles) {
-        if (diag) for (const [fp] of sortedFiles) diag.recordSkip(fp, 'max-files');
+        if (diag) for (const [fp] of allocatableFiles) diag.recordSkip(fp, 'max-files');
         break;
       }
       // Below the relevance cliff: no source, no `maxFiles` slot. It is still
@@ -8328,14 +8362,19 @@ export class ToolHandler {
       // since they outrank whatever the file cap cut. (Indexing by `filesIncluded`
       // would be wrong now that cliffed files are skipped without consuming a slot.)
       const rendered = new Set(renderedFilePaths);
-      const remainingRelevant = sortedFiles.filter(([fp]) => !rendered.has(fp));
+      const remainingRelevant = allocatableFiles.filter(([fp]) => !rendered.has(fp));
       // Ranked files are already covered by `remainingRelevant`; the rest of the
       // gather (below the floor) becomes the pointer list. The Set guards the
       // one overlap case — a file the SCORE_FLOOR_KEEP_MIN fallback pulled in
       // despite scoring under the relative floor.
       const rankedPaths = new Set(sortedFiles.map(([fp]) => fp));
       const peripheralFiles = [...fileGroups.entries()]
-        .filter(([fp, group]) => group.score < scoreFloor && !rankedPaths.has(fp))
+        .filter(([fp, group]) => {
+          if (group.score >= scoreFloor || rankedPaths.has(fp)) return false;
+          if (missingIndexedFiles.size === 0) return true;
+          const abs = validatePathWithinRoot(projectRoot, fp);
+          return Boolean(abs && existsSync(abs));
+        })
         .sort((a, b) => b[1].score - a[1].score);
       const remainingFiles = [...remainingRelevant, ...peripheralFiles];
       for (const [filePath, group] of remainingFiles.slice(0, POINTER_MAX_FILES)) {

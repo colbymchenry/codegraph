@@ -1475,13 +1475,15 @@ export class CodeGraph {
               total: unresolvedRefs.length,
             });
 
-            this.resolver.resolveAndPersist(unresolvedRefs, (current, total) => {
+            // Yield cooperatively so live MCP catch-up timers, concurrent queries,
+            // and liveness heartbeats stay responsive across large directory moves.
+            await this.resolver.resolveAndPersistListYielding(unresolvedRefs, (current, total) => {
               options.onProgress?.({
                 phase: 'resolving',
                 current,
                 total,
               });
-            });
+            }, 50);
 
             // Retry previously-failed refs the changed files may now satisfy
             // (#1240). Scoped resolution above only re-resolves refs FROM the
@@ -1564,7 +1566,7 @@ export class CodeGraph {
                 current: 0,
                 total: readableRetries.length,
               });
-              await this.resolver.resolveAndPersistListYielding(readableRetries);
+              await this.resolver.resolveAndPersistListYielding(readableRetries, undefined, 50);
               options.onProgress?.({
                 phase: 'resolving',
                 current: readableRetries.length,
@@ -1718,7 +1720,11 @@ export class CodeGraph {
                 });
               },
               backpressure,
-              false
+              false,
+              false,
+              undefined,
+              false,
+              50
             );
           }
         }
@@ -1794,6 +1800,7 @@ export class CodeGraph {
             // Any Python edge may move, so any synthesis built on one may too.
             refreshSynthesis = true;
             this.queries.setMetadata('synthesis_pending', '1');
+            await new Promise<void>((resolve) => setImmediate(resolve));
           } else if (before !== null) {
             const after = this.pythonFilePaths();
             const moved = [...after].filter((f) => !pythonFilesBefore.has(f));
@@ -1826,7 +1833,11 @@ export class CodeGraph {
             // references were resolved above, rather than leaving a handful of
             // refs to the orphan sweep and its whole-graph synthesis pass.
             if (reopened.size > 0) {
-              this.resolver.resolveAndPersist(this.queries.getUnresolvedReferencesByFiles([...reopened]));
+              await this.resolver.resolveAndPersistListYielding(
+                this.queries.getUnresolvedReferencesByFiles([...reopened]),
+                undefined,
+                50
+              );
               // Same rule as the changed files above: a moved edge in a file
               // synthesis read or wrote means synthesis must be rebuilt.
               if (!refreshSynthesis && [...reopened].some((f) =>
@@ -1901,7 +1912,11 @@ export class CodeGraph {
               });
             },
             backpressure,
-            false
+            false,
+            false,
+            undefined,
+            false,
+            50
           );
           result.pendingRefsProcessed = recovery.stats.total;
           result.pendingRefsResolved = recovery.stats.resolved;
@@ -1927,7 +1942,7 @@ export class CodeGraph {
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;
             const failed = touchedPy.length > 0 ? this.resolver.pythonAttrRetryCandidates(touchedPy, ceiling) : [];
             const retry = [...this.queries.getUnresolvedReferencesByFiles(reopenedFiles), ...(failed ?? [])];
-            if (retry.length > 0) await this.resolver.resolveAndPersistListYielding(retry);
+            if (retry.length > 0) await this.resolver.resolveAndPersistListYielding(retry, undefined, 50);
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(
                 `[phase-timing] sync-type-rebind: ${Date.now() - tTypes}ms (${retry.length} refs${failed ? '' : ', failed-ref fan-in over ceiling'})`
@@ -2412,26 +2427,32 @@ export class CodeGraph {
     // resolver pool's workers needn't each read the project again to do it.
     frameworksCurrent: boolean = false,
     // Run right before the resolver pool starts (see resolveAndPersistBatched).
-    beforePool?: () => void
+    beforePool?: () => void,
+    // Keep live secondary indexes intact during incremental syncs so concurrent
+    // MCP reads served after a catch-up gate timeout never degrade to table scans
+    // or stall behind CREATE INDEX rebuilds.
+    allowBulkIndexDrop: boolean = true,
+    yieldBudgetMs?: number
   ): Promise<ResolutionResult> {
     return this.resolver.resolveAndPersistBatched(onProgress, undefined, onSynthesisProgress, {
       dbPath: this.db.getPath(),
       shareFrameworks: frameworksCurrent,
       beforePool,
-      // Bulk-edge-load hooks: on big runs the resolver drops the non-unique
-      // edge indexes for the batch loop and recreates them before synthesis
-      // (which reads kind-keyed). Concurrent readers (a daemon serving this
-      // project mid-index) stay CORRECT during the window — target/kind reads
-      // just degrade to scans until the recreate.
-      bulkEdgeLoad: {
-        begin: () => this.db.beginBulkEdgeLoad(),
-        end: () => this.db.endBulkEdgeLoad({ deferSynthesisSite: true }),
-        deferred: () => this.db.createSynthesisSiteIndex(),
-      },
-      refIndexLoad: {
-        begin: () => this.db.beginBulkRefLoad(),
-        end: () => this.db.endBulkRefLoad(),
-      },
+      yieldBudgetMs,
+      ...(allowBulkIndexDrop ? {
+        // Bulk-edge-load hooks: on big full-index runs the resolver drops the
+        // non-unique edge/ref indexes for the batch loop and recreates them
+        // before synthesis. Incremental syncs opt out via allowBulkIndexDrop=false.
+        bulkEdgeLoad: {
+          begin: () => this.db.beginBulkEdgeLoad(),
+          end: () => this.db.endBulkEdgeLoad({ deferSynthesisSite: true }),
+          deferred: () => this.db.createSynthesisSiteIndex(),
+        },
+        refIndexLoad: {
+          begin: () => this.db.beginBulkRefLoad(),
+          end: () => this.db.endBulkRefLoad(),
+        },
+      } : {}),
       backpressure,
     }, synthesize);
   }

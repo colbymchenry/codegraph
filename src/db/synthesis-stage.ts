@@ -51,7 +51,7 @@ export class SynthesisStage {
 
   async publish(backpressure?: () => Promise<void> | null): Promise<void> {
     await backpressure?.();
-    const yieldToLoop = createYielder();
+    const yieldToLoop = createYielder(50);
     // Keep the replacement atomic for other connections. Yield between bounded
     // writes, but checkpoint only OUTSIDE this transaction (uncommitted frames
     // cannot be folded). Pass execution/staging above never writes the main WAL.
