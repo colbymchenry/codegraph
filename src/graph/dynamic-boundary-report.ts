@@ -26,7 +26,8 @@ import type CodeGraph from '../index';
 import type { Edge, Node } from '../types';
 import { scanDynamicDispatch, type BoundaryMatch } from '../mcp/dynamic-boundaries';
 import { validatePathWithinRoot } from '../utils';
-import { existsSync, readFileSync } from 'fs';
+import { readBoundedSourceSync } from '../file-limits';
+import { containedSourceDrift, sourceContentHash } from './file-drift';
 
 /** Below this resolution confidence an edge is a name-only guess, not a call. */
 export const UNCERTAIN_BELOW = 0.6;
@@ -34,7 +35,7 @@ export const UNCERTAIN_BELOW = 0.6;
 /** Dispatch sites reported across one scan. Matches explore's bullet budget. */
 export const MAX_BOUNDARY_SITES = 4;
 
-/** Bodies read off disk per scan, however many symbols were handed in. */
+/** Symbol bodies considered per scan, however many symbols were handed in. */
 const MAX_SCAN = 8;
 
 /** Total body characters read per scan — a god-function tail must not stall a request. */
@@ -117,6 +118,23 @@ export interface BoundaryScanOptions {
 // The scan
 // =============================================================================
 
+/** Slice a 1-based inclusive line range, keeping any carriage returns. */
+function sourceLineRange(content: string, startLine: number, endLine: number): string {
+  if (endLine < startLine) return '';
+  let start = 0;
+  for (let line = 1; line < startLine; line++) {
+    const newline = content.indexOf('\n', start);
+    if (newline === -1) return '';
+    start = newline + 1;
+  }
+  let end = start - 1;
+  for (let line = startLine; line <= endLine; line++) {
+    end = content.indexOf('\n', end + 1);
+    if (end === -1) return content.slice(start);
+  }
+  return content.slice(start, end);
+}
+
 /**
  * Scan the given symbols' bodies for dynamic-dispatch sites, in order.
  *
@@ -146,24 +164,52 @@ export function findDynamicBoundaries(
   const out: NodeBoundary[] = [];
   const seenNode = new Set<string>();
   const seenSite = new Set<string>();
+  const staleFiles = new Set<string>();
+  const verifyNode = typeof cg.isIndexedNodeSourceCurrent === 'function';
+  let lastSource: { filePath: string; content: string; digest: string } | undefined;
   let sites = 0;
   let scanned = 0;
   let charsScanned = 0;
 
   for (const node of scanList) {
     if (sites >= maxSites || scanned >= MAX_SCAN || charsScanned > MAX_TOTAL_CHARS) break;
-    if (seenNode.has(node.id) || !node.startLine || !node.endLine) continue;
+    if (seenNode.has(node.id) || staleFiles.has(node.filePath) || !node.startLine || !node.endLine) continue;
     seenNode.add(node.id);
-    const absPath = validatePathWithinRoot(projectRoot, node.filePath);
-    if (!absPath || !existsSync(absPath)) continue;
-    let content: string;
-    try {
-      content = readFileSync(absPath, 'utf-8');
-    } catch {
-      continue;
+    if (lastSource?.filePath !== node.filePath) {
+      lastSource = undefined;
+      const absPath = validatePathWithinRoot(projectRoot, node.filePath, { readOnly: true });
+      if (!absPath) continue;
+      let content: string;
+      try {
+        const { bytes } = readBoundedSourceSync(absPath);
+        if (!bytes) continue;
+        content = bytes.toString('utf-8');
+      } catch {
+        continue;
+      }
+      const digest = sourceContentHash(content);
+      // Lightweight scan contexts may only expose file drift.
+      if (!verifyNode && containedSourceDrift(cg, node.filePath, content, digest) !== 'current') {
+        scanned++;
+        staleFiles.add(node.filePath);
+        continue;
+      }
+      lastSource = { filePath: node.filePath, content, digest };
     }
-    const body = content.split('\n').slice(node.startLine - 1, node.endLine).join('\n');
     scanned++;
+    if (verifyNode) {
+      // A sync can move a selected symbol while making the file hash current.
+      // Validate every range against the same index snapshot as the digest.
+      let matches: boolean | null;
+      try {
+        matches = cg.isIndexedNodeSourceCurrent(node, lastSource.digest);
+      } catch {
+        matches = null;
+      }
+      if (matches === null) staleFiles.add(node.filePath);
+      if (matches !== true) continue;
+    }
+    const body = sourceLineRange(lastSource.content, node.startLine, node.endLine);
     charsScanned += body.length;
 
     const found: BoundarySite[] = [];
