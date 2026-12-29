@@ -5969,6 +5969,41 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
     });
   });
 
+  it('flushes piped uninstall output before a fatal exit', () => {
+    const cursor = getTarget('cursor')!;
+    const [config, rules] = cursor.describePaths('local');
+    cursor.install('local', { autoAllow: false });
+    fs.mkdirSync(path.dirname(rules!), { recursive: true });
+    const content = `# Keep my settings\n\n${LEGACY_BLOCK}\n`;
+    fs.writeFileSync(rules!, content);
+
+    // Hold writes for one event loop turn, like a slow pipe reader. This
+    // exercises the real streams without depending on the OS buffer size.
+    const preload = path.join(dirs.home(), 'pending-output.cjs');
+    fs.writeFileSync(preload, `
+      const fs = require('node:fs');
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (to !== ${JSON.stringify(rules)}) return rename(from, to);
+        process.stdout.cork();
+        process.stderr.cork();
+        setImmediate(() => {
+          process.stdout.uncork();
+          process.stderr.uncork();
+        });
+        throw Object.assign(new Error('Cannot rewrite Cursor rules'), { code: 'EIO' });
+      };
+    `);
+
+    const result = runWithNodeArgs([...WASM_RUNTIME_FLAGS, '--require', preload],
+      ['uninstall', '--yes', '--keep-cli', '--location', 'local', '--target', 'cursor']);
+    expect(result.status).toBe(1);
+    expect(fs.readFileSync(rules!, 'utf-8')).toBe(content);
+    expect(cursor.detect('local').alreadyConfigured).toBe(false);
+    expect(result.stderr).toContain('Cannot rewrite Cursor rules');
+    expect(result.stdout).toContain(`Cursor: removed ${config}`);
+  });
+
   describe('Uninstall reports completed removals on fatal errors', () => {
     function writeFixture(file: string, content: string): void {
       fs.mkdirSync(path.dirname(file), { recursive: true });
