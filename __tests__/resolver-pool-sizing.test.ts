@@ -7,7 +7,9 @@
  * 7GB container at true 8-core concurrency).
  */
 import { afterEach, describe, it, expect, vi } from 'vitest';
+import * as fs from 'fs';
 import * as os from 'os';
+import * as path from 'path';
 import {
   ResolverPool,
   ADAPTIVE_ENGAGE_MIN_REFS,
@@ -89,6 +91,18 @@ describe('ResolverPool.resolvePoolSize', () => {
 });
 
 describe('memory budget helpers', () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  });
+
+  function writeCgroupFile(root: string, rel: string, content: string): void {
+    const full = path.join(root, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, 'utf-8');
+  }
+
   it('memoryBudgetBytes is positive and finite on every platform', () => {
     const b = memoryBudgetBytes();
     expect(b).toBeGreaterThan(0);
@@ -103,6 +117,85 @@ describe('memory budget helpers', () => {
       // Containerized CI: either uncontained (null) or a sane byte count.
       expect(v === null || (v >= 0 && Number.isFinite(v))).toBe(true);
     }
+  });
+
+  it('cgroupMemoryAvailable walks nested v2 /proc/self/cgroup paths and respects memory.high', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cgroup-v2-'));
+    dirs.push(tmp);
+    const cgRoot = path.join(tmp, 'cgroup');
+    const procFile = path.join(tmp, 'proc-cgroup');
+    const relSlice = 'user.slice/user-1000.slice/user@1000.service/app.slice';
+    const relService = `${relSlice}/mcp-gateway.service`;
+
+    // Root cgroup is unlimited ("max"), mirroring systemd Linux hosts.
+    writeCgroupFile(cgRoot, 'memory.max', 'max\n');
+    writeCgroupFile(cgRoot, 'memory.high', 'max\n');
+    writeCgroupFile(cgRoot, `${relSlice}/memory.max`, 'max\n');
+    writeCgroupFile(cgRoot, `${relSlice}/memory.high`, `${1536 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relSlice}/memory.current`, `${400 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relSlice}/memory.stat`, `anon ${350 * MB}\ninactive_file ${50 * MB}\n`);
+
+    writeCgroupFile(cgRoot, `${relService}/memory.max`, `${1024 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relService}/memory.high`, `${512 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relService}/memory.current`, `${120 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relService}/memory.stat`, `anon ${100 * MB}\ninactive_file ${20 * MB}\n`);
+
+    fs.writeFileSync(procFile, `0::/${relService}\n`, 'utf-8');
+
+    const avail = cgroupMemoryAvailable({ procCgroupPath: procFile, cgroupRoot: cgRoot, platform: 'linux' });
+    // Effective limit = min(1024M, 512M) = 512M; non-reclaimable = 120M - 20M = 100M -> 412M.
+    expect(avail).toBe(412 * MB);
+
+    // Under 412M headroom, ResolverPool refuses to spawn memory-thrashing workers.
+    expect(
+      ResolverPool.resolvePoolSize({
+        availableParallelism: 14,
+        memoryBudget: avail!,
+        dbSizeBytes: 50 * MB,
+      })
+    ).toBeNull();
+  });
+
+  it('cgroupMemoryAvailable chooses the tightest ancestor limit when a parent slice is smaller', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cgroup-v2-ancestor-'));
+    dirs.push(tmp);
+    const cgRoot = path.join(tmp, 'cgroup');
+    const procFile = path.join(tmp, 'proc-cgroup');
+    const relSlice = 'user.slice/user-1000.slice/user@1000.service/app.slice';
+    const relService = `${relSlice}/mcp-gateway.service`;
+
+    writeCgroupFile(cgRoot, 'memory.max', 'max\n');
+    writeCgroupFile(cgRoot, 'memory.high', 'max\n');
+    writeCgroupFile(cgRoot, `${relSlice}/memory.max`, 'max\n');
+    writeCgroupFile(cgRoot, `${relSlice}/memory.high`, `${300 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relSlice}/memory.current`, `${150 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relSlice}/memory.stat`, `inactive_file ${50 * MB}\n`);
+
+    writeCgroupFile(cgRoot, `${relService}/memory.max`, `${1024 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relService}/memory.high`, `${512 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relService}/memory.current`, `${120 * MB}\n`);
+    writeCgroupFile(cgRoot, `${relService}/memory.stat`, `anon ${100 * MB}\ninactive_file ${20 * MB}\n`);
+
+    fs.writeFileSync(procFile, `0::/${relService}\n`, 'utf-8');
+
+    const tighter = cgroupMemoryAvailable({ procCgroupPath: procFile, cgroupRoot: cgRoot, platform: 'linux' });
+    expect(tighter).toBe(200 * MB);
+  });
+
+  it('cgroupMemoryAvailable handles cgroup v1 /proc/self/cgroup memory controller paths', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cgroup-v1-'));
+    dirs.push(tmp);
+    const cgRoot = path.join(tmp, 'cgroup');
+    const procFile = path.join(tmp, 'proc-cgroup');
+    const rel = 'user.slice/app';
+
+    writeCgroupFile(cgRoot, `memory/${rel}/memory.limit_in_bytes`, `${512 * MB}\n`);
+    writeCgroupFile(cgRoot, `memory/${rel}/memory.usage_in_bytes`, `${150 * MB}\n`);
+    writeCgroupFile(cgRoot, `memory/${rel}/memory.stat`, `total_inactive_file ${30 * MB}\n`);
+    fs.writeFileSync(procFile, `4:memory:/${rel}\n`, 'utf-8');
+
+    const avail = cgroupMemoryAvailable({ procCgroupPath: procFile, cgroupRoot: cgRoot, platform: 'linux' });
+    expect(avail).toBe(392 * MB);
   });
 
   it.runIf(process.platform === 'darwin')(

@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- On Linux systems with nested cgroups or systemd memory limits, parallel reference resolution now reads the process's own cgroup hierarchy and `memory.high` soft limit instead of assuming full host memory is free.
 - When a TypeScript or JavaScript file becomes unreadable during sync after a path alias change, CodeGraph reports the file and keeps its last known links until it can read the file again.
 - Python class method calls follow explicitly imported base classes, so they no longer point to methods on unrelated classes with the same name.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions when the calling file loses read access during an update, reports the affected file, and retries when access returns.
