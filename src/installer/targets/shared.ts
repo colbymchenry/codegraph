@@ -307,6 +307,12 @@ export function removeFileUnlessLinked(filePath: string, emptied: string): boole
   return removeFileOrEmptyLink(filePath, emptied) === 'removed';
 }
 
+/** The file action for deleting a config whose only remaining entry belonged to CodeGraph. */
+export function removeEmptyConfigFile(filePath: string, emptied: string): WriteResult['files'][number] {
+  const action = removeFileOrEmptyLink(filePath, emptied);
+  return { path: filePath, action: action === 'remove-failed' ? 'config-remove-failed' : action };
+}
+
 function removeFileOrEmptyLink(filePath: string, emptied: string): 'removed' | 'not-found' | 'remove-failed' {
   if (isSymbolicLink(filePath)) {
     atomicWriteFileSync(filePath, emptied);

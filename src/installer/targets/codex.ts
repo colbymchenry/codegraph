@@ -47,7 +47,7 @@ import {
   installWithFileTracking,
   isPromptHookCommand,
   PROMPT_HOOK_FORMS,
-  removeFileUnlessLinked,
+  removeEmptyConfigFile,
   removeInstructionsEntry,
   upsertInstructionsEntry,
   writeJsonFile,
@@ -145,6 +145,9 @@ class CodexTarget implements AgentTarget {
       } else if (opts.promptHook === false) {
         const removed = removePromptHookEntry(loc);
         if (removed.action === 'removed') files.push(removed);
+        if (removed.action === 'config-remove-failed') {
+          notes.push(`Could not remove the CodeGraph prompt hook from ${removed.path}. Check its directory permissions and run \`codegraph install\` again.`);
+        }
       }
 
       if (loc === 'local') notes.push(trustNote());
@@ -163,7 +166,7 @@ class CodexTarget implements AgentTarget {
     files.push(removeInstructionsEntry(instructionsPath(loc)));
 
     const hook = removePromptHookEntry(loc);
-    if (hook.action === 'removed') files.push(hook);
+    if (hook.action === 'removed' || hook.action === 'config-remove-failed') files.push(hook);
 
     return notes.length > 0 ? { files, notes } : { files };
   }
@@ -364,8 +367,8 @@ export function removePromptHookEntry(loc: Location): WriteResult['files'][numbe
   if (kept.length > 0) json.hooks.UserPromptSubmit = kept;
   else delete json.hooks.UserPromptSubmit;
   if (Object.keys(json.hooks).length === 0) delete json.hooks;
-  if (Object.keys(json).length === 0) removeFileUnlessLinked(file, '{}\n');
-  else writeJsonFile(file, json);
+  if (Object.keys(json).length === 0) return removeEmptyConfigFile(file, '{}\n');
+  writeJsonFile(file, json);
   return { path: file, action: 'removed' };
 }
 

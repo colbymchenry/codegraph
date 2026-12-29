@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Uninstall now warns when it cannot delete a CodeGraph-only configuration file for Codex, Factory Droid or DeepSeek Harness.
 - Uninstall and OpenCode setup now warn when they can’t remove an old instructions file.
 - Cursor setup and uninstall now warn when an old rules file could not be deleted.
 - If setup stops while updating instructions or cleaning up old settings, CodeGraph now lists the files it already changed.

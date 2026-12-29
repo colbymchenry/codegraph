@@ -25,7 +25,7 @@
  */
 
 import * as fs from 'fs';
-import { atomicWriteFileSync, removeFileUnlessLinked } from './shared';
+import { atomicWriteFileSync, removeEmptyConfigFile } from './shared';
 import type { WriteResult } from './types';
 
 /**
@@ -244,11 +244,8 @@ export function deleteTomlTable(file: string, header: string): TomlFileResult {
     };
   }
   if (result.action === 'not-found') return { file: { path: file, action: 'not-found' } };
-  if (result.content.trim() === '') {
-    removeFileUnlessLinked(file, '');
-  } else {
-    atomicWriteFileSync(file, result.content.trimEnd() + tomlLineBreak(content));
-  }
+  if (result.content.trim() === '') return { file: removeEmptyConfigFile(file, '') };
+  atomicWriteFileSync(file, result.content.trimEnd() + tomlLineBreak(content));
   return { file: { path: file, action: 'removed' } };
 }
 

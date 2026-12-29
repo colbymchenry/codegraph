@@ -436,6 +436,9 @@ export function uninstallTargets(
       if (file.action === 'remove-failed') {
         notes.push(`Could not remove CodeGraph instructions from ${file.path}. Remove the CodeGraph section there or check permissions and retry \`codegraph uninstall\`.`);
       }
+      if (file.action === 'config-remove-failed') {
+        notes.push(`Could not remove CodeGraph from ${file.path}. Remove the CodeGraph entry there or check its directory permissions and retry \`codegraph uninstall\`.`);
+      }
     }
     return {
       id: target.id,

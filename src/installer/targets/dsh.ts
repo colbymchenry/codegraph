@@ -41,7 +41,7 @@ import {
   getMcpServerConfig,
   installWithFileTracking,
   joinText,
-  removeFileUnlessLinked,
+  removeEmptyConfigFile,
   removeInstructionsEntry,
   splitText,
   upsertInstructionsEntry,
@@ -262,8 +262,7 @@ function removeFromPatch(file: string, mayDelete: boolean): { file: FileResult; 
 
   if (layoutOf(text.lines).kind === 'empty') {
     if (mayDelete && text.lines.every((line) => line.trim() === '')) {
-      removeFileUnlessLinked(file, `[]${text.eol}`);
-      return { file: { path: file, action: 'removed' }, note };
+      return { file: removeEmptyConfigFile(file, `[]${text.eol}`), note };
     }
     text.lines.push('[]');
   }
