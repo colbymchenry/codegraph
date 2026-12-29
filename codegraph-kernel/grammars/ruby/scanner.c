@@ -847,15 +847,11 @@ static inline void start_heredoc_line(Heredoc *heredoc, TSLexer *lexer, bool res
     }
 }
 
-static inline bool scan_heredoc_indentation(const Heredoc *heredoc, TSLexer *lexer) {
-    bool can_close = true;
+static inline void scan_heredoc_indentation(TSLexer *lexer) {
     while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
-           (heredoc->indent &&
-            (lexer->lookahead == '\r' || lexer->lookahead == '\v' || lexer->lookahead == '\f'))) {
+           lexer->lookahead == '\r' || lexer->lookahead == '\v' || lexer->lookahead == '\f') {
         advance(lexer);
-        can_close = heredoc->indent;
     }
-    return can_close;
 }
 
 static inline bool scan_complete_heredoc_word(const HeredocWord *word, TSLexer *lexer, size_t pos) {
@@ -1066,7 +1062,9 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer, const 
                 advance(lexer);
                 has_content = true;
                 start_heredoc_line(heredoc, lexer, false);
-                look_for_heredoc_end = scan_heredoc_indentation(heredoc, lexer);
+                // Leading whitespace can be part of a plain quoted marker.
+                if (heredoc->indent) scan_heredoc_indentation(lexer);
+                look_for_heredoc_end = true;
                 lexer->mark_end(lexer);
             } else {
                 has_content = true;

@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Ruby heredocs with quoted markers that start with a space or tab now close correctly, so methods and calls after them are indexed.
 - Ruby files with heredocs opened inside another heredoc's interpolation now retain the methods and calls that follow them.
 - Ruby heredocs now close at the correct line when a quoted end marker contains Unicode or a body line adds text or whitespace after the marker.
 - Indexing Swift files now keeps declarations that follow interpolated or multiline raw strings with long `#` delimiters.
