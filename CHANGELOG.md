@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Shopify templates and section groups no longer link to the wrong theme when a folder has the name of a theme file.
 - Sync removes stale symbols and links when a directory replaces a source file at the same path.
 - `codegraph_node` and `codegraph_explore` no longer show the wrong symbol's code when an edit moves symbols without changing the file size or modification time.
 - When a TypeScript or JavaScript file becomes unreadable during sync after a path alias change, CodeGraph reports the file and keeps its last known links until it can read the file again.
