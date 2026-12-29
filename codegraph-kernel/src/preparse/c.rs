@@ -416,15 +416,19 @@ pub fn blank_c_kernel_annotations<T: Unit>(v: &mut [T]) -> bool {
 /// at least one unit between).
 fn holds_designator<T: Unit>(v: &[T], a: usize, b: usize) -> bool {
     let s = &v[..b];
+    let mut bracket_search_from = a;
     for d in a..b {
         if d > a && !matches!(s[d - 1].u(), 0x2C | 0x7B | 0x28) && !is_space(s[d - 1].u()) {
             continue;
         }
         let end = if is(s, d, b'.') && ident_start_at(s, d + 1) {
             skip_word(s, d + 2)
-        } else if is(s, d, b'[') {
+        } else if d >= bracket_search_from && is(s, d, b'[') {
+            // Other '[' candidates before this ']' have the same suffix,
+            // or have empty brackets. Keep checking '.' candidates.
             let r = run(s, d + 1, |c| c != 0x5D);
-            if r == d + 1 || !is(s, r, b']') {
+            bracket_search_from = r + 1;
+            if r == d + 1 || r == b {
                 continue;
             }
             r + 1
