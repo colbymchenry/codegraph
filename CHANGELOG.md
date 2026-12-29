@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- The TypeScript fallback reader no longer loses calls and later declarations in deeply nested arrow functions assigned to variables.
 - The TypeScript fallback reader now retains calls and later declarations when parameter defaults contain deeply nested functions.
 - The fallback reader indexes deeply nested TypeScript and TSX declarations faster by reusing export checks.
 - Kotlin files with anonymous objects nested deeply in constructor arguments now index all the way to the end.
