@@ -1,7 +1,7 @@
 import { getNodeText, getChildByField, childrenOf, namedChildrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 import { hasFlowPragma } from '../grammars';
-import type { Node as SyntaxNode } from 'web-tree-sitter';
+import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 
 /**
  * Whether a class member is written `static`: its own `static` keyword, never
@@ -230,6 +230,60 @@ function varianceWordsOfParameter(source: string, at: number, end: number, blank
   return words[words.length - 1]![1];
 }
 
+const enum ExportScope {
+  Local = 0,
+  Explicit = 1,
+  Ambient = 2,
+}
+
+const EXPORT_SCOPES = new WeakMap<Tree, Map<number, ExportScope>>();
+
+/** The export context this node passes to its children. */
+function exportScopeOf(node: SyntaxNode | null): ExportScope {
+  if (!node || node.type === 'program') return ExportScope.Local;
+
+  const tree = node.tree;
+  let scopes = EXPORT_SCOPES.get(tree);
+  if (!scopes) EXPORT_SCOPES.set(tree, (scopes = new Map()));
+  const known = scopes.get(node.id);
+  if (known !== undefined) return known;
+
+  // Declarations nested in parameter defaults share most of their ancestors.
+  // Resolve each new stretch once, keeping only node IDs and flags per tree.
+  const path = [node];
+  let scope = ExportScope.Local;
+  for (let current = node.parent; current; current = current.parent) {
+    const inherited = scopes.get(current.id);
+    if (inherited !== undefined) {
+      scope = inherited;
+      break;
+    }
+    if (current.type === 'program') break;
+    path.push(current);
+  }
+
+  // A block can clear an inherited ambient export. An explicit export still
+  // applies, and an inner ambient declaration can introduce ambient exports.
+  for (let i = path.length - 1; i >= 0; i--) {
+    const current = path[i]!;
+    switch (current.type) {
+      case 'export_statement':
+        scope |= ExportScope.Explicit;
+        break;
+      case 'statement_block':
+        if ((scope & ExportScope.Ambient) && hasExportDeclaration(current)) {
+          scope &= ~ExportScope.Ambient;
+        }
+        break;
+      case 'ambient_declaration':
+        if (isAmbientExportContainer(current)) scope |= ExportScope.Ambient;
+        break;
+    }
+    scopes.set(current.id, scope);
+  }
+  return scope;
+}
+
 /**
  * Whether `node` is declared in a `declare module 'x' { … }` or `declare
  * global { … }` body, which exports it without an `export` keyword.
@@ -245,17 +299,16 @@ function varianceWordsOfParameter(source: string, at: number, end: number, blank
  * `is_ambient_export`).
  */
 export function isAmbientExport(node: SyntaxNode): boolean {
-  for (let current = node.parent; current; current = current.parent) {
-    if (current.type === 'statement_block' && hasExportDeclaration(current)) return false;
-    if (current.type !== 'ambient_declaration') continue;
-    // `declare global` is the keyword and a bare block, with no field names.
-    for (const child of childrenOf(current)) {
-      if (child.type === 'global') return true;
-    }
-    const declared = current.namedChild(0);
-    if (declared?.type === 'module' && getChildByField(declared, 'name')?.type === 'string') return true;
+  return (exportScopeOf(node.parent) & ExportScope.Ambient) !== 0;
+}
+
+function isAmbientExportContainer(node: SyntaxNode): boolean {
+  // `declare global` is the keyword and a bare block, with no field names.
+  for (const child of childrenOf(node)) {
+    if (child.type === 'global') return true;
   }
-  return false;
+  const declared = node.namedChild(0);
+  return declared?.type === 'module' && getChildByField(declared, 'name')?.type === 'string';
 }
 
 /** A statement in `block` that exports by name or by assignment, not by declaring. */
@@ -384,17 +437,24 @@ export const typescriptExtractor: LanguageExtractor = {
     }
     return undefined;
   },
-  isExported: (node, _source) => {
-    // Walk the parent chain to find an export_statement ancestor.
-    // This correctly handles deeply nested nodes like arrow functions
-    // inside variable declarations: `export const X = () => { ... }`
-    // where the arrow_function is 3 levels deep under export_statement.
-    let current = node.parent;
-    while (current) {
-      if (current.type === 'export_statement') return true;
-      current = current.parent;
+  isExported: (node) => {
+    // At file scope, declarations and their variable initializers can answer
+    // without a cache. Variable wrappers do not change either export flag.
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      switch (parent.type) {
+        case 'variable_declarator':
+        case 'lexical_declaration':
+        case 'variable_declaration':
+          continue;
+        case 'export_statement':
+          return true;
+        case 'program':
+          return false;
+        default:
+          return exportScopeOf(parent) !== ExportScope.Local;
+      }
     }
-    return isAmbientExport(node);
+    return false;
   },
   isAsync: (node) => {
     for (const child of childrenOf(node)) {
