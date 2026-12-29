@@ -231,8 +231,12 @@ export interface OneSymbolContext {
   maxChars: number;
   /** Source characters the definitions' bodies may take, together. */
   bodyChars: number;
-  /** A file's lines, or null when unreadable or changed on disk since it was indexed. */
+  /** Source lines for reference sites, available only when the file is indexed. */
   readLines: (filePath: string) => readonly string[] | null;
+  /** Source lines for a definition, or null when withheld, unreadable or changed. */
+  readDefinitionLines: (filePath: string) => readonly string[] | null;
+  /** Whether the answer may show only indexed metadata for this config file. */
+  isConfigFile: (filePath: string) => boolean;
   /** Whether a symbol is test code (by its file, or a test block inside one). */
   isTest: (node: Node) => boolean;
   /** The label a synthesized (dynamic-dispatch) edge carries, or null for a parsed one. */
@@ -330,7 +334,7 @@ const CALLABLE_KINDS: ReadonlySet<NodeKind> = new Set<NodeKind>(['function', 'me
  * with its handling for files that changed since indexing.
  */
 export function renderOneSymbolAnswer(ctx: OneSymbolContext, name: string, defs: readonly Node[]): OneSymbolAnswer | null {
-  if (defs.some((d) => ctx.readLines(d.filePath) === null)) return null;
+  if (defs.some((d) => !ctx.isConfigFile(d.filePath) && ctx.readDefinitionLines(d.filePath) === null)) return null;
   const collected = defs.map((def) => ({
     def,
     refs: collectReferenceSites(ctx.cg, def, {
@@ -437,20 +441,25 @@ function renderDefinition(
   if (MEMBER_CONTAINER_KINDS.has(def.kind)) {
     try { memberNames = new Set(cg.getChildren(def.id).map((c) => c.name)); } catch { /* none */ }
   }
-  out.push(`**\`${displayName(def)}\`** (${kindLabel}) — defined at \`${def.filePath}:${def.startLine}\`; ${summary}.`, '');
+  const locationLabel = ctx.isConfigFile(def.filePath) ? 'indexed at' : 'defined at';
+  out.push(`**\`${displayName(def)}\`** (${kindLabel}) — ${locationLabel} \`${def.filePath}:${def.startLine}\`; ${summary}.`, '');
 
-  // The definition's source.
-  const lines = ctx.readLines(def.filePath)!;
-  out.push(`**\`${def.filePath}\`** — \`${def.name}\`, line${end > def.startLine ? 's' : ''} ${span}`, '');
-  const body = definitionSource(ctx, def, lines, bodyChars, caps.members);
-  out.push('```' + (def.language || ''), body.text, '```');
-  if (body.note) out.push(body.note);
-  out.push('');
-  if (body.cut) {
-    out.push(`> Some file sections were trimmed for size: the rest of \`${def.name}\` is one \`codegraph_explore\`${ctx.nodeServed ? ' (or `codegraph_node`)' : ''} away, with the line range named where the body stops.`, '');
-  }
-  if (body.shownTo >= body.shownFrom) {
-    shown.push({ filePath: def.filePath, start: body.shownFrom, end: body.shownTo, chars: body.text.length });
+  // Configuration definitions already have their key and location above.
+  const lines = ctx.readDefinitionLines(def.filePath);
+  if (lines) {
+    out.push(`**\`${def.filePath}\`** — \`${def.name}\`, line${end > def.startLine ? 's' : ''} ${span}`, '');
+    const body = definitionSource(ctx, def, lines, bodyChars, caps.members);
+    out.push('```' + (def.language || ''), body.text, '```');
+    if (body.note) out.push(body.note);
+    out.push('');
+    if (body.cut) {
+      out.push(`> Some file sections were trimmed for size: the rest of \`${def.name}\` is one \`codegraph_explore\`${ctx.nodeServed ? ' (or `codegraph_node`)' : ''} away, with the line range named where the body stops.`, '');
+    }
+    if (body.shownTo >= body.shownFrom) {
+      shown.push({ filePath: def.filePath, start: body.shownFrom, end: body.shownTo, chars: body.text.length });
+    }
+  } else {
+    out.push('_Configuration values withheld._', '');
   }
 
   // Production sites, by relation.
