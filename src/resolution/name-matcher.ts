@@ -2774,6 +2774,10 @@ export function isLexicallyReachable(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): boolean {
+  if ((candidate.language === 'lua' || candidate.language === 'luau') && candidate.filePath === ref.filePath &&
+      ref.referenceKind === 'calls' && ref.referenceName === candidate.name && isLuaLocal(candidate, context)) {
+    return luaLocalDecl(ref.referenceName, ref.filePath, ref.line, context, ref.column)?.id === candidate.id;
+  }
   // An anonymous class's member — Java's `new Listener() { … }`, Kotlin's
   // `object : Listener { … }` — is named only inside the declaration holding
   // the class: a bare `block()` elsewhere is never the `override val block` of
@@ -3641,96 +3645,91 @@ const LUA_NAME_ALIAS = /^([A-Za-z_]\w*)((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
  * (it resolves as before), null when the alias names nothing in the project.
  */
 function luaAliasTarget(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
-  const decl = luaLocalDecl(ref.referenceName, ref.filePath, ref.line, context);
-  if (!decl) return undefined;
+  const decl = luaLocalDecl(ref.referenceName, ref.filePath, ref.line, context, ref.column);
+  if (decl?.kind !== 'variable' || !decl.signature) return undefined;
   const target = luaAliasOf(decl, context);
   if (target === undefined) return undefined;
   if (target === null) return null;
   return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' };
 }
 
-/** The `local name = …` in scope at `line` of `file`: the nearest one above it that no other function holds. */
-function luaLocalDecl(name: string, file: string, line: number, context: ResolutionContext): Node | null {
-  const { fns, variables, around, fileNode } = luaFileLocals(file, context);
-  let best: Node | null = null;
-  for (const n of variables.get(name) ?? []) {
-    if (n.startLine > line) continue;
-    if (fns.some((f) => f.startLine <= n.startLine && n.startLine <= f.endLine && !(f.startLine <= line && line <= f.endLine))) continue;
-    if (!isLuaLocal(n, context)) continue;
-    if (!best || n.startLine > best.startLine) best = n;
-  }
-  // A function's own locals are not nodes: kong's `local clear_header =
-  // kong.response.clear_header` inside an access handler. Read the nearest
-  // one above the call within the innermost function around it.
-  const fn = line >= 0 ? around[line] : undefined;
-  if (fn && fileNode && (!best || best.startLine < fn.startLine)) {
-    const decl = luaLocalLineAbove(name, file, line, fn.startLine, context);
-    if (decl) return { ...fileNode, name, kind: 'variable', signature: `= ${decl.value}`, startLine: decl.line, endLine: decl.line };
-  }
-  return best;
-}
-
 /**
- * What luaLocalDecl asks of a file, read once for it: its functions, its
- * variables that have a value by name, the narrowest function around each
- * line (its own first line apart), and its file node. Read for every call,
- * a file of some thousand functions that call each other went through all
- * of its symbols once for each call.
+ * A name changes meaning at a local declaration and again when its block
+ * ends. Record both changes once, so repeated calls need only a binary
+ * search, even in a file with many sibling blocks declaring the same name.
  */
-function luaFileLocals(file: string, context: ResolutionContext): { fns: Node[]; variables: Map<string, Node[]>; around: Array<Node | undefined>; fileNode: Node | undefined } {
-  return fileScan(context, `lua-locals\0${file}`, () => {
+function luaLocalDecl(name: string, file: string, line: number, context: ResolutionContext, column = Infinity): Node | undefined {
+  const { byName, starts } = fileScan(context, `lua-locals\0${file}`, () => {
+    type Change = { offset: number; decl: Node | undefined };
+    const byName = new Map<string, Change[]>();
+    const blocks: Map<string, Node | undefined>[] = [];
+    const source = context.readFile(file) ?? '';
+    const starts = [0];
+    for (const text of linesOf(source)) starts.push(starts[starts.length - 1]! + text.length + 1);
     const nodes = context.getNodesInFile(file);
-    const fns = nodes.filter((n) => n.kind === 'function' || n.kind === 'method');
-    const variables = new Map<string, Node[]>();
+    const fileNode = nodes.find((n) => n.kind === 'file');
+    const locals = new Map<string, Node>();
     for (const n of nodes) {
-      if (n.kind !== 'variable' || !n.signature) continue;
-      const same = variables.get(n.name);
-      if (same) same.push(n);
-      else variables.set(n.name, [n]);
+      if (n.kind === 'variable' || n.kind === 'function') locals.set(n.startLine + ':' + n.name, n);
     }
-    return { fns, variables, around: narrowestAround(fns, false), fileNode: nodes.find((n) => n.kind === 'file') };
-  });
-}
 
-/**
- * The nearest `local name = value` line above `line` and below `floor`. A
- * plain name is looked up among the file's `local` lines, read once; any
- * other is looked for line by line.
- */
-function luaLocalLineAbove(name: string, file: string, line: number, floor: number, context: ResolutionContext): { line: number; value: string } | null {
-  const lines = context.getFileLines?.(file) ?? context.readFile(file)?.split(/\r?\n/) ?? [];
-  if (!/^[A-Za-z_]\w*$/.test(name)) {
-    const decl = new RegExp(`^\\s*local\\s+${escapeRegExp(name)}\\s*=\\s*(.+?)\\s*$`);
-    for (let at = line - 1; at > floor; at--) {
-      const m = decl.exec(lines[at - 1] ?? '');
-      if (m) return { line: at, value: m[1]! };
+    // Skip quoted text, comments and long brackets before reading block keywords.
+    const tokens = /(?:--)?\[(=*)\[|--[^\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\b(?:local|function|do|then|else|elseif|repeat|until|end)\b/g;
+    const initializer = /\s+[A-Za-z_]\w*[ \t]*=[ \t]*([^\r\n;]+)/y;
+    const binding = /\s+(?:function\s+)?([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*)/y;
+    for (let m; (m = tokens.exec(source));) {
+      if (m[1] !== undefined) {
+        const close = ']' + m[1] + ']';
+        const end = source.indexOf(close, tokens.lastIndex);
+        if (end < 0) break;
+        tokens.lastIndex = end + close.length;
+        continue;
+      }
+      const word = m[0];
+      if (word === 'end' || word === 'until' || word === 'else' || word === 'elseif') {
+        const block = blocks.pop();
+        if (block) {
+          // A repeat block's locals are still in scope in its until condition.
+          const offset = word === 'until' ? starts[lineAt(source, m.index)]! : m.index;
+          for (const [key, decl] of block) byName.get(key)!.push({ offset, decl });
+        }
+      }
+      if (word === 'function' || word === 'do' || word === 'then' || word === 'else' || word === 'repeat') {
+        blocks.push(new Map());
+      }
+      if (word !== 'local') continue;
+      binding.lastIndex = tokens.lastIndex;
+      const names = binding.exec(source)?.[1];
+      if (!names) continue;
+      const at = lineAt(source, m.index);
+      for (const key of names.split(/\s*,\s*/)) {
+        let decl = locals.get(at + ':' + key);
+        // A function's own local aliases are not graph nodes.
+        if (!decl && fileNode && blocks.length && names === key) {
+          initializer.lastIndex = tokens.lastIndex;
+          const value = initializer.exec(source)?.[1]?.trim();
+          if (value) decl = { ...fileNode, name: key, kind: 'variable', signature: '= ' + value, startLine: at, endLine: at };
+        }
+        let history = byName.get(key);
+        if (!history) byName.set(key, (history = []));
+        const block = blocks.at(-1);
+        if (block && !block.has(key)) block.set(key, history.at(-1)?.decl);
+        history.push({ offset: m.index, decl });
+      }
     }
-    return null;
-  }
-  const locals = fileScan(context, `lua-local-lines\0${file}`, () => {
-    const byName = new Map<string, { at: number[]; values: string[] }>();
-    const decl = /^\s*local\s+([A-Za-z_]\w*)\s*=\s*(.+?)\s*$/;
-    for (let i = 0; i < lines.length; i++) {
-      if (!lines[i]!.includes('local')) continue;
-      const m = decl.exec(lines[i]!);
-      if (!m) continue;
-      let own = byName.get(m[1]!);
-      if (!own) byName.set(m[1]!, (own = { at: [], values: [] }));
-      own.at.push(i + 1);
-      own.values.push(m[2]!);
-    }
-    return byName;
-  }).get(name);
-  if (!locals) return null;
-  // The last at or above the line before the reference's.
+    return { byName, starts };
+  });
+  const changes = byName.get(name);
+  if (!changes) return undefined;
+  const offset = Math.min((starts[line - 1] ?? 0) + column, (starts[line] ?? 0) - 1);
   let low = 0;
-  let high = locals.at.length;
+  let high = changes.length;
   while (low < high) {
     const mid = (low + high) >> 1;
-    if (locals.at[mid]! <= line - 1) low = mid + 1;
+    if (changes[mid]!.offset <= offset) low = mid + 1;
     else high = mid;
   }
-  return low > 0 && locals.at[low - 1]! > floor ? { line: locals.at[low - 1]!, value: locals.values[low - 1]! } : null;
+  return changes[low - 1]?.decl;
 }
 
 /**
@@ -3796,7 +3795,8 @@ function luaAliasStep(rhs: string, site: LuaSite, context: ResolutionContext): L
   const root = named[1]!;
   const path = luaMembers(named[2]!);
   const rootDecl = root === site.name ? null : luaLocalDecl(root, site.file, site.line - 1, context);
-  if (rootDecl) {
+  if (rootDecl?.kind === 'function') return { done: path.length ? undefined : rootDecl };
+  if (rootDecl?.signature) {
     const module = LUA_REQUIRE_ALIAS.exec(rootDecl.signature!.replace(/^\s*=\s*/, '').trim());
     return module && path.length > 0 ? luaMemberStep(module[2]!, [...luaMembers(module[3]!), ...path], rootDecl, context) : { done: undefined };
   }
