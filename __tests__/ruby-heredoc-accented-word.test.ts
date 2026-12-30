@@ -102,7 +102,7 @@ const LATIN1: Record<string, string> = {
   ].join('\n'),
 };
 
-// Preserve parity coverage for a nested heredoc whose body the scanner reads after its outer one.
+// Compare native and WASM trees when a nested heredoc has a Unicode end word.
 const NESTED_HEREDOC = {
   'an opener inside the interpolation of a heredoc body': [
     'def before',
