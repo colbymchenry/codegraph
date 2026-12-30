@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Ruby heredocs with empty quoted markers in assignments and parenthesized calls no longer add spurious methods to search results.
 - ColdFusion caller searches now find functions used inside a query nested in another query’s SQL string.
 - ColdFusion callers now include calls inside SQL string interpolations and dynamic tag names.
 - CodeGraph now finds calls in Ruby heredocs when a literal `#` separates two interpolations.

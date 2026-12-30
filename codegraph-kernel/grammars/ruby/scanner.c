@@ -78,6 +78,7 @@ typedef struct {
     HeredocIndent indent;
     bool allows_interpolation;
     HeredocState state;
+    bool unmatchable; // Oversized Unicode marker, distinct from a quoted empty word.
 } Heredoc;
 
 typedef struct {
@@ -146,7 +147,7 @@ static inline unsigned serialize(Scanner *scanner, char *buffer) {
     buffer[size++] = (char)scanner->open_heredocs.size;
     for (uint32_t i = 0; i < scanner->open_heredocs.size; i++) {
         Heredoc *heredoc = array_get(&scanner->open_heredocs, i);
-        if (heredoc->word.size == 0) {
+        if (heredoc->unmatchable) {
             return serialize_unmatchable_heredoc(heredoc->state, buffer, heredoc_offset);
         }
         if (size + 3 + sizeof(uint32_t) + heredoc->word.size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
@@ -157,8 +158,10 @@ static inline unsigned serialize(Scanner *scanner, char *buffer) {
         buffer[size++] = (char)heredoc->state;
         memcpy(&buffer[size], &heredoc->word.size, sizeof(uint32_t));
         size += sizeof(uint32_t);
-        memcpy(&buffer[size], heredoc->word.contents, heredoc->word.size);
-        size += heredoc->word.size;
+        if (heredoc->word.size > 0) {
+            memcpy(&buffer[size], heredoc->word.contents, heredoc->word.size);
+            size += heredoc->word.size;
+        }
     }
 
     return size;
@@ -187,6 +190,7 @@ static inline void deserialize(Scanner *scanner, const char *buffer, unsigned le
     uint8_t open_heredoc_count = buffer[size++];
     if (open_heredoc_count == 0 && size < length) {
         Heredoc heredoc = {0};
+        heredoc.unmatchable = true;
         heredoc.state = (HeredocState)buffer[size++];
         array_push(&scanner->open_heredocs, heredoc);
     }
@@ -729,7 +733,7 @@ static inline size_t match_heredoc_character(const HeredocWord *word, size_t pos
     return length <= word->size - position && memcmp(suffix, bytes, length) == 0 ? length : 0;
 }
 
-static inline void scan_heredoc_word(TSLexer *lexer, Heredoc *heredoc) {
+static inline bool scan_heredoc_word(TSLexer *lexer, Heredoc *heredoc) {
     HeredocWord word = array_new();
     int32_t quote = 0;
 
@@ -743,7 +747,11 @@ static inline void scan_heredoc_word(TSLexer *lexer, Heredoc *heredoc) {
                 append_heredoc_character(&word, lexer->lookahead);
                 advance(lexer);
             }
-            advance(lexer);
+            if (lexer->lookahead == quote) {
+                advance(lexer);
+            } else if (word.size == 0) {
+                return false;
+            }
             break;
 
         default:
@@ -760,6 +768,7 @@ static inline void scan_heredoc_word(TSLexer *lexer, Heredoc *heredoc) {
 
     heredoc->word = word;
     heredoc->allows_interpolation = quote != '\'';
+    return quote != 0 || word.size > 0;
 }
 
 static inline bool scan_short_interpolation(TSLexer *lexer, const bool has_content, const TSSymbol content_symbol) {
@@ -910,7 +919,6 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer, const 
     size_t position_in_word = 0;
     // Body tokens can resume after an escape or interpolation in the middle of a line.
     bool look_for_heredoc_end = !can_start_child && heredoc->state == HEREDOC_AT_END_WORD;
-    bool has_word = heredoc->word.size > 0;
     bool has_content = false;
 
     if (index == 0 && at_line_ending(lexer) &&
@@ -931,7 +939,9 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer, const 
             continue;
         }
 
-        if (has_word && position_in_word == heredoc->word.size) {
+        // An empty word matches only at the start of a candidate end line,
+        // never on the opener's newline or just after an interpolation.
+        if (look_for_heredoc_end && !heredoc->unmatchable && position_in_word == heredoc->word.size) {
             if (!has_content) {
                 lexer->mark_end(lexer);
             }
@@ -986,7 +996,7 @@ static inline bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer, const 
             return true;
         }
 
-        size_t matched = look_for_heredoc_end && has_word
+        size_t matched = look_for_heredoc_end && position_in_word < heredoc->word.size
             ? match_heredoc_character(&heredoc->word, position_in_word, lexer->lookahead)
             : 0;
         if (matched > 0) {
@@ -1391,11 +1401,13 @@ static inline bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symb
                 advance(lexer);
             }
 
-            scan_heredoc_word(lexer, &heredoc);
-            if (heredoc.word.size == 0) {
-                array_delete(&heredoc.word);
+            if (!scan_heredoc_word(lexer, &heredoc)) {
                 return false;
             }
+            // Where a binary operator is valid, the scanner cannot tell
+            // a local append (out <<"") from a command argument (puts <<"").
+            // Preserve the binary reading for ambiguous empty strings.
+            if (heredoc.word.size == 0 && valid_symbols[BINARY_STAR]) return false;
             array_insert(&scanner->open_heredocs, first_started_heredoc(scanner), heredoc);
             lexer->result_symbol = HEREDOC_START;
             return true;
