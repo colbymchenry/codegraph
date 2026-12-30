@@ -368,9 +368,9 @@ function publish(ctx: Analysis, facts: Facts) {
         endpoints.set(id, key);
       }
       ctx.bindings.get(key)!.name = label;
-      ctx.link(owner, key, mock ? 'mocks' : 'calls', site, usage);
+      const request = ctx.link(owner, key, mock ? 'mocks' : 'calls', site, usage);
       const evidence = { requestInstance: root.instance, requestSite: root.site };
-      Object.assign(ctx.edges.at(-1)!, evidence, { response: root.response,
+      Object.assign(request, evidence, { response: root.response,
         proxySteps: result.steps.length ? result.steps : undefined,
         mockSite: mock ? mock.site : undefined, mockEnv: mock ? ctx.profile.env : undefined,
         proxyUnknown: result.unknown || undefined, deferred: true },
@@ -378,8 +378,7 @@ function publish(ctx: Analysis, facts: Facts) {
       for (const reg of rules) {
         const hook = hooks.get(reg);
         if (hook) {
-          ctx.link(owner, hook, 'intercepts', reg.site, usage);
-          Object.assign(ctx.edges.at(-1)!, evidence, { phase: reg.op, deferred: true });
+          Object.assign(ctx.link(owner, hook, 'intercepts', reg.site, usage), evidence, { phase: reg.op, deferred: true });
         }
       }
       for (const step of result.steps) {

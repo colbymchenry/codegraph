@@ -20,7 +20,7 @@ interface Service {
 }
 interface Member {
   name: string;
-  kind: string;
+  kind: 'data' | 'computed' | 'properties' | 'method' | 'option';
   site: Site;
   end: number;
   calls: Array<{ name: string; site: Site }>;
@@ -147,8 +147,7 @@ export function connectGlobalHooks(ctx: Analysis) {
       if (!proxy || b.kind !== 'event' || !host.scope.has(b.key.split('#')[0]!)) continue;
       const reason = b.proxy ? 'modifier' : b.inline ? 'inline' : data.forced.has(b.path) ? 'rule' : undefined;
       if (reason) {
-        ctx.link(b.key, host.app.path + '#proxyEventHandler', 'via_proxy', { path: b.path, line: b.line, column: b.column });
-        ctx.edges.at(-1)!.reason = reason;
+        ctx.link(b.key, host.app.path + '#proxyEventHandler', 'via_proxy', { path: b.path, line: b.line, column: b.column }).reason = reason;
       }
     }
     if (setData) for (const e of writes) {
@@ -237,7 +236,8 @@ function mixins(ctx: Analysis, unit: Unit, expr: Ast, stage: number, types: stri
       for (const item of grouped ? children(value(entry)) : [entry]) {
         const name = key(item);
         const body = value(item);
-        const kind = grouped && group !== 'methods' && group !== 'lifetimes' ? group : grouped && group === 'methods' ? 'method' : 'option';
+        const kind = group === 'data' || group === 'properties' || group === 'computed' ? group
+          : group === 'methods' ? 'method' : 'option';
         if (!name || (['method', 'option'].includes(kind) && !callable(body))) continue;
         const member: Member = { name, kind, site: site(u, item), end: body.endPosition.row + 1, calls: [] };
         if (callable(body)) for (const call of body.descendantsOfType('call_expression')) {
@@ -263,8 +263,7 @@ function install(ctx: Analysis, unit: Unit, script: Options, layers: Layer[], ho
   const hook = (name: string, target: string, at: Site) => {
     const index = (order.get(name) ?? 0) + 1;
     order.set(name, index);
-    ctx.link(owner, target, 'mixin_hook', at);
-    ctx.edges.at(-1)!.priority = index;
+    ctx.link(owner, target, 'mixin_hook', at).priority = index;
   };
   const triggers = new Set(layers.flatMap(layer => layer.members.filter(m => m.kind === 'option' && hooks.has(m.name)).map(m => m.name)));
   // Stage zero comprises both local mixins and the instance, in that order.
@@ -279,8 +278,7 @@ function install(ctx: Analysis, unit: Unit, script: Options, layers: Layer[], ho
     }
     const source = ctx.units.get(layer.site.path) ?? unit;
     const target = ctx.bind(source, layer.name ?? '@mixin:' + layer.site.line + '.' + layer.site.column, 'mixin', layer.site);
-    ctx.link(owner, target, 'mixes', layer.origin ?? layer.site);
-    ctx.edges.at(-1)!.stage = layer.stage;
+    ctx.link(owner, target, 'mixes', layer.origin ?? layer.site).stage = layer.stage;
     for (const m of layer.members) {
       if (m.kind !== 'option' || !hooks.has(m.name)) {
         winners.set(m.name, m);
@@ -362,8 +360,7 @@ function moduleEffects(ctx: Analysis, host: Host, unit: Unit, scripts: WeakMap<U
         const modes = prop(opts ?? null, 'modes');
         if (modes && !children(value(modes)).some(item => literal(item) === ctx.profile.mode)) continue;
         const target = ctx.bind(unit, '@' + role + ':' + n.startIndex, 'extension', at);
-        ctx.link(component(host.app), target, 'extension', at);
-        ctx.edges.at(-1)!.api = role;
+        ctx.link(component(host.app), target, 'extension', at).api = role;
         continue;
       }
       const st = prop(opts ?? null, 'stage');
@@ -487,8 +484,7 @@ function connectInjection(ctx: Analysis, data: Facts) {
           for (const provider of [...(data.provides.get(p.src) ?? [])].reverse()) {
             if (item.name && provider.name && provider.name !== item.name) continue;
             const candidate = maybe || provider.uncertain;
-            ctx.link(bind(), provider.key!, 'injects', item.site, path[0]);
-            Object.assign(ctx.edges.at(-1)!, { candidate, usages: path });
+            Object.assign(ctx.link(bind(), provider.key!, 'injects', item.site, path[0]), { candidate, usages: path });
             if (!provider.uncertain && item.name) { found = true; break; }
             maybe = true;
           }

@@ -17,6 +17,7 @@
 import type CodeGraph from '../index';
 import type { Edge, Node, NodeKind } from '../types';
 import { isQueryNameToken, isTestPath } from '../search/query-utils';
+import { externalCallSiteFile } from '../graph/call-sites';
 import { findAllSymbols } from '../graph/named-symbol-flow';
 import {
   collectReferenceSites,
@@ -581,7 +582,10 @@ function redefinedNote(cg: CodeGraph, site: ReferenceSite, memberNames: Readonly
 function siteLine(ctx: OneSymbolContext, site: ReferenceSite): string {
   const where = `\`${site.filePath}${site.line > 0 ? `:${site.line}` : site.owner ? `:${site.owner.startLine}` : ''}\``;
   const who = site.owner ? `\`${displayName(site.owner)}\` — ` : '';
-  const text = site.line > 0 ? siteText(ctx.readLines(site.filePath), site.line) : null;
+  // A template may supply a location without an indexed file to verify.
+  const external = site.edge && externalCallSiteFile(site.edge);
+  const text = site.line > 0 && (!external || ctx.cg.getFile(site.filePath))
+    ? siteText(ctx.readLines(site.filePath), site.line) : null;
   const synth = site.edge ? ctx.synthNote(site.edge) : null;
   return `${who}${where}${text ? `: ${inlineCode(text)}` : ''}${synth ? ` [${synth}]` : ''}`;
 }

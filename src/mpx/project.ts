@@ -147,7 +147,7 @@ export class Project implements Analysis {
 
   issue(reason: string, site: Site) { this.diagnostics.push({ ...site, reason }); }
 
-  bind(unit: Unit, name: string, kind: string, site: Site, endLine?: number): string {
+  bind(unit: Unit, name: string, kind: Binding['kind'], site: Site, endLine?: number): string {
     const owner = this.owners.get(unit) ?? unit.path;
     const key = owner + '#' + name;
     const prior = this.bindings.get(key);
@@ -159,8 +159,10 @@ export class Project implements Analysis {
     return key;
   }
 
-  link(src: string, dst: string, kind: string, site: Site, usage?: string) {
-    this.edges.push({ ...site, src, dst, kind, usage });
+  link(src: string, dst: string, kind: Relation['kind'], site: Site, usage?: string): Relation {
+    const edge = { ...site, src, dst, kind, usage };
+    this.edges.push(edge);
+    return edge;
   }
 
   child(unit: Unit, file: string, mount = unit.mount) {

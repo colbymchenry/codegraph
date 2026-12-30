@@ -113,15 +113,8 @@ function collector(ctx: Analysis, unit: Unit, channels: Channels) {
       if (target) ctx.link(key, target, 'binds', site, invocation?.usage);
       else ctx.issue('unbound_handler', site);
       for (const arg of handler.args ?? []) {
+        if (arg.name === '$event' || tag.locals.has(arg.name)) continue;
         const point = at(attr.offset + arg.offset);
-        if (arg.name === '$event') {
-          (binding.eventArguments ??= []).push(point);
-          continue;
-        }
-        if (tag.locals.has(arg.name)) {
-          (binding.localArguments ??= []).push({ ...point, name: arg.name });
-          continue;
-        }
         const dest = arg.call ? method(ctx, unit, arg.name)
           : invocation ? invocation.lookup(arg.name) : unit.members.get(arg.name);
         if (dest) ctx.link(key, dest, arg.call ? 'calls' : 'reads', point, arg.call ? undefined : invocation?.usage);
@@ -159,6 +152,8 @@ function emitterAliases(root: Ast): Map<string, Ast> {
   return aliases;
 }
 
+const bindsThis = /^(method_definition|function_declaration|function_expression|generator_function|generator_function_declaration)$/;
+
 function emit(ctx: Analysis, unit: Unit, call: Ast, owner: { key: string; start: number }, events: Map<string, Listener[]> | undefined, aliases: Map<string, Ast>, models: Models) {
   const src = owner.key;
   const fn = field(call, 'function')!.text;
@@ -175,7 +170,7 @@ function emit(ctx: Analysis, unit: Unit, call: Ast, owner: { key: string; start:
   // unshadowed timer keeps the instance and runs later.
   let deferred = false;
   for (let n = call.parent; n; n = n.parent) {
-    if (/^(method_definition|function_declaration|function_expression|generator_function|generator_function_declaration)$/.test(n.type)) {
+    if (bindsThis.test(n.type)) {
       if (fn === 'this.triggerEvent' && n.startIndex !== owner.start) return;
       break;
     }
@@ -210,6 +205,7 @@ function emit(ctx: Analysis, unit: Unit, call: Ast, owner: { key: string; start:
 }
 
 interface Selection {
+  receiver: Ast;
   attr: string;
   name: string;
   api: string;
@@ -223,7 +219,7 @@ function selection(node: Ast | null, depth = 0): Selection | undefined {
   const obj = field(node, 'object');
   if (obj?.text === 'this.$refs' || obj?.text === 'this.$asyncRefs') {
     const name = field(node, 'property')?.text ?? literal(field(node, 'index')) ?? '';
-    return { attr: 'wx:ref', name, api: obj.text.slice(5), async: false, list: false };
+    return { receiver: node, attr: 'wx:ref', name, api: obj.text.slice(5), async: false, list: false };
   }
   if (node.type === 'identifier') {
     const decl = declaration(node, node.text);
@@ -247,7 +243,7 @@ function selection(node: Ast | null, depth = 0): Selection | undefined {
     const fn = field(node, 'function')?.text;
     if (fn !== 'this.selectComponent' && fn !== 'this.selectAllComponents') return;
     const sel = literal(field(node, 'arguments')?.firstNamedChild ?? null) ?? '';
-    return { attr: sel.startsWith('#') ? 'id' : 'class', name: /^[#.][\w-]+$/.test(sel) ? sel.slice(1) : '',
+    return { receiver: node, attr: sel.startsWith('#') ? 'id' : 'class', name: /^[#.][\w-]+$/.test(sel) ? sel.slice(1) : '',
       api: fn.slice(5), async: false, list: false };
   }
   return;
@@ -284,6 +280,16 @@ function instanceRefs(ctx: Analysis, unit: Unit, tags: TemplateTag[]) {
   return { refs, keys };
 }
 
+// A nested method or ordinary function has its own receiver. Arrows
+// inherit the enclosing method's receiver, including in timer callbacks.
+function instanceReceiver(ctx: Analysis, node: Ast, owner: { key: string; start: number }): boolean {
+  if (ctx.bindings.get(owner.key)?.kind === 'function') return false;
+  for (let n = node.parent; n && n.startIndex >= owner.start; n = n.parent) {
+    if (bindsThis.test(n.type)) return n.startIndex === owner.start;
+  }
+  return false;
+}
+
 function instanceCalls(ctx: Analysis, unit: Unit, root: Ast, { refs, keys }: ReturnType<typeof instanceRefs>) {
   const at = templateSites(unit);
   const writes = new Map<TemplateTag, Set<string>>();
@@ -291,6 +297,8 @@ function instanceCalls(ctx: Analysis, unit: Unit, root: Ast, { refs, keys }: Ret
     const left = field(assignment, 'left');
     const selected = selection(field(left, 'object'));
     if (!selected) continue;
+    const owner = moduleInfo(unit)?.ranges.find(r => r.start <= assignment.startIndex && assignment.endIndex <= r.end);
+    if (!owner || !instanceReceiver(ctx, selected.receiver, owner)) continue;
     for (const tag of refs.get(selected.attr + ':' + selected.name) ?? []) {
       const methods = writes.get(tag) ?? new Set<string>();
       methods.add(field(left, 'property')?.text ?? literal(field(left, 'index')) ?? '*');
@@ -298,12 +306,13 @@ function instanceCalls(ctx: Analysis, unit: Unit, root: Ast, { refs, keys }: Ret
     }
   }
 
-  return (call: Ast, src: string) => {
+  return (call: Ast, owner: { key: string; start: number }) => {
     const fn = field(call, 'function');
     const obj = field(fn, 'object');
     if (!obj || obj.type === 'this') return;
     const selected = selection(obj);
-    if (!selected) return;
+    if (!selected || !instanceReceiver(ctx, selected.receiver, owner)) return;
+    const src = owner.key;
     const perform = (node: Ast, name: string) => {
       const site = scriptSite(unit, node);
       const matches = refs.get(selected.attr + ':' + selected.name) ?? [];
@@ -374,7 +383,7 @@ export function connectEvents(ctx: Analysis): void {
         const owner = moduleInfo(unit)?.ranges.find(r => r.start <= call.startIndex && call.endIndex <= r.end);
         if (!owner || !isActive(ctx, call)) continue;
         if (emits) emit(ctx, unit, call, owner, events, aliases, models);
-        instances?.(call, owner.key);
+        instances?.(call, owner);
       }
     });
   }

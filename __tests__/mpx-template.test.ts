@@ -41,8 +41,9 @@ it('preserves scoped template evidence and follows each instance back to its own
     { source: 'item.items', key: '*this', uses: [{ name: 'item', directive: 'wx:if' }, { name: 'item' }, { name: 'index' }] },
   ]);
   expect(template.find(e => e.dst === 'page.mpx#ready')).toMatchObject({
-    directive: 'wx:class', classCandidates: ['off', 'on'], classIncomplete: true,
+    directive: 'wx:class', expression: "[ready ? 'on' : 'off',extra]",
   });
+  expect(template.filter(e => e.directive === 'wx:class').map(e => e.dst).sort()).toEqual(['page.mpx#extra', 'page.mpx#ready']);
   expect(template.find(e => e.dst === 'page.mpx#tone')?.directive).toBe('wx:style');
   expect(template.find(e => e.dst === 'page.mpx#visible')?.directive).toBe('wx:show');
   const event = 'page.mpx#@tap:4';
@@ -83,6 +84,50 @@ it('preserves scoped template evidence and follows each instance back to its own
       const reached = cg.getCallees(entry.id, 2).map(c => c.node.name);
       expect(reached.filter(name => ['first', 'second', 'wrong'].includes(name))).toEqual([listener]);
     }
+  });
+});
+
+it('keeps instance selection through local method calls and cycles', async () => {
+  const page = `<template><card wx:ref="a"/><card wx:ref="b" binddone="second"/></template>
+<script>Page({first(){},second(){},outer(){this.$refs.a.open()},other(){this.$refs.b.open()},
+  captured(){const card=this.$refs.b; setTimeout(function(){card.open()}, 0)}})</script>
+<json>{usingComponents:{card:"./card"}}</json>`;
+  await indexed({
+    'p.mpx': page,
+    'card.mpx': `<script>Component({methods:{
+      open(){this.send()},
+      send(){if(this.retry)this.open();this.triggerEvent('done')}
+    }})</script>`,
+  }, async (cg, write, compare) => {
+    const reached = (name: string) => cg.getCallees(cg.getNodesByName(name)[0]!.id, 3).map(c => c.node.name);
+    expect(reached('outer')).toEqual(expect.arrayContaining(['open', 'send']));
+    expect(reached('outer')).not.toContain('second');
+    expect(reached('other')).toContain('second');
+    expect(reached('send')).not.toContain('second');
+    expect(reached('captured')).toContain('second');
+    write('p.mpx', page.replace('wx:ref="a"', 'wx:ref="a" binddone="first"'));
+    await cg.sync();
+    expect(reached('outer')).toContain('first');
+    expect(reached('outer')).not.toContain('second');
+    expect(reached('other')).toContain('second');
+    expect(reached('other')).not.toContain('first');
+    await compare();
+  });
+});
+
+it('does not use an unrelated nested method receiver as the page instance', async () => {
+  await indexed({
+    'p.mpx': `<template><card wx:ref="b" binddone="finish"/></template>
+<script>Page({finish(){},outer(){const unrelated={other(){this.$refs.b.send()}}},
+  valid(){setTimeout(() => this.$refs.b.send(), 0)}})</script>
+<json>{usingComponents:{card:"./card"}}</json>`,
+    'card.mpx': `<script>Component({methods:{send(){this.triggerEvent('done')}}})</script>`,
+  }, async cg => {
+    const reached = (name: string) => cg.getCallees(cg.getNodesByName(name)[0]!.id, 2).map(c => c.node.name);
+    expect(reached('outer')).not.toContain('send');
+    expect(reached('other')).not.toContain('send');
+    expect(reached('outer')).not.toContain('finish');
+    expect(reached('valid')).toEqual(expect.arrayContaining(['send', 'finish']));
   });
 });
 
@@ -420,4 +465,16 @@ it('binds reusable template events to their caller and resolves inline arguments
   expect(changed.edges.some(e => ['page.mpx#choose', 'page.mpx#first'].includes(e.dst))).toBe(false);
   expect(changed.edges.filter(e => e.dst === 'page.mpx#replace' && e.kind === 'binds')).toMatchObject([{ path: 'row.wxml' }]);
   expect(changed.edges.filter(e => e.dst === 'other.mpx#replace' && e.kind === 'binds')).toHaveLength(2);
+});
+
+it('finds independent parent listeners when no caller selects an instance', async () => {
+  const parent = '<template><card binddone="finish"/></template><script>Page({finish(){}})</script><json>{usingComponents:{card:"./card"}}</json>';
+  await indexed({
+    'one.mpx': parent,
+    'two.mpx': parent,
+    'card.mpx': "<script>Component({methods:{send(){this.triggerEvent('done')}}})</script>",
+  }, async cg => {
+    const send = cg.getNodesByName('send')[0]!;
+    expect(cg.getCallees(send.id).map(c => c.node.filePath).sort()).toEqual(['one.mpx', 'two.mpx']);
+  });
 });

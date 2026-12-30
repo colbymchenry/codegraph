@@ -1,6 +1,6 @@
 import type { Node as Ast } from 'web-tree-sitter';
 import { declaration, isActive } from './template';
-import type { Analysis, Unit, Site, Relation } from './types';
+import type { Analysis, Binding, Unit, Site, Relation } from './types';
 
 type Range = { key: string; start: number; end: number };
 interface Scope {
@@ -72,11 +72,11 @@ export function connectReactivity(ctx: Analysis, unit: Unit, root: Ast, calls: A
   if (!unit.setup && !scope.optionRoots.size && !unit.script.includes('computed')) return;
   const at = (n: Ast): Site => ({ path: unit.scriptPath ?? unit.path,
     line: n.startPosition.row + 1, column: n.startPosition.column });
-  const named = (name: string, kind: string, node: Ast) => ctx.bind(unit, name, kind, at(node), node.endPosition.row + 1);
+  const named = (name: string, kind: Binding['kind'], node: Ast) => ctx.bind(unit, name, kind, at(node), node.endPosition.row + 1);
   const mark = (key: string, body: Ast) => scope.ranges.push({ key, start: body.startIndex, end: body.endIndex });
-  const link = (src: string, dst: string, kind: string, node: Ast, attrs?: Partial<Relation>) => {
-    ctx.link(src, dst, kind, at(node));
-    if (attrs) Object.assign(ctx.edges.at(-1)!, attrs);
+  const link = (src: string, dst: string, kind: Relation['kind'], node: Ast, attrs?: Partial<Relation>) => {
+    const edge = ctx.link(src, dst, kind, at(node));
+    if (attrs) Object.assign(edge, attrs);
   };
   const owner = (node: Ast) => scope.ranges.filter(r => r.start <= node.startIndex && r.end >= node.endIndex)
     .reduce<Range | undefined>((best, r) => !best || best.start < r.start ? r : best, undefined);

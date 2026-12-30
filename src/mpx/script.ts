@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import type { Analysis, Site, Unit } from './types';
+import type { Analysis, Binding, Site, Unit } from './types';
 import { declaration, evaluate, isActive } from './template';
 import { connectExtensions } from './extensions';
 import { connectReactivity } from './reactivity';
@@ -149,7 +149,7 @@ function publish(unit: Unit, name: string, key: string) {
   unit.members.set(name, current === undefined || current === key ? key : null);
 }
 
-function bind(ctx: Analysis, unit: Unit, name: string, kind: string, at: SyntaxNode, body = at): string {
+function bind(ctx: Analysis, unit: Unit, name: string, kind: Binding['kind'], at: SyntaxNode, body = at): string {
   const key = ctx.bind(unit, name, kind, site(unit, at), body.endPosition.row + 1);
   if (functions.has(body.type)) scripts.get(unit)!.ranges.push({ start: body.startIndex, end: body.endIndex, key });
   return key;
@@ -240,7 +240,7 @@ function wrapper(unit: Unit, fn: SyntaxNode) {
   return mixins ? { owner, mixins } : undefined;
 }
 
-function dataMembers(ctx: Analysis, unit: Unit, obj: SyntaxNode | undefined, kind: string) {
+function dataMembers(ctx: Analysis, unit: Unit, obj: SyntaxNode | undefined, kind: 'data' | 'properties' | 'computed') {
   if (!obj || !['object', 'object_type', 'interface_body'].includes(obj.type)) return;
   for (const item of items(obj)) {
     const name = keyOf(item);
@@ -248,6 +248,12 @@ function dataMembers(ctx: Analysis, unit: Unit, obj: SyntaxNode | undefined, kin
     const body = unwrap(field(item, 'value')) ?? item;
     publish(unit, name, bind(ctx, unit, name, kind, item, body));
   }
+}
+
+const reactiveBindings = ['computed', 'ref', 'shallowRef', 'reactive', 'shallowReactive', 'customRef', 'toRef'] as const;
+
+function isReactiveBinding(name: string): name is typeof reactiveBindings[number] {
+  return reactiveBindings.some(kind => kind === name);
 }
 
 function setup(ctx: Analysis, unit: Unit, statements: SyntaxNode[], top: boolean): void {
@@ -280,7 +286,7 @@ function setup(ctx: Analysis, unit: Unit, statements: SyntaxNode[], top: boolean
     if (name.type !== 'identifier' || script.locals.has(name.text)) continue;
     const role = fn && !declaration(value, fn.split('.')[0]!) && frameworkName(unit, fn);
     if (functions.has(value.type)) script.locals.set(name.text, bind(ctx, unit, name.text, 'function', name, value));
-    else if (role && ['computed', 'ref', 'shallowRef', 'reactive', 'shallowReactive', 'customRef', 'toRef'].includes(role)) {
+    else if (role && isReactiveBinding(role)) {
       const getter = items(field(value, 'arguments'))[0];
       const body = role === 'computed' && getter && functions.has(getter.type) ? getter : value;
       script.locals.set(name.text, bind(ctx, unit, name.text, role, name, body));
@@ -304,8 +310,7 @@ function setup(ctx: Analysis, unit: Unit, statements: SyntaxNode[], top: boolean
       const key = lifecycle(ctx, unit, id, call, arg, owner, 'composition', hook);
       const handler = script.locals.get(arg.text);
       if (handler && arg.type === 'identifier') {
-        ctx.link(key, handler, 'calls', site(unit, arg));
-        ctx.edges.at(-1)!.deferred = true;
+        ctx.link(key, handler, 'calls', site(unit, arg)).deferred = true;
       } else if (!functions.has(arg.type)) ctx.issue('unresolved_callback', site(unit, call));
     }
     if (!statements.includes(st)) return;
@@ -347,7 +352,7 @@ function options(ctx: Analysis, unit: Unit, obj: SyntaxNode, owner: string): voi
         }
         continue;
       }
-      if (!group && ['data', 'properties', 'computed'].includes(name)) {
+      if (!group && (name === 'data' || name === 'properties' || name === 'computed')) {
         dataMembers(ctx, unit, functions.has(body.type) ? returned(body) : body, name);
         continue;
       }
@@ -712,9 +717,9 @@ function connectBody(ctx: Analysis, unit: Unit, script: Script, root: SyntaxNode
     }
     if (unknownCallback) continue;
     const binding = ctx.bindings.get(owner.key);
-    ctx.link(owner.key, target, 'calls', site(unit, node));
+    const edge = ctx.link(owner.key, target, 'calls', site(unit, node));
     if (binding?.kind === 'callback' || binding?.kind === 'watcher' || binding?.lifecycle?.registration === 'composition') {
-      ctx.edges.at(-1)!.deferred = true;
+      edge.deferred = true;
     }
   }
 }

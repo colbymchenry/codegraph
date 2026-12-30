@@ -10,7 +10,7 @@ beforeAll(async () => {
   await loadGrammarsForLanguages(['mpx']);
 });
 
-it('extracts script definitions and rejects dynamic and duplicate registrations, with original columns', () => {
+it('extracts script definitions and rejects dynamic and duplicate registrations, with original columns', async () => {
   const source = `<!-- <script>createPage({ wrong() {} })</script> -->
 <template><X bind:tap="save" catchpress="{{save}}" bindother="duplicate" bindfoo="outside" /></template>
 <script lang="ts">function outside() {}
@@ -22,7 +22,9 @@ createPage({ methods: { save(x: number) { outside() }, duplicate() {}, duplicate
   const save = r.nodes.find(n => n.name === 'save')!;
   expect(save).toMatchObject({ startLine: 4, startColumn: 24 });
   expect(r.unresolvedReferences.find(ref => ref.referenceName === 'outside')).toMatchObject({ fromNodeId: save.id });
-  expect(r.nodes.filter(n => n.kind === 'property')).toEqual([]);
+  await indexed({ 'page.mpx': source, 'a.mpx': '<template/>', 'b.mpx': '<template/>' }, async cg => {
+    expect(cg.getNodesInFile('page.mpx').filter(n => n.kind === 'property')).toEqual([]);
+  });
 });
 
 it('recognizes native instance methods only on an unambiguous global constructor', () => {
@@ -77,6 +79,7 @@ it('joins routes, registrations and actual uses in both directions and converges
     write('home.mpx');
     await cg.sync();
     expect(cg.getCallees(route.id)).toEqual([]);
+    expect(cg.getNodesByKind('route')).toEqual([]);
     await checkRebuild();
   });
 }, 60000);
@@ -115,12 +118,21 @@ it('keeps external JSON sites on routes and registrations through config-only ed
   });
 });
 
-it('reads standalone JSON5 and suppresses platform-specific and computed bindings', () => {
-  const r = extractFromSource('app.mpx', `<json>{pages:['./home'], usingComponents:{card:'./card'}}</json>
+it('reads standalone JSON5 and resolves page URLs without loader options', async () => {
+  const source = `<json>{pages:['./home.mpx?async=chunk'], usingComponents:{card:'./card'}}</json>
 <template><card bindtap="buy"/></template><template mode="ali"><card bindtap="refund"/></template>
-<script>createPage({ buy() {}, refund() {} })</script>`);
-  expect(r.nodes.filter(n => n.kind === 'route' || n.kind === 'property').map(n => n.name)).toEqual(['/home', 'card']);
+<script>createPage({ buy() {}, refund() {} })</script>`;
+  const r = extractFromSource('app.mpx', source);
+  expect(r.nodes.filter(n => n.kind === 'route')).toEqual([]);
   expect(r.edges.filter(e => e.kind !== 'contains')).toEqual([]);
+  await indexed({ 'app.mpx': source, 'home.mpx': '<template/>' }, async (cg) => {
+    const registrations = cg.getNodesInFile('app.mpx').filter(n => n.kind === 'property');
+    expect(registrations).toMatchObject([{ name: 'card', signature: './card', startLine: 1 }]);
+    expect(cg.getCallees(registrations[0]!.id)).toEqual([]);
+    const routes = cg.getNodesByKind('route');
+    expect(routes).toMatchObject([{ name: '/home', filePath: 'app.mpx', startLine: 1 }]);
+    expect(cg.getCallees(routes[0]!.id)).toMatchObject([{ node: { filePath: 'home.mpx', kind: 'component' } }]);
+  });
 });
 
 it('links outbound requests only to real local routes as the server changes', async () => {
@@ -180,11 +192,20 @@ it('keeps both routes when a single physical package has two logical mounts', as
     'pkg/app.mpx': "<json>{pages:['./page']}</json>",
     'pkg/page.mpx': '<template><button bindtap="go"/></template><script src="./page.js"/>',
     'pkg/page.js': 'Page({ go() {} })',
-  }, async (cg) => {
-    for (const name of ['a', 'b']) {
-      const route = cg.getNodesInFile('pkg/app.mpx').find(n => n.name === '/' + name + '/page')!;
-      expect(cg.getCallees(route.id).map(c => c.node.filePath)).toContain('pkg/page.mpx');
-    }
+  }, async (cg, write, compare) => {
+    const check = (names: string[]) => {
+      const routes = cg.getNodesByKind('route');
+      expect(routes.map(n => n.name).sort()).toEqual(names);
+      for (const route of routes) {
+        expect(route.filePath).toBe('pkg/app.mpx');
+        expect(cg.getCallees(route.id)).toMatchObject([{ node: { filePath: 'pkg/page.mpx', kind: 'component' } }]);
+      }
+    };
+    check(['/a/page', '/b/page']);
+    write('app.mpx', "<json>{packages:['./pkg/app?root=b']}</json>");
+    await cg.sync();
+    check(['/b/page']);
+    await compare();
   });
 });
 

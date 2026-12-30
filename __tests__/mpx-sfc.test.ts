@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { analyze } from './helpers/mpx-analysis';
+import { indexed } from './helpers/mpx-indexed';
 
 it('switches the selected blocks and preserves source offsets after non-ASCII text', () => {
   const files = {
@@ -180,7 +181,7 @@ defineExpose({label})</script>`,
   });
 });
 
-it('exposes only public setup aliases and restores a renamed composable return at its consumer', () => {
+it('exposes only public setup aliases and restores a renamed composable return at its consumer', async () => {
   const files = {
     's.mpx': `<template><view bindtap="run" bindlongpress="local">{{title}} {{heading}} {{label}}</view></template>
 <script setup lang="ts">
@@ -221,6 +222,20 @@ defineExpose({submit:send})
   const emit = edges.find(e => e.src === tap?.dst && e.kind === 'emits');
   const listener = edges.find(e => e.src === emit?.dst && e.kind === 'listens');
   expect(edges.find(e => e.src === listener?.dst && e.kind === 'binds')?.dst).toBe('parent.mpx#ok');
+  await indexed({ 's.mpx': files['s.mpx'], 'actions.ts': files['actions.ts'] }, async (cg, write, compare) => {
+    const implementation = cg.getNodesInFile('actions.ts').find(n => n.qualifiedName === 'useActions::send')!;
+    const callers = () => cg.getCallers(implementation.id).map(c => c.node.name);
+    const run = cg.getNodesInFile('s.mpx').find(n => n.name === 'run')!;
+    expect(cg.getCallees(run.id).map(c => c.node.id)).toEqual([implementation.id]);
+    expect(callers()).toContain('run');
+    write('actions.ts', files['actions.ts'].replace('save:send', 'post:send'));
+    await cg.sync();
+    expect(callers()).not.toContain('run');
+    write('s.mpx', files['s.mpx'].replace('save: local', 'post: local'));
+    await cg.sync();
+    expect(callers()).toContain('run');
+    await compare();
+  });
   files['actions.ts'] = files['actions.ts'].replace('save:send', 'post:send');
   const changed = analyze(files);
   expect(changed.edges.some(e => e.src === 's.mpx#@tap:0' || e.dst === 'actions.ts#useActions.send')).toBe(false);

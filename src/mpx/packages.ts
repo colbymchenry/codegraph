@@ -339,13 +339,25 @@ export class PackageResolver {
     }
     if (!spec) return reject('conflicting_dependency', spec);
     if (pieces.some(p => !p || p === '.' || p.includes('*'))) return reject('unsupported_subpath', spec);
-    const workspace = spec.startsWith('workspace:');
-    const target = this.workspace(dir, name);
-    if (!target) return role === 'script' ? [] : reject('unknown_workspace_target', spec);
+    let target: string;
+    if (spec.startsWith('file:')) {
+      // A directory dependency is relative to the declaring manifest. Only
+      // consider packages already indexed inside this project.
+      const local = spec.slice(5);
+      if (!local || path.isAbsolute(local) || /[:\\\0%?#]/.test(local)) return reject('invalid_package_path', spec);
+      target = path.join(dir, local).replace(/\/$/, '');
+      if (!inside(target)) return reject('invalid_package_path', spec);
+      if (this.packages.get(target)?.name !== name) return reject('unknown_local_package', spec);
+    } else {
+      const owner = this.workspace(dir, name);
+      if (!owner) return role === 'script' ? [] : reject('unknown_workspace_target', spec);
+      target = owner;
+      const version = string(this.packages.get(target)!.version) ?? '';
+      const range = spec.replace(/^workspace:/, '');
+      const unpinned = spec.startsWith('workspace:') && ['*', '^', '~'].includes(range);
+      if (!unpinned && !compatible(range, version)) return reject('version_mismatch', spec);
+    }
     const meta = this.packages.get(target)!;
-    const version = string(meta.version) ?? '';
-    const range = spec.replace(/^workspace:/, '');
-    if (!(workspace && ['*', '^', '~'].includes(range)) && !compatible(range, version)) return reject('version_mismatch', spec);
     let entry: string | undefined;
     if (meta.exports !== undefined) {
       entry = exported(meta.exports, subpath, rules.conditions);

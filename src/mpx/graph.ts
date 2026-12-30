@@ -1,22 +1,11 @@
 import type { QueryBuilder } from '../db/queries';
-import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { generateNodeId } from '../extraction/tree-sitter-helpers';
 import { localHttpRouteMatcher, TIER_CLIENT_TO_SERVER } from '../resolution/tier-synthesizer';
 import type { Edge, Node } from '../types';
 import type { Project } from './project';
 import type { Binding, Relation } from './types';
 
-// A template or build change can invalidate a call between untouched scripts.
-// Only declarations added here have an Mpx-owned containment edge.
-export function clearMpxGraph(db: SqliteDatabase, q: QueryBuilder) {
-  db.exec(`DELETE FROM nodes WHERE id IN (
-      SELECT target FROM edges WHERE kind='contains' AND provenance='heuristic' AND metadata LIKE '{"framework":"mpx"%'
-    );
-    DELETE FROM edges WHERE provenance='heuristic' AND metadata LIKE '{"framework":"mpx"%';`);
-  q.clearCache();
-}
-
-function nodeKind(kind: string): Node['kind'] | undefined {
+function nodeKind(kind: Binding['kind']): Node['kind'] | undefined {
   switch (kind) {
     case 'component':
     case 'function':
@@ -41,8 +30,8 @@ function componentOf(key: string): string {
   return key.slice(0, key.indexOf('#')) + '#$component';
 }
 
-export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder, projects: Project[]) {
-  clearMpxGraph(db, q);
+export function publishMpxGraph(q: QueryBuilder, projects: Project[]) {
+  q.clearFrameworkLinks('mpx');
   const files = new Map<string, Node[]>();
   const instances = new Map<string, number>();
   const candidates = new Map<string, { edge: Edge; owners: Set<string> }>();
@@ -81,6 +70,14 @@ export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder, projects: P
     if (!file) return;
     const component = nodes.find(n => n.kind === 'component' && n.startLine === 1);
     if (kind === 'component' && component) return component;
+    // A composable return is scoped to its factory. Match the extractor's
+    // qualified name; a same-named helper in a sibling factory is unrelated.
+    if (kind === 'function' && b.name.includes('.')) {
+      const qualifiedName = b.name.replace(/\.@?/, '::');
+      const nested = nodes.filter(n => n.qualifiedName === qualifiedName && n.startLine === b.line &&
+        (n.kind === 'function' || n.kind === 'method'));
+      return nested.length === 1 ? nested[0] : undefined;
+    }
     const registration = b.kind === 'registration';
     const name = kind === 'component' ? file.name.replace(/\.[^.]+$/, '')
       : b.name.replace(/^(?:usingComponents\.|@(?:instance|field|hook):)/, '');
@@ -104,6 +101,10 @@ export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder, projects: P
     const node: Node = { id, kind, name, qualifiedName,
       language: file.language, filePath: b.path, startLine: b.line, endLine: b.endLine ?? b.line,
       startColumn: b.column, endColumn: b.column + (external ? 'src'.length : name.length), updatedAt: file.updatedAt };
+    if (b.specifier) {
+      node.signature = b.specifier;
+      if (!external) node.endColumn = b.column + b.specifier.length + 2;
+    }
     created.set(id, { node, parent: component?.id ?? file.id });
     return node;
   }
@@ -130,7 +131,7 @@ export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder, projects: P
     const listeners = new Map<string, Relation>();
     const handlers = new Map<string, Relation>();
     const emits: Relation[] = [];
-    const selections = new Map<string, Relation[]>();
+    const callers = new Map<string, Relation[]>();
     function connect(from: string, to: string, site: Relation, registration = site, kind: Edge['kind'] = 'calls') {
       if (project.bindings.get(from)?.kind === 'event') from = componentOf(from);
       const source = ids.get(from);
@@ -176,10 +177,10 @@ export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder, projects: P
           if (e.tag) connect(e.src, e.src.split('#')[0] + '#usingComponents.' + e.tag, e, e, 'references');
           break;
         case 'calls':
-          if (e.usage) {
-            const list = selections.get(e.dst) ?? [];
+          if (e.usage || componentOf(e.src) === componentOf(e.dst)) {
+            const list = callers.get(e.dst) ?? [];
             list.push(e);
-            selections.set(e.dst, list);
+            callers.set(e.dst, list);
           }
           connect(e.src, e.dst, e);
           break;
@@ -208,9 +209,23 @@ export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder, projects: P
       events.set(key, group);
     }
     for (const group of events.values()) {
-      const calls = selections.get(group[0]!.emit.src) ?? [];
-      const shared = new Set(group.map(g => g.handler.dst)).size === 1 &&
-        calls.every(call => group.some(g => g.emit.usage === call.usage));
+      // A selected child can delegate to another instance method before
+      // emitting. Walk local callers back to the selection, once per method
+      // even in a cycle. Never cross a second component boundary.
+      const methods = new Set([group[0]!.emit.src]);
+      const calls: Relation[] = [];
+      for (const method of methods) {
+        for (const call of callers.get(method) ?? []) {
+          if (call.usage) calls.push(call);
+          else methods.add(call.src);
+        }
+      }
+      // Without an explicit instance call, separate parents are independent
+      // consumers of the event. Keep conflicting siblings ambiguous.
+      const independent = !calls.length &&
+        new Set(group.map(g => componentOf(g.handler.src))).size === group.length;
+      const shared = independent || (new Set(group.map(g => g.handler.dst)).size === 1 &&
+        calls.every(call => group.some(g => g.emit.usage === call.usage)));
       for (const { emit, handler } of group) {
         if (shared) connect(emit.src, handler.dst, emit, handler);
         else for (const call of calls) {

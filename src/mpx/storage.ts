@@ -2,17 +2,20 @@ import { createHash } from 'crypto';
 import { realpathSync } from 'fs';
 import { posix as path } from 'path';
 import type { QueryBuilder } from '../db/queries';
-import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { scanDirectoryAsync } from '../extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../extraction/grammars';
 import { loadProjectAliases } from '../resolution/path-aliases';
 import { inferBuild } from './build';
-import { clearMpxGraph, publishMpxGraph } from './graph';
+import { publishMpxGraph } from './graph';
 import { hasMpxInput, readMpxInput } from './input';
 import { Project } from './project';
 
-export function isMpxSideInput(name: string): boolean {
+function sideInput(name: string): boolean {
   return /\.(?:json5?|wxml|axml|swan|ttml|qml|xml|html?|tpl|wxs|sjs|qs|qjs|jds|dds|ks)$|(?:^|\/)pnpm-workspace\.yaml$/i.test(name);
+}
+
+export function isMpxSideInput(name: string, q: QueryBuilder): boolean {
+  return sideInput(name) && !!q.getMetadata('mpx_inputs');
 }
 
 // Resolution needs the list of candidates, including unselected platform
@@ -39,14 +42,19 @@ class Inputs extends Map<string, string> {
   }
 }
 
-export async function refreshMpx(root: string, db: SqliteDatabase, q: QueryBuilder, visible?: Set<string>, reindexed = false) {
+export function invalidateMpx(q: QueryBuilder) {
+  if (!q.getMetadata('mpx_inputs')) return;
+  q.runInTransaction(() => {
+    q.clearFrameworkLinks('mpx');
+    q.setMetadata('mpx_inputs', '');
+  });
+}
+
+export async function refreshMpx(root: string, q: QueryBuilder, visible?: Set<string>, reindexed = false) {
   const roots = new Set(q.getImportNodesByNames(['@mpxjs/core']).map(node => node.filePath));
   const previous = q.getMetadata('mpx_inputs');
   if (!q.hasFilesOfLanguage('mpx') && !roots.size) {
-    if (previous) db.transaction(() => {
-      clearMpxGraph(db, q);
-      q.setMetadata('mpx_inputs', '');
-    })();
+    if (previous) invalidateMpx(q);
     return;
   }
 
@@ -59,8 +67,8 @@ export async function refreshMpx(root: string, db: SqliteDatabase, q: QueryBuild
     sources.set(file.path, '');
     hashes.set(file.path, file.contentHash);
   }
-  for (const file of visible ?? await scanDirectoryAsync(root, undefined, undefined, undefined, isMpxSideInput)) {
-    if (isMpxSideInput(file) && hasMpxInput(root, file)) sources.set(file, '');
+  for (const file of visible ?? await scanDirectoryAsync(root, undefined, undefined, undefined, sideInput)) {
+    if (sideInput(file) && hasMpxInput(root, file)) sources.set(file, '');
   }
   // The default build-directory exclusion also hides webpack configuration.
   for (const file of sources.keys()) {
@@ -71,9 +79,11 @@ export async function refreshMpx(root: string, db: SqliteDatabase, q: QueryBuild
     }
   }
 
+  // An inherited baseUrl can change without changing the local tsconfig.
+  const aliases = loadProjectAliases(root);
   const names = [...sources.keys()].sort();
   const digest = (reads: string[]) => {
-    const hash = createHash('sha256').update(JSON.stringify([names, [...roots].sort()]));
+    const hash = createHash('sha256').update(JSON.stringify([names, [...roots].sort(), aliases?.baseUrl]));
     // HTTP endpoints can be recreated (and their incoming edges removed)
     // even when no client script or URL changed.
     for (const route of q.getNodesByKind('route')) {
@@ -90,7 +100,6 @@ export async function refreshMpx(root: string, db: SqliteDatabase, q: QueryBuild
 
   await initGrammars();
   await loadGrammarsForLanguages(['mpx', 'tsx']);
-  const aliases = loadProjectAliases(root);
   const entries = names.filter(file => /(?:^|\/)app\.mpx$/.test(file) && sources.has(path.join(path.dirname(file), 'package.json')));
   const profiles = entries.length > 1
     ? entries.flatMap(entry => inferBuild(sources, { entry }) ?? [{ entry }])
@@ -102,10 +111,10 @@ export async function refreshMpx(root: string, db: SqliteDatabase, q: QueryBuild
     project.run();
     return project;
   });
-  db.transaction(() => {
-    publishMpxGraph(db, q, projects);
+  q.runInTransaction(() => {
+    publishMpxGraph(q, projects);
     sources.verify();
     const reads = [...sources.reads].sort();
     q.setMetadata('mpx_inputs', JSON.stringify({ digest: digest(reads), reads }));
-  })();
+  });
 }

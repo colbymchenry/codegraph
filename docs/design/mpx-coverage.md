@@ -60,6 +60,9 @@ environment. For example, when both `card.mpx` and `card.ios.mpx` exist,
 an unknown platform can leave the component target unresolved. You can
 still look up declarations in the individual files.
 
+A local `file:` directory dependency can resolve when its package manifest
+is visible in the project and the package name matches the dependency.
+
 Computed destinations and dynamic registrations may also leave gaps.
 A static path describes possible execution. Confirm the branch taken on a
 device at runtime. An outgoing request links to a matching route in the

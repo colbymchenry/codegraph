@@ -219,9 +219,10 @@ analysis.
 ### 5. Mpx — static page entries and template bindings
 
 **Has:** [Mpx extraction](../../src/extraction/mpx-extractor.ts) reads an
-inline JS or TS script, static `pages` and `usingComponents` from a single-file
-component. The [framework analysis](../../src/mpx/project.ts) links a
-route to its page and a registration to its definition. A tag that uses the
+inline JS or TS script from a single-file component. The
+[framework analysis](../../src/mpx/project.ts) resolves static `pages` and
+`usingComponents` for each build and mount. It links a route to its page
+and a registration to its definition. A tag that uses the
 registration adds a component call. A literal event binding can call a unique
 local handler. See [the route and binding tests](../../__tests__/mpx.test.ts).
 

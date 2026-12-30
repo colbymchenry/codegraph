@@ -97,7 +97,7 @@ it('refuses unknown mutations and keeps explicit keys following partial spreads'
   }
 });
 
-it('isolates dual package mounts and retains preload only on registration after a root change', () => {
+it('isolates dual package mounts and their routes after a root change', () => {
   const app = `<json>{pages:['./home'],usingComponents:{card:'./global'},
     packages:['./pkg/app?root=a&independent=true','./pkg/app?root=b'],
     preloadRule:{home:{network:'all',packages:['a']}}}</json>`;
@@ -110,7 +110,7 @@ it('isolates dual package mounts and retains preload only on registration after 
     }, { entry: 'app.mpx', mode: 'wx' });
     const ordinary = 'pkg/detail.mpx?mpx-root=' + root;
     expect(edges.filter(e => e.src === 'app.mpx#/home' && e.kind === 'routes_to')).toMatchObject([
-      { preload: { network: 'all', packages: ['a'] } },
+      { dst: 'home.mpx#$component', path: 'app.mpx' },
     ]);
     expect(edges.filter(e => e.kind === 'uses' && e.dst === 'global.mpx#$component'))
       .toMatchObject([{ src: ordinary + '#$component' }]);

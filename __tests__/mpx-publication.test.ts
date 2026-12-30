@@ -1,3 +1,4 @@
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 import { expect, it, vi } from 'vitest';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
@@ -30,6 +31,20 @@ it('keeps both call sites within each matching page across explicit file indexin
     check('p.mpx', 'send');
     check('q.mpx', 'save');
     await compare();
+  });
+});
+
+it('locates an external template call in a single-symbol explore without reading unindexed source', async () => {
+  const { ToolHandler } = await import('../src/mcp/tools');
+  await indexed({
+    'tray.mpx': '<template src="./tray.wxml"/>\n<script>Component({methods:{pick(){}}})</script>',
+    'tray.wxml': '\n'.repeat(5) + '<button bindtap="pick">Unindexed text</button>',
+  }, async (cg) => {
+    const result = await new ToolHandler(cg).execute('codegraph_explore', { query: 'pick' });
+    const answer = result.content[0]!.text;
+    expect(answer).toContain('`tray.wxml:6`');
+    expect(answer).not.toContain('tray.mpx:6');
+    expect(answer).not.toContain('Unindexed text');
   });
 });
 
@@ -260,5 +275,37 @@ createPage({methods:{
     check(['one.mpx']);
     expect(cg.getNodesInFile('two.mpx')).toEqual([]);
     await compare();
+  });
+});
+
+it('refreshes external scripts when an inherited baseUrl changes', async () => {
+  const config = (baseUrl: string) => JSON.stringify({ compilerOptions: { baseUrl } });
+  await indexed({
+    'tsconfig.json': '{"extends":"./tsconfig.base.json"}',
+    'tsconfig.base.json': config('a'),
+    'p.mpx': '<template><view bindtap="save"/></template><script src="logic.ts"/>',
+    'a/logic.ts': 'Page({save(){}})',
+    'b/logic.ts': 'Page({save(){}})',
+  }, async (cg, write, compare) => {
+    const target = () => cg.getCallees(cg.getNodesInFile('p.mpx').find(n => n.kind === 'component')!.id)
+      .filter(c => c.node.name === 'save').map(c => c.node.filePath);
+    expect(target()).toEqual(['a/logic.ts']);
+    write('tsconfig.base.json', config('b'));
+    await cg.sync();
+    expect(target()).toEqual(['b/logic.ts']);
+    await compare();
+  });
+});
+
+it('skips oversized external templates and picks up a smaller replacement', async () => {
+  await indexed({
+    'p.mpx': '<template src="./p.wxml"/><script>Page({save(){}})</script>',
+    'p.wxml': ' '.repeat(MAX_SOURCE_FILE_SIZE_BYTES + 1),
+  }, async (cg, write) => {
+    const callers = () => cg.getCallers(cg.getNodesByName('save')[0]!.id);
+    expect(callers()).toHaveLength(0);
+    write('p.wxml', '<button bindtap="save"/>');
+    await cg.sync();
+    expect(callers()).toHaveLength(1);
   });
 });

@@ -22,13 +22,17 @@ export function formatCallSiteLines(lines: readonly number[], max: number): stri
 }
 
 /** An external template can supply the call while its component owns the symbol. */
+export function externalCallSiteFile(edge: Edge): string | undefined {
+  const source = edge.metadata?.sourceFile;
+  return typeof source === 'string' && source ? source : undefined;
+}
+
 export function callSiteFiles(edges: readonly Edge[], callerPath: (edge: Edge) => string) {
-  if (!edges.some(edge => edge.metadata?.sourceFile)) return;
+  if (!edges.some(externalCallSiteFile)) return;
   const files = new Map<string, Edge[]>();
   for (const edge of edges) {
     if (!edge.line || edge.line <= 0) continue;
-    const source = edge.metadata?.sourceFile;
-    const file = typeof source === 'string' && source ? source : callerPath(edge);
+    const file = externalCallSiteFile(edge) ?? callerPath(edge);
     const sites = files.get(file);
     if (sites) sites.push(edge);
     else files.set(file, [edge]);

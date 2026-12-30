@@ -23,5 +23,4 @@ export {
 export { manifestStamp, parseManifestStamp, trustedManifestList } from './resolution/workspace-packages';
 export { FileWatcher } from './sync/watcher';
 
-export { clearMpxGraph } from './mpx/graph';
-export { refreshMpx, isMpxSideInput } from './mpx/storage';
+export { invalidateMpx, isMpxSideInput } from './mpx/storage';

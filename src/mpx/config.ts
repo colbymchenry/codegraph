@@ -403,14 +403,20 @@ export function readConfig(ctx: Analysis, unit: Unit): void {
   for (const [tag, value] of components?.fields ?? []) {
     const spec = text(value);
     if (registerExtension(ctx, unit, tag, spec, value.site)) continue;
-    const path = spec && resolve(spec, 'component');
+    if (!spec || spec.includes('{{')) {
+      ctx.issue('partial_config', value.site);
+      continue;
+    }
+    const registration = ctx.bind(unit, 'usingComponents.' + tag, 'registration', value.site);
+    const binding = ctx.bindings.get(registration);
+    if (binding) binding.specifier = spec;
+    if (owner) ctx.link(owner, registration, 'registers', value.site);
+    const path = resolve(spec, 'component');
     if (!path) {
-      ctx.issue(spec ? 'unresolved_component' : 'partial_config', value.site);
+      ctx.issue('unresolved_component', value.site);
       continue;
     }
     unit.components.set(tag, path);
-    const registration = ctx.bind(unit, 'usingComponents.' + tag, 'registration', value.site);
-    if (owner) ctx.link(owner, registration, 'registers', value.site);
     const target = destination(path);
     const request = new URLSearchParams(spec.split('?')[1]);
     const asyncLoad = allowsPlaceholders(ctx) && (placeholders?.has(tag) || request.has('root') || request.has('async'));
@@ -445,8 +451,7 @@ export function readConfig(ctx: Analysis, unit: Unit): void {
     if (owner && independent) ctx.link(owner, pkg, 'independent', site);
     const target = ctx.child(unit, file, root)?.members.get('$component');
     if (target) {
-      ctx.link(pkg, target, 'mounts', site);
-      ctx.edges.at(-1)!.root = root;
+      ctx.link(pkg, target, 'mounts', site).root = root;
     }
   }
   unit.packages = packages;
@@ -481,18 +486,12 @@ export function readConfig(ctx: Analysis, unit: Unit): void {
       if (owner) ctx.link(owner, route, 'registers', entry.site);
       const target = destination(path);
       if (target) {
-        ctx.link(route, target, 'routes_to', entry.site);
-        const preload = config?.fields?.get('preloadRule')?.fields?.get(name.slice(1))?.fields;
-        const names = preload?.get('packages')?.items?.map(text);
-        const network = text(preload?.get('network'));
-        if (names?.length && names.every((n): n is string => !!n)) {
-          ctx.edges.at(-1)!.preload = { network, packages: names };
+        const edge = ctx.link(route, target, 'routes_to', entry.site);
+        const chunk = new URLSearchParams(spec.split('?')[1]).get('async');
+        if (chunk !== null && /^[\w.-]*$/.test(chunk)) {
+          edge.loader = { async: chunk || true };
+          edge.loaderMode = 'web';
         }
-      }
-      const query = new URLSearchParams(spec.split('?')[1]);
-      const chunk = query.get('async');
-      if (target && chunk !== null && /^[\w.-]*$/.test(chunk)) {
-        Object.assign(ctx.edges.at(-1)!, { loader: { async: chunk || true }, loaderMode: 'web' });
       }
       if (owner && independent) {
         ctx.link(owner, route, 'independent', entry.site);

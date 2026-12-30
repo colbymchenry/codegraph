@@ -21,6 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
+import { refreshMpx } from '../mpx/storage';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, pythonExplicitParentCallUsesFiles, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
@@ -3777,6 +3778,18 @@ export class ReferenceResolver {
     return new FlowChange(this.queries);
   }
 
+  /** Run after script resolution so a heuristic cannot replace a proven call.
+   * Explicit file indexing otherwise leaves the new script refs pending. */
+  async resolveMpx(visible?: Set<string>, reindexed?: 'all' | readonly string[]): Promise<void> {
+    if (Array.isArray(reindexed)) {
+      const components = reindexed.filter(file => file.endsWith('.mpx'));
+      if (components.length) {
+        await this.resolveAndPersistListYielding(this.queries.getUnresolvedReferencesByFiles(components));
+      }
+    }
+    await refreshMpx(this.projectRoot, this.queries, visible, reindexed !== undefined);
+  }
+
   /**
    * Move each call on a parameter whose class its call sites settle to that
    * class's method, and put back through resolution a call whose flow is gone
@@ -5011,6 +5024,13 @@ export class ReferenceResolver {
       // `const`/`let`/`var` or a `function` declaration is a lexical binding,
       // never what `this.cast()` names (see isLexicalBindingOfJsThisCall).
       if (target && isLexicalBindingOfJsThisCall(target, ref, this.context)) return null;
+      // Only a template registration and selector can identify a child.
+      // A unique method name elsewhere is insufficient, even on this.$refs.
+      if (target?.kind === 'method' && target.language === 'mpx' && target.filePath !== ref.filePath &&
+          target.qualifiedName === `${path.posix.basename(target.filePath, '.mpx')}::${target.name}`) return null;
+      // In login.mpx, this.login() calls an instance member (possibly a
+      // mapped store action). The component named by the file isn't one.
+      if (target?.kind === 'component' && target.language === 'mpx' && isJsThisCall(ref, this.context)) return null;
     }
 
     // A TypeScript interface or type alias is no value: nothing calls one or

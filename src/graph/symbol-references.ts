@@ -18,6 +18,7 @@
  */
 import type CodeGraph from '../index';
 import type { Edge, EdgeKind, Node, NodeKind, UnresolvedReference } from '../types';
+import { externalCallSiteFile } from './call-sites';
 import { goPackageReaderFor } from './go-package';
 
 /** How a site depends on the definition, in the order an answer lists them. */
@@ -435,8 +436,15 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
     const source = sources.get(edge.source);
     if (!source) continue;
     const relation = RELATION_OF[edge.kind]!;
-    const filePath = source.filePath;
     const atFileLevel = source.kind === 'file';
+    const external = externalCallSiteFile(edge);
+    if (external && edge.line && edge.line > 0) {
+      // The component owns the call, but the line belongs to another file.
+      // Scanning the component's body would count the definition as a use.
+      add({ relation, filePath: external, line: edge.line, owner: atFileLevel ? null : source, edge });
+      continue;
+    }
+    const filePath = source.filePath;
     const through = writtenQualifier(edge.metadata?.refName, def.name);
     if (through) {
       let words = writtenThrough.get(source.id);

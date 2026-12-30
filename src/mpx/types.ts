@@ -15,10 +15,38 @@ export interface Site {
   column: number;
 }
 
+// These facts exist only while resolving one build. The graph writer
+// publishes the supported subset using CodeGraph's NodeKind and EdgeKind.
+type BindingKind =
+  | 'action' | 'callback' | 'cancel_token' | 'cleanup' | 'component' | 'computed' | 'customRef'
+  | 'data' | 'effect_scope' | 'emitted' | 'event' | 'extended_lib' | 'extension'
+  | 'extension_component' | 'external_class' | 'field' | 'function' | 'getter' | 'global_hook'
+  | 'handler' | 'inject' | 'lifecycle' | 'method' | 'mixin' | 'mock' | 'mock_response' | 'module'
+  | 'mutation' | 'observers' | 'package' | 'placeholder' | 'properties' | 'provide' | 'reactive'
+  | 'ref' | 'registration' | 'render_debug' | 'request' | 'request_flag' | 'request_hook'
+  | 'request_proxy' | 'response' | 'rn_builtin' | 'rn_component' | 'route' | 'scope_action'
+  | 'shallowReactive' | 'shallowRef' | 'shallow_pattern' | 'slot' | 'state' | 'store_instance'
+  | 'template' | 'template_file' | 'template_instance' | 'toRef' | 'watcher' | 'wxs_function'
+  | 'wxs_module';
+
+type RelationKind =
+  | 'async_component' | 'binds' | 'calls' | 'cancels' | 'component' | 'component_candidate'
+  | 'contains_effect' | 'custom_tab' | 'deletes' | 'disposes' | 'emits' | 'extended_lib'
+  | 'extends_store' | 'extension' | 'fallback' | 'generic' | 'global_hook' | 'includes' | 'independent'
+  | 'initializes' | 'inject' | 'injects' | 'intercepts' | 'listens' | 'may_trigger' | 'mixes'
+  | 'mixin_hook' | 'mock_response' | 'mocks' | 'model' | 'mounts' | 'navigates' | 'passes'
+  | 'placeholder' | 'placeholder_dependency' | 'projects' | 'provides' | 'reads' | 'receives' | 'ref'
+  | 'registers' | 'registers_hook' | 'render_debug' | 'request_flag' | 'resolves' | 'response'
+  | 'response_from' | 'rewrites' | 'routes_to' | 'schedules' | 'scope_action' | 'set_data_hook'
+  | 'shallow_pattern' | 'subscribes' | 'tab' | 'targets' | 'template_argument' | 'template_call'
+  | 'template_definition' | 'template_event' | 'unknown_tab' | 'uses' | 'via_proxy' | 'writes' | 'wxs'
+  | 'wxs_call';
+
 export interface Binding extends Site {
   key: string;
   name: string;
-  kind: string;
+  kind: BindingKind;
+  specifier?: string;
   mount: string;
   endLine?: number;
   usage?: string;
@@ -34,8 +62,6 @@ export interface Binding extends Site {
   inline?: boolean;
   watcher?: { registration: string; source: string; api: string; options: Record<string, boolean | string | number> };
   lifecycle?: { owner: string; registration: string; trigger: string };
-  eventArguments?: Site[];
-  localArguments?: (Site & { name: string })[];
 }
 
 export interface Relation extends Site, RequestEvidence {
@@ -55,7 +81,6 @@ export interface Relation extends Site, RequestEvidence {
   storeInstance?: string;
   platform?: string;
   fallbackPlatform?: string;
-  preload?: {network?: string; packages: string[]};
   asyncRoot?: string;
   condition?: string;
   placeholder?: Site & {tag: string; condition: string; dst?: string};
@@ -73,8 +98,6 @@ export interface Relation extends Site, RequestEvidence {
   prop?: string;
   model?: { prop: string; event: string; valuePath: string; filter: string };
   modelSite?: Site;
-  classCandidates?: string[];
-  classIncomplete?: boolean;
   loops?: (Site & { source: string; item: string; index: string; key: string; uses: (Site & { name: string; directive?: string })[] })[];
   deferred?: boolean;
   api?: string;
@@ -82,7 +105,7 @@ export interface Relation extends Site, RequestEvidence {
   usage?: string;
   src: string;
   dst: string;
-  kind: string;
+  kind: RelationKind;
 }
 
 export interface Unit {
@@ -118,9 +141,9 @@ export interface Analysis {
   // Relative to the unit. No guessed basename matches.
   resolve(from: string, spec: string, role?: 'script' | 'component' | 'page' | 'asset'): string | undefined;
   // Creates path#name, or path?mpx-root=mount#name for a shared component.
-  bind(unit: Unit, name: string, kind: string, site: Site, endLine?: number): string;
+  bind(unit: Unit, name: string, kind: BindingKind, site: Site, endLine?: number): string;
   child(unit: Unit, path: string, mount?: string): Unit | undefined;
-  link(src: string, dst: string, kind: string, site: Site, usage?: string): void;
+  link(src: string, dst: string, kind: RelationKind, site: Site, usage?: string): Relation;
   issue(reason: string, site: Site): void;
   // AST nodes only live during this callback.
   parse(unit: Unit, visit: (root: SyntaxNode) => void): void;

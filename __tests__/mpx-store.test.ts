@@ -55,6 +55,23 @@ export default createActionsWithThis({load(){const {commit}=this;commit('apply',
   });
 });
 
+it('resolves this.login() to the mapped action without calling the login page itself', async () => {
+  await indexed({
+    'login.mpx': `<script>import store from './store'
+Page({methods:{
+  ...store.mapActions(['login']),
+  submitForm(){ this.login() }
+}})</script>`,
+    'store.js': `import {createStore} from '@mpxjs/core'
+export default createStore({actions:{login(){}}})`,
+  }, async cg => {
+    const submit = cg.getNodesInFile('login.mpx').find(n => n.name === 'submitForm')!;
+    const calls = cg.getCallees(submit.id).filter(c => c.edge.kind === 'calls');
+    expect(calls.map(c => [c.node.name, c.node.kind])).toEqual([['login', 'method']]);
+    expect(cg.getCallees(calls[0]!.node.id).map(c => c.node.filePath)).toContain('store.js');
+  });
+});
+
 it('isolates module, root and dependency state and refreshes changed mutation targets', () => {
   const store = (dep: string, target: string) => `import {createStore} from '@mpxjs/core'
 import remote from './remote'

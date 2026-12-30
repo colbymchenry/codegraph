@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { analyze } from './helpers/mpx-analysis';
+import { indexed } from './helpers/mpx-indexed';
 
 it('separates script paths from workspace exports and drops conflicting aliases', () => {
   const paths = (target: string) => JSON.stringify({ compilerOptions: { paths: { 'ui/*': [target + '/*'] } } });
@@ -101,4 +102,61 @@ it('requires the native npm script, template and JSON in the same package', () =
   expect(changed.diagnostics).toContainEqual(expect.objectContaining({
     path: 'app.mpx', reason: 'unresolved_component',
   }));
+});
+
+it('links a scoped file dependency from its declaring package and rechecks the target manifest on sync', async () => {
+  const page = 'example/pages/picker.mpx';
+  const component = 'packages/ui/src/picker/index.mpx';
+  const manifest = 'packages/ui/package.json';
+  const ui = '{"name":"@demo/ui"}';
+  await indexed({
+    'example/package.json': '{"dependencies":{"@demo/ui":"file:../packages/ui"}}',
+    [page]: '<template><city-picker/></template><json>{usingComponents:{"city-picker":"@demo/ui/src/picker/index"}}</json>',
+    [manifest]: ui,
+    [component]: '<template/>',
+    'other/ui/package.json': ui,
+    'other/ui/src/picker/index.mpx': '<template/>',
+  }, async (cg, write, compare) => {
+    const owner = cg.getNodesInFile(page).find(n => n.kind === 'component')!;
+    const target = cg.getNodesInFile(component).find(n => n.kind === 'component')!;
+    const calls = () => cg.getOutgoingEdgesFrom([owner.id], ['calls']);
+    expect(calls()).toMatchObject([{ target: target.id }]);
+    expect(cg.getCallers(target.id).map(c => c.node.filePath)).toContain(page);
+
+    write(manifest, '{"name":"@demo/other"}');
+    await cg.sync();
+    expect(calls()).toEqual([]);
+    await compare();
+
+    write(manifest, ui);
+    await cg.sync();
+    expect(calls()).toMatchObject([{ target: target.id }]);
+    await compare();
+  });
+});
+
+it('rejects unsafe or conflicting file dependencies without falling back to a relative component', () => {
+  const files = {
+    'app/package.json': JSON.stringify({
+      dependencies: { ui: 'file:../ui', outside: 'file:../../outside', absolute: 'file:/absolute' },
+      devDependencies: { ui: 'file:../other' },
+    }),
+    'app/home.mpx': `<template><card/><notice/><panel/></template>
+      <json>{usingComponents:{card:"ui/card",notice:"outside/card",panel:"absolute/card"}}</json>`,
+    'ui/package.json': '{"name":"ui"}',
+    'ui/card.mpx': '<template/>',
+    'other/package.json': '{"name":"ui"}',
+    'other/card.mpx': '<template/>',
+    'app/ui/card.mpx': '<template/>',
+    'app/outside/card.mpx': '<template/>',
+    'app/absolute/package.json': '{"name":"absolute"}',
+    'app/absolute/card.mpx': '<template/>',
+  };
+  const { edges, diagnostics } = analyze(files);
+  expect(edges.some(e => e.kind === 'uses')).toBe(false);
+  expect(diagnostics).toEqual(expect.arrayContaining([
+    expect.objectContaining({ reason: 'conflicting_dependency', request: 'ui/card' }),
+    expect.objectContaining({ reason: 'invalid_package_path', request: 'outside/card' }),
+    expect.objectContaining({ reason: 'invalid_package_path', request: 'absolute/card' }),
+  ]));
 });

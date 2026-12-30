@@ -391,31 +391,6 @@ export interface Model {
 }
 export type Models = Map<Unit, Map<string, Model[]>>;
 
-export function classNames(root: Ast) {
-  const names = new Set<string>();
-  let incomplete = false;
-  const stack = [root];
-  while (stack.length) {
-    const n = stack.pop()!;
-    switch (n.type) {
-      case 'array': case 'object': case 'parenthesized_expression':
-        for (const child of n.namedChildren) stack.push(child);
-        break;
-      case 'ternary_expression':
-        stack.push(field(n, 'consequence')!, field(n, 'alternative')!);
-        break;
-      case 'pair': stack.push(field(n, 'key')!); break;
-      case 'property_identifier': case 'shorthand_property_identifier': names.add(n.text); break;
-      case 'string':
-        for (const s of literal(n)?.split(/\s+/) ?? []) if (s) names.add(s);
-        break;
-      case 'null': case 'false': case 'comment': break;
-      default: incomplete = true;
-    }
-  }
-  return { classCandidates: [...names].sort(), classIncomplete: incomplete };
-}
-
 const directPath = /^\{\{\s*(([a-zA-Z_$][\w$]*)(?:\.[a-zA-Z_$][\w$]*|\[\d+\])*)\s*\}\}$/;
 const propName = (name: string) => name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 const modelAttr = /^wx:model(?:-|$)/;
@@ -523,7 +498,6 @@ export function connectTemplate(ctx: Analysis, unit: Unit, tags: TemplateTag[], 
       for (const m of a.value.matchAll(/\{\{([\s\S]*?)\}\}(?!\})/g)) {
         const body = m[1]!;
         expression('(' + body + ')', root => {
-          const classes = directive === 'wx:class' ? classNames(root) : undefined;
           const stack = [root];
           while (stack.length) {
             const n = stack.pop()!;
@@ -549,7 +523,7 @@ export function connectTemplate(ctx: Analysis, unit: Unit, tags: TemplateTag[], 
               }
               const dst = dataKey(ctx, unit, n.text);
               if (!dst) continue;
-              const site: TemplateEvidence = { ...point, ...classes, directive, expression: body.trim(),
+              const site: TemplateEvidence = { ...point, directive, expression: body.trim(),
                 loops: a === each ? loops : undefined };
               ctx.link(owner, dst, 'reads', site);
             } else {

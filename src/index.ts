@@ -905,8 +905,8 @@ export class CodeGraph {
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] vocab-prune: ${Date.now() - tPrune}ms`);
         }
 
-        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles(), true);
-        else this.invalidateMpx();
+        if (result.success) await this.resolver.resolveMpx(this.orchestrator.takeVisibleFiles(), 'all');
+        else engine().invalidateMpx(this.queries);
 
         // Refresh planner stats + checkpoint the WAL after bulk writes.
         // Off-thread (worker connection): on a multi-GB index this is minutes
@@ -994,7 +994,7 @@ export class CodeGraph {
         result.durationMs = Date.now() - startedAt;
         return result;
       } catch (e) {
-        this.invalidateMpx();
+        engine().invalidateMpx(this.queries);
         throw e;
       } finally {
         this.builtResolver?.useIndexedShopifyJsonOwners(false);
@@ -1042,18 +1042,11 @@ export class CodeGraph {
         // soon as indexing started, so another process could write meanwhile.
         const result = await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
           .finally(() => this.resolver.clearCaches());
-        if (result.success) {
-          // A synthesized call must not occupy the slot of a script call
-          // that the ordinary resolver can prove (as on a full index).
-          const components = filePaths.filter(file => file.endsWith('.mpx'));
-          if (components.length) {
-            await this.resolver.resolveAndPersistListYielding(this.queries.getUnresolvedReferencesByFiles(components));
-          }
-          await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles(), true);
-        } else this.invalidateMpx();
+        if (result.success) await this.resolver.resolveMpx(undefined, filePaths);
+        else engine().invalidateMpx(this.queries);
         return result;
       } catch (e) {
-        this.invalidateMpx();
+        engine().invalidateMpx(this.queries);
         throw e;
       } finally {
         this.fileLock.release();
@@ -2052,13 +2045,13 @@ export class CodeGraph {
         // The config files this sync's resolution read join the snapshot, and
         // a changed one is recorded as it is now (#2977).
         this.stampModuleConfigSnapshotIfMoved();
-        await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles());
+        await this.resolver.resolveMpx(this.orchestrator.takeVisibleFiles());
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         syncComplete = true;
         return result;
       } catch (e) {
-        this.invalidateMpx();
+        engine().invalidateMpx(this.queries);
         throw e;
       } finally {
         try {
@@ -2237,7 +2230,7 @@ export class CodeGraph {
       process.platform === 'win32'
         ? (filePath) => this.isIndexedFileStateCurrent(filePath)
         : undefined,
-      filePath => engine().isMpxSideInput(filePath) && !!this.queries.getMetadata('mpx_inputs'),
+      filePath => engine().isMpxSideInput(filePath, this.queries),
     );
 
     // A watching graph detects frameworks again as files change: keep what
@@ -3155,15 +3148,6 @@ export class CodeGraph {
    */
   hasFilesUnder(dir: string): boolean {
     return this.queries.hasFilesUnder(dir);
-  }
-
-  private invalidateMpx() {
-    if (!this.queries.getMetadata('mpx_inputs')) return;
-    const db = this.db.getDb();
-    db.transaction(() => {
-      engine().clearMpxGraph(db, this.queries);
-      this.queries.setMetadata('mpx_inputs', '');
-    })();
   }
 
   /**

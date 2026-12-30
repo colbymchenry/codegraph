@@ -184,8 +184,7 @@ export function connectNavigation(ctx: Analysis): void {
       }
       const details = { ...queryInfo(query ?? ''), route: name, navigationSite: jump.site, deferred: true };
       const usage = marker(site);
-      ctx.link(owner, dest.component, 'navigates', site, usage);
-      Object.assign(ctx.edges.at(-1)!, details);
+      Object.assign(ctx.link(owner, dest.component, 'navigates', site, usage), details);
       if (tab) return;
       const target = ctx.units.get(dest.component.split('#')[0]!);
       if (!target) return;
@@ -194,8 +193,7 @@ export function connectNavigation(ctx: Analysis): void {
         const reads = cache.get(hook.key) ?? loadReads(ctx, target, hook);
         cache.set(hook.key, reads);
         const queryReads = Object.fromEntries(Object.entries(reads).filter(([name]) => details.queryKeys?.includes(name)));
-        ctx.link(owner, hook.key, 'initializes', site, usage);
-        Object.assign(ctx.edges.at(-1)!, details, { queryReads });
+        Object.assign(ctx.link(owner, hook.key, 'initializes', site, usage), details, { queryReads });
       }
     }
     visit([]);

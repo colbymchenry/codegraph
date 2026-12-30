@@ -1,8 +1,7 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import type { ExtractionResult, Node } from '../types';
 import { makeLineAt } from '../resolution/synth-utils';
-import { mpxConfig } from './mpx-config';
-import { foldScriptResult, sfcFileNode, sfcMarkupElements, sfcScriptLanguage, type SfcMarkupElement } from './sfc-script';
+import { foldScriptResult, sfcFileNode, sfcMarkupElements, sfcScriptLanguage } from './sfc-script';
 import { TreeSitterExtractor } from './tree-sitter';
 import { generateNodeId } from './tree-sitter-helpers';
 
@@ -114,23 +113,9 @@ export function extractMpx(filePath: string, source: string): ExtractionResult {
   // Use the brace-aware SFC scanner to skip comments and quoted markup.
   const blocks = sfcMarkupElements(source, 'svelte');
   const scripts = blocks.filter(b => b.tag === 'script');
-  const config: Pick<SfcMarkupElement, 'attrs' | 'content' | 'contentIndex'>[] = scripts.filter(b => /\s(?:name\s*=\s*['"]json['"]|type\s*=\s*['"]application\/json5?['"])/.test(b.attrs));
-  const code = scripts.filter(b => !config.includes(b) && !/\s(?:name|type)\s*=/.test(b.attrs));
-  // Mask scripts, styles and comments without moving a single source offset.
-  const blank = (s: string) => ' '.repeat(s.length);
-  let cursor = 0;
-  let markup = '';
-  for (const b of blocks) {
-    markup += source.slice(cursor, b.index) + ' '.repeat(b.end - b.index);
-    cursor = b.end;
-  }
-  markup = (markup + source.slice(cursor)).replace(/<!--[\s\S]*?(?:-->|$)/g, blank);
-  markup = markup.replace(/<json(\s[^>]*)?>([\s\S]*?)<\/json\s*>/g, (full, attrs = '', content, index) => {
-    config.push({ attrs, content, contentIndex: index + 6 + attrs.length });
-    return blank(full);
-  });
-  const conditional = /<!--\s*#(?:if|else|elif|endif)/.test(source);
-  const plain = (attrs: string) => !/\s(?:src|mode|env)\s*=/.test(attrs);
+  // Configuration and template links depend on the selected build and
+  // package mounts. Only the project resolver declares them.
+  const code = scripts.filter(b => !/\s(?:name|type)\s*=/.test(b.attrs));
   // Each block retains its physical coordinates, including when two
   // platforms declare the same method. Resolution selects active bindings.
   for (const script of code) {
@@ -142,22 +127,6 @@ export function extractMpx(filePath: string, source: string): ExtractionResult {
     foldScriptResult(parsed, { filePath, componentNodeId: owner.id, lineOffset: 0,
       language: 'mpx', perInstance: false }, result);
   }
-  const settings = config[0];
-  if (!conditional && config.length === 1 && settings?.content && plain(settings.attrs)) {
-    const configStart = settings.contentIndex!;
-    const data = mpxConfig(settings.content, /\sname\s*=/.test(settings.attrs));
-    function declare(kind: 'route' | 'property', key: string, path: string, offset: number) {
-      const i = configStart + offset;
-      const qualifiedName = filePath + (kind === 'route' ? '::pages::' : '::usingComponents::') + key;
-      const node: Node = { ...file, id: generateNodeId(filePath, kind, qualifiedName, line(i)), kind, name: key,
-        qualifiedName, signature: path, startLine: line(i), endLine: line(i), startColumn: col(i), endColumn: col(i) + path.length + 2 };
-      result.nodes.push(node);
-      result.edges.push({ source: owner.id, target: node.id, kind: 'contains' });
-    }
-    for (const page of data.pages) declare('route', '/' + page.path.replace(/^(?:\.\/|\/)/, '').replace(/\.mpx$/, ''), page.path, page.offset);
-    for (const entry of data.components) declare('property', entry.name, entry.path, entry.offset);
-  }
-
   result.durationMs = Date.now() - start;
   return result;
 }
