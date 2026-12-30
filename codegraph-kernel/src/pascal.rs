@@ -1233,7 +1233,7 @@ impl<'t> Walker<'t> {
                 let module_name = self.first_named(node, "moduleName");
                 let name = module_name.map(|m| self.text(m).to_string()).unwrap_or_default();
                 let name = if name.is_empty() {
-                    let base = self.file_path.rsplit(['/', '\\']).next().unwrap_or(self.file_path);
+                    let base = crate::jspath::basename_utf8(self.file_path);
                     // `.replace(/\.[^.]+$/, '')`
                     match base.rfind('.') {
                         Some(dot) if dot + 1 < base.len() => base[..dot].to_string(),

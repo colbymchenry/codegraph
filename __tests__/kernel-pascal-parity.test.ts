@@ -45,6 +45,7 @@ import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { tryKernelExtract, tryKernelExtractRaw, getKernel, decodeExtractBuffers, kernelRoutes, resetKernelForTests } from '../src/extraction/kernel';
 import { EXTRACTORS } from '../src/extraction/languages';
+import { generateNodeId } from '../src/extraction/tree-sitter-helpers';
 import type { ExtractionResult } from '../src/types';
 
 const KERNEL_PATH = path.join(
@@ -229,6 +230,31 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
     // The stray block at the end is read as a block of the file's.
     expect(refNames(include)).toContain('Inner.Go');
     assertParity('src/TortureInclude.inc', crlf(fixture('TortureInclude.inc')), 3);
+  });
+
+  // A backslash separates path components on Windows and is part of a filename on Unix.
+  const backslashPath = 'a\\b.pas';
+  const fallbackName = process.platform === 'win32' ? 'b' : 'a\\b';
+  it.each([
+    { filePath: backslashPath, source: 'unit; interface implementation end.', name: fallbackName },
+    { filePath: backslashPath, source: 'program; begin end.', name: fallbackName },
+    { filePath: backslashPath, source: 'library; begin end.', name: fallbackName },
+    { filePath: 'src/Normal.pas', source: 'program; begin end.', name: 'Normal' },
+    { filePath: backslashPath, source: 'unit Declared; interface implementation end.', name: 'Declared' },
+  ])('uses the correct module name and ID for $filePath with "$source"', ({ filePath, source, name }) => {
+    const modules = (result: ExtractionResult) =>
+      result.nodes.filter((n) => n.kind === 'module').map(({ name, id }) => ({ name, id }));
+    const expected = [{ name, id: generateNodeId(filePath, 'module', name, 1) }];
+
+    process.env.CODEGRAPH_KERNEL = '0';
+    const viaWasm = extractFromSource(filePath, source, 'pascal');
+    expect(modules(viaWasm), 'WASM module').toEqual(expected);
+
+    delete process.env.CODEGRAPH_KERNEL;
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    const viaKernel = tryKernelExtract(filePath, source, 'pascal');
+    expect(viaKernel, 'native extraction').not.toBeNull();
+    expect(modules(viaKernel!), 'native module').toEqual(expected);
   });
 
   it('a Delphi form never reaches the Pascal walker: the kernel reads it as a form, on either entry point', () => {
