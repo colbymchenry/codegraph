@@ -73,6 +73,32 @@ const HTML_TAG_NODES = new Set([
   'element', 'script_element', 'style_element', 'start_tag', 'self_closing_tag', 'end_tag',
 ]);
 
+// The grammar can attach </#...#> to a void element instead of the
+// enclosing dynamic tag. Only a real container blocks that outer pairing.
+const HTML_VOID_NAMES = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr',
+]);
+
+// Only a name beginning with # can start a dynamic pair. Skip the
+// extra wasm child lookups for <letter...> outside such a pair. Leave
+// whitespace, non-ASCII and unusual openings to the parsed tag.
+function startsWithStaticName(element: SyntaxNode, text: string): boolean {
+  const start = element.startIndex;
+  const first = text.charCodeAt(start + 1);
+  return text[start] === '<' && ((first >= 65 && first <= 90) || (first >= 97 && first <= 122));
+}
+
+function elementKind(element: SyntaxNode, text: string): 'dynamic' | 'void' | 'other' {
+  const tag = element.namedChild(0);
+  const name = tag?.namedChild(0);
+  if (tag?.type !== 'start_tag' || name?.type !== 'tag_name') return 'other';
+  if (name.namedChildCount && text[name.startIndex] === '#') return 'dynamic';
+  if (name.endIndex - name.startIndex > 6) return 'other';
+  const raw = text.slice(name.startIndex, name.endIndex);
+  // HTML folds ASCII case only. Unicode lowercasing also maps K to k.
+  return /^[A-Za-z]+$/.test(raw) && HTML_VOID_NAMES.has(raw.toLowerCase()) ? 'void' : 'other';
+}
+
 /** Only enter subtrees with errors. A lost script close and a split dynamic
  * end tag both need the grammar to see a shorter token on its next parse. */
 function tagErrors(root: SyntaxNode, text: string): TagErrors {
@@ -81,7 +107,7 @@ function tagErrors(root: SyntaxNode, text: string): TagErrors {
   // quotes cannot rescan a suffix once per damaged closing tag.
   let pending = -1;
   let dynamicOpens = 0;
-  const outerOpens: number[] = [];
+  const outerOpens: { count: number; barrier: boolean }[] = [];
   const tagStarts: number[] = [];
   let firstHtmlTag = Infinity;
   function finishTail(limit: number): void {
@@ -129,10 +155,12 @@ function tagErrors(root: SyntaxNode, text: string): TagErrors {
       }
     }
     if (node.hasError && cursor.gotoFirstChild()) {
-      // An outer opener cannot authorize a repair inside a nested element.
       if (node.type === 'element') {
-        outerOpens.push(dynamicOpens);
-        dynamicOpens = 0;
+        // A void element can take the close of a dynamic parent, shifting
+        // any further dynamic closes outward by one level.
+        const barrier = elementKind(node, text) === 'other';
+        outerOpens.push({ count: dynamicOpens, barrier });
+        if (barrier) dynamicOpens = 0;
       }
       parents.push(node.type);
       continue;
@@ -143,7 +171,10 @@ function tagErrors(root: SyntaxNode, text: string): TagErrors {
         finishTail(text.length);
         return found;
       }
-      if (parents.pop() === 'element') dynamicOpens = outerOpens.pop()!;
+      if (parents.pop() === 'element') {
+        const { count, barrier } = outerOpens.pop()!;
+        dynamicOpens = barrier ? count : Math.min(count, dynamicOpens);
+      }
     }
   }
 }
@@ -203,6 +234,8 @@ export class CfmlExtractor {
   private errors: ExtractionError[] = [];
   private tagExpressions: TagExpression[] = [];
   private tagNameExpressions: TagExpression[] = [];
+  /** Unpaired dynamic starts in this walk. A real HTML container is a barrier. */
+  private dynamicStarts: (SyntaxNode | null)[] = [];
   private extractGrammar: ExtractGrammar;
   /**
    * `<cfscript>` bodies the tag grammar could not close, blanked for its parse
@@ -426,6 +459,7 @@ export class CfmlExtractor {
     this.errors = [...warnings];
     this.tagExpressions = [];
     this.tagNameExpressions = [];
+    this.dynamicStarts.length = 0;
     this.overrunScriptBodies = [];
   }
 
@@ -756,10 +790,16 @@ export class CfmlExtractor {
    * methods scoped under the component.
    */
   private delegateNestedTags(node: SyntaxNode, containerId: string, parentClassName?: string, declScope = false, hashContext = false): void {
+    const parentType = node.type;
+    const depth = this.dynamicStarts.length;
+    if (parentType === 'element' && (depth > 0 || !startsWithStaticName(node, this.tagText))) {
+      const kind = elementKind(node, this.tagText);
+      if (kind !== 'void') this.dynamicStarts.push(kind === 'dynamic' ? node.namedChild(0) : null);
+    }
     for (const child of node.namedChildren) {
       if (!child) continue;
       if (child.type === 'end_tag') {
-        if (node.type !== 'element') continue;
+        if (parentType !== 'element') continue;
         const close = child.namedChild(0);
         if (close?.type !== 'tag_name') continue;
         // A parsed hash_expression is live even when recovery lost the output setting.
@@ -768,7 +808,10 @@ export class CfmlExtractor {
         if (opaque && !hashContext) continue;
         const text = this.source.slice(close.startIndex, close.endIndex);
         if (opaque && !text.includes('#')) continue;
-        const startTag = node.namedChild(0);
+        // Use each opener once, even if the parser put this closing
+        // expression on a void child and left its parent implicitly closed.
+        const startTag = !opaque && text.startsWith('#') && this.dynamicStarts.at(-1)
+          ? this.dynamicStarts.pop() : node.namedChild(0);
         const open = startTag?.namedChild(0);
         if (!startTag || !open) continue;
         if (!opaque && this.source[close.endIndex] === '#' && this.tagText[close.endIndex] === ' ') {
@@ -785,8 +828,9 @@ export class CfmlExtractor {
           continue;
         }
       }
-      this.visitTag(child, node.type, containerId, parentClassName, declScope, hashContext);
+      this.visitTag(child, parentType, containerId, parentClassName, declScope, hashContext);
     }
+    if (this.dynamicStarts.length > depth) this.dynamicStarts.length = depth;
   }
 
   /** HTML pairs names ignoring case, but case inside an expression can change its value. */
