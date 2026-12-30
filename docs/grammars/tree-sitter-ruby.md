@@ -3,20 +3,21 @@
 The kernel's vendored C (`codegraph-kernel/grammars/ruby/`) is the `src/` of the
 [tree-sitter/tree-sitter-ruby](https://github.com/tree-sitter/tree-sitter-ruby) (MIT) **0.23.1
 crates.io tarball** (tag `v0.23.1`, commit `71bd32fb7607035768799732addba884a37a6210`). The
-six scanner changes are recorded in `tree-sitter-ruby.patch`. The first is upstream's
+seven scanner changes are recorded in `tree-sitter-ruby.patch`. The first is upstream's
 heredoc serialization fix at commit
 [`ad907a69da0c8a4f7a943a7fe012712208da6dee`](https://github.com/tree-sitter/tree-sitter-ruby/commit/ad907a69da0c8a4f7a943a7fe012712208da6dee)
 (2026-03-10). The second fixes Unicode heredoc end words. The third reads nested heredocs
 in the order Ruby processes their bodies. The fourth matches leading spaces
 and tabs in plain quoted end markers. The fifth preserves interpolations after
-literal hashes. The sixth recognizes empty quoted markers. `LICENSE` is upstream's from
+literal hashes. The sixth recognizes empty quoted markers. The seventh checks
+oversized Unicode markers with bounded lookahead. `LICENSE` is upstream's from
 the same commit. `src/extraction/wasm/tree-sitter-ruby.wasm` uses the same scanner as the
 native kernel.
 
 | file | upstream sha256 (the 0.23.1 tarball) | as vendored |
 |---|---|---|
 | `src/parser.c` | `4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15` | unchanged |
-| `src/scanner.c` | `e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58` | `3cdabc1c4fe74b45cef266635f59eddb249f95fd2b84724d4698a4da29649eff` |
+| `src/scanner.c` | `e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58` | `45a1a8aa17c01b98be4f02659e058707817d025775c6ad7b65f05f3b81ffa4cd` |
 | `src/tree_sitter/alloc.h` | `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea` | unchanged |
 | `src/tree_sitter/array.h` | `4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1` | unchanged |
 | `src/tree_sitter/parser.h` | `a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a` | unchanged |
@@ -54,7 +55,7 @@ did (two in 41,618).
 
 Upstream's fix writes and reads the length as a `uint32_t` (`memcpy`, four bytes) and widens the
 room test to `size + 3 + sizeof(uint32_t) + word.size`. With a single open heredoc and no
-other literal state, a word of at most 1,014 bytes round-trips. From 1,015 bytes,
+other literal state, a word of at most 1,014 bytes round-trips. From 1,015 ASCII bytes,
 `serialize` returns 0 and the state restores as empty. The `memcpy` is alignment-safe
 on every target and the state stays within `TREE_SITTER_SERIALIZATION_BUFFER_SIZE`.
 
@@ -96,12 +97,28 @@ existing 1,024-byte scanner state limit and the 1,014-byte capacity for a lone A
 marker still apply. The C library's `iswalnum` still decides which characters can
 appear in a bare end word.
 
-When the queue contains a Unicode end word and does not fit in the saved state,
-the scanner keeps the remaining heredoc body opaque through EOF. This can hide
-later code in the same file. It prevents text inside a heredoc from being indexed
-as Ruby code.
-The scanner before Unicode matching also missed the later method in all 20
-checked over-capacity Unicode cases that contained one.
+## Oversized Unicode markers
+
+For a standalone heredoc with a quoted Unicode marker longer than 1,014 UTF-8
+bytes, the scanner can check the body while it still holds the entire word.
+This works with single quotes, double quotes and backticks. The closing quote
+must immediately precede LF or CRLF. The scanner marks the end of the opener,
+then compares each candidate line with the complete word, allowing indentation
+for `<<-` and `<<~`. A match must reach LF, CRLF or EOF.
+
+On success the scanner saves two counts of Unicode code points with the
+body state. The first spans the content from the opener's newline to the
+start of the marker. The second spans the marker itself. The scanner uses
+these counts to emit separate content and end tokens. Tree-sitter records
+the lookahead on the opener, so an edit in that span forces a new check.
+
+Each attempt advances at most 16 times the word's UTF-8 byte length in code
+points, capped at 1,048,576. This includes indentation, line endings and
+failed candidates. The scanner stops on a hash or backslash in an
+interpolating body. It skips this check for a possible binary operator,
+an enclosing literal, a queue of heredocs or a word containing CR or LF.
+If the scanner cannot verify a complete end, the remaining body stays opaque
+through EOF. This can hide later methods but keeps body text out of the index.
 
 ## Nested heredocs
 
@@ -155,7 +172,7 @@ their earlier behavior, including the ambiguity of `out <<"ABC"` when
 
 The saved state records an empty word with a normal heredoc entry and
 a zero byte length. The separate zero-count state for oversized Unicode
-markers still keeps the rest of the body opaque through EOF.
+markers carries the two spans only when an exact end was verified.
 
 ## Building it
 
@@ -177,8 +194,8 @@ cp src/parser.c src/scanner.c path/to/codegraph/codegraph-kernel/grammars/ruby/
 cp src/tree_sitter/*.h path/to/codegraph/codegraph-kernel/grammars/ruby/tree_sitter/
 ```
 
-Two builds produce the same 2,110,173 bytes with sha256
-`d1a9803dc6fa58d82a676242cefeb7889c06ec53dc61d8dc3b5ef8b7ea6c0208`. The earlier build,
+Two builds produce the same 2,111,581 bytes with sha256
+`50499994b8b4343c305a920e007ecc010b5ff6bad5638a1aa8d04cf27087190a`. The earlier build,
 with the serialization overflow fix alone, reproduces as
 `9d3e452753d7767495a48fd464fc73660268f725c901c21866acf9d8304ee3c0` (2,106,313 bytes).
 The parser tables come from the same ABI 14 `parser.c` with 5,989 states. A reproducible
@@ -198,7 +215,9 @@ made with a different one.
   still extract; the native tree must be the wasm tree, and the two extractions equal.
 - `__tests__/ruby-heredoc-accented-word.test.ts` checks Unicode quotes, indentation,
   interpolation, continuations, partial and repeated markers, whitespace inside and
-  after markers, LF and CRLF, and a marker at the size limit. It checks exact lines
+  after markers, LF and CRLF, and markers at and beyond the size limit.
+  It covers a changed terminator on an incremental parse, near misses and
+  the fallback when lookahead runs out. It checks exact lines
   for the method after the heredoc and compares native and wasm trees and extraction.
 - `__tests__/ruby-heredoc-nested.test.ts` checks child and sibling order, continued
   lines in literals and expressions, binary shifts and rescue modifiers, a bare

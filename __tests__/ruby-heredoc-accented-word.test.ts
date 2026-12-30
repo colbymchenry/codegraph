@@ -248,12 +248,35 @@ const MATCHES: Record<string, string> = {
   '1,014 mixed UTF-8 bytes': heredoc("'" + 'A'.repeat(1008) + "é😀'", 'A'.repeat(1008) + 'é😀'),
 };
 
+const LONG_WORD = '😀'.repeat(254);
+MATCHES['oversized Unicode marker with indentation'] = heredoc(
+  '~"' + LONG_WORD + '"', LONG_WORD + '\rmore\ndef decoy; end\n  ' + LONG_WORD, '  '
+);
+MATCHES['oversized Unicode marker with a literal backslash'] = heredoc(
+  "'" + LONG_WORD + "'", '\\\n' + LONG_WORD
+);
+
 const OVERSIZED: Record<string, string> = {};
 for (const { name, word } of [{ name: 'two-byte', word: 'ü'.repeat(508) }, { name: 'four-byte', word: '😀'.repeat(254) }]) {
   OVERSIZED['resume: over-capacity ' + name + ' marker'] = heredoc("'" + word + "'", word)
     .replace('body line', 'def decoy; end')
     .replace('def after\n  helper(1)\nend\n', '');
 }
+
+// An exact end has to be verified before exposing anything after it.
+OVERSIZED['oversized Unicode marker with only a near miss'] = heredoc("'" + LONG_WORD + "'", LONG_WORD + 'x');
+OVERSIZED['oversized Unicode marker beyond the lookahead budget'] = heredoc(
+  "'" + LONG_WORD + "'", 'x'.repeat(16 * 1016) + '\n' + LONG_WORD
+);
+OVERSIZED['oversized Unicode marker after an escaped newline'] = heredoc(
+  '"' + LONG_WORD + '"', '\\\n' + LONG_WORD
+);
+OVERSIZED['oversized Unicode marker in an ambiguous append'] = heredoc(
+  '"' + LONG_WORD + '"', LONG_WORD
+).replace('x = <<', 'out <<');
+OVERSIZED['oversized Unicode marker before a queued body'] = heredoc(
+  "'" + LONG_WORD + "', <<'NEXT']", LONG_WORD + '\ndef decoy; end\nNEXT'
+).replace('x = <<', 'x = [<<');
 
 const MISSES: Record<string, string> = {
   "<<'é' never closed": heredoc("'é'", null),
@@ -469,6 +492,66 @@ describe('quoted Ruby heredoc end words', () => {
       }
     });
   }
+
+  for (const [name, prefix] of [
+    ['repeated', 'ü'.repeat(507)],
+    ['varied', Array.from({ length: 1024 }, (_, i) => String.fromCharCode(0x4e00 + (i * 7919) % 0x5000)).join('')],
+  ] as const) {
+    const word = prefix + 'é';
+    const text = heredoc("'" + word + "'", [
+      prefix,
+      'def truncated; end',
+      prefix + 'è',
+      'def mismatched; end',
+      word + 'x',
+      'def extended; end',
+      word,
+    ].join('\n'));
+    for (const [ending, source] of [['LF', text], ['CRLF', crlf(text)]] as const) {
+      it(`closes an oversized Unicode marker only at the exact match (${name}, ${ending})`, () => {
+        const tree = parseWithinBudget(getParser('ruby')!, source, BUDGET_MS)!;
+        try {
+          expect(tree.rootNode.hasError).toBe(false);
+          const ends = tree.rootNode.descendantsOfType('heredoc_end');
+          expect(ends.map((node) => [node.startPosition.row + 1, node.text])).toEqual([[12, word]]);
+        } finally {
+          tree.delete();
+        }
+        if (kernelBuilt) expect(assertKernelHolds(name, source)).toBe('read');
+        expect(methods(viaReference(source))).toEqual([
+          { name: 'before', startLine: 1, endLine: 3 },
+          { name: 'after', startLine: 13, endLine: 15 },
+        ]);
+      });
+    }
+  }
+
+  it('rechecks an oversized Unicode marker when an edit changes the first matching line', () => {
+    const parser = getParser('ruby')!;
+    const word = LONG_WORD + 'é';
+    const text = heredoc("'" + word + "'", word + '\ndef decoy; end\n' + word);
+    const index = text.indexOf('é\ndef decoy');
+    const tree = parseWithinBudget(parser, text, BUDGET_MS)!;
+    try {
+      expect(tree.rootNode.descendantsOfType('heredoc_end').map((node) => node.startPosition.row + 1)).toEqual([6]);
+      const column = LONG_WORD.length;
+      tree.edit({
+        startIndex: index, oldEndIndex: index + 1, newEndIndex: index + 1,
+        startPosition: { row: 5, column },
+        oldEndPosition: { row: 5, column: column + 1 },
+        newEndPosition: { row: 5, column: column + 1 },
+      });
+      const edited = parser.parse(text.slice(0, index) + 'è' + text.slice(index + 1), tree)!;
+      try {
+        expect(edited.rootNode.descendantsOfType('heredoc_end').map((node) => node.startPosition.row + 1)).toEqual([8]);
+      } finally {
+        edited.delete();
+      }
+    } finally {
+      tree.delete();
+    }
+  });
+
   for (const [name, text] of Object.entries({ ...MISSES, ...OVERSIZED })) {
     it(`leaves ${name} open`, () => {
       for (const source of [text, crlf(text)]) {
