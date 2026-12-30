@@ -2031,8 +2031,13 @@ export class ReferenceResolver {
   }
 
   private resolveOneIn(ref: UnresolvedRef): ResolvedRef | null {
-    // What an F# name means, F#'s own rules of lookup say: no strategy below guesses at it.
+    // What an F# name means, and which F# declaration a C# or Razor one does, F#'s and C#'s own
+    // rules of lookup say. No strategy below guesses at the one, or takes an F# declaration for the other.
     if (isFsharpName(ref, this.context)) return matchFsharpReference(ref, this.context);
+    for (const { fromOtherLanguages } of this.context.fsharpRules ?? []) {
+      const intoFsharp = fromOtherLanguages?.meant(ref, this.context);
+      if (intoFsharp) return intoFsharp;
+    }
     if (ref.referenceKind === 'function_ref' && ref.language === 'rust' && ref.referenceName.includes('::')) {
       return this.resolveRustPathValue(ref);
     }

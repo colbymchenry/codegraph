@@ -7,3 +7,4 @@ export { unitsOfMeasure } from './units-of-measure';
 export { equalityAndComparison } from './equality-and-comparison';
 export { insertedConversions } from './inserted-conversions';
 export { memberConstraints } from './member-constraints';
+export { referencesFromCsharp } from './references-from-csharp';
