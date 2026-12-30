@@ -245,14 +245,14 @@
 +        bytes[1] = 0x80 | ((character >> 6) & 0x3f);
 +        bytes[2] = 0x80 | (character & 0x3f);
 +        return 3;
-     }
++    }
 +    bytes[0] = 0xf0 | (character >> 18);
 +    bytes[1] = 0x80 | ((character >> 12) & 0x3f);
 +    bytes[2] = 0x80 | ((character >> 6) & 0x3f);
 +    bytes[3] = 0x80 | (character & 0x3f);
 +    return 4;
- }
-
++}
++
 +static inline void append_heredoc_character(HeredocWord *word, uint32_t character) {
 +    if (character <= 0x7f) {
 +        array_push(word, character);
@@ -260,9 +260,9 @@
 +        uint8_t bytes[4];
 +        size_t length = encode_heredoc_character(character, bytes);
 +        array_extend(word, length, bytes);
-+    }
-+}
-+
+     }
+ }
+
 +// Return the number of marker bytes matched by one lookahead character.
 +static inline size_t match_heredoc_character(const HeredocWord *word, size_t position, uint32_t character) {
 +    const uint8_t *suffix = word->contents + position;
@@ -302,7 +302,7 @@
                      advance(lexer);
                  }
              }
-@@ -664,32 +799,183 @@
+@@ -664,32 +799,179 @@
      return false;
  }
 
@@ -356,15 +356,11 @@
 +    }
 +}
 +
-+static inline bool scan_heredoc_indentation(const Heredoc *heredoc, TSLexer *lexer) {
-+    bool can_close = true;
++static inline void scan_heredoc_indentation(TSLexer *lexer) {
 +    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
-+           (heredoc->indent &&
-+            (lexer->lookahead == '\r' || lexer->lookahead == '\v' || lexer->lookahead == '\f'))) {
++           lexer->lookahead == '\r' || lexer->lookahead == '\v' || lexer->lookahead == '\f') {
 +        advance(lexer);
-+        can_close = heredoc->indent;
 +    }
-+    return can_close;
 +}
 +
 +static inline bool scan_complete_heredoc_word(const HeredocWord *word, TSLexer *lexer, size_t pos) {
@@ -493,7 +489,7 @@
          }
 
          if (lexer->eof(lexer)) {
-@@ -698,20 +984,58 @@
+@@ -698,20 +980,58 @@
                  lexer->result_symbol = HEREDOC_CONTENT;
              } else {
                  array_delete(&heredoc->word);
@@ -555,7 +551,7 @@
                  if (has_content) {
                      lexer->result_symbol = HEREDOC_CONTENT;
                      return true;
-@@ -722,33 +1046,27 @@
+@@ -722,33 +1042,29 @@
              if (heredoc->allows_interpolation && lexer->lookahead == '#') {
                  lexer->mark_end(lexer);
                  advance(lexer);
@@ -589,19 +585,20 @@
 +            } else if (lexer->lookahead == '\n') {
 +                advance(lexer);
                  has_content = true;
--                look_for_heredoc_end = true;
++                start_heredoc_line(heredoc, lexer, false);
++                // Leading whitespace can be part of a plain quoted marker.
++                if (heredoc->indent) scan_heredoc_indentation(lexer);
+                 look_for_heredoc_end = true;
 -                while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
 -                    advance(lexer);
 -                    if (!heredoc->end_word_indentation_allowed) {
 -                        look_for_heredoc_end = false;
 -                    }
 -                }
-+                start_heredoc_line(heredoc, lexer, false);
-+                look_for_heredoc_end = scan_heredoc_indentation(heredoc, lexer);
                  lexer->mark_end(lexer);
              } else {
                  has_content = true;
-@@ -759,12 +1077,21 @@
+@@ -759,12 +1075,21 @@
      }
  }
 
@@ -624,7 +621,7 @@
          if (stop_on_space && iswspace(lexer->lookahead)) {
              if (has_content) {
                  lexer->mark_end(lexer);
-@@ -817,10 +1144,18 @@
+@@ -817,10 +1142,18 @@
                      lexer->result_symbol = STRING_CONTENT;
                      return true;
                  }
@@ -644,7 +641,7 @@
 
          } else if (lexer->eof(lexer)) {
              advance(lexer);
-@@ -840,10 +1175,10 @@
+@@ -840,10 +1173,10 @@
      // Contents of literals, which match any character except for some close delimiter
      if (!valid_symbols[STRING_START]) {
          if ((valid_symbols[STRING_CONTENT] || valid_symbols[STRING_END]) && scanner->literal_stack.size > 0) {
@@ -657,7 +654,7 @@
          }
      }
 
-@@ -1051,8 +1386,8 @@
+@@ -1051,8 +1384,8 @@
 
              Heredoc heredoc = {0};
              if (lexer->lookahead == '-' || lexer->lookahead == '~') {
@@ -667,7 +664,7 @@
              }
 
              scan_heredoc_word(lexer, &heredoc);
-@@ -1060,7 +1395,7 @@
+@@ -1060,7 +1393,7 @@
                  array_delete(&heredoc.word);
                  return false;
              }
