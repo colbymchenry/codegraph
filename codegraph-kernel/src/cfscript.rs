@@ -385,11 +385,16 @@ struct Extra {
     is_static: Option<bool>,
 }
 
-/// Recovered tag names need the same balanced groups as queries, so
-/// #wrap(#inner()#)# stays one expression. Opaque names keep the flat scan.
-pub(crate) fn interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(text: &[T], tag_starts: Option<&[usize]>) -> impl Iterator<Item = Range<usize>> {
+/// Prefixed names and recovered closing names need the same
+/// balanced groups as queries, so #wrap(#inner()#)# stays one expression.
+pub(crate) fn interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
+    text: &[T],
+    tag_starts: Option<&[usize]>,
+    prefixed_name: bool,
+) -> impl Iterator<Item = Range<usize>> {
     let mut comments = Vec::new();
-    scan_interpolation_ranges(text, tag_starts.is_some().then_some(&mut comments), None, false, None, tag_starts).into_iter().map(|(range, _)| range)
+    let grouped = prefixed_name || tag_starts.is_some();
+    scan_interpolation_ranges(text, grouped.then_some(&mut comments), None, false, None, tag_starts).into_iter().map(|(range, _)| range)
 }
 
 /// The grammar pairs hashes and quotes even in comments. Shield these

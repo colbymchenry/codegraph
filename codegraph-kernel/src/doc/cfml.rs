@@ -287,13 +287,110 @@ fn parser_for(language: &str) -> Result<ts::Parser, String> {
 /// End of an uninterrupted run of #expressions# before any attributes.
 fn adjacent_hashes(text: &[u16], start: usize, limit: usize, tag_starts: &[usize]) -> usize {
     let mut end = start;
-    for span in interpolation_ranges(&text[start..limit], Some(tag_starts)) {
+    for span in interpolation_ranges(&text[start..limit], Some(tag_starts), false) {
         if start + span.start != end + 1 {
             break;
         }
         end = start + span.end + 1;
     }
     end
+}
+
+/// The scanner stops at the first inner hash of x-#wrap(#inner()#)#.
+/// A damaged parse can swallow the closing name and the following methods.
+/// Hide inner hashes on both sides for one tentative parse. A name fits
+/// in 64 characters plus a final #, at most 130 UTF-16 units.
+fn mask_prefixed_names(source: &[u16], masked: &mut [u16]) -> (HashMap<usize, usize>, Vec<std::ops::Range<usize>>) {
+    let mut names = HashMap::new();
+    let mut checks = Vec::new();
+    let hash = b'#' as u16;
+    if !source.contains(&hash) {
+        return (names, checks);
+    }
+    let name_char = |u| is_word(u) || u == b':' as u16 || u == b'-' as u16;
+    for (at, &unit) in source.iter().enumerate() {
+        if unit != b'<' as u16 {
+            continue;
+        }
+        let start = at + if source.get(at + 1) == Some(&(b'/' as u16)) { 2 } else { 1 };
+        let rest = &source[start..source.len().min(start + 130)];
+        if !rest.first().copied().is_some_and(name_char) || rest.get(..2).is_some_and(|p| eq_ascii_ci(p, "cf")) {
+            continue;
+        }
+        let mut end = 1;
+        while end < 63 && rest.get(end).is_some_and(|&u| name_char(u) || u == b'.' as u16) {
+            end += 1;
+        }
+        if rest.get(end) != Some(&hash) {
+            continue;
+        }
+        let limit = rest.iter().position(|&u| matches!(u, 0x3c | 0x3e | 0x0d | 0x0a)).unwrap_or(rest.len());
+        let name = &rest[..limit];
+        let mut changed = false;
+        let first = checks.len();
+        for span in interpolation_ranges(name, None, true) {
+            if span.start != end + 1 {
+                break;
+            }
+            checks.push(start + span.start..start + span.end);
+            for unit in &mut masked[start + span.start..start + span.end] {
+                if *unit == hash {
+                    *unit = b' ' as u16;
+                    changed = true;
+                }
+            }
+            end = span.end + 1;
+            while name.get(end).copied().is_some_and(name_char) {
+                end += 1;
+            }
+        }
+        if changed {
+            names.insert(start, start + end);
+        } else {
+            checks.truncate(first);
+        }
+    }
+    (names, checks)
+}
+
+/// Confirm every edit in a complete self-closing element or an explicit
+/// pair. Reject strings, comments, broken tags and mismatched names.
+fn confirmed_prefixed_names(root: ts::Node, names: &HashMap<usize, usize>, source: &[u16]) -> bool {
+    if root.has_error() {
+        return false;
+    }
+    let edited = |node: &ts::Node| node.kind() == "tag_name" && names.get(&si(*node)) == Some(&ei(*node));
+    let count = |element: ts::Node| {
+        let Some(first) = element.named_child(0) else { return 0 };
+        let Some(open) = first.named_child(0).filter(edited) else { return 0 };
+        if first.kind() == "self_closing_tag" {
+            return 1;
+        }
+        let last = element.named_child(element.named_child_count() - 1);
+        let Some(last) = last.filter(|n| n.kind() == "end_tag") else { return 0 };
+        let Some(close) = last.named_child(0).filter(edited) else { return 0 };
+        let fold = |&u: &u16| if u < 128 { (u as u8).to_ascii_uppercase() as u16 } else { u };
+        if first.kind() == "start_tag" && source[si(open)..ei(open)].iter().map(fold).eq(source[si(close)..ei(close)].iter().map(fold)) {
+            2
+        } else {
+            0
+        }
+    };
+    let mut confirmed = 0;
+    let mut cursor = root.walk();
+    loop {
+        if cursor.node().kind() == "element" {
+            confirmed += count(cursor.node());
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return confirmed == names.len();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -366,7 +463,7 @@ fn tag_errors(root: ts::Node, text: &[u16]) -> TagErrors {
             // After a missing #, a quote or comment marker in ordinary text
             // can hide markup. Check the proposed code before erasing it.
             if html.is_some_and(|at| at < tail) || tags.first().is_some_and(|&at| at < tail - start) {
-                for span in interpolation_ranges(&text[start..tail], Some(&[])) {
+                for span in interpolation_ranges(&text[start..tail], Some(&[]), false) {
                     found.checks.push((start, start + span.start..start + span.end));
                 }
             }
@@ -544,7 +641,18 @@ impl<'a> Walk<'a> {
     /// `extractTagBased`.
     fn run(mut self) -> Result<Values, String> {
         let mut parser = parser_for("cfml")?;
-        let mut tree = parse_units(&mut parser, self.text.units(), "the tag text")?;
+        let (names, checks) = mask_prefixed_names(self.text.units(), &mut self.tag_text);
+        let mut tree = parse_units(&mut parser, &self.tag_text, "the tag text")?;
+        // Opaque tokens can hide a malformed adjacent expression. Validate
+        // all spans in changed names together under the document deadline.
+        if !names.is_empty() && (!confirmed_prefixed_names(tree.root_node(), &names, self.text.units())
+            || !self.valid_tag_name_expressions(checks.into_iter())?.into_iter().all(|ok| ok))
+        {
+            drop(tree);
+            self.tag_text.copy_from_slice(self.text.units());
+            tree = parse_units(&mut parser, &self.tag_text, "the original tag text")?;
+        }
+        drop(names);
         loop {
             let mut warnings = Vec::new();
             if tree.root_node().has_error() {
@@ -999,12 +1107,14 @@ impl<'a> Walk<'a> {
         if open.is_none() && !text.contains(&(b'#' as u16)) {
             return;
         }
+        // Group nested hashes in both prefixed names before comparing them.
+        // Recovered closing names keep the grouping used to find their tail.
+        let prefixed_name = end == ei(node) && &self.tag_text[start..end] != text;
+        let tag_starts = (end > ei(node)).then_some(&[] as &[usize]);
         let opening = open.map(|range| &self.text.units()[range]).unwrap_or_default();
-        // Compare recovered names with the same grouping used to find the tail.
-        let grouped = (end > ei(node)).then_some(&[] as &[usize]);
-        let mut previous = interpolation_ranges(opening, grouped);
+        let mut previous = interpolation_ranges(opening, tag_starts, prefixed_name);
         let (mut line, mut column, mut pos) = (row(node), col(node), 0);
-        for span in interpolation_ranges(text, grouped) {
+        for span in interpolation_ranges(text, tag_starts, prefixed_name) {
             for &unit in &text[pos..span.start] {
                 if unit == b'\n' as u16 {
                     line += 1;
@@ -1017,7 +1127,9 @@ impl<'a> Walk<'a> {
             if previous.next().is_some_and(|pair| opening[pair] == text[span.clone()]) {
                 continue;
             }
-            self.tag_name_exprs.push(TagExpr {
+            // Masked names were already validated together before the tag walk.
+            let expressions = if prefixed_name { &mut self.exprs } else { &mut self.tag_name_exprs };
+            expressions.push(TagExpr {
                 start: start + span.start,
                 end: start + span.end,
                 row: line,

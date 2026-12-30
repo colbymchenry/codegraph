@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- ColdFusion components keep their methods and calls when a prefixed tag name contains a nested interpolation.
 - `codegraph sync` waits briefly when an MCP server is updating the same project, so it can finish without a manual retry.
 - If an earlier setup left an incomplete database, `codegraph init` now explains how to recover instead of suggesting a sync.
 - When you run CodeGraph’s tests in a debug build, the Rust lookup check no longer reports a slowdown just because it had more lines to search.
