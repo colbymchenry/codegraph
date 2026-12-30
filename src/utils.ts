@@ -571,6 +571,11 @@ export class FileLock {
     }
   }
 
+  /** Check whether the lock appears held, without acquiring or clearing it. */
+  isHeld(): boolean {
+    return this.readHolder().state === 'held';
+  }
+
   /** Null once the lock is ours; otherwise what kept us out. */
   private tryAcquire(depth: number): LockHolder | null {
     if (this.create()) return this.taken();
