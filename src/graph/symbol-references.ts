@@ -150,6 +150,7 @@ const SYNTAX: Partial<Record<string, Syntax>> = {
   python: { line: ['#'], block: [['"""', '"""'], ["'''", "'''"]], quotes: ['"', "'"] },
   ruby: { line: ['#'], block: [['=begin', '=end']], quotes: ['"', "'"] },
   r: { line: ['#'], block: [], quotes: ['"', "'"] },
+  prismio: { line: ['//'], block: [['/*', '*/']], quotes: ['"', "'"] },
   nix: { line: ['#'], block: [['/*', '*/']], quotes: ['"'] },
   terraform: { line: ['#', '//'], block: [['/*', '*/']], quotes: ['"'] },
   lua: { line: ['--'], block: [['--[[', ']]']], quotes: ['"', "'"] },

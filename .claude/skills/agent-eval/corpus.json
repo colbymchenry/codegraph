@@ -607,5 +607,9 @@
       "files": "~3390",
       "question": "How does programs.git.enable produce the final git config file in the user's home directory? Trace the flow from the git program module to the home-files machinery that links generated files into place."
     }
+  ],
+  "Prismio": [
+    {"name": "coreutils", "repo": "https://github.com/saksham1319/coreutils", "size": "Small", "files": "~134", "question": "How does cp preserve file attributes such as mode, ownership and timestamps when -p or -a is given? Trace from option parsing to the calls that set them, naming the functions and files."},
+    {"name": "prismio", "repo": "https://github.com/prismio-lang/prismio", "size": "Large", "files": "~1540", "question": "When prismio check finds a use of a moved value, how is that detected and reported? Trace from the command line entry to the diagnostic, naming the functions and files involved."}
   ]
 }

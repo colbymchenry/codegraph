@@ -102,6 +102,12 @@ const CASES = {
   'solidity/members': () => one('src/Big.sol', fill((i) => `  function thing${i}(uint name) public pure returns (uint) {\n    uint value = helper(name);\n    return thing${p(i)}(value);\n  }\n\n`, 'pragma solidity ^0.8.0;\n\ncontract Big {\n  function helper(uint x) internal pure returns (uint) { return x; }\n\n', '}\n')),
   'terraform/resources': () => one('main.tf', fill((i) => `variable "name${i}" {\n  type = string\n}\n\nresource "null_resource" "thing${i}" {\n  triggers = {\n    value = var.name${i}\n    prev  = null_resource.thing${p(i)}.id\n  }\n}\n\n`)),
   'nix/bindings': () => one('default.nix', fill((i) => `  thing${i} = name: let value = helper name; in thing${p(i)} value;\n`, '{ pkgs }:\nlet\n  helper = x: x;\n', 'in { inherit thing0; }\n')),
+  'prismio/mixed': () => one('src/big.psm', fill((i) => `fn thing${i}(name: String) -> String {\n    let value = helper(name)\n    return thing${p(i)}(value)\n}\n\n`, 'fn helper(x: String) -> String { return x }\n\n')),
+  // Every method calls one name that every type declares, on a receiver of a known type.
+  'prismio/methods': () => one('src/big.psm', fill((i) => `struct T${i} { name: String, next: T${p(i)} }\n\nimpl T${i} {\n    fn run(self) -> Int { return self.next.run() + self.name.size() }\n}\n\n`)),
+  'prismio/one-line': () => one('src/big.psm', 'fn use(a: Int) -> Int { return a }\nfn all() -> Int { return ' + Array.from({ length: count(12) }, () => 'use(1)').join(' + ') + ' }\n'),
+  'prismio/hex': () => one('src/big.psm', `let BLOB = "${hex()}"\nfn use() -> Int { return BLOB.length }\n`),
+  'prismio/comments': () => one('src/big.psm', 'fn use() -> Int { return 1 }\n' + fill((i) => `// a line of commentary, number ${i}\n`) + 'fn last() -> Int { return use() }\n' + '/* c */ '.repeat(count(9)) + '\n'),
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),

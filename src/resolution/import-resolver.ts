@@ -51,6 +51,7 @@ import {
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
 import { dropKernelImportMemos, helperResolved, jsonAnswer, nodeOfAnswer, nodeOfHelperArg, registerHostHelper, routed, routedJson, routedStrings } from './kernel-route';
+import { clearPrismioMemos, resolvePrismioModule } from './prismio';
 
 /**
  * Extension resolution order by language
@@ -91,7 +92,6 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   ruby: ['.rb'],
   objc: ['.h', '.m', '.mm'],
   nix: ['.nix', '/default.nix'],
-  prismio: ['.psm', '/mod.psm', '/package.psm'],
 };
 
 export function isPrismioImportRef(ref: UnresolvedRef): boolean {
@@ -428,6 +428,7 @@ const cppIncludeSearches = new WeakMap<ResolutionContext, Map<string, string | n
 
 /** Drop the per-context memo tables (see ReferenceResolver.clearCaches). */
 export function clearImportResolverMemos(context: ResolutionContext): void {
+  clearPrismioMemos();
   importPathMemos.delete(context);
   cppIncludeSearches.delete(context);
   exportedSymbolMemos.delete(context);
@@ -493,12 +494,13 @@ function resolveImportPathUncached(
     return resolveCobolCopybook(importPath, fromFile, context);
   }
 
-  // Prismio uses dotted module paths resolved against sibling dir, the
-  // importing file's top-level source dir (src/, lsp/, etc.), or repo roots.
+  // Prismio names modules by dotted paths (see ./prismio).
   // Must run before isExternalImport: dotted names like `std.mem` or
   // `ir.bridge` have no leading `./` and would otherwise be treated as packages.
   if (language === 'prismio') {
-    return resolvePrismioModule(importPath, fromFile, context);
+    // One path only: a directory import's several files are its ref's targets (resolveViaImportReference).
+    const files = resolvePrismioModule(importPath, fromFile, context);
+    return files.length === 1 ? files[0]! : null;
   }
 
   // Skip external/npm packages — but pass the context so the
@@ -535,58 +537,6 @@ function resolveImportPathUncached(
     return resolveCppIncludePath(importPath, language, context);
   }
 
-  return null;
-}
-
-function resolvePrismioModule(
-  importPath: string,
-  fromFile: string,
-  context: ResolutionContext
-): string | null {
-  const normalizedFrom = fromFile.replace(/\\/g, '/');
-  const fromDirRel = path.posix.dirname(normalizedFrom);
-  const topDir = normalizedFrom.includes('/') ? normalizedFrom.split('/')[0] ?? '' : '';
-
-  const rel = importPath.replace(/\./g, '/');
-  const parts = importPath.split('.');
-  const parentRel = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
-
-  const bases: string[] = [];
-  const pushBase = (b: string) => {
-    const norm = b === '.' || b === '' ? '' : b.replace(/\/+$/, '') + '/';
-    if (!bases.includes(norm)) bases.push(norm);
-  };
-  pushBase(fromDirRel);
-  if (topDir) pushBase(topDir);
-  pushBase('');
-  pushBase('src');
-  pushBase('lsp');
-  pushBase('std');
-
-  const checkRel = (base: string, target: string): string | null => {
-    const candidates = [
-      `${base}${target}.psm`,
-      `${base}${target}/mod.psm`,
-      `${base}${target}/package.psm`,
-    ];
-    for (const relCandidate of candidates) {
-      if (context.fileExists(relCandidate)) {
-        return relCandidate;
-      }
-    }
-    return null;
-  };
-
-  for (const base of bases) {
-    const direct = checkRel(base, rel);
-    if (direct) return direct;
-  }
-  if (parentRel) {
-    for (const base of bases) {
-      const parent = checkRel(base, parentRel);
-      if (parent) return parent;
-    }
-  }
   return null;
 }
 
@@ -3890,23 +3840,23 @@ export function resolveViaImportReference(
   // Prismio dotted module imports (`import ir.bridge`, `from std import {io}`,
   // `import {ums_cli} from project`) resolve to `.psm` file nodes.
   if (isPrismioImportRef(ref)) {
-    const resolvedPath = resolveImportPath(ref.referenceName, ref.filePath, ref.language, context);
-    if (!resolvedPath) return null;
-
-    const basename = resolvedPath.split('/').pop()!;
-    const fileNode = context
-      .getNodesByName(basename)
-      .find((n) => n.kind === 'file' && n.filePath === resolvedPath);
-
-    if (fileNode) {
-      return {
-        original: ref,
-        targetNodeId: fileNode.id,
-        confidence: 0.9,
-        resolvedBy: 'import',
-      };
-    }
-    return null;
+    // A directory import (`std.io`, `parse.*`) imports every module in it.
+    const targets = resolvePrismioModule(ref.referenceName, ref.filePath, context)
+      .filter((file) => file !== ref.filePath)
+      .flatMap((file) => {
+        const basename = file.split('/').pop()!;
+        const node = (context.getNodesInFileNamed?.(file, basename) ?? context.getNodesInFile(file))
+          .find((n) => n.kind === 'file');
+        return node ? [{ targetNodeId: node.id }] : [];
+      });
+    if (targets.length === 0) return null;
+    return {
+      original: ref,
+      targetNodeId: targets[0]!.targetNodeId,
+      confidence: 0.9,
+      resolvedBy: 'import',
+      ...(targets.length > 1 ? { alsoTargets: targets.slice(1) } : {}),
+    };
   }
 
   // Use cached import mappings (avoids re-reading and re-parsing per ref)
