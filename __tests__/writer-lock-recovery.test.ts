@@ -3,6 +3,8 @@ import * as fs from 'fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  acquireWriterLockForDirect,
+  acquireWriterLockForRebuild,
   getWriterPidPath,
   markWriterReady,
   readWriterLock,
@@ -68,6 +70,176 @@ describe('writer lock recovery', () => {
     expect(fs.existsSync(`${pidPath}.break`)).toBe(false);
     expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
     expect(readWriterLock(root)?.pid).toBe(process.pid);
+  });
+
+  describe('busy writer takeover', () => {
+    // A Windows reader without delete sharing can outlive the server whose
+    // record it holds open. Only the unlink fails, the dead PID is readable.
+    function refuseDeadWriterUnlink(count: number, code = 'EBUSY') {
+      writeDeadRecord(DEAD_PID);
+      const unlinkSync = fs.unlinkSync;
+      let attempts = 0;
+      vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+        if (file === pidPath && ++attempts <= count) throw fsError(code);
+        return unlinkSync(file);
+      });
+      return () => attempts;
+    }
+
+    it('waits outside the guard for a dead writer on direct startup without changing one-shot claims', async () => {
+      const attempts = refuseDeadWriterUnlink(3);
+      expect(tryAcquireWriterLock(root, 'direct').kind).toBe('taken');
+      expect(attempts()).toBe(1);
+
+      vi.useFakeTimers();
+      try {
+        const pending = acquireWriterLockForDirect(root);
+        expect(attempts()).toBe(2);
+        expect(fs.existsSync(`${pidPath}.break`)).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect((await pending).kind).toBe('acquired');
+        expect(readWriterLock(root)).toMatchObject({ pid: process.pid, mode: 'direct' });
+        expect(attempts()).toBe(4);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('bounds direct startup when a dead writer stays busy', async () => {
+      const attempts = refuseDeadWriterUnlink(Infinity);
+      vi.useFakeTimers();
+      try {
+        const pending = acquireWriterLockForDirect(root);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(vi.getTimerCount()).toBe(0);
+        expect((await pending).kind).toBe('taken');
+        expect(attempts()).toBeGreaterThan(1);
+        expect(attempts()).toBeLessThan(10);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not recreate the index directory if removal finishes during the wait', async () => {
+      const attempts = refuseDeadWriterUnlink(1);
+      const directory = path.dirname(pidPath);
+      const pending = acquireWriterLockForDirect(root);
+      fs.rmSync(directory, { recursive: true });
+      expect((await pending).kind).toBe('taken');
+      expect(attempts()).toBe(1);
+      expect(fs.existsSync(directory)).toBe(false);
+    });
+
+    describe.each(['direct', 'rebuild'] as const)('%s startup during a stale writer retry', (mode) => {
+      const acquire = () => mode === 'direct' ? acquireWriterLockForDirect(root) : acquireWriterLockForRebuild(root, 5000);
+
+      it.each(['removed', 'replaced', 'unreadable'] as const)(
+        'refuses the slot if the original database was %s', async (change) => {
+          const database = path.join(path.dirname(pidPath), 'codegraph.db');
+          fs.writeFileSync(database, 'original');
+          const attempts = refuseDeadWriterUnlink(1);
+          if (change === 'unreadable') {
+            const statSync = fs.statSync;
+            let refused = false;
+            vi.spyOn(fs, 'statSync').mockImplementation((file, options) => {
+              if (file === database && !refused) {
+                refused = true;
+                throw fsError('EACCES');
+              }
+              return statSync(file, options);
+            });
+          }
+          const pending = acquire();
+          expect(attempts()).toBe(1);
+          expect(fs.existsSync(pidPath + '.break')).toBe(false);
+          fs.unlinkSync(pidPath);
+          if (change !== 'unreadable') fs.renameSync(database, database + '.old');
+          if (change === 'replaced') fs.writeFileSync(database, 'replacement');
+
+          expect((await pending).kind).toBe('taken');
+          expect(fs.existsSync(pidPath)).toBe(false);
+          if (change === 'removed') expect(fs.existsSync(database)).toBe(false);
+          else expect(fs.readFileSync(database, 'utf8')).toBe(change === 'replaced' ? 'replacement' : 'original');
+        },
+      );
+
+      it('can still take the slot with the original database in place', async () => {
+        const database = path.join(path.dirname(pidPath), 'codegraph.db');
+        fs.writeFileSync(database, 'original');
+        const attempts = refuseDeadWriterUnlink(2);
+
+        expect((await acquire()).kind).toBe('acquired');
+        expect(attempts()).toBe(3);
+        expect(readWriterLock(root)).toMatchObject({ pid: process.pid, mode });
+        expect(fs.readFileSync(database, 'utf8')).toBe('original');
+      });
+    });
+
+    it('takes the dead writer on the first rebuild once the sharing refusal clears', async () => {
+      const attempts = refuseDeadWriterUnlink(3);
+      const waits: number[] = [];
+      const result = await acquireWriterLockForRebuild(root, 5000, undefined, {
+        sleep: async (ms) => {
+          expect(fs.existsSync(`${pidPath}.break`)).toBe(false);
+          waits.push(ms);
+        },
+      });
+
+      expect(result.kind).toBe('acquired');
+      expect(readWriterLock(root)).toMatchObject({ pid: process.pid, mode: 'rebuild' });
+      expect(attempts()).toBe(4);
+      expect(waits).toHaveLength(3);
+      expect(waits.every(ms => ms > 0)).toBe(true);
+    });
+
+    it.each(['live owner', 'changed lease', 'identical new file', 'incomplete'] as const)(
+      'keeps a replacement after a busy stale unlink (%s)', async (replacement) => {
+        const attempts = refuseDeadWriterUnlink(1);
+        const old = fs.readFileSync(pidPath, 'utf8');
+        const next = replacement === 'live owner' ? JSON.stringify({ pid: process.ppid, mode: 'daemon', startedAt: 1 })
+          : replacement === 'changed lease' ? JSON.stringify({ pid: DEAD_PID, mode: 'fallback', startedAt: 1 })
+          : replacement === 'incomplete' ? '' : old;
+        const sleep = vi.fn(async () => {
+          if (replacement === 'identical new file') {
+            fs.writeFileSync(pidPath + '.new', old);
+            fs.renameSync(pidPath + '.new', pidPath);
+          } else {
+            fs.writeFileSync(pidPath, next);
+          }
+        });
+        const result = await acquireWriterLockForRebuild(root, 5000, undefined, { sleep });
+
+        expect(result.kind).toBe('taken');
+        expect(sleep).toHaveBeenCalledTimes(1);
+        expect(attempts()).toBe(1);
+        expect(fs.readFileSync(pidPath, 'utf8')).toBe(next);
+      },
+    );
+
+    it.each(['EPERM', 'EACCES', 'EIO'])('does not wait for a stale unlink refused with %s', async code => {
+      const attempts = refuseDeadWriterUnlink(1, code);
+      const sleep = vi.fn(async () => {});
+      expect((await acquireWriterLockForRebuild(root, 5000, undefined, { sleep })).kind).toBe('taken');
+      expect(attempts()).toBe(1);
+      expect(sleep).not.toHaveBeenCalled();
+    });
+
+    it('respects the rebuild deadline when a dead writer stays busy', async () => {
+      const attempts = refuseDeadWriterUnlink(Infinity);
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const start = Date.now();
+        const result = await acquireWriterLockForRebuild(root, 17, undefined, {
+          sleep: async ms => { vi.setSystemTime(Date.now() + ms); },
+        });
+        expect(result.kind).toBe('taken');
+        expect(Date.now() - start).toBe(17);
+        expect(attempts()).toBeGreaterThan(1);
+        expect(readWriterLock(root)?.pid).toBe(DEAD_PID);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it('takes over the next dead writer immediately after one breaker unlink refusal', () => {

@@ -56,7 +56,7 @@ import {
   assertNoRebuild,
   isRebuildRunning,
   releaseWriterLock,
-  tryAcquireWriterLock,
+  acquireWriterLockForDirect,
   writerLockHeldMessage,
   WriterLockTakenError,
 } from './writer-lock';
@@ -625,7 +625,7 @@ export class MCPServer {
     // started meanwhile stays too, reading until the slot is free: leaving once
     // the index is done would take its tools from a session under way.
     if (writerRoot && !isRebuildRunning(writerRoot)) {
-      const writer = tryAcquireWriterLock(writerRoot, 'direct');
+      const writer = await acquireWriterLockForDirect(writerRoot);
       if (writer.kind === 'taken' && !isRebuildRunning(writerRoot)) {
         const msg = writerLockHeldMessage(writer.existing, writer.pidPath);
         process.stderr.write(`[CodeGraph MCP] ${msg}\n`);
