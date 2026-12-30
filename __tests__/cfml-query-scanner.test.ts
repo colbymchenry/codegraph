@@ -92,6 +92,77 @@ const { extractFromSource } = require(path.join(process.argv[1], 'extraction/ind
 
 const component = (body: string) => `component {\n\tfunction list() {\n${body}\n\t}\n}\n`;
 
+describe('CFML nested queryExecute interpolation', () => {
+  it('keeps the inner call at its original position in the enclosing method', () => {
+    const lines = [
+      'component {',
+      '  function run() {',
+      '    beforeIt();',
+      `    queryExecute("SELECT #wrap(queryExecute('select #deep()#'))# #good()#", [bindIt()]);`,
+      '    afterIt();',
+      '  }',
+      '  function again() { queryExecute("select #againIt()#"); }',
+      '}',
+    ];
+    const [result] = extractInChild({ 'Nested.cfc': lines.join('\n') })['Nested.cfc'];
+    expect(result.errors).toEqual([]);
+    const call = (name: string, line: number, method = 'run') => ({
+      name, line, column: lines[line - 1].indexOf(name + '('), owner: `Nested::${method}`,
+    });
+    // The script walk emits its calls before the query batches.
+    expect(result.calls).toEqual([
+      call('beforeIt', 3),
+      call('bindIt', 4),
+      call('afterIt', 5),
+      call('wrap', 4),
+      call('deep', 4),
+      call('good', 4),
+      call('againIt', 7, 'again'),
+    ]);
+  }, DEADLINE_MS + 10_000);
+
+  it('ignores SQL functions and escaped hashes in both query strings', () => {
+    const source = component(`queryExecute("SELECT sqlCall(), ##escaped()##, #wrap(queryExecute('select innerSql(), ##hidden()##, #deep()#'))#");`);
+    const [result] = extractInChild({ 'Controls.cfc': source })['Controls.cfc'];
+    expect(result.errors).toEqual([]);
+    expect(result.calls.map((call) => call.name)).toEqual(['wrap', 'deep']);
+  }, DEADLINE_MS + 10_000);
+
+  it('maps sibling queries and repeated calls across Unicode and CRLF', () => {
+    const lines = [
+      'component {',
+      '  function run() {',
+      `    queryExecute("select é😀 #wrap(queryExecute('select é😀 #same()#, #same()#'),`,
+      `      queryExecute('select`,
+      `        é😀 #same()#'), queryExecute('select #last()#'))#, #tail()#");`,
+      '  }',
+      '}',
+    ];
+    const [result] = extractInChild({ 'Many.cfc': lines.join('\r\n') })['Many.cfc'];
+    expect(result.errors).toEqual([]);
+    const call = (name: string, line: number, column = lines[line - 1].indexOf(name + '(')) => ({
+      name, line, column, owner: 'Many::run',
+    });
+    expect(result.calls).toEqual([
+      call('wrap', 3), call('same', 3), call('same', 3, lines[2].lastIndexOf('same(')),
+      call('same', 5), call('last', 5), call('tail', 5),
+    ]);
+  }, DEADLINE_MS + 10_000);
+
+  it.each([
+    `#bad(# FROM sqlOnly() LIMIT #wrap(queryExecute('select #safe()#'))# OFFSET #)#`,
+    `#wrap(queryExecute('select #bad(# FROM sqlOnly() LIMIT #safe()# OFFSET #)#'))#`,
+  ])('retries a failed join once without retaining SQL or duplicate calls in %s', (sql) => {
+    const source = component(`queryExecute("select ${sql}, #tail()#");`);
+    const [result] = extractInChild({ 'Retry.cfc': source })['Retry.cfc'];
+    expect(result.errors).toEqual([]);
+    const line = source.split('\n')[2];
+    expect(result.calls).toEqual(['wrap', 'safe', 'tail'].map((name) => ({
+      name, line: 3, column: line.indexOf(name + '('), owner: 'Retry::list',
+    })));
+  }, DEADLINE_MS + 10_000);
+});
+
 describe('CFML calls inside interpolation', () => {
   it.each(['', "'é😀', "])('keeps a queryExecute interpolation at its source location and in its method with SQL prefix %j', (prefix) => {
     const lines = [

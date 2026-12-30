@@ -938,6 +938,8 @@ function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: Syn
 type QueueFunctionBody = (body: SyntaxNode, defaults: readonly SyntaxNode[]) => void;
 
 interface CfmlQuerySpan {
+  nested: boolean;
+  joined?: boolean;
   start: number;
   end: number;
   rejected: boolean;
@@ -6055,7 +6057,12 @@ export class TreeSitterExtractor {
   }
 
   private collectCfmlQueryExpressions(node: SyntaxNode): void {
-    if (this.cfmlQueryBounds) return;
+    if (this.cfmlQueryBounds) {
+      // Only the outer batch may collect nested query text. A rejected join
+      // gets its own retry, so don't parse its speculative children too.
+      const span = this.cfmlQueryBounds[node.startPosition.row];
+      if (!span || span.nested || (span.joined && span.rejected) || !this.withinCfmlQueryExpression(node)) return;
+    }
     const owner = this.nodeStack[this.nodeStack.length - 1];
     if (!owner) return;
     const text = this.source.slice(node.startIndex, node.endIndex);
@@ -6084,7 +6091,10 @@ export class TreeSitterExtractor {
       const positions: { line: number; column: number; site: CfmlQuerySite; span: CfmlQuerySpan }[] = [];
       let start = 1; // after the synthetic opening parenthesis
       for (const site of batch) {
-        const span = { start, end: start + site.text.length, rejected: false };
+        const span = {
+          start, end: start + site.text.length, rejected: false,
+          joined: site.joined, nested: !!this.cfmlQueryBounds,
+        };
         parts.push('(', site.text, ');\n');
         let line = site.line;
         positions.push({ line, column: site.column - 1, site, span });

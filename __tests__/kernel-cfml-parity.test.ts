@@ -551,6 +551,36 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     }
   });
 
+  it('keeps nested queryExecute calls in emission order through both query batches', () => {
+    const lines = [
+      'component {',
+      '  function run() {',
+      `    queryExecute("select é😀 #wrap(queryExecute('select é😀 #same()#'),`,
+      `      queryExecute('select`,
+      `        é😀 #same()#'), queryExecute('select ##hidden()##, #last()#'))#, #tail()#", [bindIt()]);`,
+      `    queryExecute("select #bad(# FROM sqlOnly() LIMIT #retry(queryExecute('select #safe()#'))# OFFSET #)#");`,
+      '  }',
+      '  function again() {',
+      `    queryExecute("select #outer(queryExecute('select #bad(# FROM sqlOnly() LIMIT #live()# OFFSET #)#'))#");`,
+      '  }',
+      '}',
+    ];
+    const source = lines.join('\r\n');
+    const file = 'Nested.cfc';
+    const part = assertPartParity(file, source, 'cfscript', 4);
+    expect(part.errors).toEqual([]);
+    const owners = new Map(part.nodes.map((node) => [node.id, node.qualifiedName]));
+    // The CFML document reader supplies the class name after part extraction.
+    const call = (name: string, line: number, method = 'run') =>
+      ['calls', name, line, lines[line - 1].indexOf(name + '('), `<anonymous>::${method}`];
+    expect(part.unresolvedReferences.map((ref) =>
+      [ref.referenceKind, ref.referenceName, ref.line, ref.column, owners.get(ref.fromNodeId)],
+    )).toEqual([
+      call('bindIt', 5), call('wrap', 3), call('same', 3), call('same', 5), call('last', 5), call('tail', 5),
+      call('retry', 6), call('safe', 6), call('outer', 9, 'again'), call('live', 9, 'again'),
+    ]);
+  });
+
   it('keeps nested SQL interpolation calls in their methods across a malformed expression', () => {
     const lines = [
       'component {',
