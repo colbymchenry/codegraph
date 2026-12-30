@@ -46,12 +46,19 @@ export function cfmlInterpolationRanges(text: string, queryComments?: { start: n
   return scanInterpolationRanges(text, queryComments);
 }
 
+/** A repaired tag name is a contiguous run of balanced expressions.
+ * Use the query scanner's grouping for calls such as #wrap(#inner()#)#. */
+export function cfmlAdjacentRanges(text: string, tagStarts: readonly number[] = []): Iterable<Span> {
+  return scanInterpolationRanges(text, [], false, false, undefined, tagStarts);
+}
+
 function* scanInterpolationRanges(
   text: string,
   queryComments?: { start: number; end: number }[],
   maskScript = false,
   splitFirst = false,
   splitAt?: ReadonlySet<number>,
+  tagStarts?: readonly number[],
 ): Generator<Span> {
   const queryStart = /\bqueryExecute[ \t\r\n]*\([ \t\r\n]*['"]/iy;
   let queryQuote: string | undefined;
@@ -77,6 +84,7 @@ function* scanInterpolationRanges(
   let incomplete = false;
   let commentDepth = 0;
   let commentStart = 0;
+  let tag = 0;
   for (let i = 0; i < text.length; i++) {
     const character = text[i];
     if (character === '\n') {
@@ -85,6 +93,20 @@ function* scanInterpolationRanges(
     }
 
     const context = contexts[contexts.length - 1];
+    if (tagStarts && !commentDepth) {
+      if (!context && (character !== '#' || text[i + 1] === '#')) break;
+      // A missing hash can put arbitrary text before the next CF tag.
+      // Only stop at a parsed tag in code, never at a quoted example.
+      if (context === '#' && character === '<') {
+        while ((tagStarts[tag] ?? Infinity) < i) tag++;
+        if (tagStarts[tag] === i) break;
+      }
+      if (context === '#' && character === '>') {
+        let next = i + 1;
+        while (next < text.length && /[ \t\r\n]/.test(text.charAt(next))) next++;
+        if (text[next] === '<') break;
+      }
+    }
     const script = maskScript && !queryQuote && !context;
     const member = afterDot;
     if (script && !commentDepth && !/\s/.test(text.charAt(i)) && !text.startsWith('<!---', i) &&
@@ -215,6 +237,6 @@ function* scanInterpolationRanges(
     // Discard speculative spans and comment masks together. Split every
     // unmatched outer opener in one rescan, never once per broken group.
     queryComments.length = 0;
-    yield* scanInterpolationRanges(text, queryComments, false, splitFirst, unjoined);
+    yield* scanInterpolationRanges(text, queryComments, false, splitFirst, unjoined, tagStarts);
   } else if (!maskScript) yield* pending;
 }

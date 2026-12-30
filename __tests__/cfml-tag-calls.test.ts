@@ -11,6 +11,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import { extractFromSource } from '../src/extraction';
+import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 
 let root = '';
 let cg: CodeGraph;
@@ -107,5 +109,209 @@ describe('tag-based CFML (#2091)', () => {
     const iface = cg.getNodesInFile('model/ISearchable.cfc').find((n) => n.kind === 'interface');
     expect(iface?.name).toBe('ISearchable');
     expect(edgesFrom('model/Catalog.cfc', 'implements')).toEqual(['model/Catalog.cfc::Catalog -> model/ISearchable.cfc::ISearchable']);
+  });
+});
+
+describe('adjacent expressions in CFML tag names', () => {
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['cfml', 'cfscript']);
+  });
+
+  it.each([
+    {
+      markup: "<#same()##choose('a')#>ok</#same()##choose('A')#>",
+      calls: [['same', 2], ['choose', 10], ['choose', 36]],
+    },
+    {
+      markup: "<#same()##choose('a')#>ok</#same()##choose('a')#>",
+      calls: [['same', 2], ['choose', 10]],
+    },
+    {
+      markup: '<x-#same()##next()#>ok</X-#same()##next()#>',
+      calls: [['same', 4], ['next', 12]],
+    },
+    {
+      markup: 'é😀 <#same()##same()##next()#>ok</#other()##same()##next()#>',
+      calls: [['same', 6], ['same', 14], ['next', 22], ['other', 35]],
+    },
+  ])('keeps only changed closing expressions in $markup', ({ markup, calls }) => {
+    const result = extractFromSource('page.cfm', `<cfoutput>\n${markup}\n</cfoutput>`);
+    expect(result.errors).toEqual([]);
+    expect(result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => [r.referenceName, r.line, r.column]))
+      .toEqual(calls.map(([name, column]) => [name, 2, column]));
+  });
+
+  it.each([
+    { open: 'b()', close: "c('>')", names: ['a', 'b', 'inside', 'c'] },
+    { open: 'b()', close: "c('<')", names: ['a', 'b', 'inside', 'c'] },
+    { open: "b('>')", close: "b('>')", names: ['a', 'b', 'inside'] },
+    { open: 'b()', close: "c('</##')", names: ['a', 'b', 'inside', 'c'] },
+    { open: 'b()', close: "c('</#inner()#>')", names: ['a', 'b', 'inside', 'c', 'inner'] },
+    { open: 'b()', close: "c('> </#left()##right()#>')", names: ['a', 'b', 'inside', 'c', 'left', 'right'] },
+    { open: 'b()', close: 'c() > d()', names: ['a', 'b', 'inside', 'c', 'd'] },
+    { open: 'b()', close: 'c() > x && x < d()', names: ['a', 'b', 'inside', 'c', 'd'] },
+    { open: 'b()', close: "c() > d('x<cfset hidden()>')", names: ['a', 'b', 'inside', 'c', 'd'] },
+    { open: 'b()', close: 'c() > /* <cfset hidden()> */ d()', names: ['a', 'b', 'inside', 'c', 'd'] },
+    { open: 'b()', close: "c('>x<cfset hidden()>')", names: ['a', 'b', 'inside', 'c'] },
+    { open: 'b()', close: 'c(/* >x<cfset hidden()> */ d())', names: ['a', 'b', 'inside', 'c', 'd'] },
+    { open: 'b()', close: 'c(() => ok())', names: ['a', 'b', 'inside', 'c', 'ok'] },
+    { open: 'b()', close: 'c(/* > */ foo())', names: ['a', 'b', 'inside', 'c', 'foo'] },
+    { open: 'b()', close: 'c(#inner()#)', names: ['a', 'b', 'inside', 'c', 'inner'] },
+    { open: 'c(#inner()#)', close: 'c(#inner()#)', names: ['a', 'c', 'inner', 'inside'] },
+  ])('keeps method ownership across a closing #$close# after #$open#', ({ open, close, names }) => {
+    const lines = [
+      '<cfcomponent>',
+      '<cffunction name="render">',
+      `<cfoutput><#a()##${open}#>#inside()#</#a()##${close}#></cfoutput>`,
+      '<cfset after()>',
+      '</cffunction>',
+      '<cffunction name="later"><cfset finish()></cffunction>',
+      '</cfcomponent>',
+    ];
+    const result = extractFromSource('View.cfc', lines.join('\r\n'));
+    const render = result.nodes.find((node) => node.qualifiedName === 'View::render');
+    const later = result.nodes.find((node) => node.qualifiedName === 'View::later');
+    expect(render).toBeDefined();
+    expect(later).toBeDefined();
+    expect(result.errors).toEqual([]);
+    expect(result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => [r.referenceName, r.line, r.column, r.fromNodeId]))
+      .toEqual([
+        ...names.map((name) => [name, 3, lines[2]!.indexOf(name + '('), render?.id]),
+        ['after', 4, 7, render?.id],
+        ['finish', 6, lines[5]!.indexOf('finish('), later?.id],
+      ]);
+  });
+
+  it.each([
+    ['', ''], ['x', ''], ['text', ''], ['\u00a0', ''], [' &amp; ', ''], ['😀', ' trailing text'],
+  ])('keeps a following statement between %j and %j when an adjacent hash is missing', (before, after) => {
+    const source = `<cfoutput><#a()##b()#></#a()##c()>${before}<cfset kept()>${after}#></cfoutput>`;
+    const result = extractFromSource('page.cfm', source);
+    expect(result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls' && r.referenceName === 'kept')
+      .map((r) => r.column)).toEqual([source.indexOf('kept(')]);
+  });
+
+  it.each([
+    { close: "c('</#d##e#>')", names: ['a', 'b'] },
+    { close: "c('> </#d()##e()#>')", names: ['a', 'b', 'd'] },
+  ])('keeps quoted dynamic markup inside #$close# and preserves both methods', ({ close, names }) => {
+    const lines = [
+      '<cfcomponent>',
+      '<cffunction name="render">',
+      '<cfset before()>',
+      `<cfoutput><x-#a()##b()#></x-#a()##${close}#></cfoutput>`,
+      '<cfset after()>',
+      '</cffunction>',
+      '<cffunction name="later"><cfset finish()></cffunction>',
+      '</cfcomponent>',
+    ];
+    const result = extractFromSource('View.cfc', lines.join('\r\n'));
+    const render = result.nodes.find((node) => node.qualifiedName === 'View::render');
+    const later = result.nodes.find((node) => node.qualifiedName === 'View::later');
+    expect(render).toBeDefined();
+    expect(later).toBeDefined();
+    expect(result.errors).toEqual([]);
+    expect(result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => [r.referenceName, r.line, r.column, r.fromNodeId]))
+      .toEqual(expect.arrayContaining([
+        ['before', 3, 7, render?.id],
+        ...names.map((name) => [name, 4, lines[3]!.indexOf(name + '('), render?.id]),
+        ['after', 5, 7, render?.id],
+        ['finish', 7, lines[6]!.indexOf('finish('), later?.id],
+      ]));
+  });
+
+  it.each([
+    "x'<cfset kept()>'",
+    'https://my.site/<cfif kept()>yes</cfif>\r\n',
+    "it's <cfscript>\r\nkept();</cfscript>it's",
+  ])('preserves a live sibling in %j after an unterminated closing expression', (sibling) => {
+    const source = `<cfoutput><#a()##b()#></#a()##c()>${sibling}#></cfoutput>`;
+    const result = extractFromSource('page.cfm', source);
+    const page = result.nodes.find((node) => node.kind === 'file');
+    expect(page).toBeDefined();
+    const lines = source.split('\r\n');
+    const row = lines.findIndex((line) => line.includes('kept('));
+    expect(result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls' && r.referenceName === 'kept')
+      .map((r) => [r.line, r.column, r.fromNodeId]))
+      .toEqual([[row + 1, lines[row]!.indexOf('kept('), page?.id]]);
+  });
+
+  it.each([
+    `it's there <div title="#kept()#"></div> isn't`,
+    `it's there <#kept()#></#kept()#> isn't`,
+    'go to https://example.test/<div title="#kept()#"></div>\r\n',
+  ])('preserves live HTML in %j after an unterminated closing expression', (markup) => {
+    const source = `<cfoutput><#a()##b()#>#inside()#</#a()##c()>${markup}#>#tail()#</cfoutput>`;
+    const result = extractFromSource('page.cfm', source);
+    const page = result.nodes.find((node) => node.kind === 'file');
+    expect(page).toBeDefined();
+    const lines = source.split('\r\n');
+    const tailRow = lines.length - 1;
+    expect(result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => [r.referenceName, r.line, r.column, r.fromNodeId]))
+      .toEqual([
+        ['a', 1, lines[0]!.indexOf('a('), page?.id],
+        ['b', 1, lines[0]!.indexOf('b('), page?.id],
+        ['inside', 1, lines[0]!.indexOf('inside('), page?.id],
+        ['a', 1, lines[0]!.lastIndexOf('a('), page?.id],
+        ['kept', 1, lines[0]!.indexOf('kept('), page?.id],
+        ['tail', tailRow + 1, lines[tailRow]!.indexOf('tail('), page?.id],
+      ]);
+  });
+
+  it('keeps the same markup literal outside cfoutput after a live pair', () => {
+    const lines = [
+      '<cfset before()>',
+      '<cfoutput><#same()##part()#>ok</#same()##other()#></cfoutput>',
+      '<#literal()##text()#>ok</#literal()##text()#>',
+      '<cfset after()>',
+    ];
+    const result = extractFromSource('page.cfm', lines.join('\n'));
+    const page = result.nodes.find((node) => node.kind === 'file');
+    expect(page).toBeDefined();
+    expect(result.errors).toEqual([]);
+    expect(result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => [r.referenceName, r.line, r.column, r.fromNodeId]))
+      .toEqual([
+        ['before', 1, 7, page?.id],
+        ['same', 2, 12, page?.id],
+        ['part', 2, 20, page?.id],
+        ['other', 2, lines[1]!.indexOf('other'), page?.id],
+        ['after', 4, 7, page?.id],
+      ]);
+  });
+
+  it('preserves the owning function, surrounding calls and literal markup', () => {
+    const lines = [
+      '<cfcomponent>',
+      '  <cffunction name="render">',
+      '    <cfoutput><#same()##part()# title="#label()#">#body()#',
+      '    é😀 </#same()##other()#><x-#live()# /></cfoutput>',
+      '    <x-#literal()##text()#>ok</x-#literal()##text()#>',
+      '    <!--- <#hidden()##value()#>ok</#hidden()##value()#> --->',
+      '    <cfset after()>',
+      '  </cffunction>',
+      '</cfcomponent>',
+    ];
+    const result = extractFromSource('View.cfc', lines.join('\r\n'));
+    const render = result.nodes.find((node) => node.qualifiedName === 'View::render');
+    expect(render).toBeDefined();
+    expect(result.errors).toEqual([]);
+    const expected = [['same', 3], ['part', 3], ['label', 3], ['body', 3], ['other', 4], ['live', 4], ['after', 7]] as const;
+    expect(result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => [r.referenceName, r.line, r.column, r.fromNodeId]))
+      .toEqual(expected.map(([name, line]) => [name, line, lines[line - 1]!.indexOf(name + '('), render?.id]));
   });
 });

@@ -456,6 +456,45 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
         expected: [['openIt', 2], ['closeIt', 2]] as const,
       },
       {
+        file: 'Adjacent.cfm',
+        lines: [
+          "<cfoutput>é😀 <#same()##choose('a')#>ok",
+          "é😀 </#same()##choose('A')#>",
+          '<#first()##last()#>ok</#first()##last()#>',
+          '<x-#left()##right()#>ok</X-#left()##right()#></cfoutput>',
+        ],
+        owner: 'Adjacent.cfm',
+        expected: [['same', 1], ['choose', 1], ['choose', 2], ['first', 3], ['last', 3], ['left', 4], ['right', 4]] as const,
+      },
+      {
+        file: 'AdjacentArgs.cfm',
+        lines: [
+          "<cfoutput><#a()##b()#></#a()##c('>')#></cfoutput>",
+          "<cfoutput><#a()##b('<')#>#inside()#</#a()##b('<')#></cfoutput>",
+          '<cfoutput><#a()##b()#>#inside()#</#a()##c(#inner()#)#></cfoutput>',
+        ],
+        owner: 'AdjacentArgs.cfm',
+        expected: [
+          ['a', 1], ['b', 1], ['c', 1],
+          ['a', 2], ['b', 2], ['inside', 2],
+          ['a', 3], ['b', 3], ['inside', 3], ['c', 3], ['inner', 3],
+        ] as const,
+      },
+      {
+        file: 'QuotedTag.cfc',
+        lines: [
+          '<cfcomponent>',
+          '<cffunction name="render">',
+          '<cfset before()>',
+          "<cfoutput><x-#a()##b()#></x-#a()##c('</#d##e#>')#></cfoutput>",
+          '<cfset after()>',
+          '</cffunction>',
+          '</cfcomponent>',
+        ],
+        owner: 'QuotedTag::render',
+        expected: [['before', 3], ['a', 4], ['b', 4], ['after', 5]] as const,
+      },
+      {
         file: 'PairedCase.cfm',
         lines: [
           "<cfoutput><div-#pick('a')#>ok",
@@ -579,6 +618,38 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
       call('bindIt', 5), call('wrap', 3), call('same', 3), call('same', 5), call('last', 5), call('tail', 5),
       call('retry', 6), call('safe', 6), call('outer', 9, 'again'), call('live', 9, 'again'),
     ]);
+  });
+
+  it.each([
+    `it's there <div title="#kept()#"></div> isn't`,
+    `it's there <#kept()#></#kept()#> isn't`,
+    'go to https://example.test/<div title="#kept()#"></div>\r\n',
+  ])('preserves live HTML in %j with the whole document, its parts and WASM', (markup) => {
+    const file = 'Damaged.cfm';
+    const source = `<cfoutput><#a()##b()#>#inside()#</#a()##c()>${markup}#>#tail()#</cfoutput>`;
+    const parts = assertEngineParity(file, source);
+    expect(parts.calls).toContainEqual({ language: 'cfscript', deferred: false });
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    countingKernelCalls((calls) => {
+      const result = extractFromSource(file, source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      expect(canon(result)).toEqual(canon(parts.result));
+      const page = result.nodes.find((node) => node.kind === 'file');
+      expect(page).toBeDefined();
+      const lines = source.split('\r\n');
+      const tailRow = lines.length - 1;
+      expect(result.unresolvedReferences
+        .filter((r) => r.referenceKind === 'calls')
+        .map((r) => [r.referenceName, r.line, r.column, r.fromNodeId]))
+        .toEqual([
+          ['a', 1, lines[0]!.indexOf('a('), page?.id],
+          ['b', 1, lines[0]!.indexOf('b('), page?.id],
+          ['inside', 1, lines[0]!.indexOf('inside('), page?.id],
+          ['a', 1, lines[0]!.lastIndexOf('a('), page?.id],
+          ['kept', 1, lines[0]!.indexOf('kept('), page?.id],
+          ['tail', tailRow + 1, lines[tailRow]!.indexOf('tail('), page?.id],
+        ]);
+    });
   });
 
   it('keeps nested SQL interpolation calls in their methods across a malformed expression', () => {
