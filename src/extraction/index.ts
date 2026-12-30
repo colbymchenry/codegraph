@@ -27,6 +27,7 @@ import { detectGeneratedFile } from './generated-detection';
 import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure, createShopifyJsonClassifier, type ShopifyJsonClassification } from './grammars';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { isCodeGraphDataDir } from '../directory';
+import { isMpxSideInputPath } from '../mpx/input';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot, safeJsonParse, lexicalPathWithinRoot } from '../utils';
 import ignore, { Ignore } from 'ignore';
@@ -704,7 +705,7 @@ function loadIncludeIgnoredMatcher(rootDir: string): Ignore | null {
  * workspace, including inside embedded repos (excluding `static/` means gone
  * everywhere). Built once per scan/sync/scope operation from the scan root.
  */
-function loadExcludeMatcher(rootDir: string): Ignore | null {
+export function loadExcludeMatcher(rootDir: string): Ignore | null {
   const patterns = loadExcludePatterns(rootDir);
   return patterns.length > 0 ? ignore().add(patterns) : null;
 }
@@ -1258,11 +1259,15 @@ export class ScopeIgnore {
     return this.include !== null && !this.defaults.ignores(rel) && this.include.ignores(rel);
   }
 
+  excludesFile(rel: string): boolean {
+    return this.exclude?.ignores(rel) ?? false;
+  }
+
   ignores(rel: string, recoveredRepo?: EmbeddedGitScope | null): boolean {
     // User `exclude` (#999) is checked first and against the full root-relative
     // path: it must drop git-TRACKED paths (which `.gitignore` can't) and apply
     // everywhere, including ancestors of embedded repos.
-    if (this.exclude && this.exclude.ignores(rel)) return true;
+    if (this.excludesFile(rel)) return true;
     // An inaccessible Git boundary leaves only project exclusions certain.
     if (recoveredRepo === null) return false;
     // User `include`: force first-party source in despite `.gitignore`. Never
@@ -2238,18 +2243,19 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
  */
 export function scanDirectory(
   rootDir: string,
-  onProgress?: (current: number, file: string) => void
+  onProgress?: (current: number, file: string) => void,
+  isSource = isSourceFile,
 ): string[] {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
   // Fast path: use git to get all visible files (respects .gitignore everywhere)
-  const gitFiles = getGitVisibleFiles(rootDir);
+  const gitFiles = getGitVisibleFiles(rootDir, undefined, isSource);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
     for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides, rootDir)) {
+      if (isSource(filePath, overrides, rootDir)) {
         files.push(filePath);
         count++;
         onProgress?.(count, filePath);
@@ -2259,7 +2265,7 @@ export function scanDirectory(
   }
 
   // Fallback: walk filesystem for non-git projects
-  return scanDirectoryWalk(rootDir, onProgress);
+  return scanDirectoryWalk(rootDir, onProgress, undefined, isSource);
 }
 
 /**
@@ -2300,7 +2306,12 @@ export async function scanDirectoryAsync(
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
-  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, isSource, denials);
+  // Forced includes are discovered outside git's file list. Keep template
+  // inputs visible to framework resolution without indexing them as source.
+  const discover: typeof isSourceFile = onVisible
+    ? (file, overrides, root) => isMpxSideInputPath(file) || isSource(file, overrides, root)
+    : isSource;
+  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, discover, denials);
   if (gitFiles) {
     onVisible?.(gitFiles);
     const files: string[] = [];
@@ -2321,7 +2332,16 @@ export async function scanDirectoryAsync(
     return files;
   }
 
-  return scanDirectoryWalk(rootDir, onProgress, stats, isSource, denials);
+  if (!onVisible) return scanDirectoryWalk(rootDir, onProgress, stats, isSource, denials);
+  // The fallback walk visits included paths too. Capture companions in
+  // the same pass instead of walking the project again during resolution.
+  const companions = new Set<string>();
+  const files = scanDirectoryWalk(rootDir, onProgress, stats, (file, overrides, root) => {
+    if (isMpxSideInputPath(file)) companions.add(file);
+    return isSource(file, overrides, root);
+  }, denials);
+  onVisible(companions);
+  return files;
 }
 
 /**

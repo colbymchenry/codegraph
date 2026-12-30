@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { describeSynthesizedHop } from '../src/graph/synthesized-hop';
 import { indexed } from './helpers/mpx-indexed';
 import { analyze } from './helpers/mpx-analysis';
 
@@ -150,4 +151,54 @@ it('handles unresolvable and unsupported loading alternatives conservatively', (
   expect(wx.diagnostics.some(d => d.reason === 'unresolved_placeholder')).toBe(true);
   const swan = analyze(files, { mode: 'swan' });
   expect(swan.edges.find(e => e.kind === 'uses')?.placeholder).toBeUndefined();
+});
+
+it('references the registration that supplied the tag across local overrides', async () => {
+  const page = '<template><card/></template>';
+  await indexed({
+    'app.mpx': '<json>{pages:["page"],usingComponents:{card:"./card"}}</json>',
+    'page.mpx': page, 'card.mpx': '<template/>',
+  }, async (cg, write, compare) => {
+    const users = (file: string) => {
+      const registration = cg.getNodesInFile(file).find(n => n.kind === 'property' && n.name === 'card')!;
+      return cg.getCallers(registration.id).filter(c => c.edge.kind === 'references').map(c => c.node.filePath);
+    };
+    expect(users('app.mpx')).toEqual(['page.mpx']);
+    write('page.mpx', page + '<json>{usingComponents:{card:"./card"}}</json>');
+    await cg.sync();
+    expect(users('app.mpx')).toEqual([]);
+    expect(users('page.mpx')).toEqual(['page.mpx']);
+    write('page.mpx', page);
+    await cg.sync();
+    expect(users('app.mpx')).toEqual(['page.mpx']);
+    await compare();
+  });
+});
+
+it('references only the selected loading alternative and calls the loaded component', async () => {
+  const page = '<template><hello/></template>\n<json>{componentPlaceholder:{hello:"loading"}}</json>';
+  await indexed({
+    'mpx.config.js': 'module.exports={mode:"wx"}',
+    'app.mpx': '<json>{pages:["page"],usingComponents:{hello:"./hello?root=pkg",loading:"./loading"}}</json>',
+    'page.mpx': page, 'hello.mpx': '<template/>', 'loading.mpx': '<template/>',
+  }, async (cg, write, compare) => {
+    const uses = () => cg.getCallees(cg.getNodesInFile('page.mpx').find(n => n.kind === 'component')!.id)
+      .filter(c => c.node.kind === 'component');
+    const components = uses();
+    expect(components).toHaveLength(2);
+    const loaded = components.find(c => c.node.name === 'hello')?.edge;
+    const loading = components.find(c => c.node.name === 'loading')?.edge;
+    expect(loaded).toMatchObject({
+      kind: 'calls', metadata: { via: 'uses', asyncRoot: 'pkg', condition: 'loaded' },
+    });
+    expect(describeSynthesizedHop(loaded)?.summary).toContain('once loaded');
+    expect(loading).toMatchObject({
+      kind: 'references', metadata: { via: 'placeholder', condition: 'loading', registeredAt: 'page.mpx:2' },
+    });
+    expect(describeSynthesizedHop(loading)?.summary).toContain('while loading');
+    write('page.mpx', page.replace('loading', 'view'));
+    await cg.sync();
+    expect(uses().map(c => c.node.name)).toEqual(['hello']);
+    await compare();
+  });
 });

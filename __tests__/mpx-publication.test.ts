@@ -309,3 +309,115 @@ it('skips oversized external templates and picks up a smaller replacement', asyn
     expect(callers()).toHaveLength(1);
   });
 });
+
+it('does not cache a transient template with the previous indexed hash', async () => {
+  const source = '<template><button bindtap="save"/></template><script>Page({save(){},send(){}})</script>';
+  await indexed({ 'p.mpx': source, 'q.mpx': page('start') }, async (cg, write, compare) => {
+    const targets = () => cg.getCallees(cg.getNodesByName('p')[0]!.id).map(c => c.node.name);
+    write('p.mpx', source.replace('"save"', '"send"'));
+    await cg.indexFiles(['q.mpx']);
+    write('p.mpx', source);
+    await cg.sync();
+    expect(targets()).toEqual(['save']);
+    write('p.mpx', source.replace('"save"', '"send"'));
+    write('q.mpx', page('start') + '\n');
+    await cg.sync({ paths: ['q.mpx'] });
+    await cg.sync();
+    expect(targets()).toEqual(['send']);
+    await compare();
+  });
+});
+
+it('counts changes to external templates in status and sync', async () => {
+  await indexed({
+    'p.mpx': '<template src="./p.wxml"/><script>Page({save(){},send(){}})</script>',
+    'p.wxml': '<button bindtap="save"/>',
+  }, async (cg, write, compare) => {
+    write('p.wxml', '<button bindtap="send"/>');
+    expect(cg.getChangedFiles().modified).toContain('p.wxml');
+    expect((await cg.sync({ paths: ['p.wxml'] })).filesModified).toBe(1);
+    expect(cg.getChangedFiles().modified).toEqual([]);
+    expect(cg.getCallers(cg.getNodesByName('send')[0]!.id)).toHaveLength(1);
+    write('p.wxml');
+    expect(cg.getChangedFiles().removed).toContain('p.wxml');
+    const removed = await cg.sync();
+    expect(removed.filesRemoved).toBe(1);
+    expect(removed.removedFilePaths).toContain('p.wxml');
+    expect(removed.changedFilePaths ?? []).not.toContain('p.wxml');
+    write('p.wxml', '<button bindtap="save"/>');
+    expect(cg.getChangedFiles().added).toContain('p.wxml');
+    expect((await cg.sync()).filesAdded).toBe(1);
+    await compare();
+  });
+});
+
+it('recomputes only dependent entries for edits to private and shared inputs', async () => {
+  const files: Record<string, string> = { 'shared.ts': 'export function shared(){}' };
+  for (const dir of ['a', 'b', 'c']) {
+    files[dir + '/package.json'] = '{}';
+    files[dir + '/app.mpx'] = "<json>{pages:['page']}</json>";
+    files[dir + '/page.mpx'] = dir === 'c' ? page('save') :
+      '<script>import {shared} from "../shared"; import {local} from "./local"; Page({go(){shared();local()}})</script>';
+    files[dir + '/local.ts'] = 'export function local(){}';
+  }
+  files['a/page.mpx'] = '<script src="./main.ts"/>';
+  files['a/main.ts'] = files['b/page.mpx']!.slice(8, -9);
+  await indexed(files, async (cg, write, compare) => {
+    const entries = async () => {
+      const run = vi.spyOn(Project.prototype, 'run');
+      try {
+        await cg.sync();
+        return run.mock.contexts.map(p => p.profile.entry).sort();
+      } finally { run.mockRestore(); }
+    };
+    write('a/main.ts', '\n' + files['a/main.ts']);
+    expect(await entries()).toEqual(['a/app.mpx']);
+    await compare();
+    write('a/local.ts', '\nexport function local(){}');
+    expect(await entries()).toEqual(['a/app.mpx']);
+    await compare();
+    write('shared.ts', '\nexport function shared(){}');
+    expect(await entries()).toEqual(['a/app.mpx', 'b/app.mpx']);
+    await compare();
+    write('c/page.mpx', page('send'));
+    expect(await entries()).toEqual(['c/app.mpx']);
+    await compare();
+  });
+});
+
+it('reports stale companion inputs until a failed publication recovers', async () => {
+  await indexed({
+    'p.mpx': '<template src="./p.wxml"/><script>Page({save(){},send(){}})</script>',
+    'p.wxml': '<button bindtap="save"/>',
+  }, async (cg, write, compare) => {
+    const original = Project.prototype.run;
+    const hook = vi.spyOn(Project.prototype, 'run').mockImplementationOnce(function(this: Project) {
+      original.call(this);
+      write('p.wxml', '<button bindtap="send"/>');
+    });
+    try {
+      write('p.wxml', '<button/>');
+      await expect(cg.sync()).rejects.toThrow(/input changed/);
+    } finally { hook.mockRestore(); }
+    expect(cg.getChangedFiles().modified).toContain('p.wxml');
+    write('p.wxml', '<button bindtap="save"/>');
+    expect(cg.getChangedFiles().modified).toContain('p.mpx');
+    await cg.sync();
+    expect(cg.getChangedFiles().modified).toEqual([]);
+    await compare();
+  });
+});
+
+it('discovers a native page when only its script becomes a page', async () => {
+  await indexed({
+    'p.mpx': '<template/>',
+    'local.js': 'export const x = 1',
+    'local.json': '{}',
+    'local.wxml': '<button bindtap="open"/>',
+  }, async (cg, write, compare) => {
+    write('local.js', 'Page({open(){}})');
+    await cg.sync();
+    expect(cg.getCallers(cg.getNodesByName('open')[0]!.id)).toHaveLength(1);
+    await compare();
+  });
+});

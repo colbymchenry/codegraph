@@ -1,6 +1,56 @@
 import { expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { analyze } from './helpers/mpx-analysis';
 import { indexed } from './helpers/mpx-indexed';
+
+it('keeps explicitly excluded build inputs out of component resolution and watching', async () => {
+  const config = 'build/webpack.base.conf.js';
+  const utils = 'excluded/build/utils.js';
+  const output = 'build/output.js';
+  const { __emitWatchEventForTests } = await import('../src/sync/watcher');
+  await indexed({
+    'codegraph.json': JSON.stringify({ exclude: ['excluded/' + config] }),
+    'package.json': '{}',
+    'excluded/package.json': '{}',
+    [config]: "module.exports={resolve:{alias:{service:'./src'}}}",
+    ['excluded/' + config]: "module.exports={resolve:{alias:{service:'./private'}}}",
+    [utils]: 'module.exports={}',
+    [output]: 'export const generated = 0',
+    'src/card.mpx': '<template/>',
+    'excluded/private/card.mpx': '<template/>',
+    'page.mpx': '<template><card/></template><json>{usingComponents:{card:"service/card"}}</json>',
+    'excluded/page.mpx': '<template><card/></template><json>{usingComponents:{card:"service/card"}}</json>',
+  }, async cg => {
+    const calls = (file: string) => cg.getCallees(cg.getNodesInFile(file).find(n => n.kind === 'component')!.id)
+      .filter(c => c.edge.kind === 'calls').map(c => c.node.filePath);
+    expect(calls('page.mpx')).toEqual(['src/card.mpx']);
+    expect(calls('excluded/page.mpx')).toEqual([]);
+    expect(cg.watch({ inertForTests: true, debounceMs: 10000 })).toBe(true);
+    try {
+      await cg.waitUntilWatcherReady();
+      for (const file of [config, 'excluded/' + config, output, utils]) __emitWatchEventForTests(cg.getProjectRoot(), file);
+      expect(cg.getPendingFiles().map(p => p.path).sort()).toEqual([config, utils]);
+    } finally { cg.unwatch(); }
+  });
+});
+
+it('keeps an included external template visible across Git, filesystem and scoped scans', async () => {
+  await indexed({
+    '.gitignore': 'templates/\n',
+    'codegraph.json': JSON.stringify({ include: ['templates/**'] }),
+    'p.mpx': '<template src="./templates/p.wxml"/><script>Page({save(){}})</script>',
+    'templates/p.wxml': '<button bindtap="save"/>',
+  }, async (cg, _write, compare) => {
+    const callers = () => cg.getCallers(cg.getNodesByName('save')[0]!.id).map(c => c.node.filePath);
+    expect(callers()).toEqual(['p.mpx']);
+    execFileSync('git', ['init', '-q'], { cwd: cg.getProjectRoot() });
+    await cg.indexFiles(['p.mpx']);
+    expect(callers()).toEqual(['p.mpx']);
+    await cg.sync();
+    expect(callers()).toEqual(['p.mpx']);
+    await compare();
+  });
+});
 
 it('separates script paths from workspace exports and drops conflicting aliases', () => {
   const paths = (target: string) => JSON.stringify({ compilerOptions: { paths: { 'ui/*': [target + '/*'] } } });

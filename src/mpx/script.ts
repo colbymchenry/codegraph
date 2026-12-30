@@ -1,6 +1,7 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import type { Analysis, Binding, Site, Unit } from './types';
-import { declaration, evaluate, isActive } from './template';
+import { declaration, evaluate, isActive, lexicalBindings } from './conditions';
+import { keyOf, optionMembers } from './options';
 import { connectExtensions } from './extensions';
 import { connectReactivity } from './reactivity';
 
@@ -68,15 +69,6 @@ function unwrap(n?: SyntaxNode | null): SyntaxNode | undefined {
 
 function items(n?: SyntaxNode | null): SyntaxNode[] {
   return n?.namedChildren.filter(x => x.type !== 'comment') ?? [];
-}
-
-function keyOf(n: SyntaxNode): string | undefined {
-  const key = field(n, 'key') ?? field(n, 'name') ?? n;
-  if (key.type === 'string') return key.text.slice(1, -1);
-  if (['property_identifier', 'identifier', 'shorthand_property_identifier', 'shorthand_property_identifier_pattern'].includes(key.type)) {
-    return key.text;
-  }
-  return undefined;
 }
 
 function typeOnly(node: SyntaxNode) {
@@ -339,8 +331,7 @@ function options(ctx: Analysis, unit: Unit, obj: SyntaxNode, owner: string): voi
   script.owner = owner.toLowerCase();
   script.optionRoots.add(obj.startIndex);
   function visit(group: string, object: SyntaxNode) {
-    for (const item of items(object)) {
-      const name = keyOf(item);
+    for (const [name, item] of optionMembers(object)) {
       if (!name) continue;
       const body = unwrap(field(item, 'value')) ?? item;
       if (!group && name === 'externalClasses' && body.type === 'array') {
@@ -633,33 +624,6 @@ function connectExposures(ctx: Analysis, unit: Unit, script: Script): void {
 // Cache lexical scope names per tree. A parameter, local binding or catch
 // variable must never fall through to an import or an outer setup function.
 function shadowCheck(script: Script) {
-  const names = new Map<number, Set<string>>();
-  function collect(n: SyntaxNode) {
-    const set = new Set<string>();
-    function pattern(p?: SyntaxNode) {
-      if (!p) return;
-      if (p.type === 'identifier' || p.type === 'shorthand_property_identifier_pattern') set.add(p.text);
-      else if (p.type === 'pair_pattern') pattern(field(p, 'value'));
-      else if (p.type === 'required_parameter' || p.type === 'optional_parameter') pattern(field(p, 'pattern'));
-      else if (p.type === 'assignment_pattern') pattern(field(p, 'left'));
-      else for (const child of items(p)) pattern(child);
-    }
-    if (n.type === 'statement_block') {
-      for (const st of items(n)) {
-        if (st.type === 'function_declaration') pattern(field(st, 'name'));
-        if (st.type === 'lexical_declaration' || st.type === 'variable_declaration') {
-          for (const d of items(st)) pattern(field(d, 'name'));
-        }
-      }
-    } else if (n.type === 'for_in_statement') {
-      if (n.children.some(c => ['let', 'const', 'var'].includes(c.type))) pattern(field(n, 'left'));
-    } else {
-      pattern(field(n, 'parameters') ?? field(n, 'parameter'));
-      if (n.type === 'function_expression') pattern(field(n, 'name'));
-    }
-    names.set(n.id, set);
-    return set;
-  }
   return (node: SyntaxNode, identifier: string, start: number): boolean => {
     for (let p = node.parent; p && p.startIndex >= start; p = p.parent) {
       if (identifier === 'this') {
@@ -667,8 +631,7 @@ function shadowCheck(script: Script) {
       } else if (p.type === 'statement_block' && p.parent && script.setupRoots.has(p.parent.startIndex)) {
         // These bindings are the very setup locals we are resolving.
         continue;
-      } else if ((functions.has(p.type) || p.type === 'statement_block' || p.type === 'catch_clause' || p.type === 'for_in_statement') &&
-        (names.get(p.id) ?? collect(p)).has(identifier)) return true;
+      } else if (p.type !== 'program' && lexicalBindings(p)?.has(identifier)) return true;
     }
     return false;
   };
@@ -687,6 +650,12 @@ function connectBody(ctx: Analysis, unit: Unit, script: Script, root: SyntaxNode
   connectExposures(ctx, unit, script);
   // Innermost callable wins, even on a line shared with its parent.
   script.ranges.sort((a, b) => (a.end - a.start) - (b.end - b.start));
+  // Tree-sitter returns calls in source order. Walk the function ranges
+  // once, keeping the innermost enclosing body on top. For identical
+  // ranges keep the first registration, as containing() does.
+  const ranges = script.ranges.slice().sort((a, b) => a.start - b.start || b.end - a.end);
+  const active: Script['ranges'] = [];
+  let next = 0;
   for (const node of calls) {
     const expr = field(node, 'function');
     if (!expr) continue;
@@ -701,8 +670,17 @@ function connectBody(ctx: Analysis, unit: Unit, script: Script, root: SyntaxNode
       target = (!member && script.locals.get(name)) || importedTarget(ctx, unit, name, member);
     }
     if (!target) continue;
-    const owner = containing(script, node);
-    if (!owner || shadowed(node, name, owner.start) || !isActive(ctx, node)) continue;
+    const start = node.startIndex;
+    while (next < ranges.length && ranges[next]!.start <= start) {
+      const range = ranges[next++]!;
+      while (active.length && active.at(-1)!.end <= range.start) active.pop();
+      const parent = active.at(-1);
+      if (parent?.start !== range.start || parent.end !== range.end) active.push(range);
+    }
+    while (active.length && active.at(-1)!.end <= start) active.pop();
+    const owner = active.at(-1);
+    if (!owner || node.endIndex > owner.end || shadowed(node, name, owner.start) || !isActive(ctx, node)) continue;
+    if (name === 'this' && ctx.bindings.get(owner.key)?.kind === 'function') continue;
     // A callback handed to a foreign or overridden scheduler has no
     // proven caller. Verified scheduler callbacks own a separate range.
     let unknownCallback = false;

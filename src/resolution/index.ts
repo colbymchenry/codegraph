@@ -3778,16 +3778,18 @@ export class ReferenceResolver {
     return new FlowChange(this.queries);
   }
 
-  /** Run after script resolution so a heuristic cannot replace a proven call.
-   * Explicit file indexing otherwise leaves the new script refs pending. */
-  async resolveMpx(visible?: Set<string>, reindexed?: 'all' | readonly string[]): Promise<void> {
-    if (Array.isArray(reindexed)) {
-      const components = reindexed.filter(file => file.endsWith('.mpx'));
-      if (components.length) {
-        await this.resolveAndPersistListYielding(this.queries.getUnresolvedReferencesByFiles(components));
-      }
+  /** Explicit file indexing otherwise leaves the new script refs pending. */
+  async resolveIndexedMpxFiles(files: readonly string[]) {
+    const components = files.filter(file => file.endsWith('.mpx'));
+    if (components.length) {
+      await this.resolveAndPersistListYielding(this.queries.getUnresolvedReferencesByFiles(components));
     }
-    await refreshMpx(this.projectRoot, this.queries, visible, reindexed !== undefined);
+    return this.resolveMpx(undefined, files);
+  }
+
+  /** Run after script resolution so a heuristic cannot replace a proven call. */
+  async resolveMpx(visible?: Set<string>, reindexed?: 'all' | readonly string[]) {
+    return refreshMpx(this.projectRoot, this.queries, visible, reindexed);
   }
 
   /**
@@ -5026,8 +5028,12 @@ export class ReferenceResolver {
       if (target && isLexicalBindingOfJsThisCall(target, ref, this.context)) return null;
       // Only a template registration and selector can identify a child.
       // A unique method name elsewhere is insufficient, even on this.$refs.
-      if (target?.kind === 'method' && target.language === 'mpx' && target.filePath !== ref.filePath &&
-          target.qualifiedName === `${path.posix.basename(target.filePath, '.mpx')}::${target.name}`) return null;
+      if (target?.kind === 'method' && target.language === 'mpx' &&
+          target.qualifiedName === `${path.posix.basename(target.filePath, '.mpx')}::${target.name}`) {
+        if (target.filePath !== ref.filePath) return null;
+        // A standalone helper has its own receiver, even in the same SFC.
+        if (isJsThisCall(ref, this.context) && this.nodeById(ref.fromNodeId)?.kind === 'function') return null;
+      }
       // In login.mpx, this.login() calls an instance member (possibly a
       // mapped store action). The component named by the file isn't one.
       if (target?.kind === 'component' && target.language === 'mpx' && isJsThisCall(ref, this.context)) return null;

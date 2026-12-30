@@ -26,3 +26,13 @@ export function hasMpxInput(root: string, name: string): boolean {
 export function readMpxInput(root: string, name: string): string | undefined {
   return withMpxInput(root, name, readSourceText) ?? undefined;
 }
+
+export function isMpxSideInputPath(name: string): boolean {
+  return /\.(?:json5?|wxml|axml|swan|ttml|qml|xml|html?|tpl|wxs|sjs|qs|qjs|jds|dds|ks)$|(?:^|\/)pnpm-workspace\.yaml$/i.test(name);
+}
+
+export function isMpxBuildInputPath(name: string): boolean {
+  return /(?:^|\/)build\/(?:webpack\.base\.conf|utils)\.js$/.test(name);
+}
+
+export const MPX_BUILD_INPUTS = ['webpack.base.conf.js', 'utils.js'];

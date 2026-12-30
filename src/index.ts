@@ -1042,7 +1042,7 @@ export class CodeGraph {
         // soon as indexing started, so another process could write meanwhile.
         const result = await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
           .finally(() => this.resolver.clearCaches());
-        if (result.success) await this.resolver.resolveMpx(undefined, filePaths);
+        if (result.success) await this.resolver.resolveIndexedMpxFiles(filePaths);
         else engine().invalidateMpx(this.queries);
         return result;
       } catch (e) {
@@ -2045,7 +2045,17 @@ export class CodeGraph {
         // The config files this sync's resolution read join the snapshot, and
         // a changed one is recorded as it is now (#2977).
         this.stampModuleConfigSnapshotIfMoved();
-        await this.resolver.resolveMpx(this.orchestrator.takeVisibleFiles());
+        const inputs = await this.resolver.resolveMpx(this.orchestrator.takeVisibleFiles(), result.changedFilePaths);
+        if (inputs) {
+          result.filesAdded += inputs.added.length;
+          result.filesModified += inputs.modified.length;
+          result.filesRemoved += inputs.removed.length;
+          const changed = [...inputs.added, ...inputs.modified];
+          result.filesChecked += changed.length + inputs.removed.length;
+          if (changed.length) (result.changedFilePaths ??= []).push(...changed);
+          if (inputs.added.length) (result.addedFilePaths ??= []).push(...inputs.added);
+          if (inputs.removed.length) (result.removedFilePaths ??= []).push(...inputs.removed);
+        }
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         syncComplete = true;
@@ -2314,7 +2324,14 @@ export class CodeGraph {
    * Get files that have changed since last index
    */
   getChangedFiles(): { added: string[]; modified: string[]; removed: string[] } {
-    return this.orchestrator.getChangedFiles();
+    const changes = this.orchestrator.getChangedFiles();
+    const inputs = engine().pendingMpxInputs(this.projectRoot, this.queries);
+    if (inputs) {
+      for (const kind of ['added', 'modified', 'removed'] as const) {
+        changes[kind] = [...new Set([...changes[kind], ...inputs[kind]])];
+      }
+    }
+    return changes;
   }
 
   /**

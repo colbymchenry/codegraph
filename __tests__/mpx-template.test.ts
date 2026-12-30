@@ -119,6 +119,7 @@ it('does not use an unrelated nested method receiver as the page instance', asyn
   await indexed({
     'p.mpx': `<template><card wx:ref="b" binddone="finish"/></template>
 <script>Page({finish(){},outer(){const unrelated={other(){this.$refs.b.send()}}},
+  shadowed(others){const card=this.$refs.b; for(const card of others){card.send()}},
   valid(){setTimeout(() => this.$refs.b.send(), 0)}})</script>
 <json>{usingComponents:{card:"./card"}}</json>`,
     'card.mpx': `<script>Component({methods:{send(){this.triggerEvent('done')}}})</script>`,
@@ -126,8 +127,35 @@ it('does not use an unrelated nested method receiver as the page instance', asyn
     const reached = (name: string) => cg.getCallees(cg.getNodesByName(name)[0]!.id, 2).map(c => c.node.name);
     expect(reached('outer')).not.toContain('send');
     expect(reached('other')).not.toContain('send');
+    expect(reached('shadowed')).not.toContain('send');
     expect(reached('outer')).not.toContain('finish');
     expect(reached('valid')).toEqual(expect.arrayContaining(['send', 'finish']));
+  });
+});
+
+it('binds only the effective handler after an options spread', async () => {
+  const page = (methods: string) => `<template><button bindtap="save"/></template>
+<script>
+function oldOnly(){}
+function newOnly(){}
+Component({methods:{${methods}}})
+</script>`;
+  await indexed({
+    'card.mpx': page('save(){oldOnly()}, ...{save(){newOnly()}}'),
+  }, async (cg, write, compare) => {
+    const reached = () => {
+      const owner = cg.getNodesInFile('card.mpx').find(n => n.kind === 'component')!;
+      return cg.getCallees(owner.id, 2).map(c => c.node.name);
+    };
+    expect(reached()).toContain('newOnly');
+    expect(reached()).not.toContain('oldOnly');
+    write('card.mpx', page('save(){oldOnly()}, ...unknown'));
+    await cg.sync();
+    expect(reached()).not.toContain('save');
+    write('card.mpx', page('...unknown, save(){newOnly()}'));
+    await cg.sync();
+    expect(reached()).toContain('newOnly');
+    await compare();
   });
 });
 

@@ -1,13 +1,13 @@
-import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
+import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { configuration, text as scalar } from './config';
 import { getParser } from '../extraction/grammars';
 import { makeLineAt } from '../resolution/synth-utils';
 import type { Analysis, MpxProfile, Relation, Site, Unit } from './types';
+import { evaluate, field, literal, missing } from './conditions';
+
+export { declaration, evaluate, field, isActive, literal, registerScriptTree } from './conditions';
 
 type Ast = SyntaxNode;
-export const field = (node: Ast | null, name: string) => node?.childForFieldName(name) ?? null;
-export const literal = (node: Ast | null) => node?.type === 'string' && !node.text.includes('\\')
-  ? node.text.slice(1, -1) : undefined;
 
 export function expression<T>(text: string, visit: (node: Ast) => T): T | undefined {
   const tree = getParser('javascript')?.parse(text);
@@ -21,145 +21,6 @@ export function expression<T>(text: string, visit: (node: Ast) => T): T | undefi
   } finally {
     tree.delete();
   }
-}
-
-// A runtime condition permits either arm. A missing build define cannot be
-// used to claim a runtime relation. Keep these two cases separate.
-const missing = Symbol('missing define');
-type Value = string | number | boolean | undefined | typeof missing;
-
-// A node id is local to a tree. Do not share lexical scopes between
-// re-parses, profiles or different uses of an external script.
-const declarations = new WeakMap<Tree, Map<number, Map<string, Ast>>>();
-
-export function declaration(node: Ast, name: string): Ast | undefined {
-  let scopes = declarations.get(node.tree);
-  if (!scopes) declarations.set(node.tree, scopes = new Map());
-  for (let scope = node.parent; scope; scope = scope.parent) {
-    let names = scopes.get(scope.id);
-    if (!names) {
-      const table = new Map<string, Ast>();
-      scopes.set(scope.id, table);
-      names = table;
-      const add = (key: string, decl: Ast) => { if (!table.has(key)) table.set(key, decl); };
-      const params = field(scope, 'parameters') ?? field(scope, 'parameter');
-      if (params) {
-        add(params.text, params);
-        for (const part of params.descendantsOfType('identifier')) add(part.text, params);
-      }
-      if (scope.type === 'statement_block' || scope.type === 'program') {
-        for (const item of scope.namedChildren) {
-          const statement = field(item, 'declaration') ?? item;
-          const id = field(statement, 'name');
-          if (id) add(id.text, statement);
-          if (statement.type !== 'lexical_declaration' && statement.type !== 'variable_declaration') continue;
-          for (const decl of statement.namedChildren) {
-            const binding = field(decl, 'name');
-            if (!binding) continue;
-            add(binding.text, decl);
-            for (const part of binding.descendantsOfType(['shorthand_property_identifier_pattern', 'identifier'])) add(part.text, decl);
-          }
-        }
-      }
-    }
-    const match = names.get(name);
-    if (match) return match;
-  }
-  return;
-}
-
-export function evaluate(node: Ast | null, profile: MpxProfile, locals?: Set<string>, depth = 0, unknown?: (name: string) => void): Value {
-  if (!node || depth > 24) return;
-  const read = (n: Ast | null) => evaluate(n, profile, locals, depth + 1, unknown);
-  switch (node.type) {
-    case 'true': return true;
-    case 'false': return false;
-    case 'string': return literal(node);
-    case 'number': return Number(node.text);
-    case 'parenthesized_expression': return read(node.firstNamedChild);
-    case 'identifier': {
-      const name = node.text;
-      if (locals?.has(name)) return;
-      const decl = locals ? undefined : declaration(node, name);
-      if (decl) {
-        if (decl.type !== 'variable_declarator' || decl.parent?.firstChild?.text !== 'const'
-          || decl.endIndex > node.startIndex || field(decl, 'name')?.text !== name) return;
-        return read(field(decl, 'value'));
-      }
-      if (name === '__mpx_mode__') return profile.mode ?? missing;
-      if (name === '__mpx_env__') return profile.env ?? missing;
-      if (profile.defines && Object.hasOwn(profile.defines, name)) return profile.defines[name];
-      if (/^__\w+__$/.test(name)) { unknown?.(name); return missing; }
-      return;
-    }
-    case 'unary_expression': {
-      if (node.firstChild?.type !== '!') return;
-      const arg = read(field(node, 'argument'));
-      return arg === missing || arg === undefined ? arg : !arg;
-    }
-    case 'binary_expression': {
-      const op = field(node, 'operator')?.text;
-      const a = read(field(node, 'left'));
-      if (a === missing) return missing;
-      // Logical expressions return the selected operand, including in comparisons.
-      if (a !== undefined && ((op === '&&' && !a) || (op === '||' && a))) return a;
-      const b = read(field(node, 'right'));
-      if (b === missing) return missing;
-      if (a === undefined || b === undefined) return;
-      if (op === '&&' || op === '||') return b;
-      if (op === '===' || (op === '==' && typeof a === typeof b)) return a === b;
-      if (op === '!==' || (op === '!=' && typeof a === typeof b)) return a !== b;
-    }
-  }
-  return;
-}
-
-const scriptTrees = new WeakMap<Tree, Unit>();
-export function registerScriptTree(tree: Tree, unit: Unit) {
-  scriptTrees.set(tree, unit);
-}
-
-function buildSwitch(ctx: Analysis, node: Ast, depth = 0): boolean {
-  if (depth > 16) return false;
-  return node.descendantsOfType('identifier').some(id => {
-    const decl = declaration(id, id.text);
-    if (!decl) return /^__\w+__$/.test(id.text) || Object.hasOwn(ctx.profile.defines ?? {}, id.text);
-    const init = field(decl, 'value');
-    return decl.type === 'variable_declarator' && decl.parent?.firstChild?.text === 'const' && !!init
-      && decl.endIndex < node.startIndex && buildSwitch(ctx, init, depth + 1);
-  });
-}
-
-export function isActive(ctx: Analysis, node: Ast): boolean {
-  // A parent lookup crosses the WASM boundary. Keep it once per level.
-  let parent = node.parent;
-  for (let child = node; parent; child = parent, parent = child.parent) {
-    let condition: Ast | null = null;
-    let positive = true;
-    if (parent.type === 'switch_statement') {
-      condition = field(parent, 'value');
-      if (!condition || condition.equals(child) || !buildSwitch(ctx, condition)) continue;
-    } else if (parent.type === 'if_statement' || parent.type === 'ternary_expression') {
-      condition = field(parent, 'condition');
-      if (condition?.equals(child)) continue;
-      positive = !!field(parent, 'consequence')?.equals(child);
-    } else if (parent.type === 'binary_expression' && field(parent, 'right')?.equals(child)) {
-      const op = field(parent, 'operator')?.text;
-      if (op !== '&&' && op !== '||') continue;
-      condition = field(parent, 'left');
-      positive = op === '&&';
-    }
-    if (!condition) continue;
-    const value = evaluate(condition, ctx.profile);
-    if (value === missing || parent.type === 'switch_statement') {
-      const unit = scriptTrees.get(node.tree);
-      const { row, column } = condition.startPosition;
-      if (unit) ctx.issue('unknown_build_condition', { path: unit.scriptPath ?? unit.path, line: row + 1, column });
-      return false;
-    }
-    if (value !== undefined && !!value !== positive) return false;
-  }
-  return true;
 }
 
 interface Attribute {

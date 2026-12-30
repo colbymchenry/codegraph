@@ -67,7 +67,7 @@ it('does not infer a platform from Webpack mode, unverified constructors, rewrit
   expect(profile().defines).toBeUndefined();
 });
 
-it('tracks platform aliases while retaining both branches for a shadowing parameter', () => {
+it('tracks platform aliases while retaining both branches for a shadowing parameter', async () => {
   const page = `<script setup>
 import {save} from './api'
 const mode=__mpx_mode__
@@ -89,4 +89,66 @@ defineExpose({go,shadow})
     check(page, [line, 7]);
     check(page.replace('const mode=__mpx_mode__', 'const mode=__UNKNOWN__'), [7]);
   }
+  await indexed({
+    'page.mpx': page,
+    'api.ts': 'export function save(){}',
+    'mpx.config.js': "module.exports={mode:'wx'}",
+    'card.mpx': `<script>
+Page({start(){if (__mpx_mode__ === 'ali') this.aliOnly(); else this.wxOnly()},
+  aliOnly(){}, wxOnly(){}})
+</script>`,
+  }, async (cg, write, compare) => {
+    const check = (lines: number[], methods: string[]) => {
+      const save = cg.getNodesInFile('api.ts').find(n => n.name === 'save')!;
+      const calls = (name: string) => cg.getOutgoingEdges(cg.getNodesByName(name)[0]!.id)
+        .filter(e => e.kind === 'calls' && e.target === save.id);
+      expect(calls('go').map(e => e.line).sort()).toEqual(lines);
+      expect(calls('shadow')).toHaveLength(2);
+      const start = cg.getNodesByName('start')[0]!;
+      expect(cg.getCallees(start.id).filter(c => c.edge.kind === 'calls').map(c => c.node.name)).toEqual(methods);
+    };
+    check([5, 7], ['wxOnly']);
+    write('mpx.config.js', "module.exports={mode:'ali'}");
+    await cg.sync();
+    check([6, 7], ['aliOnly']);
+    write('mpx.config.js');
+    await cg.sync();
+    check([7], []);
+    write('mpx.config.js', "module.exports={mode:'wx'}");
+    await cg.sync();
+    check([5, 7], ['wxOnly']);
+    await compare();
+  });
+});
+
+it('distinguishes a function receiver from a component instance', async () => {
+  const page = `<script>
+function helper(){this.save()}
+Page({
+  save(){},
+  other(){helper.call({save(){}})},
+  valid(){setTimeout(() => this.save(), 0)}
+})
+</script>`;
+  await indexed({ 'page.mpx': page }, async cg => {
+    const target = cg.getNodesInFile('page.mpx').find(n => n.name === 'save' && n.startLine === 4)!;
+    expect(cg.getCallers(target.id).filter(c => c.edge.kind === 'calls').map(c => c.node.name)).toEqual(['valid']);
+  });
+});
+
+it('retains ordinary script calls outside Mpx resolution', async () => {
+  const script = `<script>
+class Client { send() {} }
+const service = new Client()
+function local() {}
+function run(){
+  if (mode === 'ali') local()
+  if (__mpx_mode__ === 'wx') service.send()
+}
+</script>`;
+  await indexed({ 'plain.mpx': script, 'mpx.config.js': "module.exports={mode:'wx'}" }, async cg => {
+    const run = cg.getNodesByName('run')[0]!;
+    const targets = cg.getCallees(run.id).filter(c => c.edge.kind === 'calls').map(c => c.node.name);
+    expect(targets.sort()).toEqual(['local', 'send']);
+  });
 });

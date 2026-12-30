@@ -1,5 +1,51 @@
 import { expect, it } from 'vitest';
+import { describeSynthesizedHop } from '../src/graph/synthesized-hop';
 import { analyze } from './helpers/mpx-analysis';
+import { indexed } from './helpers/mpx-indexed';
+
+it('keeps repeated lifecycle registrations searchable under the original hook name', async () => {
+  await indexed({
+    'page.mpx': `<script setup>
+import {onLoad} from '@mpxjs/core'
+function loadA(){}
+function loadB(){}
+onLoad(loadA)
+onLoad(loadB)
+</script>`,
+  }, async cg => {
+    const hooks = cg.getNodesByName('onLoad').filter(n => n.kind === 'method');
+    expect(hooks.sort((a, b) => a.startLine - b.startLine).map(hook => [
+      hook.startLine, cg.getCallees(hook.id).filter(c => c.edge.kind === 'calls').map(c => c.node.name),
+    ])).toEqual([[5, ['loadA']], [6, ['loadB']]]);
+  });
+});
+
+it('links watched values to their possible handlers without claiming direct calls', async () => {
+  const source = `<script setup>
+import {ref, watch} from '@mpxjs/core'
+const count = ref(0)
+const other = ref(1)
+function reload(){}
+watch(count, reload)
+</script>`;
+  await indexed({
+    'page.mpx': source,
+    'options.mpx': '<script>Page({data:{value:0},watch:{value:"refresh"},refresh(){}})</script>',
+  }, async (cg, write, compare) => {
+    const handlers = (name: string) => cg.getCallees(cg.getNodesByName(name)[0]!.id)
+      .filter(c => ['reload', 'refresh'].includes(c.node.name));
+    expect(handlers('count')).toMatchObject([{
+      node: { name: 'reload' }, edge: { kind: 'references', line: 6, metadata: { via: 'may_trigger' } },
+    }]);
+    expect(describeSynthesizedHop(handlers('count')[0]?.edge)?.summary).toContain('may trigger');
+    expect(handlers('value')).toMatchObject([{ node: { name: 'refresh' }, edge: { kind: 'references' } }]);
+    write('page.mpx', source.replace('watch(count, reload)', 'watch(other, () => reload())'));
+    await cg.sync();
+    expect(handlers('count')).toEqual([]);
+    expect(handlers('other')).toMatchObject([{ node: { name: 'reload' }, edge: { kind: 'references' } }]);
+    await compare();
+  });
+});
 
 it('keeps reactive aliases, accessors, watcher sources and scope disposal distinct', () => {
   const source = `<template>{{total}} {{privateCount}}</template>

@@ -22,7 +22,7 @@ type BindingKind =
   | 'data' | 'effect_scope' | 'emitted' | 'event' | 'extended_lib' | 'extension'
   | 'extension_component' | 'external_class' | 'field' | 'function' | 'getter' | 'global_hook'
   | 'handler' | 'inject' | 'lifecycle' | 'method' | 'mixin' | 'mock' | 'mock_response' | 'module'
-  | 'mutation' | 'observers' | 'package' | 'placeholder' | 'properties' | 'provide' | 'reactive'
+  | 'mutation' | 'observers' | 'package' | 'properties' | 'provide' | 'reactive'
   | 'ref' | 'registration' | 'render_debug' | 'request' | 'request_flag' | 'request_hook'
   | 'request_proxy' | 'response' | 'rn_builtin' | 'rn_component' | 'route' | 'scope_action'
   | 'shallowReactive' | 'shallowRef' | 'shallow_pattern' | 'slot' | 'state' | 'store_instance'
@@ -71,6 +71,7 @@ export interface Relation extends Site, RequestEvidence {
   genericSite?: Site;
   originalTag?: string;
   tag?: string;
+  registration?: string;
   parentUsage?: string;
   loader?: Record<string, string | boolean>;
   loaderMode?: string;

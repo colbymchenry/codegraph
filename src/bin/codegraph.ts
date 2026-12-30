@@ -74,7 +74,7 @@ import { getTelemetry, TELEMETRY_DOCS, recordIndexEvent } from '../telemetry';
 import { BROWSER_ENV, DEFAULT_UI_PORT } from '../ui-server/constants';
 import type { UiServerHandle } from '../ui-server';
 import { lookupSymbolNodes, describeSymbolNode, groupDefinitions } from '../graph/symbol-lookup';
-import { callSiteFiles, callSiteLines, formatCallerLocation, nonTestFirst } from '../graph/call-sites';
+import { callSiteFiles, callSiteKey, callSiteLines, formatCallerLocation, nonTestFirst } from '../graph/call-sites';
 import { goPackageReaderFor } from '../graph/go-package';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
 import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_DEPTH } from '../graph/type-hierarchy';
@@ -3007,7 +3007,7 @@ for (const direction of ['callers', 'callees'] as const) {
                 nodes.set(row.node.id, row.node);
                 if (row.recursive) recursive.add(row.node.id);
                 for (const edge of row.edges) {
-                  edges.set(`${edge.source}|${edge.target}|${edge.kind}|${edge.line ?? -1}|${edge.column ?? -1}`, edge);
+                  edges.set(callSiteKey(edge), edge);
                 }
               }
             }

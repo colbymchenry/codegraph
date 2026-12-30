@@ -18,7 +18,7 @@
  */
 import type CodeGraph from '../index';
 import type { Edge, EdgeKind, Node, NodeKind, UnresolvedReference } from '../types';
-import { externalCallSiteFile } from './call-sites';
+import { expandCallSites, externalCallSiteFile } from './call-sites';
 import { goPackageReaderFor } from './go-package';
 
 /** How a site depends on the definition, in the order an answer lists them. */
@@ -432,7 +432,7 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
   const bodiesToScan = new Map<string, Node>();
   /** What each linked symbol writes in front of the name when it reaches the definition through something (`termui` in `termui.prompt(…)`). */
   const writtenThrough = new Map<string, Set<string>>();
-  for (const edge of linked) {
+  for (const edge of expandCallSites(linked)) {
     const source = sources.get(edge.source);
     if (!source) continue;
     const relation = RELATION_OF[edge.kind]!;
@@ -455,6 +455,9 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
     if (!atFileLevel) filesWithSymbolSites.add(filePath);
     if (typeof edge.line === 'number' && edge.line > 0) {
       add({ relation, filePath, line: edge.line, owner: atFileLevel ? null : ownerAt(source, edge.line), edge });
+      // A component spans the entire SFC. Its template bindings already
+      // carry exact sites; scanning markup and declarations invents uses.
+      if (source.kind === 'component' && edge.metadata?.framework === 'mpx') continue;
       if (BODY_SCANNED_KINDS.has(source.kind) && BODY_SCANNED_RELATIONS.has(relation)
           && bodiesToScan.size < MAX_BODIES_SCANNED) bodiesToScan.set(source.id, source);
       continue;

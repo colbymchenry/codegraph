@@ -1,5 +1,7 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import type { ExtractionResult, Node } from '../types';
+import { declaration, isActive } from '../mpx/conditions';
+import { optionMembers } from '../mpx/options';
 import { makeLineAt } from '../resolution/synth-utils';
 import { foldScriptResult, sfcFileNode, sfcMarkupElements, sfcScriptLanguage } from './sfc-script';
 import { TreeSitterExtractor } from './tree-sitter';
@@ -42,13 +44,7 @@ function instanceMethods(root: SyntaxNode, owner: Node,
   }
   const members = new Map<number, Node[]>();
   function visit(object: SyntaxNode, nested: boolean) {
-    for (const item of object.namedChildren) {
-      if (item.type === 'comment') continue;
-      const key = item.childForFieldName('key') ?? item.childForFieldName('name');
-      if (!key || !['property_identifier', 'string'].includes(key.type)) {
-        continue;
-      }
-      const name = key.type === 'string' ? key.text.slice(1, -1) : key.text;
+    for (const [name, item] of optionMembers(object)) {
       const value = item.childForFieldName('value');
       if (!nested && name === 'methods') {
         if (value?.type === 'object') visit(value, true);
@@ -81,6 +77,44 @@ function instanceMethods(root: SyntaxNode, owner: Node,
   for (const edge of result.edges) {
     if (edge.source === file && edge.kind !== 'contains' && edge.line) edge.source = at(edge.line, edge.column ?? 0)?.id ?? file;
   }
+}
+
+// A script reference resolved here would survive a config-only sync.
+// Leave calls controlled by Mpx build defines to the selected profile.
+// The script pass handles direct calls inside functions and instance
+// methods. Keep unrelated JS calls (including classes) in normal resolution.
+function deferBuildCalls(root: SyntaxNode, refs: ExtractionResult['unresolvedReferences']) {
+  // Apart from this.method(), connectBody only follows member calls
+  // through default and namespace imports. Local objects keep JS resolution.
+  const modules = new Set<string>();
+  for (const clause of root.descendantsOfType('import_clause')) {
+    for (const part of clause.namedChildren) {
+      if (part.type === 'identifier') modules.add(part.text);
+      if (part.type === 'namespace_import' && part.lastNamedChild) modules.add(part.lastNamedChild.text);
+    }
+  }
+  const deferred = new Set<string>();
+  for (const call of root.descendantsOfType('call_expression')) {
+    const callee = call.childForFieldName('function');
+    const receiver = callee?.type === 'member_expression' ? callee.childForFieldName('object') : callee;
+    if (!receiver || (receiver.type !== 'identifier' && receiver.type !== 'this') || isActive(undefined, call)) continue;
+    if (callee?.type === 'member_expression' && receiver.type !== 'this' &&
+        (!modules.has(receiver.text) || declaration(receiver, receiver.text))) continue;
+    let scope = call.parent;
+    while (scope && !/^(?:function_declaration|function_expression|method_definition|arrow_function)$/.test(scope.type)) {
+      scope = scope.parent;
+    }
+    if (!scope || scope.parent?.type === 'class_body') continue;
+    const { row, column } = call.startPosition;
+    deferred.add(`${row + 1}:${column}`);
+  }
+  if (!deferred.size) return;
+  let kept = 0;
+  for (const ref of refs) {
+    if (ref.referenceKind === 'calls' && deferred.has(`${ref.line}:${ref.column}`)) continue;
+    refs[kept++] = ref;
+  }
+  refs.length = kept;
 }
 
 // Check uniqueness on the element before resolving handlers. A dynamic
@@ -122,8 +156,10 @@ export function extractMpx(filePath: string, source: string): ExtractionResult {
     if (!script.content || /\ssrc\s*=/.test(script.attrs)) continue;
     const language = sfcScriptLanguage(script.attrs, 'mpx');
     const body = '\n'.repeat(line(script.contentIndex!) - 1) + ' '.repeat(col(script.contentIndex!)) + script.content;
-    const parsed = new TreeSitterExtractor(filePath, body, language).extract(undefined,
-      (root, result) => instanceMethods(root, owner, result));
+    const parsed = new TreeSitterExtractor(filePath, body, language).extract(undefined, (root, result) => {
+      instanceMethods(root, owner, result);
+      if (/__\w+__/.test(body)) deferBuildCalls(root, result.unresolvedReferences);
+    });
     foldScriptResult(parsed, { filePath, componentNodeId: owner.id, lineOffset: 0,
       language: 'mpx', perInstance: false }, result);
   }

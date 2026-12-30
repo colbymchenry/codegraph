@@ -47,6 +47,11 @@ To try a different handler, change both occurrences of `plant` in
 
 The [general graph](framework-coverage.md#5-mpx--static-page-entries-and-template-bindings)
 uses source locations, including the JS or TS file for external scripts.
+Call sites in external templates point to the template file. Two templates
+can have a handler at the same line and column and still appear separately.
+Repeated lifecycle registrations keep the hook name and their own locations.
+A watcher that might run after a state change and a component placeholder
+appear as references. Neither establishes a direct call.
 If multiple tags use a component, a call selecting a specific instance can
 lead directly to that instance's listener. The shared method alone cannot
 identify the instance. Links that disagree across builds or mounts of the
@@ -59,6 +64,13 @@ configuration without executing it. It does not assume a platform or an
 environment. For example, when both `card.mpx` and `card.ios.mpx` exist,
 an unknown platform can leave the component target unresolved. You can
 still look up declarations in the individual files.
+
+For framework calls in inline scripts, CodeGraph can also use static build
+conditions to rule out inactive branches. Ordinary JavaScript and TypeScript
+calls, including those in external scripts, follow normal script resolution.
+An explicit project exclusion takes precedence over automatic discovery of
+build settings. Changes to external templates show up in `codegraph status`
+and are picked up by `codegraph sync`.
 
 A local `file:` directory dependency can resolve when its package manifest
 is visible in the project and the package name matches the dependency.

@@ -419,7 +419,11 @@ export function readConfig(ctx: Analysis, unit: Unit): void {
     unit.components.set(tag, path);
     const target = destination(path);
     const request = new URLSearchParams(spec.split('?')[1]);
-    const asyncLoad = allowsPlaceholders(ctx) && (placeholders?.has(tag) || request.has('root') || request.has('async'));
+    const placeholder = placeholders?.get(tag);
+    const asyncLoad = allowsPlaceholders(ctx) && (!!placeholder || request.has('root') || request.has('async'));
+    const roots = request.getAll('root');
+    rememberRegistration(unit, tag, { key: registration, placeholder, asyncLoad,
+      asyncRoot: roots.length === 1 && roots[0] ? roots[0] : undefined });
     if (target) ctx.link(registration, target, asyncLoad ? 'async_component' : 'component', value.site);
     requestFlags(registration, spec, value.site);
   }
@@ -517,8 +521,10 @@ export function readConfig(ctx: Analysis, unit: Unit): void {
 
 const allowsPlaceholders = (ctx: Analysis) => ['wx', 'ali', 'web', 'ios', 'android'].includes(ctx.profile.mode ?? '');
 interface Registration {
-  host?: Unit;
-  inherited: Set<string>;
+  key: string;
+  placeholder?: Value;
+  asyncLoad: boolean;
+  asyncRoot?: string;
 }
 interface Discovery {
   // A physical source may be reached both as an independent package and as
@@ -528,7 +534,13 @@ interface Discovery {
 }
 
 const discoveries = new WeakMap<Analysis, Discovery>();
-const registrations = new WeakMap<Unit, Registration>();
+const registrations = new WeakMap<Unit, Map<string, Registration>>();
+
+function rememberRegistration(unit: Unit, tag: string, registration: Registration) {
+  let tags = registrations.get(unit);
+  if (!tags) registrations.set(unit, tags = new Map());
+  tags.set(tag, registration);
+}
 
 function inherit(ctx: Analysis, unit: Unit, host?: Unit): Set<string> {
   const inherited = new Set<string>();
@@ -624,7 +636,11 @@ export function applyRegistrations(ctx: Analysis): void {
   for (const unit of ctx.units.values()) {
     for (const tag of state.provisional.get(unit.path) ?? []) unit.components.delete(tag);
     const host = state.hosts.get(unit.path)?.get(unit.mount) ?? undefined;
-    registrations.set(unit, { host, inherited: inherit(ctx, unit, host) });
+    if (!host) continue;
+    for (const tag of inherit(ctx, unit, host)) {
+      const registration = registrations.get(host)?.get(tag);
+      if (registration) rememberRegistration(unit, tag, registration);
+    }
   }
   discoveries.delete(ctx);
 }
@@ -632,7 +648,7 @@ export function applyRegistrations(ctx: Analysis): void {
 /** A placeholder is a loading alternative, never a receiver of the actual
  * component's callbacks. Record it only at an active component use. */
 export function annotateUses(ctx: Analysis): void {
-  if (!allowsPlaceholders(ctx)) return;
+  const placeholders = allowsPlaceholders(ctx);
   const owners = new Map<string, Unit>();
   for (const unit of ctx.units.values()) {
     const key = unit.members.get('$component');
@@ -643,17 +659,14 @@ export function annotateUses(ctx: Analysis): void {
     const unit = owners.get(edge.src);
     if (!unit) continue;
     const tag = edge.tag;
-    const registration = registrations.get(unit);
-    const source = registration?.inherited.has(tag) ? registration.host : unit;
-    const fields = source?.config ? configuration(ctx, source)?.fields : undefined;
-    const request = text(fields?.get('usingComponents')?.fields?.get(tag));
-    if (!request) continue;
-    const roots = new URLSearchParams(request.split('?')[1]).getAll('root');
+    const registration = registrations.get(unit)?.get(tag);
+    if (!registration) continue;
+    edge.registration = registration.key;
+    if (!placeholders) continue;
     const local = unit.config ? configuration(ctx, unit)?.fields : undefined;
-    const placeholder = local?.get('componentPlaceholder')?.fields?.get(tag)
-      ?? fields?.get('componentPlaceholder')?.fields?.get(tag);
-    if (roots.length === 1 && roots[0]) edge.asyncRoot = roots[0];
-    if (placeholder || edge.asyncRoot) edge.condition = 'loaded';
+    const placeholder = local?.get('componentPlaceholder')?.fields?.get(tag) ?? registration.placeholder;
+    if (registration.asyncRoot) edge.asyncRoot = registration.asyncRoot;
+    if (placeholder || registration.asyncLoad) edge.condition = 'loaded';
     if (!placeholder) continue;
     const alias = text(placeholder);
     if (!alias) { ctx.issue('unresolved_placeholder', placeholder.site); continue; }
@@ -661,8 +674,6 @@ export function annotateUses(ctx: Analysis): void {
     const dst = path && ctx.child(unit, path)?.members.get('$component');
     edge.placeholder = { ...placeholder.site, tag: alias, condition: 'loading', dst: dst || undefined };
     if (!dst && !['view', 'text'].includes(alias)) ctx.issue('unresolved_placeholder', placeholder.site);
-    const key = ctx.bind(unit, 'componentPlaceholder.' + tag + '.' + alias, 'placeholder', placeholder.site);
-    ctx.link(edge.src, key, 'placeholder', placeholder.site);
-    if (dst) ctx.link(key, dst, 'component', placeholder.site);
+    if (dst) ctx.link(edge.src, dst, 'placeholder', edge.placeholder, edge.usage);
   }
 }

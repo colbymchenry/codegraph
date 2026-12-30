@@ -1,3 +1,4 @@
+import { coalesceCallSites } from '../graph/call-sites';
 import type { QueryBuilder } from '../db/queries';
 import { generateNodeId } from '../extraction/tree-sitter-helpers';
 import { localHttpRouteMatcher, TIER_CLIENT_TO_SERVER } from '../resolution/tier-synthesizer';
@@ -12,6 +13,12 @@ function nodeKind(kind: Binding['kind']): Node['kind'] | undefined {
     case 'route':
     case 'field': return kind;
     case 'data': return 'field';
+    case 'ref':
+    case 'shallowRef':
+    case 'customRef':
+    case 'toRef':
+    case 'reactive':
+    case 'shallowReactive': return 'variable';
     case 'state':
     case 'registration':
     case 'properties':
@@ -30,17 +37,32 @@ function componentOf(key: string): string {
   return key.slice(0, key.indexOf('#')) + '#$component';
 }
 
-export function publishMpxGraph(q: QueryBuilder, projects: Project[]) {
-  q.clearFrameworkLinks('mpx');
-  const files = new Map<string, Node[]>();
+export function publishMpxGraph(q: QueryBuilder, projects: Project[], replaced?: ReadonlySet<string>) {
+  q.clearFrameworkLinks('mpx', replaced);
+  const files = new Map<string, ReturnType<typeof indexFile>>();
   const instances = new Map<string, number>();
   const candidates = new Map<string, { edge: Edge; owners: Set<string> }>();
   const created = new Map<string, { node: Node; parent: string }>();
   let matchRequest: ReturnType<typeof localHttpRouteMatcher> | undefined;
 
-  function nodesFor(path: string): Node[] {
+  // Binding each method by scanning all its siblings makes a large page
+  // quadratic. Keep overloads together and disambiguate by source below.
+  function indexFile(path: string) {
+    const nodes = q.getNodesByFile(path);
+    const byName = new Map<string, Node[]>();
+    for (const node of nodes) {
+      const group = byName.get(node.name);
+      if (group) group.push(node);
+      else byName.set(node.name, [node]);
+    }
+    const file = nodes.find(n => n.kind === 'file');
+    const component = nodes.find(n => n.kind === 'component' && n.startLine === 1);
+    return { nodes, byName, file, component };
+  }
+
+  function nodesFor(path: string) {
     let nodes = files.get(path);
-    if (!nodes) files.set(path, nodes = q.getNodesByFile(path));
+    if (!nodes) files.set(path, nodes = indexFile(path));
     return nodes;
   }
 
@@ -53,49 +75,50 @@ export function publishMpxGraph(q: QueryBuilder, projects: Project[]) {
     }
     const kind = nodeKind(b.kind);
     if (!kind) return;
-    let nodes = nodesFor(b.path);
+    let symbols = nodesFor(b.path);
     // JSON side inputs have no file node. Anchor their declarations at
     // the selected src attribute and keep the actual JSON site on the edge.
     // An indexed config module (e.g. pages.js) owns its declarations.
     let external = false;
-    if ((b.kind === 'registration' || kind === 'route') && !nodes.some(n => n.kind === 'file')) {
+    if ((b.kind === 'registration' || kind === 'route') && !symbols.file) {
       const unit = project.units.get(b.key.split('#')[0]!);
       if (unit?.configSite && unit.configPath === b.path) {
         b = { ...b, ...unit.configSite, endLine: unit.configSite.line };
-        nodes = nodesFor(b.path);
+        symbols = nodesFor(b.path);
         external = true;
       }
     }
-    const file = nodes.find(n => n.kind === 'file');
+    const { file, component } = symbols;
     if (!file) return;
-    const component = nodes.find(n => n.kind === 'component' && n.startLine === 1);
     if (kind === 'component' && component) return component;
     // A composable return is scoped to its factory. Match the extractor's
     // qualified name; a same-named helper in a sibling factory is unrelated.
     if (kind === 'function' && b.name.includes('.')) {
       const qualifiedName = b.name.replace(/\.@?/, '::');
-      const nested = nodes.filter(n => n.qualifiedName === qualifiedName && n.startLine === b.line &&
+      const nested = symbols.nodes.filter(n => n.qualifiedName === qualifiedName && n.startLine === b.line &&
         (n.kind === 'function' || n.kind === 'method'));
       return nested.length === 1 ? nested[0] : undefined;
     }
     const registration = b.kind === 'registration';
     const name = kind === 'component' ? file.name.replace(/\.[^.]+$/, '')
+      : b.lifecycle?.registration === 'composition' ? b.lifecycle.trigger
       : b.name.replace(/^(?:usingComponents\.|@(?:instance|field|hook):)/, '');
     const prefix = b.path + '::usingComponents::';
-    const matches = nodes.filter(n => n.name === name && n.startLine === b.line &&
+    const matches = (symbols.byName.get(name) ?? []).filter(n => n.startLine === b.line &&
       n.qualifiedName.startsWith(prefix) === registration &&
-      (n.kind === kind || ((kind === 'method' || kind === 'function') &&
-        /^(function|method|variable|constant|property)$/.test(n.kind))));
+      (n.kind === kind || (kind === 'variable' && n.kind === 'constant') ||
+        ((kind === 'method' || kind === 'function') && /^(function|method|variable|constant|property)$/.test(n.kind))));
     const exact = matches.filter(n => n.startColumn === b.column);
     if (exact.length === 1) return exact[0];
     const sameKind = matches.filter(n => n.kind === kind);
     if (sameKind.length === 1) return sameKind[0];
     if (matches.length > 1) return;
-    if (matches.length && (kind === 'function' || b.kind === 'action' || b.kind === 'mutation')) return matches[0];
+    const declaration = kind === 'function' || kind === 'variable';
+    if (matches.length && (declaration || b.kind === 'action' || b.kind === 'mutation')) return matches[0];
 
     // External scripts, mapped store members and framework callbacks may
     // have no standalone declaration in the language extractor.
-    if (kind === 'function' || name.startsWith('@')) return;
+    if (declaration || name.startsWith('@')) return;
     const qualifiedName = (registration ? prefix : b.path + (kind === 'route' ? '::pages::' : '::')) + name;
     const id = generateNodeId(b.path, kind, qualifiedName + '@' + b.column, b.line);
     const node: Node = { id, kind, name, qualifiedName,
@@ -132,6 +155,8 @@ export function publishMpxGraph(q: QueryBuilder, projects: Project[]) {
     const handlers = new Map<string, Relation>();
     const emits: Relation[] = [];
     const callers = new Map<string, Relation[]>();
+    const triggers: Relation[] = [];
+    const callbacks = new Map<string, Relation[]>();
     function connect(from: string, to: string, site: Relation, registration = site, kind: Edge['kind'] = 'calls') {
       if (project.bindings.get(from)?.kind === 'event') from = componentOf(from);
       const source = ids.get(from);
@@ -142,6 +167,8 @@ export function publishMpxGraph(q: QueryBuilder, projects: Project[]) {
       };
       if (site.path !== source.filePath) metadata.sourceFile = site.path;
       if (site.tag) metadata.tag = site.tag;
+      if (site.asyncRoot) metadata.asyncRoot = site.asyncRoot;
+      if (site.condition) metadata.condition = site.condition;
       if (registration.kind === 'binds') {
         const binding = project.bindings.get(registration.src)!;
         metadata.event = binding.name.slice(1).split(':')[0];
@@ -174,9 +201,16 @@ export function publishMpxGraph(q: QueryBuilder, projects: Project[]) {
           break;
         case 'uses':
           connect(e.src, e.dst, e);
-          if (e.tag) connect(e.src, e.src.split('#')[0] + '#usingComponents.' + e.tag, e, e, 'references');
+          if (e.registration) connect(e.src, e.registration, e, e, 'references');
           break;
+        case 'may_trigger': triggers.push(e); break;
         case 'calls':
+          if (project.bindings.get(e.src)?.kind === 'watcher') {
+            const list = callbacks.get(e.src) ?? [];
+            list.push(e);
+            callbacks.set(e.src, list);
+            break;
+          }
           if (e.usage || componentOf(e.src) === componentOf(e.dst)) {
             const list = callers.get(e.dst) ?? [];
             list.push(e);
@@ -188,11 +222,19 @@ export function publishMpxGraph(q: QueryBuilder, projects: Project[]) {
         case 'routes_to': connect(e.src, e.dst, e); break;
         case 'navigates': connect(e.src, e.dst, e, e, 'navigates'); break;
         case 'component':
+        case 'placeholder':
         case 'async_component':
         case 'passes':
         case 'model':
         case 'reads':
         case 'writes': connect(e.src, e.dst, e, e, 'references'); break;
+      }
+    }
+    // A value may trigger its watcher. Keep that dependency without
+    // representing it as an unconditional call or exposing a synthetic name.
+    for (const trigger of triggers) {
+      for (const handler of callbacks.get(trigger.dst) ?? []) {
+        connect(trigger.src, handler.dst, trigger, handler, 'references');
       }
     }
     // Other occurrences of a tag with no listener do not invalidate a
@@ -240,7 +282,9 @@ export function publishMpxGraph(q: QueryBuilder, projects: Project[]) {
   }
   // The native unique index includes line and column. Two calls to the
   // same handler at different sites are independently navigable.
+  const accepted: Edge[] = [];
   for (const { edge, owners } of candidates.values()) {
-    if (owners.size === instances.get(edge.source)) q.insertEdge(edge);
+    if (owners.size === instances.get(edge.source)) accepted.push(edge);
   }
+  for (const edge of coalesceCallSites(accepted)) q.insertEdge(edge);
 }

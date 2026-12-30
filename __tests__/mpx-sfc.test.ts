@@ -1,6 +1,49 @@
 import { expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { resolve } from 'node:path';
 import { analyze } from './helpers/mpx-analysis';
 import { indexed } from './helpers/mpx-indexed';
+
+it('keeps calls at identical coordinates in separate template files', async () => {
+  const { ToolHandler } = await import('../src/mcp/tools');
+  await indexed({
+    'page.mpx': '<template><include src="./a.wxml"/><include src="./b.wxml"/></template><script>Page({save(){}})</script>',
+    'a.wxml': '<button bindtap="save"/>',
+    'b.wxml': '<button bindtap="save"/>',
+  }, async (cg, write, compare) => {
+    const save = cg.getNodesByName('save')[0]!;
+    const sites = () => cg.getCallSites(save.id, 'callers')[0]!.edges.map(e => e.metadata?.sourceFile).sort();
+    expect(sites()).toEqual(['a.wxml', 'b.wxml']);
+    const output = execFileSync(process.execPath, [
+      resolve(__dirname, '../dist/bin/codegraph.js'), 'callers', 'save', '--json', '-p', cg.getProjectRoot(),
+    ], { encoding: 'utf8', env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0' } });
+    expect(JSON.parse(output).callers[0].callSites).toEqual([
+      { filePath: 'a.wxml', lines: [1] }, { filePath: 'b.wxml', lines: [1] },
+    ]);
+    const handler = new ToolHandler(cg);
+    const callers = await handler.execute('codegraph_callers', { symbol: 'save' });
+    const explore = await handler.execute('codegraph_explore', { query: 'save' });
+    for (const file of ['a.wxml', 'b.wxml']) {
+      expect(callers.content[0]!.text).toContain(file + ':1');
+      expect(explore.content[0]!.text).toContain('`' + file + ':1`');
+    }
+    write('a.wxml', '<button/>');
+    await cg.sync();
+    expect(sites()).toEqual(['b.wxml']);
+    await compare();
+  });
+});
+
+it('does not count inline template text and the method definition as uses of the handler', async () => {
+  const { ToolHandler } = await import('../src/mcp/tools');
+  await indexed({
+    'page.mpx': '<template><button bindtap="save"/>\n<view>save</view></template>\n<script>Page({save(){}})</script>',
+  }, async cg => {
+    const result = await new ToolHandler(cg).execute('codegraph_explore', { query: 'save' });
+    expect(result.content[0]!.text).toContain('`page.mpx:1`');
+    expect(result.content[0]!.text).not.toContain('**Used by**');
+  });
+});
 
 it('switches the selected blocks and preserves source offsets after non-ASCII text', () => {
   const files = {

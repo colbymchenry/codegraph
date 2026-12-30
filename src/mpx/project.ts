@@ -89,7 +89,7 @@ export class Project implements Analysis {
   private owners = new Map<Unit, string>();
   private mounts = new Map<string, Map<string, Unit>>();
   constructor(readonly sources: Sources, readonly profile: MpxProfile, readonly root: string, aliases: AliasMap | null,
-    private readonly loadScript?: (file: string) => string | undefined, private readonly scriptRoots?: ReadonlySet<string>) {
+    private readonly loadUnit?: (file: string) => string | undefined, private readonly scriptRoots?: ReadonlySet<string>) {
     this.aliases = aliases;
     this.packages = new PackageResolver(this);
     // A missing build value is unknown. A matching override could displace
@@ -145,7 +145,11 @@ export class Project implements Analysis {
     return;
   }
 
-  issue(reason: string, site: Site) { this.diagnostics.push({ ...site, reason }); }
+  issue(reason: string, site: Site) {
+    // Production publishes the graph only. Avoid retaining diagnostics for
+    // every file outside every entry during a multi-application build.
+    if (!this.loadUnit) this.diagnostics.push({ ...site, reason });
+  }
 
   bind(unit: Unit, name: string, kind: Binding['kind'], site: Site, endLine?: number): string {
     const owner = this.owners.get(unit) ?? unit.path;
@@ -201,7 +205,7 @@ export class Project implements Analysis {
     if (!file.endsWith('.mpx')) {
       // Entry selection can discover new dependencies through config
       // factories as well as ordinary imports. Both must see the real text.
-      const load = this.loadScript;
+      const load = this.loadUnit;
       if (!load) return unit;
       return { ...unit, get source() { return load(file)!; }, get script() { return load(file)!; } };
     }
@@ -216,7 +220,7 @@ export class Project implements Analysis {
       if (external) {
         const target = this.resolve(file, external, role === 'script' ? 'script' : 'asset');
         if (target) {
-          unit[role] = this.sources.get(target)!;
+          unit[role] = this.readUnit(target);
           if (role === 'config') {
             const offset = block.attrsOffset + block.attrs.search(/(?<!\S)src\s*=/);
             unit.configSite = { path: file, line: makeLineAt(source, 1)(offset),
@@ -272,9 +276,13 @@ export class Project implements Analysis {
     for (const file of this.units.keys()) {
       if (!reachable.has(file)) {
         this.units.delete(file);
-        if (entry) this.issue('outside_static_entry', { path: file, line: 1, column: 0 });
+        if (entry && !this.loadUnit) this.issue('outside_static_entry', { path: file, line: 1, column: 0 });
       }
     }
+  }
+
+  private readUnit(file: string) {
+    return (this.loadUnit ? this.loadUnit(file) : this.sources.get(file))!;
   }
 
   private prepareGroups() {
@@ -286,11 +294,15 @@ export class Project implements Analysis {
       const json = base + '.json';
       if (!this.sources.has(json)) continue;
       const templates = extensions.filter(Boolean).map(ext => base + '.' + ext).filter(file => this.sources.has(file));
-      if (templates.length !== 1 || !/\b(?:Page|Component|App)\s*\(/.test(unit.script)) continue;
+      if (templates.length !== 1) continue;
+      // With no explicit entry the script itself decides whether this
+      // group is a root. Even a negative match is a discovery dependency.
+      const script = this.profile.entry ? unit.script : this.sources.get(unit.path)!;
+      if (!/\b(?:Page|Component|App)\s*\(/.test(script)) continue;
       unit.configPath = json;
-      unit.config = this.sources.get(json)!;
+      unit.config = this.readUnit(json);
       unit.templatePath = templates[0]!;
-      unit.template = this.sources.get(unit.templatePath)!;
+      unit.template = this.readUnit(unit.templatePath);
       unit.members.set('$component', this.bind(unit, '$component', 'component', { path: unit.path, line: 1, column: 0 }));
     }
     // Only declared JSON subpackages participate in registration.
@@ -301,7 +313,7 @@ export class Project implements Analysis {
         if (!request || !/\.json(?:\?|$)/.test(request)) continue;
         const file = this.resolve(unit.configPath ?? unit.path, request, 'asset');
         if (!file || this.units.has(file)) continue;
-        const source = this.sources.get(file)!;
+        const source = this.readUnit(file);
         const group: Unit = { path: file, source, script: '', template: '', config: source, configJS: false, mount: '',
           members: new Map(), imports: new Map(), components: new Map() };
         group.members.set('$component', this.bind(group, '$component', 'component', { path: file, line: 1, column: 0 }));
@@ -394,7 +406,7 @@ export class Project implements Analysis {
         if (!scripts.test(file) || this.inactive.has(file) || /\.d\.ts$/.test(file)) continue;
         const sfc = file.endsWith('.mpx');
         if (!sfc && isTestPath(file)) continue;
-        const unit = this.unit(file, sfc || !this.loadScript ? this.sources.get(file)! : '');
+        const unit = this.unit(file, sfc || !this.loadUnit ? this.readUnit(file) : '');
         this.units.set(file, unit);
         if (file.endsWith('.mpx')) unit.members.set('$component', this.bind(unit, '$component', 'component', { path: file, line: 1, column: 0 }));
       }

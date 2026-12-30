@@ -48,7 +48,9 @@ export function describeSynthesizedHop(edge: Edge | null | undefined): Synthesiz
   switch (by) {
     case 'mpx':
       if (m.via === 'emits' || m.via === 'binds') return hop('Mpx event ' + quoted(m.event, 'handler'));
-      if (m.via === 'uses') return hop('Mpx component ' + quoted(m.tag, 'use'));
+      if (m.via === 'uses') return hop('Mpx component ' + quoted(m.tag, 'use') + (m.condition === 'loaded' ? ' once loaded' : ''));
+      if (m.via === 'placeholder') return hop('Mpx placeholder ' + quoted(m.tag, 'component') + ' while loading');
+      if (m.via === 'may_trigger') return hop('Mpx watch may trigger this handler');
       if (m.via === 'registers') return hop('Mpx lifecycle hook');
       if (m.via === 'routes_to') return hop('Mpx page route');
       if (m.via === 'initializes') return hop('Mpx page initialization');
