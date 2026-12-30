@@ -42,7 +42,8 @@ function writerOwner(lock: WriterLockInfo): WriterOwner {
   return lock.pid === process.pid ? 'current' : 'occupied';
 }
 
-function isOwnWriterLock(lock: WriterLockInfo | null): lock is WriterLockInfo {
+/** Whether this process owns the lock, including any recorded birth identity. */
+export function isOwnWriterLock(lock: WriterLockInfo | null): lock is WriterLockInfo {
   return lock !== null && lock.pid === process.pid && writerOwner(lock) === 'current';
 }
 
