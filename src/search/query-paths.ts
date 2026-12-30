@@ -43,6 +43,8 @@ export interface QueryPathExtraction {
    * surfaced to the agent so the miss is visible instead of silent.
    */
   unresolvedPathSpans: string[];
+  /** A bounded list of files behind each ambiguous span, for a more specific retry. */
+  ambiguousPaths?: { span: string; files: string[]; remaining: number }[];
   /**
    * Line spans the query anchored to a pinned file, 1-based and inclusive:
    * `compiler.py:776`, `foo.ts:12-40`, `foo.ts#L88-L120`, or prose next to a
@@ -339,6 +341,7 @@ export function extractQueryPaths(
   const pinned: string[] = [];
   const pinnedSeen = new Set<string>();
   const unresolved: string[] = [];
+  const ambiguousPaths: NonNullable<QueryPathExtraction["ambiguousPaths"]> = [];
   const anchors: QueryLineAnchor[] = [];
   const setAside: QuerySetAsideMatch[] = [];
   /** Token index → the ONE file it pinned, for binding prose line ranges. */
@@ -435,7 +438,13 @@ export function extractQueryPaths(
       // SHAPE test instead would strip that prose out of every query and mint a
       // false "no indexed file matches `and/or`" caveat.
       consumed.add(i);
-      if (unresolved.length < 4) unresolved.push(normalized);
+      if (unresolved.length < 4 && !unresolved.includes(normalized)) {
+        unresolved.push(normalized);
+        if (ambiguous && resolved.matches.length > 1) {
+          const files = [...resolved.matches].sort().slice(0, 3);
+          ambiguousPaths.push({ span: normalized, files, remaining: resolved.matches.length - files.length });
+        }
+      }
     }
     // Anything else (`and/or`, `call/2`, `foo.Bar`) is not a path reference:
     // leave the token for the normal matching pipeline.
@@ -525,6 +534,7 @@ export function extractQueryPaths(
     strippedQuery: tokens.filter((_, i) => !consumed.has(i)).join(' '),
     pinnedFiles: pinned,
     unresolvedPathSpans: unresolved,
+    ...(ambiguousPaths.length > 0 ? { ambiguousPaths } : {}),
     lineAnchors: anchors.filter((a) => {
       const key = `${a.file}:${a.start}-${a.end}`;
       if (seenAnchor.has(key)) return false;
