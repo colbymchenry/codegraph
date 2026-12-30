@@ -12,13 +12,21 @@ import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
+import { getDaemonPidPath } from '../src/mcp/daemon-paths';
+import { getWriterPidPath, readWriterLock } from '../src/mcp/writer-lock';
 
 const PROXY = path.resolve(__dirname, '../dist/mcp/proxy.js');
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 const REFUSE_DAEMON_SPAWNS = path.resolve(__dirname, 'fixtures/refuse-detached-spawns.cjs');
 const LOSE_THE_CLAIM = path.resolve(__dirname, 'fixtures/claim-writer-slot-first.cjs');
+const PROCESS_BIRTH = path.resolve(__dirname, '../dist/mcp/process-birth.js');
 
 const line = (msg: object): string => JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n';
+
+interface ToolReply {
+  result?: { content: Array<{ text: string }> };
+  error?: { message: string };
+}
 
 async function until(check: () => boolean, what: () => string, timeout: number): Promise<void> {
   const deadline = Date.now() + timeout;
@@ -60,17 +68,22 @@ class Session {
 
   /** Call a tool; resolves the answer's text. */
   async ask(name = 'codegraph_status', args: object = {}): Promise<string> {
+    const answer = await this.request(name, args);
+    expect(answer.result, JSON.stringify(answer)).toBeDefined();
+    return answer.result!.content[0]!.text;
+  }
+
+  async request(name: string, args: object = {}): Promise<ToolReply> {
     const id = ++this.lastId;
     this.child.stdin!.write(line({ id, method: 'tools/call', params: { name, arguments: args } }));
-    let answer: { result?: { content: Array<{ text: string }> } } | undefined;
+    let answer: ToolReply | undefined;
     await until(() => {
       for (const l of this.out.split('\n')) {
         try { const m = JSON.parse(l); if (m.id === id) answer = m; } catch { /* a marker, or half a line */ }
       }
       return answer !== undefined;
     }, () => `answer ${id}\n${this.err}`, 30_000);
-    expect(answer!.result, JSON.stringify(answer)).toBeDefined();
-    return answer!.result!.content[0]!.text;
+    return answer!;
   }
 
   async sees(marker: string, timeout = 10_000): Promise<void> {
@@ -293,4 +306,58 @@ describe('a session serving read-only next to the process that keeps the index u
     // Free again at the next call, which takes it.
     expect(await session.ask()).toBe('answer 3');
   }, 30_000);
+});
+
+describe('writer ownership on the initial in-process fallback', () => {
+  const supportsBirth = process.platform === 'linux' || process.platform === 'darwin';
+  const domain = (boot: string): string => process.platform === 'linux' ? `linux:${boot}:1:1` : `darwin:${boot}`;
+  const boot = domain('11111111-1111-1111-1111-111111111111');
+  const foreignBoot = domain('22222222-2222-2222-2222-222222222222');
+
+  it.each([
+    ...(supportsBirth ? [
+      { identity: 'a reused PID', recorded: `${boot}:1`, observed: `${boot}:2`, canWrite: true },
+      { identity: 'the same live writer', recorded: `${boot}:2`, observed: `${boot}:2`, canWrite: false },
+      { identity: 'an unavailable birth', recorded: `${boot}:1`, observed: undefined, canWrite: false },
+      { identity: 'another boot', recorded: `${foreignBoot}:1`, observed: `${boot}:2`, canWrite: false },
+    ] : []),
+    { identity: 'a legacy writer without a recorded birth', recorded: undefined, observed: undefined, canWrite: false },
+  ])('handles $identity', async ({ recorded, observed, canWrite }) => {
+    const root = await makeProject();
+    const writerPath = getWriterPidPath(root);
+    const lock = JSON.stringify({ pid: process.pid, mode: 'direct', startedAt: 1, processBirth: recorded });
+    fs.writeFileSync(writerPath, lock);
+
+    // Replace the OS birth lookup for the test process only. The launcher still
+    // probes real PID liveness and compares and acquires the lock itself.
+    const preload = path.join(path.dirname(writerPath), 'writer-birth.cjs');
+    fs.writeFileSync(preload, `
+      const birth = require(${JSON.stringify(PROCESS_BIRTH)});
+      const readBirth = birth.readProcessBirth;
+      birth.readProcessBirth = (pid) => pid === ${process.pid} ? ${JSON.stringify(observed)} : readBirth(pid);
+    `);
+    const session = realSession(root, NO_RETRY, [preload]);
+    expect(await session.ask('codegraph_explore', { query: 'first' }), session.err).toContain('return 1');
+
+    if (canWrite) {
+      expect(readWriterLock(root), session.err).toMatchObject({ pid: session.child.pid, mode: 'fallback' });
+      await editArrives(root, session);
+    } else {
+      expect(session.err).toContain(`writer lock held by PID ${process.pid} (direct mode)`);
+      expect(fs.readFileSync(writerPath, 'utf8')).toBe(lock);
+    }
+  }, 60_000);
+
+  it('still refuses an in-process fallback beside a live legacy daemon', async () => {
+    const root = await makeProject();
+    const pidPath = getDaemonPidPath(root);
+    fs.writeFileSync(pidPath, `${process.pid}\n`);
+
+    const session = realSession(root, NO_RETRY);
+    expect(await session.request('codegraph_status')).toMatchObject({
+      error: { message: expect.stringContaining('live legacy daemon') },
+    });
+    expect(fs.readFileSync(pidPath, 'utf8')).toBe(`${process.pid}\n`);
+    expect(writerSlotHeld(root)).toBe(false);
+  }, 60_000);
 });
