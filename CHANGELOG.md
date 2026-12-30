@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- A client waiting for a starting writer can now retry promptly if the writer exits and its process number is reused.
 - On macOS and Linux, CodeGraph can recognize when a process ID recorded in a writer or rebuild lock belongs to a different program.
 - MCP sessions wait for an active index rebuild before resuming live updates when their process ID was reused.
 - A busy CodeGraph daemon stays reachable when a stop or cleanup command times out waiting for it to respond.

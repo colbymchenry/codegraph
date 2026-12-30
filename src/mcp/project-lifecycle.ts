@@ -9,7 +9,7 @@ import { watchDisabledReason } from '../sync/watch-policy';
 import { getDaemonSocketCandidates } from './daemon-paths';
 import { addWatchdogProgressPaths } from './liveness-watchdog';
 import { connectWithHello } from './proxy';
-import { isOwnWriterLock, isRebuildRunning, markWriterReady, readWriterLock, releaseWriterLock, tryAcquireWriterLock } from './writer-lock';
+import { isOwnWriterLock, isRebuildRunning, isWriterLockStale, markWriterReady, readWriterLock, releaseWriterLock, tryAcquireWriterLock } from './writer-lock';
 
 /**
  * How long a catch-up the WAL valve stopped waits before it starts again, and
@@ -162,7 +162,7 @@ function ready(root: string, project: Project): Promise<void> {
   return gate;
 }
 
-async function activate(root: string, project: Project): Promise<void> {
+async function activate(root: string, project: Project, directWaitDeadline?: number): Promise<void> {
   if (!isInitialized(root)) return;
   // Rebuild what an interrupted bulk load dropped (off this thread, #1887)
   // before writing: a sync's writes would wait out the rebuild's write lock
@@ -192,14 +192,25 @@ async function activate(root: string, project: Project): Promise<void> {
     }
     // A direct owner cannot accept RPC, but advertises completion in writer.pid.
     // Wait for its startup reconcile too; legacy writers have no readiness flag.
-    const deadline = Date.now() + 30_000;
+    // Reacquiring after an owner change shares the original wait budget.
+    const deadline = directWaitDeadline ?? Date.now() + 30_000;
+    const birthCheckIntervalMs = 250;
+    let nextBirthCheck = Date.now() + birthCheckIntervalMs;
     while (project.refs > 0 && writer.existing?.ready === false && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
+      const now = Date.now();
+      if (project.refs === 0 || now >= deadline) return;
       const current = readWriterLock(root);
-      if (!current || current.pid !== writer.existing.pid) return activate(root, project);
+      if (!current || current.pid !== writer.existing.pid) return activate(root, project, deadline);
       if (current.ready !== false) break;
+      // Detect PID reuse without looking up the process birth on every poll.
+      if (now >= nextBirthCheck) {
+        nextBirthCheck = now + birthCheckIntervalMs;
+        if (isWriterLockStale(current)) return activate(root, project, deadline);
+        continue;
+      }
       try { process.kill(current.pid, 0); } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ESRCH') return activate(root, project);
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') return activate(root, project, deadline);
       }
     }
     return;
