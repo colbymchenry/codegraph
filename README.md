@@ -146,7 +146,7 @@ codegraph uninstall
 
 Pass `--keep-cli` to remove only the agent configurations and keep the CLI installed.
 
-<sub>Reverses the installer — strips CodeGraph's MCP server config, instructions, and permissions from each configured agent. Your project indexes (`.codegraph/`) are left untouched; remove those per-project with `codegraph uninit`. Use `--target` to remove from specific agents, or `--yes` to run non-interactively.</sub>
+<sub>Reverses the installer — strips CodeGraph's MCP server config, instructions, and permissions from each configured agent. Your project indexes are left untouched, those [kept outside their projects](#keeping-the-index-outside-the-project) included; remove them per project with `codegraph uninit`. Use `--target` to remove from specific agents, or `--yes` to run non-interactively.</sub>
 
 ---
 
@@ -446,7 +446,7 @@ codegraph init
 
 Builds the per-project knowledge graph index, which then auto-syncs on every file change. A single global `codegraph install` works in every project you open — no need to re-run the installer per project. Add `--yes` to skip every prompt (scripts / CI / container bootstraps).
 
-That's it — your agent will use CodeGraph tools automatically when a `.codegraph/` directory exists.
+That's it — your agent will use CodeGraph tools automatically in an initialized project.
 
 <details>
 <summary><strong>Manual Setup (Alternative)</strong></summary>
@@ -495,7 +495,7 @@ CodeGraph's MCP server delivers its usage guidance to your agent **automatically
 - **Answer structural questions directly with CodeGraph** — it *is* the pre-built index, so a grep/read loop just repeats work it already did. Treat the returned source as already read.
 - **Reach for `codegraph_explore` for almost anything** — "how does X work", a flow/"how does X reach Y", or surveying an area. One call returns the relevant symbols' verbatim source grouped by file, the call paths between them (dynamic-dispatch hops included), and a blast-radius summary. Name a file or symbol in the query to read its current line-numbered source.
 - **Trust the results — don't re-verify with grep**, and check the staleness banner after edits.
-- Works **per project**: query any project that has a `.codegraph/` index by passing `projectPath` — so a monorepo where only some services are indexed, or a second repo, works in one session. A path with no index returns clean guidance to use built-in tools; indexing stays your decision.
+- Works **per project**: query any project that has a CodeGraph index by passing `projectPath` — so a monorepo where only some services are indexed, or a second repo, works in one session. A path with no index returns clean guidance to use built-in tools; indexing stays your decision.
 
 The exact text is `src/mcp/server-instructions.ts` — the single source of truth for the main agent. Because subagents and non-MCP harnesses never see the MCP guidance, the installer also writes a short marker-fenced section into the agent's instructions file pointing at the `codegraph explore` CLI equivalent.
 
@@ -528,7 +528,7 @@ The exact text is `src/mcp/server-instructions.ts` — the single source of trut
 
 1. **Extraction** — a native **Rust kernel** parses source with [tree-sitter](https://tree-sitter.github.io/) grammars compiled into it, extracting nodes (functions, classes, methods) and edges (calls, imports, extends, implements) for 20 languages; remaining languages and per-file fallbacks use the same extraction logic on the portable engine, producing identical graphs.
 
-2. **Storage** — Everything goes into a local SQLite database (`.codegraph/codegraph.db`) with FTS5 full-text search.
+2. **Storage** — Everything goes into a local SQLite database (`codegraph.db`, in `.codegraph/` unless you [keep it outside the project](#keeping-the-index-outside-the-project)) with FTS5 full-text search.
 
 3. **Resolution** — After extraction, references are resolved: function calls → definitions, imports → source files, class inheritance, and framework-specific patterns.
 
@@ -544,6 +544,9 @@ codegraph install                 # Run installer (explicit)
 codegraph uninstall               # Remove CodeGraph from your agents AND the CLI (--keep-cli for configs only)
 codegraph init [path]             # Initialize a project + build its graph (one step; --local-only keeps .codegraph/ out of git)
 codegraph uninit [path]           # Remove CodeGraph from a project (--force to skip prompt)
+codegraph move [path]             # Move an index out of its project or back (--external, --index-dir, --internal)
+codegraph relink <from> [path]    # Connect an external index to its moved or renamed project
+codegraph indexes                 # List the indexes kept outside their projects (--prune, --json)
 codegraph index [path]            # Rebuild the full index from scratch (--quiet for less output; --force to allow a home folder or drive root)
 codegraph sync [path]             # Incremental update
 codegraph status [path]           # Show statistics (--json, --strict)
@@ -565,6 +568,44 @@ codegraph upgrade [version]       # Update to the latest release (--check, --for
 codegraph version                 # Print the installed version (also -v, --version)
 codegraph help [command]          # Show help, optionally for one command
 ```
+
+### Keeping the index outside the project
+
+By default the index lives in `.codegraph/` inside the project. You can keep it outside instead, for a tree that has to stay clean or is read-only.
+
+```bash
+codegraph init --external                # in your local data folder
+codegraph init --index-dir ~/cg-indexes  # in a folder of its own under one you choose
+```
+
+| Platform | `--external` puts it under |
+|----------|----------------------------|
+| Linux | `~/.local/share/codegraph/indexes/` (or `$XDG_DATA_HOME/codegraph/indexes/`) |
+| macOS | `~/Library/Application Support/codegraph/indexes/` |
+| Windows | `%LOCALAPPDATA%\codegraph-data\indexes\` |
+
+You say this once. Every command, the MCP server and the prompt hook find the index on their own, with no flag or environment variable, and `codegraph status` shows the folder. CodeGraph notes where each one is under `~/.codegraph/indexes/`, so a tool running as another user, or with another home folder, doesn't see it.
+
+Where the file watcher is off (a WSL `/mnt` drive, `CODEGRAPH_NO_WATCH`), plain `init` offers git hooks that sync the index; `init --external`, `--index-dir`, and `init` on a project whose index is already outside don't install them unless you choose them, so `-y` writes nothing into the project.
+
+- **Move an index you already have**, without indexing again: `codegraph move --external` (or `--index-dir <dir>`), and `codegraph move --internal` to bring it back. It asks first (`-y` skips the question) and stops the project's background server.
+- **To change from one external folder to another**, move the index in, then out: `codegraph move --internal`, then `codegraph move --index-dir <dir>`. Going there directly is refused, also while an index inside the project hides the registered one.
+- **If a move is interrupted**, CodeGraph still finds a working index. Run the same `move` again to finish: it copies again from the index in use, or clears the copy that is no longer in use. `move` refuses an index that is still being built or whose last run did not finish: run `codegraph index` first.
+- **On a WSL `/mnt` drive**, `move --external` and `--index-dir` don't take an index out of `.codegraph`: it may be the one CodeGraph on Windows uses, and locks don't hold between the two. Run `codegraph init --external` (or `--index-dir <dir>`) instead, which builds an index for WSL outside the project and leaves `.codegraph/`, saved trails included, to Windows. An index in `.codegraph-wsl`, WSL's own folder, moves as on any other drive. With `CODEGRAPH_DIR=.codegraph` set there, every `move` is refused until you unset it.
+- **If the project has an index inside and an older external one registered**, `codegraph move --external` (or `--index-dir` naming the same parent folder) replaces the older one and `codegraph move --internal` removes it. The question it asks says so, and [saved trails are kept](https://colbymchenry.github.io/codegraph/guides/indexing/#move-relink-and-list). If the registered folder is missing, no move runs until you mount it or drop the registration, as the message says.
+- **After you move or rename a project**, run `codegraph relink <old path or index folder>` in its new place, then `codegraph sync`. If the folder name is unchanged, CodeGraph's "not initialized" message gives you the command. If you gave the folder a new name, there is no such hint: run `codegraph indexes` to find the old index, listed as `project missing`, then `codegraph relink` with its path. A different project put at the old path picks up the old index, and its next sync brings it up to date with the new files.
+- **See what you have** with `codegraph indexes` (`--json` for scripts), which shows each index's size and [state](https://colbymchenry.github.io/codegraph/guides/indexing/#what-codegraph-indexes-shows). `codegraph indexes --prune` offers to remove the ones whose project is gone, one at a time, and registrations whose project and index folder are both gone; nothing is removed on its own. A project on a drive that isn't mounted looks gone too, so read the path before you agree.
+- **Removing one**: `codegraph uninit` deletes the files CodeGraph created, then the folder if nothing else is in it, and keeps and names anything else. This holds for an index inside the project too. It removes nothing while a server or command that writes to the index is running. A project with both an index inside and a registered external one loses both, and the question it asks first names both folders. If the external folder is gone for good, or holds neither this project's marker file nor an index, `uninit` offers to remove just its registration and touches nothing in the folder. If that folder holds an index but its marker file does not name this project, `uninit` and `move` leave both folder and registration and say how to resolve it: write the project's path into the marker file, or delete the registration file. If the registration file can't be read, they and `relink` stop and name it, even with an index inside the project. If `uninit` removes the index inside but has to keep the registration, it says the project is still registered and how to end that. From a folder without an index of its own it acts on the nearest indexed project above, and stops if an index may be being built in between. An external folder that still carries this project's marker file counts as its index, so running `uninit` again finishes an interrupted removal. `codegraph uninstall` leaves indexes in place.
+
+Good to know:
+
+- An index inside the project wins over an external one, except a `.codegraph/` on a WSL `/mnt` drive (below). Once an index that appeared inside has finished indexing, or was left partly indexed with nothing still building it, the background server exits (a server that is already running ignores one with nothing indexed yet; commands and new sessions use the index inside at once), and a connected session or the next one you open starts a new server that uses it.
+- If the project folder holds no source files while its external index still lists some, `codegraph sync` and automatic syncs stop instead of emptying the index. The folder may not be mounted, or it may be a repository with only `.git` left. If you did delete all the sources, run `codegraph index`.
+- If the external folder is missing (a drive that isn't mounted, say), CodeGraph says so instead of using another index; `codegraph init` creates it there again.
+- If the external folder can't be looked into (no permission, a dead mount, a file in its place), or the registration file can't be read, CodeGraph names it and says what to do. It doesn't answer from a project above. An unreadable folder of registration files doesn't stop the search: it says nothing about this project.
+- An older CodeGraph doesn't see an external index. It reports the project as not initialized, and if you run `init` with it, the index it makes inside the project wins from then on.
+- CodeGraph warns when the folder you chose is on a network or virtual file system (checked on Linux and Windows).
+- Under WSL, an external index of a project on a Windows drive is used even if Windows CodeGraph has its own `.codegraph/` there, and `codegraph init --external` builds one beside it.
 
 ### `codegraph affected`
 
@@ -609,7 +650,7 @@ When running as an MCP server, CodeGraph exposes a **single tool** — `codegrap
 
 The other tools (`codegraph_node`, `codegraph_search`, `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, `codegraph_files`, `codegraph_status`) stay fully functional but **unlisted by default** — everything they return already arrives inline on `codegraph_explore` (its blast-radius section, the relationship map, a symbol's body as its callee list). Re-enable any of them for the MCP surface with the `CODEGRAPH_MCP_TOOLS` environment variable (e.g. `CODEGRAPH_MCP_TOOLS=explore,node,search,callers`), or use their CLI equivalents (`codegraph node` / `query` / `callers` / `callees` / `impact` / `files` / `status`).
 
-Even when the server's own root has no `.codegraph/` index, the tools stay available: pass `projectPath` to query any indexed project — a sub-service in a monorepo, or a second repo — in the same session. A path that has no index returns clean guidance to use built-in tools instead, so nothing fails loudly, and indexing stays your decision.
+Even when the server's own root has no index, the tools stay available: pass `projectPath` to query any indexed project — a sub-service in a monorepo, or a second repo — in the same session. A path that has no index returns clean guidance to use built-in tools instead, so nothing fails loudly, and indexing stays your decision.
 
 ---
 
@@ -975,11 +1016,11 @@ Framework routing is validated the same way, on a canonical app per framework: E
 **MCP hits `database is locked`** — current builds shouldn't: CodeGraph bundles its own Node runtime and uses Node's built-in `node:sqlite` in WAL mode, where concurrent reads never block on a writer. If you still see it:
 
 - **You're on an old (pre-0.9) install.** Reinstall to get the bundled runtime — `curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh` (macOS/Linux), `irm https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.ps1 | iex` (Windows), or `npm i -g @colbymchenry/codegraph@latest`.
-- **`codegraph status` shows `Journal:` other than `wal`** — WAL couldn't be enabled on this filesystem (common on network shares and WSL2 `/mnt`), so reads can block on writes. Move the project (with its `.codegraph/` folder) onto a local disk.
+- **`codegraph status` shows `Journal:` other than `wal`** — WAL couldn't be enabled on this filesystem (common on network shares and WSL2 `/mnt`), so reads can block on writes. Move the index onto a local disk with `codegraph move --external`, or, for a WSL2 `/mnt` project indexed in `.codegraph/`, build one there with `codegraph init --external` ([details](#keeping-the-index-outside-the-project)), or move the whole project there.
 
 **MCP server not connecting** — Your agent starts the server itself, so you don't launch it by hand. Make sure the project is initialized and indexed (`codegraph status`) and that the path in your MCP config is correct. If it still won't connect, re-run `codegraph install` to rewrite the config.
 
-**Two `codegraph serve --mcp` on one project fight over the index / auto-sync stops** — CodeGraph allows one live MCP *writer* per project (the shared background daemon, or a single direct-mode process). Extra clients should proxy to that daemon. If you set `CODEGRAPH_NO_DAEMON=1`, run only one `serve --mcp` for that project; a second instance exits with a clear writer-lock error (see `writer.pid` under `.codegraph/`). Prefer leaving the daemon enabled so multiple MCP hosts share one watcher.
+**Two `codegraph serve --mcp` on one project fight over the index / auto-sync stops** — CodeGraph allows one live MCP *writer* per project (the shared background daemon, or a single direct-mode process). Extra clients should proxy to that daemon. If you set `CODEGRAPH_NO_DAEMON=1`, run only one `serve --mcp` for that project; a second instance exits with a clear writer-lock error (see `writer.pid` in the index folder; `codegraph status` shows which). Prefer leaving the daemon enabled so multiple MCP hosts share one watcher.
 
 **MCP tool calls fail with `Transport closed` while `codegraph status`/`sync` are healthy** — almost always WSL2 with the project on a Windows drive (a `/mnt/c` or `/mnt/d` path), where the local socket CodeGraph uses to share one background server across sessions is unreliable. CodeGraph works around this itself now: when the project's filesystem can't host that socket, the shared server puts it in the system temp directory instead, and when the shared server still can't be reached, or drops, the session is served in-process instead of losing the connection. If you still hit it, set `CODEGRAPH_NO_DAEMON=1` in your MCP server's environment to skip the shared server entirely (each session runs in its own process). Moving the project onto the Linux-native filesystem (e.g. under `~/` instead of `/mnt/`) restores the shared server.
 

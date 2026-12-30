@@ -51,7 +51,8 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
-import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphRemovalSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
+import { prepareDataDirectory, getCodeGraphDir, locateDataDir, hasRemovableIndex, removalPlan, classifyRecord, folderProblemMessage, unreadableRecordMessage, unreadableRecordRefusal, isKeptFolder, removeLoneIndexRecord, holdsNothingOf, indexRecordProblemMessage, missingIndexMessage, makeGitignoreLocalOnly, isInitialized, withRelinkHint, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR, inspectCodeGraphRemovalSchema, UninitVerificationError, recordWinsOver, findIndexRecord, isWindowsSharedDir, assertRemovableIndex, type RemovedIndex, type RemovalPlan, type LocalOnlyGitignoreResult } from '../directory';
+import { indexRecordsDir } from '../index-records';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { isWslWindowsDrive } from '../sync/watch-policy';
@@ -274,8 +275,12 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
 function resolveProjectPath(pathArg?: string): string {
   const absolutePath = path.resolve(pathArg || process.cwd());
 
+  // An external index whose folder is missing still marks its project: the
+  // command says so there, instead of answering from a project above it.
+  const isProject = (dir: string): boolean => isInitialized(dir) || missingIndexMessage(dir) !== null;
+
   // If exact path is initialized (has codegraph.db), use it
-  if (isInitialized(absolutePath)) {
+  if (isProject(absolutePath)) {
     return absolutePath;
   }
 
@@ -289,7 +294,7 @@ function resolveProjectPath(pathArg?: string): string {
     if (parent === current) break;
     current = parent;
 
-    if (isInitialized(current)) {
+    if (isProject(current)) {
       return current;
     }
   }
@@ -322,7 +327,45 @@ function uninitStat(file: string, allowNonDirectory = false): fs.BigIntStats | u
   }
 }
 
-class UninitVerificationError extends Error {}
+/** Throws when a folder below the project chosen may be having its index built. */
+function assertNoBuildBelow(skipped: string[]): void {
+  for (const descendantDir of skipped) {
+    const marker = path.join(descendantDir, 'rebuild.pid');
+    try {
+      // Presence is enough to make fallback ambiguous. Never open a
+      // marker, which may be a link, pipe or device.
+      fs.lstatSync(marker);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+      throw new Error(`Could not inspect ${marker}. Check access and retry.`, { cause: err });
+    }
+    throw new Error(
+      `An index build may be in progress in ${path.dirname(descendantDir)} (marker: ${marker}). ` +
+      'Retry when it finishes or run uninit from the intended project root.'
+    );
+  }
+}
+
+/** {@link UninitTarget} of a project on record; what can't be looked at has an empty identity. */
+function recordedUninitTarget(projectPath: string): UninitTarget {
+  const indexDir = getCodeGraphDir(projectPath);
+  const look = (file: string, follow = true): fs.BigIntStats | undefined => {
+    try {
+      return follow ? fs.statSync(file, { bigint: true }) : fs.lstatSync(file, { bigint: true });
+    } catch {
+      return undefined;
+    }
+  };
+  const identity = (stat: fs.BigIntStats | undefined): string => (stat ? uninitFileIdentity(stat) : '');
+  const entry = look(indexDir, false);
+  return {
+    projectPath, indexDir,
+    projectIdentity: identity(look(projectPath)),
+    entryIdentity: identity(entry), entryIsLink: entry?.isSymbolicLink() ?? false,
+    directoryIdentity: identity(look(indexDir)), databaseIdentity: identity(look(path.join(indexDir, 'codegraph.db'))),
+  };
+}
 
 /**
  * Destructive commands cannot use the read lookup's best-effort absence check.
@@ -332,6 +375,13 @@ class UninitVerificationError extends Error {}
 function findUninitTarget(startPath: string, stopPath = path.parse(startPath).root): UninitTarget | undefined {
   const skipped: string[] = [];
   for (let current = startPath; ; current = path.dirname(current)) {
+    // A project on record is never walked past: its index is elsewhere, or
+    // nowhere to be found.
+    if (classifyRecord(current).kind !== 'none') {
+      assertNoBuildBelow(skipped);
+      return recordedUninitTarget(current);
+    }
+
     const wslFallback = !process.env.CODEGRAPH_DIR?.trim() && isWslWindowsDrive(current);
     const preferredDir = path.join(current, wslFallback ? WSL_CODEGRAPH_DIR : codeGraphDirName());
     const preferredStat = uninitStat(preferredDir, true);
@@ -344,8 +394,8 @@ function findUninitTarget(startPath: string, stopPath = path.parse(startPath).ro
       const project = uninitStat(current);
       let entry: fs.BigIntStats | undefined;
       try {
-        // Cleanup unlinks a directory link and recursively removes a real
-        // directory. Both can still point the schema probe at the same DB.
+        // Cleanup unlinks a directory link and removes CodeGraph's files from a
+        // real directory. Both can still point the schema probe at the same DB.
         entry = fs.lstatSync(indexDir, { bigint: true, throwIfNoEntry: false });
       } catch (err) {
         throw new Error(`Could not inspect ${indexDir}. Check access and retry.`, { cause: err });
@@ -363,22 +413,7 @@ function findUninitTarget(startPath: string, stopPath = path.parse(startPath).ro
           throw new UninitVerificationError(`Could not verify ${database} as a CodeGraph index. Removal cancelled.`);
         }
         if (schema === 'schema') {
-          for (const descendantDir of skipped) {
-            const marker = path.join(descendantDir, 'rebuild.pid');
-            try {
-              // Presence is enough to make fallback ambiguous. Never open a
-              // marker, which may be a link, pipe or device.
-              fs.lstatSync(marker);
-            } catch (err) {
-              const code = (err as NodeJS.ErrnoException).code;
-              if (code === 'ENOENT' || code === 'ENOTDIR') continue;
-              throw new Error(`Could not inspect ${marker}. Check access and retry.`, { cause: err });
-            }
-            throw new Error(
-              `An index build may be in progress in ${path.dirname(descendantDir)}. ` +
-              'Retry when it finishes or run uninit from the intended project root.'
-            );
-          }
+          assertNoBuildBelow(skipped);
           return {
             projectPath: current, indexDir,
             projectIdentity: uninitFileIdentity(project),
@@ -395,21 +430,62 @@ function findUninitTarget(startPath: string, stopPath = path.parse(startPath).ro
   }
 }
 
-function assertUninitTarget(startPath: string, target: UninitTarget): void {
+/**
+ * Throws unless what was chosen, and shown, still is what is there. Once the
+ * project is `held` its data folder has been written into, which moves its birth
+ * time where Node reports the change time as one: compare what it is.
+ */
+function assertUninitTarget(startPath: string, target: UninitTarget, held = false): void {
   const current = findUninitTarget(startPath, target.projectPath);
+  const folder = (identity: string): string => (held ? identity.split(':', 2).join(':') : identity);
   if (!current || current.projectPath !== target.projectPath || current.indexDir !== target.indexDir ||
     current.projectIdentity !== target.projectIdentity ||
-    current.entryIdentity !== target.entryIdentity || current.entryIsLink !== target.entryIsLink ||
-    current.directoryIdentity !== target.directoryIdentity || current.databaseIdentity !== target.databaseIdentity) {
+    folder(current.entryIdentity) !== folder(target.entryIdentity) || current.entryIsLink !== target.entryIsLink ||
+    folder(current.directoryIdentity) !== folder(target.directoryIdentity) ||
+    current.databaseIdentity !== target.databaseIdentity) {
     throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+  }
+}
+
+/**
+ * What became of each data folder `uninit` acted on, past the line that says it
+ * removed. `emptiedTarget`: the link inside led to a folder that was emptied.
+ */
+function reportRemovedFolders(removed: RemovedIndex[], emptiedTarget: boolean): void {
+  for (const folder of removed) {
+    if (folder.missing) {
+      info(`Removed the record of ${folder.dir}, which could not be found; nothing in it was removed.`);
+      continue;
+    }
+    if (folder.notEmptied) {
+      warn(folder.notEmptied);
+      continue;
+    }
+    if (removed.length > 1 && !folder.link) info(`Removed CodeGraph's files in ${folder.dir}`);
+    if (folder.userState.length > 0) {
+      info(`${folder.userState.join(', ')} in ${folder.dir} belong to CodeGraph's per-user state and stay`);
+    }
+    if (folder.link) {
+      info(`Removed the link ${folder.dir}${emptiedTarget ? '.' : '; the folder it pointed to is as it was.'}`);
+    } else if (folder.remaining.length > 0) {
+      warn(`Kept ${folder.dir}: CodeGraph did not create ${folder.remaining.join(', ')}`);
+    }
   }
 }
 
 class UninitCleanupError extends Error {}
 
-async function removeUninitTarget(startPath: string, target: UninitTarget): Promise<void> {
-  const { holdIndexForRemoval } = await import('../mcp/writer-lock');
-  const { FileLock } = await import('../utils');
+/**
+ * Remove the index chosen, claimed against builds and servers for as long (see
+ * `CodeGraph.removeIndex`). No server is stopped or made to step aside for it.
+ */
+async function removeUninitTarget(
+  startPath: string,
+  target: UninitTarget,
+  plan: RemovalPlan,
+  emptiedTarget: boolean
+): Promise<RemovedIndex[]> {
+  const { default: CodeGraph } = await loadCodeGraph();
   assertUninitTarget(startPath, target);
   const directory = fs.realpathSync(target.indexDir);
   const stat = fs.statSync(directory, { bigint: true });
@@ -418,51 +494,87 @@ async function removeUninitTarget(startPath: string, target: UninitTarget): Prom
   }
 
   const databaseName = 'codegraph.db';
-  const lockName = 'codegraph.lock';
-  const rebuildName = 'rebuild.pid';
-  let databaseRemoved = false;
+  const database = path.join(directory, databaseName);
+  const hadDatabase = fs.existsSync(database);
+  let claimed = false;
+  let removed: RemovedIndex[];
   try {
-    const release = holdIndexForRemoval(directory);
-    try {
-      const lock = new FileLock(path.join(directory, lockName));
-      lock.acquire();
-      try {
-        // Recheck identity and schema under both locks. A rebuild or schema
-        // change may have finished between confirmation and the claim.
-        assertUninitTarget(startPath, target);
-        if (target.entryIsLink) {
-          fs.unlinkSync(target.indexDir);
-          return;
-        }
-
-        const names = new Set(fs.readdirSync(directory));
-        // Unlink the selected database first. A failed unlink must leave all
-        // of SQLite's sidecars intact, including commits still only in WAL.
-        fs.unlinkSync(path.join(directory, databaseName));
-        databaseRemoved = true;
-        for (const name of names) {
-          const folded = name.toLowerCase();
-          // On case-insensitive filesystems the on-disk name may differ from
-          // the lookup name. Keep the held locks and skip the deleted DB. A
-          // separate case variant can exist only alongside the exact name.
-          if ((folded === databaseName || folded === lockName || folded === rebuildName) &&
-              (folded === name || !names.has(folded))) continue;
-          fs.rmSync(path.join(directory, name), { recursive: true, force: true });
-        }
-      } finally {
-        lock.release();
-      }
-    } finally {
-      release();
-    }
-    // A new init can start as soon as we release the slot. If it has already
-    // created anything, this fails without touching the new index.
-    fs.rmdirSync(directory);
+    removed = CodeGraph.removeIndex(target.projectPath, plan, () => {
+      // Recheck identity and schema under both locks. A rebuild or schema
+      // change may have finished between confirmation and the claim.
+      assertUninitTarget(startPath, target, true);
+      claimed = true;
+    });
   } catch (err) {
+    const databaseRemoved = claimed && hadDatabase && !fs.existsSync(database);
     if (!databaseRemoved) throw err;
     const detail = err instanceof Error ? err.message : String(err);
     throw new UninitCleanupError(`The selected CodeGraph index was removed, but its directory could not be cleared. ${detail}`);
   }
+  // A new init can start as soon as the slot is released. What it created by
+  // then, or anything else that arrived, keeps the folder.
+  const detail = removed.flatMap((folder) => folder.warning ?? []).join(' ');
+  if (detail) {
+    // The other folder may have something to say too.
+    reportRemovedFolders(removed.map((folder) => ({ ...folder, warning: undefined })), emptiedTarget);
+    throw new UninitCleanupError(`The selected CodeGraph index was removed, but its directory could not be cleared. ${detail}`);
+  }
+  return removed;
+}
+
+/**
+ * The project `move` acts on: the exact folder while anything of
+ * its own index is left in it, so that finishing an interrupted run never
+ * reaches the index of a project above. A record stops the way up too, whatever
+ * state its folder is in; one that can't be read refuses, also with an index
+ * inside the project, since what it names can't be told.
+ */
+function ownOrNearestProject(pathArg: string | undefined): string {
+  const exact = path.resolve(pathArg || process.cwd());
+  const project = hasRemovableIndex(exact) ? exact : nearestProject(exact) ?? exact;
+  refuseUnreadableRecord(project);
+  return project;
+}
+
+/** The first folder from `from` up that has an index or a record. */
+function nearestProject(from: string): string | null {
+  for (let dir = from; ; dir = path.dirname(dir)) {
+    if (isInitialized(dir) || classifyRecord(dir).kind !== 'none') return dir;
+    if (dir === path.dirname(dir)) return null;
+  }
+}
+
+/** Throws when the record of `project` can't be read: nothing is removed or moved past it. */
+function refuseUnreadableRecord(project: string): void {
+  const record = classifyRecord(project);
+  if (record.kind !== 'unreadable') return;
+  let way: string;
+  if (record.file === indexRecordsDir()) {
+    way = 'Restore access to it, then run the command again.';
+  } else {
+    // Without its record and with no index inside, a rerun would go on up.
+    const above = hasRemovableIndex(project) || project === path.dirname(project) ? null : nearestProject(path.dirname(project));
+    way = above
+      ? `Repair it, then run the command again. If you delete it instead, ${project} is no longer registered, ` +
+        `and the command run again would act on the project above it, ${above}.`
+      : 'Repair or delete it, then run the command again.';
+  }
+  throw new Error(`${unreadableRecordMessage(project, record)}\nNothing was removed or moved. ${way}`);
+}
+
+function notInitializedMessage(projectPath: string): string {
+  return missingIndexMessage(projectPath) ?? withRelinkHint(`CodeGraph not initialized in ${projectPath}`, projectPath);
+}
+
+/** The record of this project's external index can't be used: say so. */
+function indexRecordProblem(projectPath: string): string | null {
+  return indexRecordProblemMessage(projectPath);
+}
+
+/** `errors.log` as a message names it. */
+function errorLogName(projectPath: string): string {
+  const { dir, external } = locateDataDir(projectPath);
+  return external ? path.join(dir, 'errors.log') : '.codegraph/errors.log';
 }
 
 /**
@@ -742,7 +854,7 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
 
     if (projectPath) {
       writeErrorLog(projectPath, result.errors);
-      clack.log.info('See .codegraph/errors.log for details');
+      clack.log.info(`See ${errorLogName(projectPath)} for details`);
     }
 
     if (result.filesIndexed > 0) {
@@ -753,7 +865,7 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
     // carries the per-file detail behind the one-line summary above.
     if (result.errors.some((e) => e.code === 'salvaged_stripped')) {
       writeErrorLog(projectPath, result.errors);
-      clack.log.info('See .codegraph/errors.log for details');
+      clack.log.info(`See ${errorLogName(projectPath)} for details`);
     } else {
       const logPath = path.join(getCodeGraphDir(projectPath), 'errors.log');
       if (fs.existsSync(logPath)) {
@@ -917,8 +1029,13 @@ function applyLocalOnlyGitignore(
   clack: { log: { success(message: string): void; info(message: string): void; warn(message: string): void } },
   projectPath: string,
   beforeRepair: fs.BigIntStats | undefined,
-  result = makeGitignoreLocalOnly(projectPath),
+  result?: LocalOnlyGitignoreResult,
 ): void {
+  if (locateDataDir(projectPath).external) {
+    clack.log.info("The index is outside the project, so there is nothing of CodeGraph's in it to keep out of git.");
+    return;
+  }
+  result ??= makeGitignoreLocalOnly(projectPath);
   const file = `${path.basename(getCodeGraphDir(projectPath))}/.gitignore`;
   switch (result) {
     case 'written':
@@ -1000,7 +1117,7 @@ async function readLastIndexRun(projectPath: string): Promise<{ unfinished: stri
  */
 async function runInit(
   projectPath: string,
-  options: { index?: boolean; force?: boolean; verbose?: boolean; yes?: boolean; localOnly?: boolean },
+  options: { index?: boolean; force?: boolean; verbose?: boolean; yes?: boolean; localOnly?: boolean; external?: boolean; indexDir?: string },
 ): Promise<void> {
   const clack = await importESM('@clack/prompts');
 
@@ -1020,8 +1137,57 @@ async function runInit(
       return;
     }
 
+    const external = options.external || options.indexDir !== undefined;
+    if (external && options.localOnly) {
+      clack.log.error('--local-only is for an index inside the project; it cannot be combined with --external or --index-dir.');
+      clack.outro('');
+      process.exitCode = 1;
+      return;
+    }
+    // Past a record that can't be read, `init` would build beside the index it
+    // names, or register another over it. An index inside goes on working.
+    const record = classifyRecord(projectPath);
+    if (record.kind === 'unreadable' && record.file !== indexRecordsDir() &&
+        (external || locateDataDir(projectPath).unreadable)) {
+      throw new Error(unreadableRecordRefusal(projectPath, record, 'Nothing was changed.'));
+    }
+
+    // Loaded only when asked for: plain `init` needs none of it.
+    const places = external ? await import('../external-index') : null;
+    // Also checks `--index-dir`: a bad one is reported whatever state the index is in.
+    const asked = places?.externalIndexPlace(projectPath, { indexDir: options.indexDir }).folder;
+    const optIn = async (): Promise<void> => {
+      const { optInExternalIndex } = await import('../external-index');
+      for (const warning of optInExternalIndex(projectPath, { indexDir: options.indexDir }).warnings) {
+        clack.log.warn(warning);
+      }
+    };
+    const recordProblem = external ? null : indexRecordProblem(projectPath);
+    if (recordProblem) clack.log.warn(recordProblem);
+
     const ignoreBeforeRepair = options.localOnly ? gitignoreMetadata(projectPath) : undefined;
-    if (isInitialized(projectPath)) {
+    // On a Windows drive under WSL a record wins over `.codegraph`, so an index there stops no opt-in.
+    const found = locateDataDir(projectPath);
+    const optsInBeside = external && !found.external && recordWinsOver(projectPath, path.basename(found.dir));
+    if (!optsInBeside && isInitialized(projectPath)) {
+      if (external && found.external) {
+        await optIn(); // refuses another place
+      } else if (places && asked !== undefined) {
+        const option = places.placeOption(options.indexDir, asked);
+        const recorded = findIndexRecord(projectPath)?.record?.folder;
+        let next = `To move it outside the project, run "codegraph move ${option}" in ${projectPath}.`;
+        if (recorded !== undefined && !places.isRecordedPlace(recorded, asked)) {
+          next = `The project is also registered with an index in ${recorded}. ${places.otherPlaceAdvice(projectPath, recorded, option)}`;
+        } else if (!found.external && isWindowsSharedDir(projectPath, path.basename(found.dir))) {
+          // Only `CODEGRAPH_DIR` leads here, and no move takes an index out of that folder.
+          next = recorded !== undefined
+            ? `Unset CODEGRAPH_DIR to use the index registered in ${recorded}.`
+            : `To build an index for WSL outside the project, unset CODEGRAPH_DIR, then run "codegraph init ${option}" in ${projectPath}.`;
+        }
+        clack.log.warn(`init does not move an existing index: it stays in ${found.dir}. ${next}`);
+      }
+      if (found.external) clack.log.info(`The index is in ${found.dir}, outside the project.`);
+
       // `.codegraph/` alone isn't a working index: a first run that was killed
       // or failed partway leaves it behind, and "Already initialized" then reads
       // like a setup that only needs a sync (#3228). Say how the last run ended,
@@ -1039,12 +1205,14 @@ async function runInit(
       if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath, ignoreBeforeRepair);
       try {
         const { offerWatchFallback } = await import('../installer');
-        await offerWatchFallback(clack, projectPath, { yes: options.yes });
+        // No git hooks unasked when the index is, or was asked to be, outside the project.
+        await offerWatchFallback(clack, projectPath, { yes: options.yes, external: external || found.external });
       } catch { /* non-fatal */ }
       clack.outro('');
       return;
     }
 
+    if (external) await optIn();
     if (hasForeignDbFile(projectPath)) {
       const dbFile = path.join(getCodeGraphDir(projectPath), 'codegraph.db');
       clack.log.error(`${dbFile} is not a SQLite database, so it cannot be rebuilt in place.`);
@@ -1059,20 +1227,63 @@ async function runInit(
     const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
     // The folder's .gitignore first, so the lock files below never show in git;
     // with --local-only the one that hides itself too, from the start.
-    fs.mkdirSync(getCodeGraphDir(projectPath), { recursive: true });
-    const localOnly = options.localOnly ? makeGitignoreLocalOnly(projectPath) : undefined;
-    createDirectory(projectPath);
+    let localOnly: LocalOnlyGitignoreResult | undefined;
+    if (options.localOnly && !locateDataDir(projectPath).external) {
+      fs.mkdirSync(getCodeGraphDir(projectPath), { recursive: true });
+      localOnly = makeGitignoreLocalOnly(projectPath);
+    }
+    prepareDataDirectory(projectPath);
     // Held from before the database exists until the index is whole: a server
     // that opened it in between repaired the indexes this run drops for its
     // bulk load, and the run failed with "database is locked".
-    release = await holdProjectForIndexing(projectPath);
+    const { getWriterPidPath, rebuildHandoverWaitMs } = await import('../mcp/writer-lock');
+    let deadline: number | null = null;
+    for (;;) {
+      try {
+        release = await holdProjectForIndexing(projectPath);
+        break;
+      } catch (err) {
+        // Two processes opting in at once both succeed: the second waits.
+        if (!external || !(err instanceof Error) || err.message !== REBUILD_IN_PROGRESS) throw err;
+        const waitMs = rebuildHandoverWaitMs();
+        const lock = getWriterPidPath(projectPath, 'rebuild.pid');
+        if (deadline === null) {
+          deadline = Date.now() + waitMs;
+          clack.log.info(`Waiting up to ${Math.round(waitMs / 1000)}s for the CodeGraph command that is indexing this project (lock ${lock}).`);
+        } else if (Date.now() >= deadline) {
+          throw new Error(
+            `Another CodeGraph command is still indexing this project after ${Math.round(waitMs / 1000)}s (lock ${lock}). ` +
+              'Run "codegraph status" to see how far it is.'
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
+    if (external && isInitialized(projectPath)) {
+      release();
+      // The one waited for may have died partway.
+      const { unfinished } = await readLastIndexRun(projectPath);
+      if (unfinished) {
+        clack.log.warn(`Initialized in ${projectPath}, but its index is incomplete.`);
+        clack.log.warn(unfinished);
+        process.exitCode = 1;
+      } else {
+        clack.log.success(`Already initialized in ${projectPath}`);
+      }
+      clack.log.info(`The index is in ${getCodeGraphDir(projectPath)}, outside the project.`);
+      clack.outro('');
+      return;
+    }
     const cg = await CodeGraph.init(projectPath, { index: false });
     clack.log.success(`Initialized in ${projectPath}`);
-    if (localOnly) applyLocalOnlyGitignore(clack, projectPath, ignoreBeforeRepair, localOnly);
+    if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath, ignoreBeforeRepair, localOnly);
     // A fresh index on a Windows drive under WSL gets its own directory (#995).
     // It isn't the documented name, so say where it went and why.
-    const dataDir = path.basename(getCodeGraphDir(projectPath));
-    if (dataDir !== codeGraphDirName()) {
+    const location = locateDataDir(projectPath);
+    const dataDir = path.basename(location.dir);
+    if (location.external) {
+      clack.log.info(`The index is in ${location.dir}, outside the project.`);
+    } else if (dataDir !== codeGraphDirName()) {
       clack.log.info(
         `The index is in ${dataDir}/: this project is on a Windows drive, so WSL keeps its own index ` +
         `rather than share ${DEFAULT_CODEGRAPH_DIR}/ with CodeGraph on Windows. Set CODEGRAPH_DIR to choose the name yourself.`
@@ -1120,7 +1331,7 @@ async function runInit(
 
     try {
       const { offerWatchFallback } = await import('../installer');
-      await offerWatchFallback(clack, projectPath, { yes: options.yes });
+      await offerWatchFallback(clack, projectPath, { yes: options.yes, external: external || location.external });
     } catch { /* non-fatal */ }
 
     clack.outro('Done');
@@ -1142,7 +1353,9 @@ program
   .option('-v, --verbose', 'Show detailed worker lifecycle and memory info')
   .option('-y, --yes', 'Non-interactive: skip every prompt and take the defaults (for scripts / CI / container bootstraps)')
   .option('--local-only', 'Keep .codegraph/ out of git entirely: its .gitignore ignores itself too. Also converts an initialized project')
-  .action(async (pathArg: string | undefined, options: { index?: boolean; force?: boolean; verbose?: boolean; yes?: boolean; localOnly?: boolean }) => {
+  .option('--external', 'Keep the index outside the project, in your local data folder; every command finds it there')
+  .option('--index-dir <dir>', 'Keep the index outside the project, in a folder of its own under <dir> (implies --external)')
+  .action(async (pathArg: string | undefined, options: { index?: boolean; force?: boolean; verbose?: boolean; yes?: boolean; localOnly?: boolean; external?: boolean; indexDir?: string }) => {
     await runInit(path.resolve(pathArg || process.cwd()), options);
   });
 
@@ -1151,7 +1364,7 @@ program
  */
 program
   .command('uninit [path]')
-  .description('Remove CodeGraph from a project (deletes .codegraph/ directory)')
+  .description('Remove CodeGraph from a project: delete the files CodeGraph created in its index folder (saved trails included), then the folder if nothing else is in it')
   .option('-f, --force', 'Skip confirmation prompt')
   .action(async (pathArg: string | undefined, options: { force?: boolean }) => {
     const startPath = path.resolve(pathArg || process.cwd());
@@ -1163,16 +1376,57 @@ program
         return;
       }
       const { projectPath } = target;
+      refuseUnreadableRecord(projectPath);
+      const plan = removalPlan(projectPath);
+      const { inside, external } = plan;
+      // Nothing of an index on either side: only the record is left to remove.
+      const recordOnly =
+        external && external.kind !== 'unreachable' && !hasRemovableIndex(projectPath) && holdsNothingOf(external.folder, projectPath)
+          ? external.folder
+          : null;
+      if (!recordOnly && !hasRemovableIndex(projectPath)) {
+        // Beside a database that is not CodeGraph's: refused with the ways out.
+        if (external?.kind === 'foreign') assertRemovableIndex(projectPath);
+        warn(external?.kind === 'unreachable'
+          ? `${folderProblemMessage(projectPath, external)} Nothing was removed.`
+          : `CodeGraph is not initialized in ${projectPath}`);
+        return;
+      }
+
+      // A refusal comes before the question, not after a yes to it.
+      if (!recordOnly) assertRemovableIndex(projectPath);
+
+      // A link inside to the recorded folder itself: that folder does not stay.
+      const emptiedTarget = inside !== null && external !== null && 'database' in external && !isKeptFolder(external) &&
+        fs.lstatSync(inside).isSymbolicLink() && !fs.lstatSync(external.folder).isSymbolicLink() &&
+        fs.realpathSync(inside) === fs.realpathSync(external.folder);
 
       if (!options.force) {
         // Confirm with user
         const readline = await import('readline');
         const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        const emptying = (dir: string): string => `permanently delete CodeGraph's files in ${dir} (index, logs and saved trails)`;
+        const what: string[] = [];
+        if (inside) {
+          what.push(fs.lstatSync(inside).isSymbolicLink()
+            ? `remove the link ${inside}${emptiedTarget ? '' : '; the folder it points to stays'}`
+            : emptying(inside));
+        }
+        if (external?.kind === 'unreachable') what.push(`keep ${external.folder} and its record, which can't be reached (${external.why})`);
+        else if (external?.kind === 'missing') what.push(`remove the record of ${external.folder}, which can't be found`);
+        else if (external && isKeptFolder(external)) {
+          what.push(external.kind === 'foreign' && external.database
+            ? `keep ${external.folder} and its record, which may not be this project's`
+            : `remove the record of ${external.folder}, which holds no index of this project`);
+        } else if (external) what.push(emptying(external.folder));
+        const question = recordOnly
+          ? (external?.kind === 'missing'
+              ? `The index folder ${recordOnly} can't be found (its drive may not be mounted).`
+              : `The index folder ${recordOnly} holds no index of this project, and nothing in it is touched.`) +
+            ' Remove just the record of it?'
+          : `This will ${what.join(', and ')}. Continue?`;
         const answer = await new Promise<string>((resolve) => {
-          rl.question(
-            chalk.yellow(`${getGlyphs().warn} This will permanently delete all CodeGraph data. Continue? (y/N) `),
-            resolve
-          );
+          rl.question(chalk.yellow(`${getGlyphs().warn} ${question} (y/N) `), resolve);
         });
         rl.close();
 
@@ -1182,10 +1436,34 @@ program
         }
       }
 
+      /** What was shown, and agreed to, still is what there is to remove. */
+      const assertSamePlan = (): void => {
+        if (JSON.stringify(removalPlan(projectPath)) !== JSON.stringify(plan)) {
+          throw new Error('What there is to remove changed meanwhile. Nothing was removed; run the command again.');
+        }
+      };
+
+      let removed: RemovedIndex[] = [];
       try {
-        await removeUninitTarget(startPath, target);
+        if (recordOnly) {
+          assertUninitTarget(startPath, target);
+          assertSamePlan();
+          // Nothing is claimed: nothing in the folder is written.
+          removeLoneIndexRecord(projectPath);
+        } else {
+          removed = await removeUninitTarget(startPath, target, plan, emptiedTarget);
+        }
       } catch (err) {
         if (err instanceof UninitCleanupError || err instanceof UninitVerificationError) throw err;
+        // Unless another `uninit` finished first and there is nothing left.
+        const now = uninitStat(projectPath);
+        if (!recordOnly && !hasRemovableIndex(projectPath) && !fs.existsSync(path.join(target.indexDir, 'rebuild.pid')) &&
+            now !== undefined && uninitFileIdentity(now) === target.projectIdentity) {
+          // The run that did may have found this one's lock files in the folder.
+          try { fs.rmdirSync(target.indexDir); } catch { /* gone, or not empty */ }
+          warn(`CodeGraph is not initialized in ${projectPath}`);
+          return;
+        }
         const reason = err instanceof Error ? err.message : String(err);
         if (/\bretry\b/i.test(reason)) throw err;
         throw new Error(`${reason} Retry after any other CodeGraph process finishes.`);
@@ -1200,7 +1478,17 @@ program
         }
       } catch { /* non-fatal */ }
 
-      success(`Removed CodeGraph from ${projectPath}`);
+      if (recordOnly) {
+        success(`Removed the record of the index of ${projectPath}`);
+        info(external?.kind === 'missing'
+          ? `${recordOnly} could not be found, so nothing in it was removed.`
+          : `${recordOnly} holds no index of this project, so nothing in it was removed.`);
+      } else {
+        const stays = removed.find((folder) => folder.stillRegistered);
+        if (stays) warn(`Removed the index inside ${projectPath}, but the project is still registered with an index in ${stays.dir}.`);
+        else success(`Removed CodeGraph from ${projectPath}`);
+      }
+      reportRemovedFolders(removed, emptiedTarget);
 
       // Churn signal — and flush now, since after an uninit there may be no
       // "next run" to deliver it.
@@ -1211,6 +1499,182 @@ program
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       error(err instanceof UninitCleanupError ? message : `Failed to uninitialize: ${message}`);
+      process.exit(1);
+    }
+  });
+
+/**
+ * A yes to `question`, from a flag or the terminal. Without a terminal there is
+ * nobody to ask: the answer is no.
+ */
+async function confirmed(question: string, yes: boolean | undefined): Promise<boolean> {
+  if (yes) return true;
+  if (!process.stdin.isTTY) return false;
+  const readline = await import('readline');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await new Promise<string>((resolve) => {
+    rl.question(chalk.yellow(`${getGlyphs().warn} ${question} (y/N) `), resolve);
+  });
+  rl.close();
+  return answer.toLowerCase() === 'y';
+}
+
+/**
+ * codegraph move [path]
+ */
+program
+  .command('move [path]')
+  .description('Move an index out of its project or back into it, without indexing again')
+  .option('--external', 'Move it outside the project, into your local data folder')
+  .option('--index-dir <dir>', 'Move it outside the project, into a folder of its own under <dir>')
+  .option('--internal', 'Move it back into the project')
+  .option('-y, --yes', 'Skip confirmation prompt')
+  .action(async (pathArg: string | undefined, options: { external?: boolean; indexDir?: string; internal?: boolean; yes?: boolean }) => {
+    try {
+      if ([options.external, options.indexDir !== undefined, options.internal].filter(Boolean).length !== 1) {
+        throw new Error('Say where to move the index, with exactly one of --external, --index-dir <dir> or --internal.');
+      }
+      const target = { external: !options.internal, indexDir: options.indexDir };
+      const { planMove, moveIndex } = await import('../index-management');
+      const projectPath = ownOrNearestProject(pathArg);
+      const plan = planMove(projectPath, target);
+      const { from, to, older, finish } = plan;
+      let question = `Move the index of ${projectPath} from ${from} to ${to}?`;
+      if (finish) {
+        question = `The index of ${projectPath} is already in ${to}. Remove what a move left in ${from}?`;
+      } else if (older !== undefined) {
+        question = !target.external
+          ? `The index of ${projectPath} is in ${to}. Remove the older external index in ${older}? Its saved trails are kept, except one the index in use also has.`
+          : `${question} The older external index in ${older} will be replaced; its saved trails are kept, except one the index in use also has.`;
+      }
+      if (!(await confirmed(question, options.yes))) {
+        if (process.stdin.isTTY) {
+          info('Cancelled');
+          return;
+        }
+        throw new Error(`Nothing was moved: there is no terminal to ask on. Pass -y, --yes to answer yes to: ${question}`);
+      }
+
+      const dataDir = getCodeGraphDir(projectPath);
+      const hadDataDir = fs.existsSync(dataDir);
+      const release = await holdProjectForIndexing(projectPath, false, 'move');
+      let result;
+      try {
+        result = moveIndex(projectPath, target, { confirmed: plan });
+      } finally {
+        release();
+        // Holding a project that has no index makes the folder.
+        if (!hadDataDir) {
+          try { fs.rmdirSync(dataDir); } catch { /* the move put something there */ }
+        }
+      }
+      for (const message of result.warnings) warn(message);
+      success(`The index of ${projectPath} is in ${result.to}`);
+      const linked = result.remaining.includes('.gitignore') &&
+        (fs.lstatSync(path.join(result.from, '.gitignore'), { throwIfNoEntry: false })?.nlink ?? 0) > 1;
+      const others = linked ? result.remaining.filter((name) => name !== '.gitignore') : result.remaining;
+      if (linked) info(`Kept ${result.from}: .gitignore is shared by a hard link`);
+      if (others.length > 0) {
+        info(`Kept ${result.from}: CodeGraph did not create ${others.join(', ')}`);
+      }
+    } catch (err) {
+      error(`Failed to move: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
+/**
+ * codegraph relink <from> [path]
+ */
+program
+  .command('relink <from> [path]')
+  .description('Connect an external index to its moved or renamed project. <from> is the old project path or the index folder')
+  .action(async (from: string, pathArg: string | undefined) => {
+    try {
+      const { relinkIndex } = await import('../index-management');
+      // The path as given: a project with no index of its own is the point.
+      const projectPath = path.resolve(pathArg || process.cwd());
+      const { root, folder } = relinkIndex(from, projectPath, { fromCwd: pathArg === undefined });
+      success(`${root} now uses the index in ${folder}`);
+      info('Run "codegraph sync" to bring it up to date with what changed since.');
+    } catch (err) {
+      error(`Failed to relink: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
+/**
+ * codegraph indexes
+ */
+program
+  .command('indexes')
+  .description('List the indexes kept outside their projects')
+  .option('-j, --json', 'Output as JSON')
+  .option('--prune', 'Remove the indexes and records whose project is gone, asking about each one')
+  .option('-y, --yes', 'With --prune, answer yes to every question')
+  .action(async (options: { json?: boolean; prune?: boolean; yes?: boolean }) => {
+    try {
+      const { listIndexes, pruneRefusal, pruneIndex } = await import('../index-management');
+      const entries = listIndexes();
+      const size = (bytes: number | null): string =>
+        bytes === null ? '-' : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+
+      if (!options.json) {
+        if (entries.length === 0) info('No indexes are kept outside their projects.');
+        for (const entry of entries) {
+          if (entry.root === undefined) {
+            console.log(`${entry.state}  ${entry.record}: ${entry.problem}`);
+          } else {
+            console.log(`${entry.state}  ${size(entry.size)}  ${entry.root}\n    ${entry.folder}`);
+            if (entry.problem !== undefined) console.log(`    ${entry.problem}`);
+          }
+        }
+      }
+
+      const pruned: { root: string; folder: string; removed: boolean; reason?: string; remaining?: string[]; notes?: string[] }[] = [];
+      if (options.prune) {
+        for (const entry of entries) {
+          if (entry.state !== 'project missing' && entry.state !== 'project and folder missing') continue;
+          const { root, folder } = entry as { root: string; folder: string };
+          const recordOnly = entry.state === 'project and folder missing';
+          let reason: string | null;
+          let remaining: string[] = [];
+          const notes: string[] = [];
+          try {
+            reason = pruneRefusal(entry);
+            // --json keeps stdout to the one document, so it asks nothing.
+            if (!reason && !(await confirmed(
+              (recordOnly
+                ? `${root} and its index folder ${folder} are both gone (or on a drive that is not mounted). Remove the record?`
+                : `${root} is gone (or on a drive that is not mounted). Remove its index in ${folder}?`),
+              options.yes || (options.json ? false : undefined),
+            ))) {
+              reason = process.stdin.isTTY && !options.json ? 'not confirmed' : 'pass -y to remove it';
+            }
+            if (!reason) remaining = pruneIndex(entry, notes);
+          } catch (err) {
+            // One entry that fails does not stop the others.
+            reason = err instanceof Error ? err.message : String(err);
+            process.exitCode = 1;
+          }
+          if (reason) {
+            pruned.push({ root, folder, removed: false, reason });
+            if (!options.json) warn(`Kept ${folder}: ${reason}`);
+            continue;
+          }
+          pruned.push({ root, folder, removed: true, remaining, ...(notes.length ? { notes } : {}) });
+          if (!options.json) {
+            success(recordOnly ? `Removed the record of ${root}` : `Removed the index of ${root}`);
+            if (remaining.length > 0) warn(`Kept ${folder}: CodeGraph did not create ${remaining.join(', ')}`);
+            for (const note of notes) warn(note);
+          }
+        }
+      }
+      if (options.json) {
+        console.log(JSON.stringify({ indexes: entries, ...(options.prune ? { pruned } : {}) }));
+      }
+    } catch (err) {
+      error(`Failed to list indexes: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     }
   });
@@ -1243,7 +1707,7 @@ program
       }
 
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph not initialized in ${projectPath}`);
+        error(notInitializedMessage(projectPath));
         const ancestor = pathArg ? resolveProjectPath(pathArg) : projectPath;
         if (ancestor !== projectPath) {
           info(`The nearest initialized project is ${ancestor} — pass that path to rebuild it, or run "codegraph init" in ${projectPath} to index it on its own.`);
@@ -1266,6 +1730,8 @@ program
     }
   });
 
+const REBUILD_IN_PROGRESS = 'Another index rebuild is already in progress.';
+
 /**
  * Take the project for a full index, for `codegraph index` and for the first
  * index of `codegraph init`: tell every server to keep off it (`rebuild.pid`),
@@ -1275,16 +1741,26 @@ program
  * daemon stands in the way. A process that dies holding it leaves locks naming
  * a dead process, which count as released.
  */
-async function holdProjectForIndexing(projectPath: string, quiet = false): Promise<() => void> {
+async function holdProjectForIndexing(
+  projectPath: string,
+  quiet = false,
+  command: 'index' | 'move' = 'index',
+): Promise<() => void> {
   const {
-    tryAcquireWriterLock, releaseWriterLock, writerLockHeldMessage,
+    tryAcquireWriterLock, releaseWriterLockAt, writerLockHeldMessage,
     acquireWriterLockForRebuild, rebuildHandoverWaitMs, writerBlockingRebuild,
   } = await import('../mcp/writer-lock');
   const rebuild = tryAcquireWriterLock(projectPath, 'rebuild', 'rebuild.pid');
-  if (rebuild.kind === 'taken') throw new Error('Another index rebuild is already in progress.');
+  if (rebuild.kind === 'taken') {
+    throw new Error(command === 'index'
+      ? REBUILD_IN_PROGRESS
+      : 'Another CodeGraph command (init, index, move or uninit) is working on this project. Nothing was changed.');
+  }
+  // By path: `move` leaves the project resolving to another folder.
+  let writerPidPath: string | null = null;
   const release = (): void => {
-    releaseWriterLock(projectPath);
-    releaseWriterLock(projectPath, 'rebuild.pid');
+    if (writerPidPath) releaseWriterLockAt(writerPidPath);
+    releaseWriterLockAt(rebuild.pidPath);
   };
   try {
     // A live MCP daemon keeps SQLite handles open. Verify it by its socket
@@ -1294,7 +1770,7 @@ async function holdProjectForIndexing(projectPath: string, quiet = false): Promi
     const realRoot = fs.realpathSync(projectPath);
     const daemonStop = await stopDaemonAt(realRoot, { preserveUnverified: true });
     if (daemonStop.outcome === 'unverified' || daemonStop.outcome === 'still-running') {
-      throw new Error(await daemonStopFailureMessage(realRoot, daemonStop));
+      throw new Error(await daemonStopFailureMessage(realRoot, daemonStop, command));
     }
 
     // Keep the writer slot through recreation AND indexing. A reconnecting
@@ -1319,6 +1795,7 @@ async function holdProjectForIndexing(projectPath: string, quiet = false): Promi
           'older than this one, which never steps aside, or one still finishing a long tool call or sync.'
         : held);
     }
+    writerPidPath = writer.pidPath;
     return release;
   } catch (err) {
     release();
@@ -1420,7 +1897,7 @@ program
     try {
       if (!isInitialized(projectPath)) {
         if (!options.quiet) {
-          error(`CodeGraph not initialized in ${projectPath}`);
+          error(notInitializedMessage(projectPath));
         }
         process.exit(1);
       }
@@ -1581,19 +2058,32 @@ program
       if (!isInitialized(projectPath)) {
         // A gate with no index to read has proved nothing.
         if (options.strict) process.exitCode = 1;
+        // Past a record that can't be read there is no saying where the index is.
+        const location = locateDataDir(projectPath);
+        const lost = location.unreadable !== undefined && missingIndexMessage(projectPath) !== null;
         if (options.json) {
+          const indexProblem = missingIndexMessage(projectPath) ?? indexRecordProblem(projectPath);
           console.log(JSON.stringify({
             initialized: false,
             version: packageJson.version,
             projectPath,
-            indexPath: getCodeGraphDir(projectPath),
+            ...(lost ? {} : { indexPath: location.dir }),
             lastIndexed: null,
+            ...(indexProblem ? { indexProblem } : {}),
           }));
           return;
         }
         console.log(chalk.bold('\nCodeGraph Status\n'));
         info(`Project: ${projectPath}`);
-        warn('Not initialized');
+        if (!lost) info(`Index: ${location.dir}`);
+        const unavailable = missingIndexMessage(projectPath);
+        if (unavailable) {
+          warn(unavailable);
+          return;
+        }
+        const problem = indexRecordProblem(projectPath);
+        if (problem) warn(problem);
+        warn(withRelinkHint('Not initialized', projectPath));
         info('Run "codegraph init" to initialize');
         return;
       }
@@ -1718,6 +2208,9 @@ program
 
       // Project info
       console.log(chalk.cyan('Project:'), projectPath);
+      console.log(chalk.cyan('Index:'), getCodeGraphDir(projectPath));
+      const recordProblem = indexRecordProblem(projectPath);
+      if (recordProblem) warn(recordProblem);
       if (worktreeMismatch) {
         warn(worktreeMismatchWarning(worktreeMismatch));
       }
@@ -1910,7 +2403,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph not initialized in ${projectPath}`);
+        error(notInitializedMessage(projectPath));
         process.exit(1);
       }
 
@@ -1997,7 +2490,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph isn't available here — no .codegraph/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`);
+        error(missingIndexMessage(projectPath) ?? withRelinkHint(`CodeGraph isn't available here — ${projectPath} has no CodeGraph index. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`, projectPath));
         process.exit(1);
       }
 
@@ -2053,7 +2546,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph not initialized in ${projectPath}`);
+        error(notInitializedMessage(projectPath));
         process.exit(1);
       }
 
@@ -2153,6 +2646,12 @@ program
       // root (it only walked up), so the validated adoption lever never fired
       // exactly where the agent most needs it.
       const plan = planFrontload(String(input.cwd || process.cwd()), prompt);
+      // Prose alone is too weak a signal to report it on.
+      if (plan.missing && (keyworded || codeTokens.length > 0)) {
+        process.stdout.write(`<codegraph_context note="CodeGraph has no context for this prompt.">\n${plan.missing}\n</codegraph_context>\n`);
+        gate('noop-no-index');
+        return;
+      }
       if (!plan.exploreRoot && plan.nudgeProjects.length === 0) { gate('noop-no-index'); return; } // nothing reachable — the agent's normal tools apply
 
       // A "pass projectPath" line for indexed sub-projects we did NOT front-load.
@@ -2300,7 +2799,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph isn't available here — no .codegraph/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`);
+        error(missingIndexMessage(projectPath) ?? withRelinkHint(`CodeGraph isn't available here — ${projectPath} has no CodeGraph index. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`, projectPath));
         process.exit(1);
       }
 
@@ -2374,7 +2873,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph not initialized in ${projectPath}`);
+        error(notInitializedMessage(projectPath));
         process.exit(1);
       }
 
@@ -2658,7 +3157,7 @@ program
  * command that fixes it, and never print a stack trace.
  */
 function printNoIndexGuidance(projectPath: string): void {
-  error(`No CodeGraph index found for ${projectPath}`);
+  error(missingIndexMessage(projectPath) ?? withRelinkHint(`No CodeGraph index found for ${projectPath}`, projectPath));
   console.error('');
   // getGlyphs() (not a literal em dash): a legacy Windows console decodes raw
   // UTF-8 with its OEM codepage and renders one as mojibake (#168).
@@ -2933,7 +3432,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph not initialized in ${projectPath}`);
+        error(notInitializedMessage(projectPath));
         return;
       }
 
@@ -2974,7 +3473,7 @@ for (const direction of ['callers', 'callees'] as const) {
 
       try {
         if (!isInitialized(projectPath)) {
-          error(`CodeGraph not initialized in ${projectPath}`);
+          error(notInitializedMessage(projectPath));
           process.exit(1);
         }
 
@@ -3129,7 +3628,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph not initialized in ${projectPath}`);
+        error(notInitializedMessage(projectPath));
         process.exit(1);
       }
 
@@ -3286,7 +3785,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph not initialized in ${projectPath}`);
+        error(notInitializedMessage(projectPath));
         process.exit(1);
       }
 
@@ -3402,7 +3901,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph not initialized in ${projectPath}`);
+        error(notInitializedMessage(projectPath));
         process.exit(1);
       }
 
@@ -3540,7 +4039,7 @@ program
 
     try {
       if (!isInitialized(projectPath)) {
-        error(`CodeGraph not initialized in ${projectPath}`);
+        error(notInitializedMessage(projectPath));
         process.exit(1);
       }
 

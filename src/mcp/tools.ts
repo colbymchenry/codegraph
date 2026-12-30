@@ -6,7 +6,8 @@
 
 import type CodeGraph from '../index';
 import type { QueryPool } from './query-pool';
-import { findNearestCodeGraphRoot, isSameIndexRoot } from '../directory';
+import { findNearestCodeGraphRoot, relinkHint, findNearestIndex, isSameIndexRoot } from '../directory';
+import { indexRecordsDir } from '../index-records';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
@@ -76,7 +77,7 @@ import {
   formatIndexVersionWarning,
   formatRunningVersion,
 } from './index-version-warning';
-import { RebuildInProgressError, isRebuildInProgress, isRebuildRunning } from './writer-lock';
+import { IndexMovedError, RebuildInProgressError, isRebuildInProgress, isRebuildRunning } from './writer-lock';
 import {
   EXPLORE_EMISSION_KEY,
   EXPLORE_SESSION_VIEW_ARG,
@@ -132,6 +133,11 @@ const REINDEX_ADVICE = 'yes — ask the user; on a yes, run `codegraph index` in
  * {@link NotIndexedError} it answers SUCCESS-shaped — never `isError`, which
  * would teach the agent to abandon codegraph for projects that work fine.
  */
+/** What a call for a fenced project answers: a move is over at once, unless a rebuild has started in the new place. */
+function fenceError(root: string, moved: boolean): RebuildInProgressError {
+  return moved && !isRebuildRunning(root) ? new IndexMovedError() : new RebuildInProgressError();
+}
+
 /**
  * A project whose index exists but could not be opened: SQLite's own failure,
  * with the path and what to check, or a runtime without node:sqlite. A real
@@ -1842,7 +1848,7 @@ export const NOT_STARTED: ToolResult = Object.freeze({
  */
 const projectPathProperty: PropertySchema = {
   type: 'string',
-  description: 'Absolute path to the project to query (or any directory inside it) — codegraph uses the nearest .codegraph/ index at or above that path. Omit to use this session\'s default project. Pass it to query a second codebase, or when the server root has no index of its own (e.g. a monorepo where only sub-projects are indexed, so there is no default project).',
+  description: 'Absolute path to the project to query (or any directory inside it) — codegraph uses the nearest index at or above that path. Omit to use this session\'s default project. Pass it to query a second codebase, or when the server root has no index of its own (e.g. a monorepo where only sub-projects are indexed, so there is no default project).',
 };
 
 /**
@@ -2353,6 +2359,9 @@ export class ToolHandler {
   // searched for from, is a sensitive one (the guard a `projectPath` gets).
   // Engine-maintained; cleared by a successful open.
   private defaultRootRefusal: string | null = null;
+  // What to say when the default project's external index folder is missing.
+  // Engine-maintained on every resolve; cleared by a successful open.
+  private defaultMissingIndex: string | null = null;
   // Per-start-path cache of the git worktree/index mismatch (issue #155). The
   // mismatch is a fixed property of (where the request came from → which
   // .codegraph/ it resolves to), so the up-to-two `git rev-parse` spawns run
@@ -2378,9 +2387,10 @@ export class ToolHandler {
   // Root the engine stepped aside from while `codegraph index` rebuilds it;
   // see setRebuildFence.
   private rebuildFenceRoot: string | null = null;
+  private rebuildFenceMoved = false;
   // Projects opened by `projectPath` that the engine closed for a rebuild of
   // them, by cache key; `closed` once nothing holds them. See releaseProjectForRebuild.
-  private projectFences: Map<string, { closed: boolean }> = new Map();
+  private projectFences: Map<string, { closed: boolean; moved: boolean }> = new Map();
   // How many calls are reading each project right now.
   private projectUsers: Map<CodeGraph, number> = new Map();
   // Engine hook: a call named a project this handler holds while a rebuild of
@@ -2417,6 +2427,13 @@ export class ToolHandler {
     this.cg = cg;
     this.defaultOpenFailure = null;
     this.defaultRootRefusal = null;
+    this.defaultMissingIndex = null;
+  }
+
+  /** Engine-only: see {@link missingIndexMessage}. `null` clears it. */
+  setDefaultMissingIndex(message: string | null): void {
+    this.defaultMissingIndex = message;
+    if (message) this.defaultOpenFailure = null;
   }
 
   /**
@@ -2469,8 +2486,9 @@ export class ToolHandler {
    * by default or by `projectPath`, answer that the index is being rebuilt
    * (success-shaped); calls for any other project are served as usual.
    */
-  setRebuildFence(root: string | null): void {
+  setRebuildFence(root: string | null, moved = false): void {
     this.rebuildFenceRoot = root;
+    this.rebuildFenceMoved = moved;
   }
 
   /** Engine-only: see {@link onHeldProjectRebuild}. */
@@ -2478,9 +2496,9 @@ export class ToolHandler {
     this.onHeldProjectRebuild = fn;
   }
 
-  /** The roots of the projects this handler holds open for `projectPath` calls (cache keys). */
-  heldProjectRoots(): string[] {
-    return [...this.projectCache.keys()];
+  /** The projects this handler holds open for `projectPath` calls, by root (the cache keys). */
+  heldProjects(): ReadonlyMap<string, CodeGraph> {
+    return this.projectCache;
   }
 
   /**
@@ -2493,8 +2511,8 @@ export class ToolHandler {
    * fence lifts by itself on the first call that names the project after the
    * rebuild is over, and that call opens it again the usual way.
    */
-  async releaseProjectForRebuild(root: string): Promise<void> {
-    const fence = { closed: false };
+  async releaseProjectForRebuild(root: string, moved = false): Promise<void> {
+    const fence = { closed: false, moved };
     this.projectFences.set(root, fence);
     try {
       await this.releaseProject(root);
@@ -2535,14 +2553,14 @@ export class ToolHandler {
     }
   }
 
-  /** Whether `root` (a cache key) is fenced for a rebuild of it; lifts a fence whose rebuild is over. */
-  private projectFenced(root: string): boolean {
+  /** The fence on `root` (a cache key) for a rebuild or move of it; lifts one whose rebuild is over. */
+  private projectFenced(root: string): { moved: boolean } | null {
     for (const [key, fence] of this.projectFences) {
       if (key !== root && !isSameIndexRoot(key, root)) continue;
-      if (!fence.closed || isRebuildRunning(key)) return true;
+      if (!fence.closed || isRebuildRunning(key)) return fence;
       this.projectFences.delete(key);
     }
-    return false;
+    return null;
   }
 
   /**
@@ -2748,11 +2766,14 @@ export class ToolHandler {
     // an agent that just ran the rebuild often calls a tool right away).
     if (this.rebuildFenceRoot) {
       const target = projectPath ? findNearestCodeGraphRoot(projectPath) : this.rebuildFenceRoot;
-      if (target && isSameIndexRoot(target, this.rebuildFenceRoot)) throw new RebuildInProgressError();
+      if (target && isSameIndexRoot(target, this.rebuildFenceRoot)) {
+        throw fenceError(this.rebuildFenceRoot, this.rebuildFenceMoved);
+      }
     }
     if (!projectPath) {
       if (!this.cg) {
         if (this.defaultOpenFailure) throw this.defaultOpenFailure;
+        if (this.defaultMissingIndex) throw new NotIndexedError(this.defaultMissingIndex);
         const searched = this.defaultProjectHint ?? process.cwd();
         // A refused default is the same "pass projectPath" state, success-shaped
         // like the rest: the agent can still query every other project.
@@ -2760,17 +2781,21 @@ export class ToolHandler {
           ? `${this.defaultRootRefusal}. CodeGraph never uses a credential, config or system folder ` +
             'as a project, so this session has no default project. To query a project outside such ' +
             'folders, target it explicitly:\n'
-          : `Searched for a .codegraph/ directory starting from: ${searched}\n` +
+          : `Searched for an index starting from: ${searched}\n` +
+            '(a .codegraph/ directory, or a record of an external index in ' +
+            `${indexRecordsDir()})\n` +
             this.formatKnownSubprojects() +
             'Either the server root has no index of its own (e.g. a monorepo where only ' +
             "sub-projects are indexed), or the MCP client launched the server outside your " +
             'project without reporting the workspace root. Either way, target the project ' +
             'explicitly:\n';
+        const hint = searched ? relinkHint(searched) : null;
         throw new NotIndexedError(
+          (hint ? `${hint}\n` : '') +
           'No CodeGraph project is loaded for this session.\n' +
           why +
           '  • Pass projectPath to the tool call, e.g. projectPath: "/absolute/path/to/your/project" ' +
-          '(any project that has a .codegraph/ — including a sub-project of a monorepo)\n' +
+          '(any indexed project — including a sub-project of a monorepo)\n' +
           '  • Or add --path to the server\'s MCP config args: ["serve", "--mcp", "--path", "/absolute/path/to/your/project"]\n' +
           'If a project simply has no index, use your built-in tools (Read/Grep/Glob) for THAT ' +
           "project (the user can run 'codegraph init' there to enable it) — you can still query " +
@@ -2802,15 +2827,19 @@ export class ToolHandler {
     // worktree kept being served the parent checkout's index until restart
     // (#926). The DB connection itself is still cached (by resolved root,
     // below), so re-resolving costs only the stat walk, never a reopen.
-    const resolvedRoot = findNearestCodeGraphRoot(projectPath);
+    const { root: resolvedRoot, missing } = findNearestIndex(projectPath);
+    if (missing) throw new NotIndexedError(missing);
     // Two spellings of one root (a symlinked checkout, `/tmp` vs
     // `/private/tmp`) must share one connection and one watcher (#1835).
     const canonicalRoot = resolvedRoot ? canonicalPath(resolvedRoot) : null;
 
     if (!resolvedRoot || !canonicalRoot) {
+      const hint = relinkHint(projectPath);
       throw new NotIndexedError(
+        (hint ? `${hint}\n` : '') +
         `The project at ${projectPath} isn't indexed with codegraph (no .codegraph/ directory found ` +
-        'walking up from it), so codegraph cannot query it. Use your built-in tools (Read/Grep/Glob) ' +
+        `walking up from it, and no record of an external index in ${indexRecordsDir()}), so codegraph ` +
+        'cannot query it. Use your built-in tools (Read/Grep/Glob) ' +
         "for that codebase instead, and don't call codegraph for it again this session. " +
         "Indexing is the user's decision — they can run 'codegraph init' in that project to enable it."
       );
@@ -2827,7 +2856,8 @@ export class ToolHandler {
     // A project closed for a rebuild of it answers that guidance until the
     // rebuild is over. One this handler holds whose rebuild has just started is
     // handed to the engine to close, without waiting for its monitor.
-    if (this.projectFenced(canonicalRoot)) throw new RebuildInProgressError();
+    const fenced = this.projectFenced(canonicalRoot);
+    if (fenced) throw fenceError(canonicalRoot, fenced.moved);
     if (this.onHeldProjectRebuild && this.projectCache.has(canonicalRoot) &&
         !(this.cg && isSameIndexRoot(this.cg.getProjectRoot(), resolvedRoot)) && isRebuildInProgress(canonicalRoot)) {
       this.onHeldProjectRebuild(canonicalRoot);

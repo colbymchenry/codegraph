@@ -3,19 +3,19 @@
  *
  * Every other module under `api/` is a reader. This one holds the single write
  * path in the whole viewer, and it is scoped as narrowly as a write can be: one
- * directory, `<CODEGRAPH_DIR>/ui/trails/`, inside the project the server was
+ * directory, `ui/trails/` in the data folder of the project the server was
  * started on, one JSON file per trail. It never touches source, never touches
  * the index, and never writes anywhere a `codegraph init` would not already
- * have created. `.codegraph/.gitignore` ignores everything but itself, so a
+ * have created. The data folder's `.gitignore` ignores everything but itself, so a
  * saved trail is local by default; exporting one to commit is a copy the reader
  * makes deliberately.
  *
- * Two rules hold it inside the boundary described in `../security.ts`:
+ * Two rules hold it inside that folder:
  *
- * - **The directory is resolved through `resolveProjectFile`**, exactly like a
- *   source read, so a trail id that tried to be a path is refused by the same
- *   chokepoint that refuses `?file=../../.ssh/id_rsa`. It is belt and braces on
- *   top of {@link isTrailId}, which already refuses anything but a slug.
+ * - **Every path goes through `resolveDataFile`**, which refuses a link that
+ *   leaves the data folder, as `../security.ts` does for source reads and the
+ *   project. It is belt and braces on top of {@link isTrailId}, which already
+ *   refuses anything but a slug.
  * - **A write is atomic.** Temp file in the same directory, then rename. A
  *   half-written trail read back by the list would look like a corrupt one, and
  *   the list would then have to decide whether to hide it — which is a decision
@@ -29,12 +29,11 @@
 
 import * as fs from 'fs';
 import { randomUUID } from 'crypto';
-import { CODEGRAPH_DIR } from '../../directory';
-import { resolveProjectFile } from '../security';
+import * as path from 'path';
+import { getCodeGraphDir, missingIndexMessage } from '../../directory';
+import { PathRefusalError } from '../../errors';
+import { escapesRoot, validatePathWithinRoot, validateProjectPath } from '../../utils';
 import { ApiError, badRequest } from './respond';
-
-/** Where trails live, relative to the project root. Forward slashes always. */
-export const TRAILS_RELATIVE_DIR = `${CODEGRAPH_DIR}/ui/trails`;
 
 /** The only `version` this build writes, and the only one it reads. */
 export const TRAIL_FORMAT_VERSION = 1;
@@ -122,9 +121,32 @@ export function slugify(name: string): string {
   return slug === '' ? 'trail' : slug;
 }
 
-/** The absolute trails directory, having been through the read chokepoint. */
+/**
+ * `relative` inside the project's data folder, which may be outside the project.
+ * Refuses a link that leaves that folder, and a missing external folder: it may
+ * be on a drive that is not mounted, so nothing is created in its place.
+ */
+function resolveDataFile(projectRoot: string, relative: string): string {
+  const refusal = validateProjectPath(projectRoot) ?? missingIndexMessage(projectRoot);
+  if (refusal) throw new PathRefusalError(refusal);
+  const dataDir = getCodeGraphDir(projectRoot);
+  const absolute = validatePathWithinRoot(dataDir, relative);
+  if (!absolute) {
+    throw new PathRefusalError(`Refusing to use a path outside the project's index folder ${dataDir}: ${relative}`);
+  }
+  return absolute;
+}
+
+/** The absolute trails directory, checked. */
 export function trailsDirectory(projectRoot: string): string {
-  return resolveProjectFile(projectRoot, TRAILS_RELATIVE_DIR);
+  return resolveDataFile(projectRoot, 'ui/trails');
+}
+
+/** The trails directory as a reader is shown it: project-relative when it is inside. */
+export function trailsDirectoryLabel(projectRoot: string): string {
+  const dir = path.join(getCodeGraphDir(projectRoot), 'ui', 'trails');
+  const relative = path.relative(projectRoot, dir);
+  return escapesRoot(relative) ? dir : relative.split(path.sep).join('/');
 }
 
 /**
@@ -140,7 +162,7 @@ export function trailPath(projectRoot: string, id: string): string {
       'Trail ids are the lowercase slug in the file name, e.g. "how-a-request-is-served".'
     );
   }
-  return resolveProjectFile(projectRoot, `${TRAILS_RELATIVE_DIR}/${id}.json`);
+  return resolveDataFile(projectRoot, `ui/trails/${id}.json`);
 }
 
 /* ------------------------------------------------------------------- read -- */
@@ -264,7 +286,7 @@ function readTrailFile(absolute: string, id: string): StoredTrail | null {
     );
     const stat = fs.fstatSync(fd);
     // A file too big to be a trail is skipped rather than read: this directory
-    // is inside the project, and something else may one day put a log in it.
+    // is one a user can write to, and something else may one day put a log in it.
     if (!stat.isFile() || stat.size > MAX_TRAIL_FILE_BYTES) return null;
     return parseTrail(id, fs.readFileSync(fd, 'utf-8'));
   } catch {
@@ -294,11 +316,11 @@ export function writeStoredTrail(projectRoot: string, trail: StoredTrail): void 
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch (err) {
-    throw writeFailure(err);
+    throw writeFailure(projectRoot, err);
   }
   // The directory did not necessarily exist during the first check. Resolve it
   // again now that mkdir completed, so an existing parent symlink cannot turn a
-  // not-yet-existing trail directory into an out-of-project write.
+  // not-yet-existing trail directory into a write outside the data folder.
   trailsDirectory(projectRoot);
   const target = trailPath(projectRoot, trail.id);
   const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
@@ -316,7 +338,7 @@ export function writeStoredTrail(projectRoot: string, trail: StoredTrail): void 
       // Nothing to clean up, or nothing we can do about it. The write already
       // failed; the caller is about to be told so.
     }
-    throw writeFailure(err);
+    throw writeFailure(projectRoot, err);
   }
 }
 
@@ -327,7 +349,7 @@ export function deleteStoredTrail(projectRoot: string, id: string): boolean {
     return true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw writeFailure(err);
+    throw writeFailure(projectRoot, err);
   }
 }
 
@@ -348,14 +370,14 @@ export function uniqueTrailId(base: string, taken: ReadonlySet<string>): string 
   throw new ApiError('bad-request', `Too many saved trails are already named like "${base}".`);
 }
 
-function writeFailure(err: unknown): ApiError {
+function writeFailure(projectRoot: string, err: unknown): ApiError {
   const code = (err as NodeJS.ErrnoException).code;
   const detail = err instanceof Error ? err.message : String(err);
   if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
     return new ApiError(
       'refused',
       `Saved trails could not be written: ${detail}`,
-      `The viewer writes only to ${TRAILS_RELATIVE_DIR} inside this project. Check that it is writable.`
+      `The viewer writes only to ${trailsDirectoryLabel(projectRoot)}. Check that it is writable.`
     );
   }
   return new ApiError('internal', `Saved trails could not be written: ${detail}`);

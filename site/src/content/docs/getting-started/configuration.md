@@ -115,4 +115,4 @@ Re-index (`codegraph index`) after adding or changing `includeIgnored`.
 
 ## Where data lives
 
-Per-project data lives in a `.codegraph/` directory at your project root, containing the SQLite database (`codegraph.db`). Nothing leaves your machine.
+Per-project data lives in a `.codegraph/` directory at your project root, containing the SQLite database (`codegraph.db`), unless you [keep the index outside the project](/codegraph/guides/indexing/#keep-the-index-outside-the-project). `CODEGRAPH_DIR` sets another name for the directory inside the project. Nothing leaves your machine.

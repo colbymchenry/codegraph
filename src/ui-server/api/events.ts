@@ -164,6 +164,8 @@ export class EventHub {
 
   private sourceWatcher: FileWatcher | null = null;
   private indexWatcher: fs.FSWatcher | null = null;
+  /** The folder {@link indexWatcher} is on. */
+  private indexDir = '';
   private indexTimer: ReturnType<typeof setTimeout> | null = null;
   /** When the current settle window started, for the {@link INDEX_SETTLE_MAX_MS} cap. */
   private indexPendingSince = 0;
@@ -375,13 +377,18 @@ export class EventHub {
    * unlinked inode and never fire again).
    */
   private startIndexWatcher(): void {
-    if (this.indexWatcher) return;
     const dir = getCodeGraphDir(this.projectRoot);
+    if (this.indexWatcher) {
+      if (dir === this.indexDir) return;
+      // `codegraph move`: the writers are in another folder now.
+      this.indexWatcher.close();
+      this.indexWatcher = null;
+    }
     try {
       const watcher = fs.watch(dir, { persistent: false }, () => this.scheduleProbe());
       watcher.on('error', () => {
-        // The data directory went away, or the OS dropped the watch. Nothing to
-        // retry against — a client that reloads gets a fresh one.
+        // The data directory went away, or the OS dropped the watch. The next
+        // probe re-arms on wherever the index is now, if anywhere.
         this.indexUp = false;
         this.indexWatcher = null;
         try {
@@ -389,8 +396,10 @@ export class EventHub {
         } catch {
           /* already closed */
         }
+        this.scheduleProbe();
       });
       this.indexWatcher = watcher;
+      this.indexDir = dir;
       this.indexUp = true;
     } catch {
       this.indexUp = false;
@@ -423,6 +432,9 @@ export class EventHub {
   /** One query. An unmoved revision is not an event. */
   private checkIndex(): void {
     if (this.closed || this.clients.size === 0) return;
+    // Before the query, so a write that lands between the two is not missed. A
+    // move raises events in the folder it leaves, which is what gets us here.
+    this.startIndexWatcher();
     const next = this.probe();
     if (next === null) return;
     const previous = this.revision;

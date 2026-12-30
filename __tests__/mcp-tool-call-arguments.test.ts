@@ -89,6 +89,7 @@ describe('a tools/call whose arguments are not an object (#2981)', () => {
         getDaemonSocket: async () => null,
         makeEngine: () => ({
           ensureInitialized: async () => {},
+          hasDefaultCodeGraph: () => true,
           isReadOnly: () => true,
           getToolHandler: () => ({ execute: async (name, args) => {
             say('EXECUTED ' + JSON.stringify(args));

@@ -255,7 +255,8 @@ it('removes only the nearest indexed child after confirmation', async () => {
   uninit.cli.stdin.end('y\n');
   const result = await finish(uninit);
   expect(result.status, result.out).toBe(0);
-  expect(fs.existsSync(path.join(child, indexDir))).toBe(false);
+  // The sentinel is not CodeGraph's: it stays, and its folder with it.
+  expect(fs.readdirSync(path.join(child, indexDir))).toEqual(['sentinel']);
   expect(await parentSnapshot()).toEqual(before);
 }, 60_000);
 

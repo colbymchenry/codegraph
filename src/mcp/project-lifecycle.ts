@@ -3,28 +3,35 @@ import { realpathSync } from 'fs';
 import * as path from 'path';
 import type { Socket } from 'net';
 import type CodeGraph from '../index';
-import { canonicalProjectRoot, getCodeGraphDir, isInitialized } from '../directory';
+import { canonicalProjectRoot, holdsDatabase, isInitialized } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { watchDisabledReason } from '../sync/watch-policy';
 import { getDaemonSocketCandidates } from './daemon-paths';
 import { addWatchdogProgressPaths } from './liveness-watchdog';
 import { connectWithHello } from './proxy';
-import { isRebuildRunning, markWriterReady, readWriterLock, releaseWriterLock, tryAcquireWriterLock } from './writer-lock';
+import {
+  isRebuildRunning,
+  markWriterReadyAt,
+  readWriterLockAt,
+  releaseWriterLockAt,
+  tryAcquireWriterLockAt,
+} from './writer-lock';
 
 /**
- * How long a catch-up the WAL valve stopped waits before it starts again, and
- * the most it waits; the wait doubles after each stop in a row (#3273).
+ * How long a stopped catch-up (see {@link errorCode}) waits before it starts
+ * again, and the most it waits; the wait doubles after each stop in a row (#3273).
  */
 export const VALVE_RETRY_BASE_MS = 5_000;
 export const VALVE_RETRY_MAX_MS = 5 * 60_000;
 
 /**
- * The WAL valve stopped the sync: a reader, typically a tool call served
- * from the query pool, kept every checkpoint from catching up (#1539). The
- * code is the valve's own (`WalValveAbortError`), read without importing it.
+ * The code of an error a catch-up backs off after, read without importing its
+ * class: the WAL valve's (`WalValveAbortError`: a reader, typically a tool call
+ * served from the query pool, kept every checkpoint from catching up, #1539) or
+ * the sync's refusal to empty an external index of an empty project folder.
  */
-function isWalValveAbort(err: unknown): boolean {
-  return !!err && typeof err === 'object' && (err as { code?: unknown }).code === 'WAL_VALVE_ABORT';
+function errorCode(err: unknown): unknown {
+  return err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
 }
 
 interface Project {
@@ -32,7 +39,11 @@ interface Project {
   key: string;
   cg: CodeGraph;
   refs: number;
-  owner: boolean;
+  /**
+   * The `writer.pid` this process holds for the project, else null. Released by
+   * this path: the project may resolve to another data folder by then.
+   */
+  writerPath: string | null;
   caughtUp: boolean;
   /** Whether `writer.pid` says `ready: true` since the catch-up; Windows can refuse the first try. */
   readyPublished: boolean;
@@ -43,7 +54,7 @@ interface Project {
   options: Parameters<CodeGraph['watch']>[0];
   /** Drops the index files from the liveness watchdog's progress; set while this process writes them (#2404). */
   dropProgress: (() => void) | null;
-  /** No catch-up starts before this time: the WAL valve stopped the last one (#3273). */
+  /** No catch-up starts before this time: see {@link errorCode} (#3273). */
   retryAt: number;
   /** The wait {@link retryAt} was set with; 0 when the last catch-up wasn't stopped. */
   retryDelayMs: number;
@@ -68,7 +79,7 @@ export function acquireProject(
   let project = projects.get(key);
   if (!project) {
     const cg = open();
-    project = { key, cg, refs: 0, owner: false, caughtUp: false, readyPublished: false, retirement: null, gate: null, socket: null, options,
+    project = { key, cg, refs: 0, writerPath: null, caughtUp: false, readyPublished: false, retirement: null, gate: null, socket: null, options,
       dropProgress: null, retryAt: 0, retryDelayMs: 0, timer: setInterval(() => { void ready(root, project!); }, 1000) };
     project.timer.unref();
     projects.set(key, project);
@@ -112,7 +123,7 @@ function retire(root: string, project: Project): Promise<void> {
     }
     projects.delete(project.key);
     project.cg.close();
-    if (project.owner) releaseWriterLock(root);
+    if (project.writerPath) releaseWriterLockAt(project.writerPath);
     // After the close, which may still checkpoint the WAL on this thread.
     project.dropProgress?.();
     project.dropProgress = null;
@@ -124,11 +135,11 @@ function retire(root: string, project: Project): Promise<void> {
 
 function ready(root: string, project: Project): Promise<void> {
   if (project.gate) return project.gate;
-  if (project.owner && project.caughtUp) {
+  if (project.writerPath && project.caughtUp) {
     // Caught up; only its publish in writer.pid may be left, refused while
     // another process had the file open (Windows). One try per access and per
     // tick of the timer, until one goes through.
-    if (project.refs > 0 && !project.readyPublished) project.readyPublished = markWriterReady(root);
+    if (project.refs > 0 && !project.readyPublished) project.readyPublished = markWriterReadyAt(project.writerPath);
     return Promise.resolve();
   }
   if (project.refs === 0 || (project.socket && !project.socket.destroyed)) {
@@ -148,7 +159,9 @@ function ready(root: string, project: Project): Promise<void> {
     // Leave caughtUp false so the next access or timer retries quietly (#1361).
     if (err instanceof LockUnavailableError) return;
     const message = err instanceof Error ? err.message : String(err);
-    if (isWalValveAbort(err)) {
+    // Both would come again at once: a reader still busy, or a project folder
+    // still unmounted.
+    if (errorCode(err) === 'WAL_VALVE_ABORT' || errorCode(err) === 'PROJECT_EMPTY') {
       project.retryDelayMs = Math.min(project.retryDelayMs > 0 ? project.retryDelayMs * 2 : VALVE_RETRY_BASE_MS, VALVE_RETRY_MAX_MS);
       project.retryAt = Date.now() + project.retryDelayMs;
       process.stderr.write(`[CodeGraph MCP] Catch-up sync failed for ${root}: ${message} Trying again in ${Math.round(project.retryDelayMs / 1000)}s.\n`);
@@ -163,7 +176,12 @@ function ready(root: string, project: Project): Promise<void> {
 }
 
 async function activate(root: string, project: Project): Promise<void> {
-  if (!isInitialized(root)) return;
+  // The writer slot and the syncs are those of the database open here, not of
+  // the folder the project resolves to by now. Claiming the slot of a folder
+  // whose database is gone would create it again.
+  const dataDir = project.cg.getDataDir();
+  if (!isInitialized(root) || !holdsDatabase(dataDir)) return;
+  const slot = path.join(dataDir, 'writer.pid');
   // Rebuild what an interrupted bulk load dropped (off this thread, #1887)
   // before writing: a sync's writes would wait out the rebuild's write lock
   // with this thread blocked.
@@ -171,8 +189,8 @@ async function activate(root: string, project: Project): Promise<void> {
   // A server that stepped aside for `codegraph index` has let the writer slot
   // go for the rebuild to take; never claim it in that gap. The next access or
   // the timer below tries again once the rebuild is over.
-  if (readWriterLock(root)?.pid !== process.pid && isRebuildRunning(root)) return;
-  const writer = tryAcquireWriterLock(root, 'fallback');
+  if (readWriterLockAt(slot)?.pid !== process.pid && isRebuildRunning(root)) return;
+  const writer = tryAcquireWriterLockAt(slot, 'fallback');
   if (writer.kind === 'taken') {
     // Keep a real daemon session, so its idle timeout cannot strand this reader.
     // Direct writers have no socket; the periodic retry takes over on their exit.
@@ -195,7 +213,7 @@ async function activate(root: string, project: Project): Promise<void> {
     const deadline = Date.now() + 30_000;
     while (project.refs > 0 && writer.existing?.ready === false && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
-      const current = readWriterLock(root);
+      const current = readWriterLockAt(slot);
       if (!current || current.pid !== writer.existing.pid) return activate(root, project);
       if (current.ready !== false) break;
       try { process.kill(current.pid, 0); } catch (err) {
@@ -204,14 +222,14 @@ async function activate(root: string, project: Project): Promise<void> {
     }
     return;
   }
-  project.owner = true;
+  project.writerPath = writer.pidPath;
   // This process writes the index from here on, in long synchronous stretches
   // on the main thread: the catch-up below and every watcher sync. The
   // liveness watchdog must count its files advancing as progress, as it does
   // for the project it was armed with; otherwise a long sync of any other
   // project reads as a wedge and the server is killed mid-sync (#2404).
   if (!project.dropProgress) {
-    const db = path.join(getCodeGraphDir(root), 'codegraph.db');
+    const db = path.join(dataDir, 'codegraph.db');
     project.dropProgress = addWatchdogProgressPaths([db, `${db}-wal`]);
   }
   const disabled = watchDisabledReason(root);
@@ -225,7 +243,7 @@ async function activate(root: string, project: Project): Promise<void> {
   await project.cg.sync();
   project.caughtUp = true;
   // Not published yet is not a failed catch-up: ready() tries again.
-  project.readyPublished = markWriterReady(root);
+  project.readyPublished = markWriterReadyAt(writer.pidPath);
 }
 
 /** A tool request passes through the daemon's own first-query catch-up gate. */

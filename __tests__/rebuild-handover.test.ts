@@ -16,11 +16,15 @@ import { spawn, type ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { DatabaseSync } from 'node:sqlite';
 import CodeGraph from '../src/index';
+import { optInExternalIndex } from '../src/external-index';
 import { NOT_STARTED, ToolHandler, __setLoadCodeGraphForTests, type ToolResult } from '../src/mcp/tools';
 import {
   acquireWriterLockForRebuild,
+  assertNoRebuild,
   getWriterPidPath,
+  indexMovedTo,
   isRebuildRunning,
   readWriterLock,
   rebuildHandoverWaitMs,
@@ -203,6 +207,101 @@ describe('the rebuild waits for a server to step aside', () => {
   });
 });
 
+describe('whether someone is building an index', () => {
+  const savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  afterEach(() => {
+    for (const [name, value] of Object.entries(savedHome)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  function setState(db: string, state: string): void {
+    const raw = new DatabaseSync(db);
+    raw.prepare("UPDATE project_metadata SET value = ? WHERE key = 'index_state'").run(state);
+    raw.close();
+  }
+
+  /** A project with an external index and a finished one inside that hides it. */
+  async function shadowed(): Promise<{ root: string; external: string; inside: string }> {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-handover-home-')));
+    roots.push(home);
+    process.env.HOME = process.env.USERPROFILE = home;
+    const root = await project('shadowedOne');
+    fs.rmSync(path.join(root, '.codegraph'), { recursive: true });
+    const external = optInExternalIndex(root, { indexDir: path.join(home, 'ix'), probe: () => null }).folder;
+    (await CodeGraph.init(root, { index: true })).close();
+    const inside = path.join(root, '.codegraph');
+    fs.mkdirSync(inside);
+    fs.copyFileSync(path.join(external, 'codegraph.db'), path.join(inside, 'codegraph.db'));
+    return { root, external, inside };
+  }
+
+  it('is a live holder of the index lock only while the index inside is not finished', async () => {
+    const { root, external, inside } = await shadowed();
+    const db = path.join(inside, 'codegraph.db');
+    const other = liveProcess();
+    fs.writeFileSync(path.join(inside, 'codegraph.lock'), String(other.pid));
+    // An ordinary sync.
+    expect(isRebuildRunning(root)).toBe(false);
+    expect(indexMovedTo(root, external)).toBe(inside);
+
+    setState(db, 'indexing');
+    expect(isRebuildRunning(root)).toBe(true);
+    expect(() => assertNoRebuild(root)).toThrow('being built');
+    expect(indexMovedTo(root, external)).toBeNull();
+
+    // Left that way, nobody working on it.
+    fs.rmSync(path.join(inside, 'codegraph.lock'));
+    expect(isRebuildRunning(root)).toBe(false);
+    expect(indexMovedTo(root, external)).toBe(inside);
+  });
+
+  it('does not count a server syncing the unfinished index as building it', async () => {
+    const { root, external, inside } = await shadowed();
+    setState(path.join(inside, 'codegraph.db'), 'indexing');
+    const server = liveProcess();
+    fs.writeFileSync(path.join(inside, 'codegraph.lock'), String(server.pid));
+    for (const mode of ['daemon', 'direct', 'fallback']) {
+      writeWriterLock(root, server.pid!, mode);
+      expect(isRebuildRunning(root), mode).toBe(false);
+      expect(() => assertNoRebuild(root), mode).not.toThrow();
+      expect(indexMovedTo(root, external), mode).toBe(inside);
+    }
+
+    // The writer slot is another process's: the lock holder is no server.
+    writeWriterLock(root, liveProcess().pid!, 'daemon');
+    expect(isRebuildRunning(root)).toBe(true);
+    expect(indexMovedTo(root, external)).toBeNull();
+  });
+
+  it('keeps counting a holder whose write keeps readers out, and not one over a damaged database', async () => {
+    const { root, inside } = await shadowed();
+    const db = path.join(inside, 'codegraph.db');
+    const other = liveProcess();
+    fs.writeFileSync(path.join(inside, 'codegraph.lock'), String(other.pid));
+    const writer = new DatabaseSync(db);
+    writer.exec('PRAGMA journal_mode=DELETE');
+    writer.exec('BEGIN EXCLUSIVE');
+    try {
+      expect(isRebuildRunning(root)).toBe(true);
+    } finally {
+      writer.close();
+    }
+    fs.writeFileSync(db, 'not a database');
+    expect(isRebuildRunning(root)).toBe(false);
+  });
+
+  it('does not look at the index lock of a project without a record', async () => {
+    const root = await project('plainOne');
+    setState(path.join(root, '.codegraph', 'codegraph.db'), 'indexing');
+    const other = liveProcess();
+    fs.writeFileSync(path.join(root, '.codegraph', 'codegraph.lock'), String(other.pid));
+    expect(isRebuildRunning(root)).toBe(false);
+    expect(() => assertNoRebuild(root)).not.toThrow();
+  });
+});
+
 describe('calls while the server has stepped aside', () => {
   let handler: ToolHandler | null = null;
   let graphs: CodeGraph[] = [];
@@ -234,6 +333,13 @@ describe('calls while the server has stepped aside', () => {
     expect(text(elsewhere)).toContain('otherOne');
     // The prompt hook has its own explore to fall back on: nothing to inject.
     expect(await handler.execute('codegraph_explore', { query: 'rebuiltOne' }, undefined, undefined, { startNow: true })).toBe(NOT_STARTED);
+
+    // An index that changed place is over at once, and says so.
+    handler.setRebuildFence(rebuilt, true);
+    const moved = await handler.execute('codegraph_search', { query: 'rebuiltOne' });
+    expect(moved.isError).not.toBe(true);
+    expect(text(moved)).toContain('moved to another folder');
+    expect(text(moved)).not.toContain('can take minutes');
 
     handler.setRebuildFence(null);
     const back = await handler.execute('codegraph_search', { query: 'rebuiltOne' });
@@ -456,7 +562,7 @@ describe('a project held by projectPath', () => {
     await until(() => rebuild.said().includes('holding'));
     // The monitor sees it with nobody calling, and lets that project go.
     await until(() => readWriterLock(second) === null, 20000);
-    expect(handler.heldProjectRoots()).toEqual([]);
+    expect([...handler.heldProjects().keys()]).toEqual([]);
     // Same handler: nothing the session knows is reset, and its own project is served.
     expect(engine.getToolHandler()).toBe(handler);
     expect(engine.isSteppedAside()).toBe(false);
@@ -471,8 +577,22 @@ describe('a project held by projectPath', () => {
     const after = await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
     expect(after.isError).not.toBe(true);
     expect(text(after)).toContain('secondSymbol');
-    expect(handler.heldProjectRoots()).toEqual([second]);
+    expect([...handler.heldProjects().keys()]).toEqual([second]);
     await until(() => readWriterLock(second)?.pid === process.pid);
+  });
+
+  it('says it moved to a call that names it while it is closed for that', async () => {
+    const own = await project('ownSymbol');
+    const second = await project('secondSymbol');
+    engine = new MCPEngine({ watch: true });
+    await engine.ensureInitialized(own);
+    const handler = engine.getToolHandler();
+    await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
+    const released = handler.releaseProjectForRebuild(second, true);
+    const during = await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
+    await released;
+    expect(during.isError).not.toBe(true);
+    expect(text(during)).toContain('moved to another folder');
   });
 
   it('a call that names it while its rebuild starts is answered with the guidance at once', async () => {
@@ -489,6 +609,71 @@ describe('a project held by projectPath', () => {
     expect(during.isError).not.toBe(true);
     expect(text(during)).toContain('index is being built right now');
     await until(() => readWriterLock(second) === null, 20000);
+  });
+});
+
+describe('an index that moved, and is then rebuilt before the server reopens it', () => {
+  const savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  let engine: InstanceType<typeof MCPEngine> | null = null;
+  afterEach(async () => {
+    await engine?.stop();
+    engine = null;
+    for (const [name, value] of Object.entries(savedHome)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  async function externalProject(symbol: string): Promise<{ root: string; external: string }> {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-handover-home-')));
+    roots.push(home);
+    process.env.HOME = process.env.USERPROFILE = home;
+    const root = await project(symbol);
+    fs.rmSync(path.join(root, '.codegraph'), { recursive: true });
+    const external = optInExternalIndex(root, { indexDir: path.join(home, 'ix'), probe: () => null }).folder;
+    (await CodeGraph.init(root, { index: true })).close();
+    return { root, external };
+  }
+
+  /**
+   * An index appears inside `root`, the monitor ticks, and a rebuild starts
+   * there, all before the server has had a turn to close or reopen anything.
+   */
+  function moveThenRebuild(root: string, external: string): void {
+    const inside = path.join(root, '.codegraph');
+    fs.mkdirSync(inside);
+    fs.copyFileSync(path.join(external, 'codegraph.db'), path.join(inside, 'codegraph.db'));
+    (engine as unknown as { checkForRebuild: () => void }).checkForRebuild();
+    const rebuild = liveProcess();
+    fs.writeFileSync(path.join(inside, 'rebuild.pid'), JSON.stringify({ pid: rebuild.pid, mode: 'rebuild', startedAt: Date.now() }));
+  }
+
+  it('answers that the default project is being rebuilt', async () => {
+    const { root, external } = await externalProject('movedSymbol');
+    engine = new MCPEngine({ writerLockRoot: root, rebuildHandover: { root } });
+    await engine.ensureInitialized(root);
+    moveThenRebuild(root, external);
+    expect(engine.isSteppedAside()).toBe(true);
+    await until(() => !engine!.hasDefaultCodeGraph() && !fs.existsSync(path.join(external, 'writer.pid')));
+    const during = await engine.getToolHandler().execute('codegraph_search', { query: 'movedSymbol' });
+    expect(during.isError).not.toBe(true);
+    expect(text(during)).toContain('index is being built right now');
+    expect(text(during)).not.toContain('Ask again now');
+  });
+
+  it('answers that a project held by projectPath is being rebuilt', async () => {
+    const own = await project('ownSymbol');
+    const { root, external } = await externalProject('movedSymbol');
+    engine = new MCPEngine({ watch: true });
+    await engine.ensureInitialized(own);
+    const handler = engine.getToolHandler();
+    await handler.execute('codegraph_search', { query: 'movedSymbol', projectPath: root });
+    moveThenRebuild(root, external);
+    await until(() => !handler.heldProjects().has(root) && !fs.existsSync(path.join(external, 'writer.pid')));
+    const during = await handler.execute('codegraph_search', { query: 'movedSymbol', projectPath: root });
+    expect(during.isError).not.toBe(true);
+    expect(text(during)).toContain('index is being built right now');
+    expect(text(during)).not.toContain('Ask again now');
   });
 });
 

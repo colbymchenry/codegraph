@@ -317,7 +317,8 @@ it('removes an index containing a long path under a custom data directory', asyn
   try {
     const result = await finish(start(project, force));
     expect(result.status, result.out).toBe(0);
-    expect(fs.readdirSync(project)).toEqual(['app.ts']);
+    // The nested folder is not CodeGraph's: it stays, and the data folder with it.
+    expect(fs.readdirSync(indexDir(project))).toEqual(['d'.repeat(150)]);
   } finally {
     // Let fixture teardown reach a long path if deletion detached it and then failed.
     const left = fs.readdirSync(project, { withFileTypes: true }).filter(entry => entry.isDirectory());
@@ -531,7 +532,7 @@ it.each(['deleted', 'replaced'] as const)(
 it('holds the removal slot through cleanup and preserves an init before the final directory removal', async () => {
   await init();
   const dir = indexDir(project);
-  fs.writeFileSync(path.join(dir, 'cleanup-sentinel'), 'old data');
+  fs.writeFileSync(path.join(dir, 'errors.log'), 'old data');
   const uninit = start(project, force, 'cleanup');
   await waitFor(() => seen('cleanup'), 'deletion of old data', uninit);
   const marker = readSlot('rebuild.pid');

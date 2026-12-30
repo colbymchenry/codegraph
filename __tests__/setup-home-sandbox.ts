@@ -54,6 +54,8 @@ if (process.platform === 'win32') {
   delete process.env.LOCALAPPDATA;
 }
 process.env.XDG_CONFIG_HOME = path.join(home, '.config');
+// External indexes default under it: unset, they land in the sandbox home.
+delete process.env.XDG_DATA_HOME;
 for (const override of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME', 'HERMES_HOME', 'QWEN_HOME', 'DSH_HOME', 'GROK_HOME', 'KIMI_CODE_HOME', 'QODER_CONFIG_DIR', 'PI_CODING_AGENT_DIR']) {
   delete process.env[override];
 }

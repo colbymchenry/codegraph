@@ -37,7 +37,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, StdioOptions } from 'child_process';
-import { resolveServerRoot, getCodeGraphDir } from '../directory';
+import { resolveServerRoot, getCodeGraphDir, missingIndexMessage } from '../directory';
 import { StdioTransport } from './transport';
 import { MCPEngine } from './engine';
 import { MCPSession } from './session';
@@ -55,7 +55,7 @@ import {
   readWriterLock,
   assertNoRebuild,
   isRebuildRunning,
-  releaseWriterLock,
+  releaseWriterLockAt,
   tryAcquireWriterLock,
   writerLockHeldMessage,
   WriterLockTakenError,
@@ -129,6 +129,9 @@ function readOnlyFallback(root: string, holder: string): MCPEngine {
  * they still prove that a process owns the legacy writer slot.
  */
 function readOnlyFallbackReason(root: string): string | null {
+  // A writer claim would create the missing folder the index is registered in,
+  // or, past a record that can't be read, one inside the project.
+  if (missingIndexMessage(root) !== null) return 'its index can\'t be found (a call says why)';
   assertNoRebuild(root);
   let existing: ReturnType<typeof decodeLockInfo> = null;
   try {
@@ -417,11 +420,12 @@ const OLDER_DAEMON_SHUTDOWN_GRACE_MS = 5_000;
  * kept every newer session from syncing. {@link stopOlderDaemon} finds it by
  * the project lock, verifies it, and never stops one of the same, a newer or an
  * unknown version. `answered` says an older daemon answered this launcher's
- * own probe. Resolves `stopped` (this launcher now holds the project's writer
- * slot for the daemon it starts next), `none` (no older daemon holds the
- * project), or `kept` (one does, unverified or still shutting down).
+ * own probe. Resolves to the writer slot's file when it stopped one (this
+ * launcher now holds the slot for the daemon it starts next), `none` (no older
+ * daemon holds the project), or `kept` (one does, unverified or still shutting
+ * down).
  */
-async function replaceOlderDaemon(root: string, answered: boolean): Promise<'stopped' | 'none' | 'kept'> {
+async function replaceOlderDaemon(root: string, answered: boolean): Promise<{ slot: string } | 'none' | 'kept'> {
   const result = await stopOlderDaemon(root, CodeGraphPackageVersion, {
     shutdownGraceMs: OLDER_DAEMON_SHUTDOWN_GRACE_MS,
   });
@@ -430,11 +434,11 @@ async function replaceOlderDaemon(root: string, answered: boolean): Promise<'sto
   const daemon = result.version
     ? `the CodeGraph ${result.version} daemon (pid ${result.pid})`
     : 'an older CodeGraph daemon';
-  if (result.outcome === 'term' || result.outcome === 'kill') {
+  if (result.writerSlot) {
     process.stderr.write(
       `[CodeGraph MCP] Stopped ${daemon} serving this project; starting one from this install (${CodeGraphPackageVersion}).\n`
     );
-    return 'stopped';
+    return { slot: result.writerSlot };
   }
   if (result.outcome === 'still-running') {
     process.stderr.write(`[CodeGraph MCP] Asked ${daemon} serving this project to stop, but it has not exited yet.\n`);
@@ -503,8 +507,8 @@ export class MCPServer {
   // Idempotency guard for stop().
   private stopped = false;
   private mode: 'unstarted' | 'direct' | 'proxy' | 'daemon' = 'unstarted';
-  /** Project root whose writer.pid we hold in direct mode (#1740); released on stop. */
-  private writerLockRoot: string | null = null;
+  /** The writer.pid we hold in direct mode (#1740); released on stop. */
+  private writerLockPath: string | null = null;
 
   constructor(projectPath?: string) {
     this.projectPath = projectPath || null;
@@ -603,9 +607,9 @@ export class MCPServer {
       await this.engine.stop();
       this.engine = null;
     }
-    if (this.writerLockRoot) {
-      releaseWriterLock(this.writerLockRoot);
-      this.writerLockRoot = null;
+    if (this.writerLockPath) {
+      releaseWriterLockAt(this.writerLockPath);
+      this.writerLockPath = null;
     }
     process.exit(0);
   }
@@ -631,7 +635,7 @@ export class MCPServer {
         process.stderr.write(`[CodeGraph MCP] ${msg}\n`);
         process.exit(1);
       }
-      if (writer.kind === 'acquired') this.writerLockRoot = writerRoot;
+      if (writer.kind === 'acquired') this.writerLockPath = writer.pidPath;
     }
 
     this.engine = new MCPEngine({
@@ -712,10 +716,11 @@ export class MCPServer {
     timestampStderrLines();
     // A launcher never starts a daemon for a sensitive folder (see
     // resolveDaemonRoot). One started by hand for such a folder leaves rather
-    // than take the folder's locks and serve it.
-    const refusal = resolveServerRoot(this.projectPath ?? process.cwd()).refusal;
-    if (refusal) {
-      process.stderr.write(`[CodeGraph daemon] ${refusal}; exiting.\n`);
+    // than take the folder's locks and serve it. So does one for a project
+    // whose external index folder is missing: the lock would create the folder.
+    const { refusal, missing } = resolveServerRoot(this.projectPath ?? process.cwd());
+    if (refusal ?? missing) {
+      process.stderr.write(`[CodeGraph daemon] ${refusal ?? missing}; exiting.\n`);
       process.exit(0);
     }
     const root = resolveDaemonRoot(this.projectPath) ?? this.projectPath ?? process.cwd();
@@ -804,8 +809,10 @@ export class MCPServer {
     // the SAME ordered candidate list, so we converge on whichever the daemon
     // bound with zero coordination. The in-project candidate is tried first, so a
     // normal repo pays nothing extra (it connects on the very first probe).
-    const candidates = getDaemonSocketCandidates(root);
-    const connectAnyCandidate = (deadline?: number) => connectAnyDaemonCandidate(candidates, deadline);
+    // Listed anew for every connect: `codegraph move` changes the data folder
+    // under a session that is already running.
+    const connectAnyCandidate = (deadline?: number) =>
+      connectAnyDaemonCandidate(getDaemonSocketCandidates(root), deadline);
     const getDaemonSocket = async () => {
       // Fast path: a daemon may already be listening (on either candidate).
       const probe = await connectAnyCandidate();
@@ -822,16 +829,17 @@ export class MCPServer {
       const answered = probe === 'older-version';
       const older = await replaceOlderDaemon(root, answered);
       if (older === 'kept' && answered) return null;
+      const slot = typeof older === 'object' ? older.slot : null;
       // None reachable — spawn one (detached) and poll for its bind. After a
       // replacement this launcher holds the writer slot for it meanwhile.
       try {
-        spawnDetachedDaemon(root, older === 'stopped');
+        spawnDetachedDaemon(root, slot !== null);
         // Null when nothing answered in time — never bound, or a holder that
         // never says hello: the proxy serves this session in-process.
         return await pollForDaemon(connectAnyCandidate);
       } finally {
         // The new daemon has taken the slot over, or never came; a no-op unless still ours.
-        if (older === 'stopped') releaseWriterLock(root);
+        if (slot) releaseWriterLockAt(slot);
       }
     };
     await runLocalHandshakeProxy({ getDaemonSocket, makeEngine: () => makeFallbackEngine(root), canWrite: () => fallbackCanWrite(root), root });

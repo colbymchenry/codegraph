@@ -4526,7 +4526,12 @@ export class ExtractionOrchestrator {
     /** Inspect changed inputs before deletion/re-extraction cascades their edges. */
     onFileChange?: (filePath: string, content?: string) => void,
     /** Recheck previously denied synthesis inputs if this sync encounters them. */
-    synthesisRetry?: { shouldRetry: (filePath: string) => boolean; onReadable: () => void }
+    synthesisRetry?: { shouldRetry: (filePath: string) => boolean; onReadable: () => void },
+    /**
+     * The database is outside the project, so it outlives a project folder
+     * that lost its contents: an unmounted drive leaves an empty one.
+     */
+    external?: boolean
   ): Promise<SyncResult> {
     const metadata = this.queries.getMetadata(DEFERRED_CALLER_REBINDS);
     const stored = metadata === null ? null : safeJsonParse<unknown>(metadata, null);
@@ -4630,7 +4635,7 @@ export class ExtractionOrchestrator {
     // cannot see, because the working tree is clean afterward.
     const tSyncScan = Date.now();
     let currentFiles: string[];
-    let trackedFiles: FileRecord[];
+    let trackedFiles: FileRecord[] = [];
     let scanDenials: ScanAccessDenials | undefined;
     let scopedFileStats: Map<string, fs.Stats> | undefined;
     if (scopedPaths && scopedPaths.length > 0) {
@@ -4677,7 +4682,26 @@ export class ExtractionOrchestrator {
       );
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-scan: ${Date.now() - tSyncScan}ms (${currentFiles.length} files)`);
       filesChecked = currentFiles.length;
-
+    }
+    // Before anything is written: an external index is not emptied on the word
+    // of a project folder that holds no source file. A scan alone doesn't say
+    // so: `git ls-files` also lists files that are gone or are now directories,
+    // and a scoped sync sees only the reported paths.
+    const onDisk = (p: string): boolean => typeof probeSyncFile(path.join(this.rootDir, p)) !== 'string';
+    if (external && !currentFiles.some(onDisk)) {
+      const indexed = this.queries.getAllFiles();
+      // A scoped sync scans the tree only once nothing indexed is left either.
+      const empty = indexed.length > 0 && (!scopedPaths?.length ||
+        (!indexed.some((f) => onDisk(f.path)) && !(await scanDirectoryAsync(this.rootDir)).some(onDisk)));
+      if (empty) {
+        throw Object.assign(new Error(
+          `No source files found in ${this.rootDir}, but its index has ${indexed.length}: the project folder looks empty, ` +
+            'is not mounted or cannot be read, so the index was left as it was. Mount it or restore access and sync again. ' +
+            'If you did delete them all, run "codegraph index" to rebuild the index.'
+        ), { code: 'PROJECT_EMPTY' });
+      }
+    }
+    if (!scopedPaths?.length) {
       // Full reconcile only (scoped syncs must not touch rows outside their
       // scope): drop zero-node rows so the wiped files re-index as adds below.
       this.healZeroNodeRows();

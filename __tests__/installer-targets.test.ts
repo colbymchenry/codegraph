@@ -36,6 +36,7 @@ import {
   CODEGRAPH_SECTION_START,
   OPENCODE_INSTRUCTIONS_BLOCK,
 } from '../src/installer/instructions-template';
+import { optInExternalIndex } from '../src/external-index';
 
 // Keep real file operations while allowing targeted read failures on every platform.
 vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
@@ -2374,6 +2375,22 @@ describe('Installer — uninstallTargets sweep (codegraph uninstall)', () => {
     expect(getTarget('cursor')!.detect('global').alreadyConfigured).toBe(true);
     expect(getTarget('claude')!.detect('global').alreadyConfigured).toBe(false);
   });
+
+  it.each(['global', 'local'] as const)('says which index kept outside its project stays (%s)', (location) => {
+    const env = { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' };
+    const { folder } = optInExternalIndex(tmpCwd, { indexDir: path.join(tmpHome, 'ix'), probe: () => null });
+    const run = spawnSync(
+      process.execPath,
+      [path.resolve(__dirname, '../dist/bin/codegraph.js'), 'uninstall', '--location', location, '-y', '--keep-cli'],
+      { cwd: tmpCwd, env, encoding: 'utf8', timeout: 60_000 },
+    );
+
+    const output = run.stdout + run.stderr;
+    expect(run.status, output).toBe(0);
+    expect(output).toContain(folder);
+    expect(output).toContain('codegraph uninit');
+    expect(fs.existsSync(folder)).toBe(true);
+  });
 });
 
 describe('Installer — refreshTargets sweep (codegraph install --refresh)', () => {
@@ -3140,6 +3157,27 @@ describe('Installer — OpenCode\'s instructions block names the tool as OpenCod
       }
     });
   }
+
+  // What installs wrote while the only index was one inside the project.
+  const previous = (block: string) => block
+    .replace(', or `codegraph status` reports an index)', ')')
+    .replace('directory and `codegraph status` reports no index, skip', 'directory, skip');
+
+  it('a re-install over the block that called a project without `.codegraph/` unindexed changes each file once', () => {
+    expect(previous(CODEGRAPH_INSTRUCTIONS_BLOCK)).toContain('If there is no `.codegraph/` directory, skip CodeGraph entirely');
+    for (const [ids, before, after] of [
+      [['codex'], CODEGRAPH_INSTRUCTIONS_BLOCK, CODEGRAPH_INSTRUCTIONS_BLOCK],
+      [['opencode'], OPENCODE_INSTRUCTIONS_BLOCK, OPENCODE_INSTRUCTIONS_BLOCK],
+      // Codex refreshes first, and must not put its block over OpenCode's older one.
+      [['codex', 'opencode'], OPENCODE_INSTRUCTIONS_BLOCK, OPENCODE_INSTRUCTIONS_BLOCK],
+    ] as const) {
+      fs.writeFileSync(projectAgentsMd(), `${previous(before)}\n`);
+      const actions = () => ids.map((id) => actionOn(getTarget(id)!.install('local', { autoAllow: true }), projectAgentsMd()));
+      expect(actions(), ids.join()).toEqual(ids.map((_, i) => (i === 0 ? 'updated' : 'unchanged')));
+      expect(read(projectAgentsMd())).toBe(`${after}\n`);
+      expect(actions(), ids.join()).toEqual(ids.map(() => 'unchanged'));
+    }
+  });
 
   it('another agent leaves OpenCode\'s block in a CRLF file byte for byte', () => {
     const content = `# Team rules\r\n\r\n${OPENCODE_INSTRUCTIONS_BLOCK.replace(/\n/g, '\r\n')}\r\n`;

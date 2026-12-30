@@ -9,6 +9,9 @@ codegraph install                 # Run installer (explicit)
 codegraph uninstall               # Remove CodeGraph from your agents and the CLI itself (--keep-cli keeps the CLI)
 codegraph init [path]             # Initialize a project + build its graph (--local-only)
 codegraph uninit [path]           # Remove CodeGraph from a project (--force to skip prompt)
+codegraph move [path]             # Move an index out of its project or back (--external, --index-dir, --internal, -y)
+codegraph relink <from> [path]    # Connect an external index to its moved or renamed project
+codegraph indexes                 # List the indexes kept outside their projects (--prune, --yes, --json)
 codegraph index [path]            # Rebuild the full index from scratch (--quiet, --verbose, --force)
 codegraph sync [path]             # Incremental update (--quiet)
 codegraph status [path]           # Show statistics (--json, --strict)
@@ -43,6 +46,16 @@ The MCP server (`codegraph serve --mcp`) is launched automatically by your agent
 `--force` on `init` or `index` is only for a project in your home folder or at a filesystem root, which CodeGraph otherwise refuses; a plain `codegraph index` already rebuilds from scratch.
 
 `.codegraph/` holds a `.gitignore` that keeps the index out of git and is itself meant to be committed, so the rule is shared with your team. If you use CodeGraph on your own, `codegraph init --local-only` makes that file ignore itself too, so nothing shows in `git status`. It also works on a project that's already initialized, without re-indexing. A `.gitignore` you've edited or committed is left as it is.
+
+`codegraph init --external` or `--index-dir <dir>` keeps the index outside the project instead; see [Keep the index outside the project](/codegraph/guides/indexing/#keep-the-index-outside-the-project).
+
+## uninit, move, relink, and indexes
+
+`codegraph uninit` removes the index inside the project and a registered external one, and names both before it asks. It removes nothing while a server or command that writes to the index is running; close that and run it again. When the external folder is gone for good, or holds neither this project's marker file nor an index, it offers to remove just the registration and touches nothing in the folder. If that folder holds an index but its marker file does not name this project, `uninit` and `move` leave both folder and registration and say how to resolve it: write the project's path into the marker file, or delete the registration file. If the registration file can't be read, they and `relink` stop and name it, even with an index inside the project. If `uninit` removes the index inside but has to keep the registration, it says the project is still registered. From a folder without an index of its own it acts on the nearest indexed project above, and stops if an index may be being built in between; run it again to [finish an interrupted removal](/codegraph/guides/indexing/#removing-it) of an external index. `relink` also refuses a project whose registered folder it can't look into.
+
+`codegraph move` takes exactly one of `--external`, `--index-dir <dir>` or `--internal`. After an interruption, run the same command again to finish. It refuses to go from one external folder straight to another (use `--internal` first), even while an index inside the project hides the registered one, and to run while the registered external folder is missing. On a WSL `/mnt` drive it doesn't move an index out of `.codegraph`, which CodeGraph on Windows may use; run `codegraph init --external` there instead (saved trails stay in `.codegraph/`). With `CODEGRAPH_DIR=.codegraph` set there, every `move` is refused until you unset it. [Move, relink and list](/codegraph/guides/indexing/#move-relink-and-list) says what happens to an older external index.
+
+`codegraph relink <from>` takes the old project path or the index folder. `codegraph indexes` shows both for every external index, with its size and [state](/codegraph/guides/indexing/#what-codegraph-indexes-shows), and `--prune` offers to remove the indexes whose project is gone and the registrations whose project and index folder are both gone.
 
 ## status
 
@@ -158,4 +171,4 @@ codegraph ui --read-only         # refuse every write, including saved trails
 
 Without `--port` it takes 4747, or the next free port. `CODEGRAPH_BROWSER=<command>` chooses which browser opens; `CODEGRAPH_BROWSER=none` never opens one. `codegraph web` is an alias.
 
-The viewer listens on `127.0.0.1` only: it opens an index that already exists, never creates one, never changes your graph or a line of your code, and sends nothing anywhere. The one thing it writes is a trail you asked it to save, under `.codegraph/ui/trails/`; `--read-only` refuses even that.
+The viewer listens on `127.0.0.1` only: it opens an index that already exists, never creates one, never changes your graph or a line of your code, and sends nothing anywhere. The one thing it writes is a trail you asked it to save, under `ui/trails/` in the index folder (`.codegraph/` by default); `--read-only` refuses even that.

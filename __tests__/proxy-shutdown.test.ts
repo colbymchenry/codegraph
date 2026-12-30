@@ -43,6 +43,7 @@ const PRELUDE = `
     say('ENGINE ' + n);
     return {
       ensureInitialized: async () => {},
+      hasDefaultCodeGraph: () => true,
       isReadOnly: () => { say('RETRY ' + n); return readOnly; },
       getToolHandler: () => ({ execute: async () => {
         await delay(n === 1 ? callMs : 0);

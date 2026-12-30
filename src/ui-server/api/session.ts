@@ -27,9 +27,11 @@
  */
 
 import * as fs from 'fs';
+import * as path from 'path';
 import { CodeGraph } from '../../index';
 import { getDatabasePath } from '../../db';
-import { isInitialized } from '../../directory';
+import { holdsDatabase, isInitialized, missingIndexMessage } from '../../directory';
+import { indexMovedTo, isRebuildRunning } from '../../mcp/writer-lock';
 import { ApiError } from './respond';
 
 /**
@@ -99,6 +101,9 @@ function sameContent(a: FileIdentity | null, b: FileIdentity | null): boolean {
  * does, and you can point the viewer somewhere already indexed.
  */
 function noIndexError(projectRoot: string): ApiError {
+  // An external index whose folder is gone must not be answered with "run init".
+  const missing = missingIndexMessage(projectRoot);
+  if (missing) return new ApiError('no-index', missing);
   return new ApiError(
     'no-index',
     `No CodeGraph index found for ${projectRoot}.`,
@@ -116,7 +121,7 @@ function noIndexError(projectRoot: string): ApiError {
  */
 export class GraphSession {
   readonly projectRoot: string;
-  private readonly dbPath: string;
+  private dbPath: string;
   private cg: CodeGraph | null = null;
   private identity: FileIdentity | null = null;
 
@@ -132,10 +137,29 @@ export class GraphSession {
    *   `index-unusable` when it has one that will not open.
    */
   acquire(): CodeGraph {
-    const current = identify(this.dbPath);
+    // `codegraph move` changes where the database is.
+    let dbPath = getDatabasePath(this.projectRoot);
+    // An index still being built, inside a project served from an external one,
+    // is left alone: opening it would write to it under the build. With the one
+    // held still there it keeps being served until the new one is ready; with it
+    // gone, only a live build holds the new one back, so that one nobody works
+    // on opens, or says why it cannot.
+    let building = false;
+    if (dbPath !== this.dbPath) {
+      const held = path.dirname(this.dbPath);
+      if (!holdsDatabase(held)) {
+        building = isRebuildRunning(this.projectRoot);
+        if (building) dbPath = this.dbPath;
+      } else if (holdsDatabase(path.dirname(dbPath)) && !indexMovedTo(this.projectRoot, held)) {
+        dbPath = this.dbPath;
+      }
+    }
+    const moved = dbPath !== this.dbPath;
+    this.dbPath = dbPath;
+    const current = identify(dbPath);
 
     if (this.cg !== null) {
-      if (sameFile(this.identity, current)) {
+      if (!moved && sameFile(this.identity, current)) {
         // Same file, but somebody wrote to it. SQLite itself is fine — a WAL
         // reader sees the new commits — but our in-memory node cache is not,
         // so it goes. One `stat` already paid for; clearing a bounded Map is
@@ -151,6 +175,14 @@ export class GraphSession {
       this.closeQuietly();
     }
 
+    // `openSync` would open the one being built.
+    if (building) {
+      throw new ApiError(
+        'no-index',
+        `The CodeGraph index for ${this.projectRoot} is being built right now.`,
+        'Reload when it is done.'
+      );
+    }
     if (!isInitialized(this.projectRoot)) throw noIndexError(this.projectRoot);
 
     try {

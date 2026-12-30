@@ -16,7 +16,7 @@
  *    in the endpoint.
  */
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import * as http from 'http';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
@@ -30,12 +30,16 @@ import {
   listStoredTrails,
   parseTrail,
   slugify,
-  TRAILS_RELATIVE_DIR,
   type StoredTrail,
   type WireTrailHop,
 } from '../src/ui-server/api';
-import { writeStoredTrail } from '../src/ui-server/api/trail-store';
+import { deleteStoredTrail, writeStoredTrail } from '../src/ui-server/api/trail-store';
+import { optInExternalIndex } from '../src/external-index';
+import { indexRecordsDir } from '../src/index-records';
 import { resetTrailAuthor, trailAuthor } from '../src/ui-server/api/trails';
+
+/** Where an index inside the project keeps trails. */
+const TRAILS_RELATIVE_DIR = '.codegraph/ui/trails';
 
 interface Res {
   status: number;
@@ -401,6 +405,54 @@ describe('trail read containment', () => {
     },
     10_000
   );
+});
+
+describe('trails of a project with an external index', () => {
+  let base: string;
+  let project: string;
+  let folder: string;
+
+  beforeEach(async () => {
+    base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-trail-external-')));
+    project = path.join(base, 'project');
+    fs.mkdirSync(project);
+    folder = optInExternalIndex(project, { indexDir: path.join(base, 'ix'), probe: () => null }).folder;
+    (await CodeGraph.init(project)).close();
+  });
+
+  afterEach(() => {
+    fs.rmSync(indexRecordsDir(), { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+
+  it('are saved, listed, read and deleted in the index folder', () => {
+    writeStoredTrail(project, storedTrail('tour'));
+
+    expect(fs.existsSync(path.join(folder, 'ui', 'trails', 'tour.json'))).toBe(true);
+    expect(fs.readdirSync(project)).toEqual([]);
+    expect(listStoredTrails(project).trails.map((t) => t.id)).toEqual(['tour']);
+    expect(deleteStoredTrail(project, 'tour')).toBe(true);
+    expect(listStoredTrails(project).trails).toEqual([]);
+  });
+
+  for (const type of DIR_LINKS) {
+    const canLink = canCreateLink(type);
+    it.skipIf(!canLink)(`refuses a ${type} link that leaves the index folder${canLink ? '' : NO_LINK}`, () => {
+      const outside = path.join(base, 'outside');
+      fs.mkdirSync(outside);
+      fs.symlinkSync(outside, path.join(folder, 'ui'), type);
+
+      expect(() => writeStoredTrail(project, storedTrail('escape'))).toThrow(/outside the project/);
+      expect(fs.readdirSync(outside)).toEqual([]);
+    });
+  }
+
+  it('are not saved while the folder is missing, so an unmounted drive is not written over', () => {
+    fs.rmSync(folder, { recursive: true });
+
+    expect(() => writeStoredTrail(project, storedTrail('lost'))).toThrow(/missing/);
+    expect(fs.existsSync(folder)).toBe(false);
+  });
 });
 
 describe('trail author cache', () => {

@@ -13,6 +13,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
+import { optInExternalIndex } from '../src/external-index';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 const PKG_VERSION = JSON.parse(
@@ -66,6 +67,17 @@ describe('codegraph status --json — CI fields (#329)', () => {
     expect(typeof out.indexPath).toBe('string');
     expect(out.indexPath as string).toContain('.codegraph');
     expect(out.lastIndexed).toBeNull();
+  });
+
+  it('status --json reports the external folder as indexPath, before and after indexing', async () => {
+    const project = path.join(tempDir, 'project');
+    fs.mkdirSync(project);
+    fs.writeFileSync(path.join(project, 'a.ts'), 'export const x = 1;\n');
+    const { folder } = optInExternalIndex(project, { indexDir: path.join(tempDir, 'indexes') });
+
+    expect(runStatusJson(project)).toMatchObject({ initialized: false, indexPath: folder });
+    (await CodeGraph.init(project, { index: true })).close();
+    expect(runStatusJson(project)).toMatchObject({ initialized: true, indexPath: folder });
   });
 
   it('status --json on an INDEXED project reports version + indexPath + a round-trippable lastIndexed', async () => {

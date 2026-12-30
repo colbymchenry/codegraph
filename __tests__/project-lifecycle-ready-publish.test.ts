@@ -19,10 +19,14 @@ import { acquireProject } from '../src/mcp/project-lifecycle';
 import { getWriterPidPath, readWriterLock } from '../src/mcp/writer-lock';
 
 /** The parts of a CodeGraph the lifecycle drives, counting catch-up syncs. */
+/** The data folder of the project under test, which the graph has open. */
+let dataDir = '';
+
 function fakeGraph() {
   let calls = 0;
   return {
     get syncCalls() { return calls; },
+    getDataDir: () => dataDir,
     watch: () => false,
     isWatching: () => false,
     isIndexing: () => false,
@@ -42,6 +46,7 @@ describe('publishing that a server has caught up', () => {
 
   beforeEach(async () => {
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-ready-publish-')));
+    dataDir = path.join(root, '.codegraph');
     const cg = await CodeGraph.init(root);
     cg.close();
     stderr = [];

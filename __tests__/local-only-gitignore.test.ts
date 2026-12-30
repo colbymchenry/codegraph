@@ -366,6 +366,22 @@ describe('local-only .codegraph/.gitignore', () => {
       expect(fs.existsSync(gitignore)).toBe(false);
     });
 
+    it('creates the ignore file where Windows reports a drive without hard links as EISDIR', () => {
+      const platform = process.platform;
+      fs.mkdirSync(path.dirname(gitignore));
+      vi.spyOn(fs, 'linkSync').mockImplementation(() => {
+        throw Object.assign(new Error('illegal operation on a directory, link'), { code: 'EISDIR' });
+      });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        expect(makeGitignoreLocalOnly(dir)).toBe('written');
+      } finally {
+        Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+      }
+      expect(fs.readFileSync(gitignore, 'utf-8')).toBe(LOCAL_ONLY);
+      expectNoGitignoreStaging();
+    });
+
     describe.runIf(process.platform === 'win32')('Windows filesystem without hard links', () => {
       it('creates the ignore file when publication reports unsupported', () => {
         fs.mkdirSync(path.dirname(gitignore));

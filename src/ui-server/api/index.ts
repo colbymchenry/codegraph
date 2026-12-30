@@ -127,7 +127,6 @@ export {
   MAX_TRAIL_HOPS,
   MAX_TRAIL_NAME,
   MAX_TRAIL_NOTE,
-  TRAILS_RELATIVE_DIR,
   TRAIL_FORMAT_VERSION,
   isTrailId,
   listStoredTrails,

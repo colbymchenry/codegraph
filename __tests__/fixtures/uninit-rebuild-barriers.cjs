@@ -101,7 +101,7 @@ if (isMainThread) {
 
   if (mode === 'cleanup' || mode === 'busy') {
     function beforeRemove(file) {
-      if (mode === 'cleanup' && (file === dir || path.basename(file) === 'cleanup-sentinel')) pause('cleanup');
+      if (mode === 'cleanup' && (file === dir || path.basename(file) === 'errors.log')) pause('cleanup');
       if (mode === 'busy' && (file === dir || path.basename(file) === 'codegraph.db')) {
         throw Object.assign(new Error('Database file is busy'), { code: 'EPERM' });
       }

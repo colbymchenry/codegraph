@@ -58,10 +58,11 @@ import {
 import { CodeGraphPackageJsonPath, CodeGraphPackageVersion } from './version';
 import { MAX_CHALLENGE_LENGTH, daemonKey, daemonProof } from './daemon-proof';
 import {
-  releaseWriterLock,
+  releaseWriterLockAt,
   swapWriterLock,
   tryAcquireWriterLock,
   assertNoRebuild,
+  indexMovedTo,
   writerLockHeldMessage,
   type WriterLockInfo,
 } from './writer-lock';
@@ -292,6 +293,8 @@ export class Daemon {
   private stopping = false;
   private socketPath: string;
   private pidPath: string;
+  /** The `writer.pid` {@link start} took, released by this path wherever the index is by then. */
+  private writerPidPath: string | null = null;
   /** The launcher holding the writer slot for this daemon, when it replaced an older one (#2335). */
   private handoverFrom: number | null;
 
@@ -310,7 +313,9 @@ export class Daemon {
     // serialize and starve the MCP transport (clients time out). Direct mode
     // (one stdio client) leaves the pool off; `CODEGRAPH_QUERY_POOL_SIZE=0`
     // disables it here too.
-    this.engine = new MCPEngine({ queryPool: true });
+    // A tool call can notice a moved index before the periodic check does, or
+    // with that check off.
+    this.engine = new MCPEngine({ queryPool: true, beforeToolCall: () => { this.exitIfIndexMoved(); } });
     this.engine.setProjectPathHint(projectRoot);
   }
 
@@ -322,7 +327,12 @@ export class Daemon {
   async start(): Promise<DaemonStartResult> {
     // #1740: claim the project writer lock before opening/watching so a
     // concurrent direct-mode serve --mcp cannot start a second watcher.
-    assertNoRebuild(this.projectRoot);
+    try {
+      assertNoRebuild(this.projectRoot);
+    } catch (err) {
+      this.cleanupLockfile();
+      throw err;
+    }
     let writer = tryAcquireWriterLock(this.projectRoot, 'daemon');
     // The launcher that stopped an older daemon has held the slot for us since
     // (#2335); take it over without letting it fall free.
@@ -340,6 +350,7 @@ export class Daemon {
       this.cleanupLockfile();
       throw new Error(msg);
     }
+    this.writerPidPath = writer.pidPath;
 
     let initialLockContents: string;
     try {
@@ -348,7 +359,7 @@ export class Daemon {
         throw new Error('daemon lock belongs to another process');
       }
     } catch {
-      releaseWriterLock(this.projectRoot);
+      releaseWriterLockAt(writer.pidPath);
       throw new Error('Lost daemon lock ownership before startup.');
     }
 
@@ -504,7 +515,13 @@ export class Daemon {
     for (const socket of this.acceptedSockets) socket.destroy();
     this.acceptedSockets.clear();
     if (this.server) {
-      await new Promise<void>((resolve) => this.server!.close(() => resolve()));
+      const closed = new Promise<void>((resolve) => this.server!.close(() => resolve()));
+      // Unlinked at once, not after the engine: by then a successor may be
+      // listening at this path (a temp-folder socket is the same for both).
+      if (process.platform !== 'win32') {
+        try { fs.unlinkSync(this.socketPath); } catch { /* may already be gone */ }
+      }
+      await closed;
       this.server = null;
     }
     await this.engine.stop();
@@ -512,9 +529,6 @@ export class Daemon {
     // Only this daemon's record: one that found another daemon serving its
     // project leaves that one's record in place (#3245).
     deregisterDaemon(this.projectRoot, process.pid);
-    if (process.platform !== 'win32') {
-      try { fs.unlinkSync(this.socketPath); } catch { /* may already be gone */ }
-    }
     // POSIX exits here; Windows drains first (engine.stop() above began closing
     // the file watcher, and exiting mid-teardown aborts the process). See
     // finalizeDaemonExit / DAEMON_SHUTDOWN_BACKSTOP_MS.
@@ -646,7 +660,25 @@ export class Daemon {
   }
 
   /**
-   * Exit once the project this daemon serves has stayed gone for the grace
+   * Exit once the index has left the folder this daemon keeps its lock and
+   * socket in (see {@link indexMovedTo}), at once: the next session looks for a
+   * daemon in the new folder and would start a second writer. Returns whether
+   * the daemon is exiting. `CODEGRAPH_DAEMON_ROOT_CHECK_MS=0` turns off only
+   * the periodic call; the one before a tool call stays.
+   */
+  private exitIfIndexMoved(): boolean {
+    if (this.stopping) return true;
+    const movedTo = indexMovedTo(this.projectRoot, path.dirname(this.pidPath));
+    if (!movedTo) return false;
+    process.stderr.write(`[CodeGraph daemon] The index of this project is now in ${movedTo}; exiting so the next session starts a daemon there.\n`);
+    void this.stop('index relocated');
+    return true;
+  }
+
+  /**
+   * Exit if the index moved ({@link exitIfIndexMoved}).
+   *
+   * Otherwise, exit once the project this daemon serves has stayed gone for the grace
    * period (#3245; see {@link projectGoneReason}): the daemon stops watching,
    * closes the index and removes its registry record, instead of lingering
    * until its last client leaves and the idle timeout passes. A project back
@@ -659,6 +691,7 @@ export class Daemon {
     now: number = Date.now(),
   ): boolean {
     if (this.stopping) return false;
+    if (this.exitIfIndexMoved()) return true;
     const reason = gone();
     if (!reason) {
       this.projectGoneSince = null;
@@ -745,7 +778,7 @@ export class Daemon {
   }
 
   private cleanupLockfile(): void {
-    releaseWriterLock(this.projectRoot);
+    if (this.writerPidPath) releaseWriterLockAt(this.writerPidPath);
     try {
       if (fs.existsSync(this.pidPath)) {
         // Only remove if it still belongs to us — another daemon may have

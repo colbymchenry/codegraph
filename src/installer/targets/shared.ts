@@ -19,6 +19,7 @@ import {
   CODEGRAPH_SECTION_END,
   OPENCODE_INSTRUCTIONS_BLOCK,
 } from '../instructions-template';
+import { openCodeToolName } from '../../mcp/opencode-tool-names';
 
 /**
  * The MCP-server config block codegraph injects. Same shape across
@@ -650,7 +651,10 @@ function blockToWrite(file: string, block: string): string {
   const first = findMarkedSections(content, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END)[0];
   if (!first) return block;
   const existing = withLineBreaks(content.slice(first.start, first.end), '\n');
-  return existing === OPENCODE_INSTRUCTIONS_BLOCK ? OPENCODE_INSTRUCTIONS_BLOCK : block;
+  // By its own sentence, so the block an earlier version wrote counts too.
+  return existing.includes(`lists this tool as \`${openCodeToolName('codegraph_explore')}\``)
+    ? OPENCODE_INSTRUCTIONS_BLOCK
+    : block;
 }
 
 /** Inverse of `upsertInstructionsEntry`: strip the CodeGraph block from `file`, if it has one. */
