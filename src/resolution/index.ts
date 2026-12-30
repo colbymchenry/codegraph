@@ -45,6 +45,7 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
+import * as fsharpModules from './fsharp-modules';
 import { isFsharpName, matchFsharpReference } from './fsharp-scope';
 import { clearDotnetLookupCaches, prepareDotnetLookup } from './dotnet-lookup';
 import { declareLoneCases, reopenMovedReferences, settleReferences } from './fsharp-sync';
@@ -1225,6 +1226,7 @@ export class ReferenceResolver {
    */
   private createContext(): ResolutionContext {
     return {
+      fsharpRules: Object.values(fsharpModules),
       // A C or C++ `#include` the import resolver can't place is linked by the
       // end of its path, as resolveOneInner's name matching does: protobuf's
       // `google/protobuf/descriptor.upb.h`, which two generated copies end in.

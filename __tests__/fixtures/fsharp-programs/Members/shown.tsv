@@ -1,0 +1,38 @@
+Lib/Store.fs	6	Write	(n: int)
+Lib/Store.fs	7	Write	(s: string)
+Lib/Store.fs	9	NoteAttribute	(text: string, size: int)
+Lib/Store.fs	12	new	(text)
+Lib/Store.fs	18	Reason	= "old"
+Lib/Store.fs	21	Find	(key: int) : string
+Lib/Store.fs	22	Size	int
+Lib/Store.fs	23	Name	string
+Lib/Store.fs	25	Base	(name: string, size: int)
+Lib/Store.fs	27	count	= size
+Lib/Store.fs	28	twice	n
+Lib/Store.fs	29	shared	= "all"
+Lib/Store.fs	31	new	(name)
+Lib/Store.fs	39	Describe	()
+Lib/Store.fs	40	Load	(int) : string
+Lib/Store.fs	42	Load	n
+Lib/Store.fs	42	Create	(name)
+Lib/Store.fs	44	Shelf	(name: string, ?depth: int) as this
+Lib/Store.fs	46	changed	= Event<int>()
+Lib/Store.fs	51	Notify	n
+Lib/Store.fs	52	Refresh	()
+Lib/Store.fs	55	Describe	()
+Lib/Store.fs	56	Load	(n: int)
+Lib/Store.fs	58	Find	key
+Lib/Store.fs	64	Dispose	()
+Lib/Store.fs	68	Text	string
+Lib/Store.fs	69	Size	int
+Lib/Store.fs	75	Longer	(by: int)
+Lib/Use.fs	6	make	(depth: int)
+Lib/Use.fs	20	coloured	= Shelf("a", Colour = "green")
+Lib/Use.fs	21	wide	= Shelf(name = "a", depth = 3)
+Lib/Use.fs	22	created	= Base.Create("b").Load 1
+Lib/Use.fs	23	shared	= Base.Shared + Base.Default.Named + Marked.Empty.Whole
+Lib/Use.fs	25	made	(log: string -> unit)
+Lib/Use.fs	27	Find	key
+Lib/Use.fs	31	Dispose	()
+Lib/Use.fs	33	extended	= { new Shelf("inner") with override this.Load n = Log.Write n; this.Named }
+Lib/Use.fs	35	Load	n

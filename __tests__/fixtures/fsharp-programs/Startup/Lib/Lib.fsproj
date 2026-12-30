@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Shop.fs" /><Compile Include="Startup.fs" /></ItemGroup><ItemGroup></ItemGroup></Project>

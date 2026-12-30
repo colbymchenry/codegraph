@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Attributes.fs" /><Compile Include="Use.fs" /></ItemGroup><ItemGroup></ItemGroup></Project>

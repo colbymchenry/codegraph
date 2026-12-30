@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Base.fs" /><Compile Include="Second.fs" /><Compile Include="Order.fs" /><Compile Include="Program.fs" /></ItemGroup><ItemGroup></ItemGroup></Project>

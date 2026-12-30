@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Use.fs" /></ItemGroup><ItemGroup><ProjectReference Include="../Lib/Lib.fsproj" /></ItemGroup></Project>

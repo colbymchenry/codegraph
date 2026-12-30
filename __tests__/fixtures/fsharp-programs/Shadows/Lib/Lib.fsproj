@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="First.fs" /><Compile Include="Second.fs" /><Compile Include="Third.fs" /><Compile Include="Fourth.fs" /></ItemGroup><ItemGroup></ItemGroup></Project>
