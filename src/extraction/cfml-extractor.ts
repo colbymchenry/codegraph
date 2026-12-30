@@ -62,6 +62,62 @@ function adjacentHashes(text: string, start: number, limit: number, tagStarts?: 
   return end;
 }
 
+/** The tag scanner stops at the first inner hash of x-#wrap(#inner()#)#.
+ * Give it just the outer delimiters. A damaged parse can swallow the closing
+ * name (and following methods), so look for both names before parsing. The
+ * scanner caps names at 64 characters plus a final #, at most 130 UTF-16 units.
+ * Edits are tentative until the grammar confirms the complete name tokens. */
+function maskPrefixedNames(source: string) {
+  const names = new Map<number, number>();
+  const checks: { startIndex: number; endIndex: number }[] = [];
+  if (!source.includes('#')) return { text: source, names, checks };
+  const parts: string[] = [];
+  let pos = 0;
+  for (const match of source.matchAll(/<\/?(?!cf)[\w:-][\w.:-]{0,62}(?=#)/gi)) {
+    const start = match.index + (match[0][1] === '/' ? 2 : 1);
+    const name = source.slice(start, start + 130).split(/[<>\r\n]/, 1)[0]!;
+    let end = match.index + match[0].length - start;
+    const first = checks.length;
+    for (const span of cfmlInterpolationRanges(name, [])) {
+      if (span.start !== end + 1) break;
+      checks.push({ startIndex: start + span.start, endIndex: start + span.end });
+      const body = name.slice(span.start, span.end);
+      if (body.includes('#')) {
+        parts.push(source.slice(pos, start + span.start), body.replace(/#/g, ' '));
+        pos = start + span.end;
+      }
+      end = span.end + 1;
+      while (/[\w:-]/.test(name.charAt(end))) end++;
+    }
+    if (pos > start) names.set(start, start + end);
+    else checks.length = first;
+  }
+  return { text: pos ? parts.join('') + source.slice(pos) : source, names, checks };
+}
+
+/** Never reinterpret strings, comments, or a mismatched or broken tag.
+ * Only a complete self-closing element or a pair can account for a mask. */
+function confirmedPrefixedNames(root: SyntaxNode, names: Map<number, number>, source: string): boolean {
+  if (root.hasError) return false;
+  let confirmed = 0;
+  for (const element of root.descendantsOfType('element')) {
+    const first = element.namedChild(0);
+    const open = first?.namedChild(0);
+    if (open?.type !== 'tag_name' || names.get(open.startIndex) !== open.endIndex) continue;
+    if (first?.type === 'self_closing_tag') {
+      confirmed++;
+    } else if (first?.type === 'start_tag') {
+      const last = element.namedChild(element.namedChildCount - 1);
+      const close = last?.namedChild(0);
+      if (last?.type !== 'end_tag' || close?.type !== 'tag_name' || names.get(close.startIndex) !== close.endIndex) return false;
+      const fold = (node: SyntaxNode) => source.slice(node.startIndex, node.endIndex).replace(/[a-z]/g, c => c.toUpperCase());
+      if (fold(open) !== fold(close)) return false;
+      confirmed += 2;
+    }
+  }
+  return confirmed === names.size;
+}
+
 interface TagErrors {
   scripts: SyntaxNode[];
   tails: [number, number][];
@@ -344,7 +400,24 @@ export class CfmlExtractor {
 
     // Within the file's budget, as every indexing parse (#3274).
     const budgetMs = indexParseBudgetMs(this.source.length);
-    let tree = parseWithinBudget(parser, this.source, budgetMs);
+    const deadline = Date.now() + budgetMs;
+    const parse = (text: string) => {
+      const remaining = deadline - Date.now();
+      return remaining > 0 ? parseWithinBudget(parser, text, remaining) : null;
+    };
+    const { text, names, checks } = maskPrefixedNames(this.source);
+    let tree = parse(text);
+    // An opaque name can hide a dangling operator or a broken adjacent
+    // expression. Check all its spans together before trusting the new tree.
+    if (tree && names.size) {
+      if (confirmedPrefixedNames(tree.rootNode, names, this.source) &&
+          this.validTagNameExpressions(checks, deadline).every(Boolean)) {
+        this.tagText = text;
+      } else {
+        tree.delete();
+        tree = parse(this.source);
+      }
+    }
     if (!tree) {
       this.errors.push({
         message: parseTimeoutMessage(budgetMs),
@@ -846,14 +919,18 @@ export class CfmlExtractor {
     const start = node.startIndex;
     const text = this.source.slice(start, end);
     if (!opening && !text.includes('#')) return;
-    // Only a repaired closing name extends beyond its parsed tag_name.
-    // Compare the same grouped expressions used to find its boundary.
-    const spans = end > node.endIndex ? cfmlAdjacentRanges : cfmlInterpolationRanges;
+    // Compare both prefixed names with nested hashes grouped. Repaired
+    // closing names use the anchored grouping that found their boundary.
+    const masked = end === node.endIndex && this.tagText.slice(start, end) !== text;
+    const spans = end > node.endIndex ? cfmlAdjacentRanges
+      : masked ? (name: string) => cfmlInterpolationRanges(name, [])
+      : cfmlInterpolationRanges;
     const previous = opening ? spans(opening)[Symbol.iterator]() : undefined;
     for (const span of spans(text)) {
       const pair = previous?.next();
       if (pair && !pair.done && opening.slice(pair.value.start, pair.value.end) === text.slice(span.start, span.end)) continue;
-      this.tagNameExpressions.push({
+      // Masked names were already validated together before the tag walk.
+      (masked ? this.tagExpressions : this.tagNameExpressions).push({
         startIndex: start + span.start,
         endIndex: start + span.end,
         row: node.startPosition.row + span.row,
@@ -866,7 +943,7 @@ export class CfmlExtractor {
 
   /** Check proposed name expressions in one parse. A dangling operator
    * can consume the next statement, so require an intact, exact wrapper. */
-  private validTagNameExpressions(expressions: { startIndex: number; endIndex: number }[]): boolean[] {
+  private validTagNameExpressions(expressions: { startIndex: number; endIndex: number }[], deadline?: number): boolean[] {
     const valid = new Array<boolean>(expressions.length).fill(false);
     const parser = getParser('cfscript');
     if (!parser) return valid;
@@ -878,7 +955,9 @@ export class CfmlExtractor {
       parts.push('(', this.source.slice(expr.startIndex, expr.endIndex), ');\n');
       offset += expr.endIndex - expr.startIndex + 4;
     }
-    const tree = parseWithinBudget(parser, parts.join(''), indexParseBudgetMs(offset));
+    const text = parts.join('');
+    const remaining = deadline === undefined ? indexParseBudgetMs(offset) : deadline - Date.now();
+    const tree = remaining > 0 ? parseWithinBudget(parser, text, remaining) : null;
     if (!tree) return valid;
     try {
       const pending = [tree.rootNode];
