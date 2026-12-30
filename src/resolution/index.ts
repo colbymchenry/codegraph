@@ -21,7 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
-import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
+import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, pythonExplicitParentCallUsesFiles, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
@@ -48,6 +48,7 @@ import { pythonSelfCallReaches } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
+import { isShopifyThemeMarkerFile } from '../extraction/grammars';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
@@ -74,7 +75,7 @@ import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule 
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
-import { lexicalPathWithinRoot } from '../utils';
+import { lexicalPathWithinRoot, safeJsonParse } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
@@ -87,6 +88,11 @@ import { nodesNamed } from './nodes-around';
 import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createKernelSession, endKernelSession, markKernelModuleFileSelf, releaseKernelViews, withRouteMode, type KernelSession } from './kernel-route';
 
 const NODE_BUILTINS = new Set(builtinModules);
+const SYNTHESIS_READ_RETRIES = 'synthesis_read_retries';
+
+function callerReferenceKey(ref: UnresolvedReference): string {
+  return JSON.stringify([ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column]);
+}
 
 /** Node kinds that can declare supertypes (extends/implements). */
 const SUPERTYPE_BEARING_KINDS = new Set<Node['kind']>([
@@ -485,6 +491,18 @@ export class ReferenceResolver {
   /** How often each file outside nodeCache was asked for a name's nodes since the caches were cleared. */
   private namedLookups = new Map<string, number>();
   private fileCache: LRUCache<string, string | null>; // per-file content cache
+  // The readability check can supply small caller files to the same sync's
+  // orphan sweep, including sweeps wider than the normal content cache.
+  private stagedCallerSources = new Map<string, { stats: fs.Stats; bytes: Buffer }>();
+  private stagedCallerCost = 0;
+  private priorCallerEdges = new Map<string, {
+    entries: Array<{ ref: UnresolvedReference; edge: Edge }>;
+    byReference?: Map<string, Edge[]>;
+  }>();
+  private deniedCallerRebinds = new Set<string>();
+  private deferProbedCallerRebind?: (filePath: string) => boolean;
+  private persistRestoredCallerRetries?: (files: ReadonlySet<string>) => void;
+  private workerReadDenials?: Set<string>;
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
   private nameCache: LRUCache<string, Node[]>; // name → nodes cache
@@ -543,8 +561,13 @@ export class ReferenceResolver {
   private nodesByKindCache = new Map<Node['kind'], Node[]>();
   // Filesystem existence probes behind context.fileExists (paths not in knownFiles).
   private fileExistsMemo = new Map<string, boolean>();
+  private useIndexedShopifyOwners = false;
+  private shopifyOwners?: Map<string, string | null>;
+  private readonly shopifyContexts = new Map<ResolutionContext, Map<string | null | undefined, ResolutionContext>>();
   /** By file and needle, whether the file holds the needle (fileContains); dropped with the content cache. */
   private fileContainsMemo = new Map<string, boolean>();
+  /** Set only on the resolver staging a sync's synthesis. */
+  private synthesisReadRetry?: { previous?: ReadonlySet<string>; failures: Set<string> };
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private cachesWarmed = false;
@@ -870,6 +893,7 @@ export class ReferenceResolver {
     this.nodeCache.clear();
     this.namedLookups.clear();
     this.fileCache.clear();
+    this.clearStagedCallerSources();
     this.importMappingCache.clear();
     this.reExportCache.clear();
     this.nameCache.clear();
@@ -885,6 +909,7 @@ export class ReferenceResolver {
     this.supertypeGen++;
     this.nodesByKindCache.clear();
     this.fileExistsMemo.clear();
+    this.shopifyContexts.clear();
     this.fileContainsMemo.clear();
     this.manifestScopes.clear();
     this.installedPackages.clear();
@@ -969,6 +994,123 @@ export class ReferenceResolver {
     return this.goModules;
   }
 
+  /** Retain small caller sources from descriptors the rebind already opened. */
+  stageCallerSource(filePath: string, fd: number, stats: fs.Stats): void {
+    // Count each entry as well as its source, and keep the read bounded even
+    // if the file grows after fstat. A larger file needs only the open probe.
+    const cost = stats.size + 512;
+    if (stats.size === 0 || stats.size > 64 * 1024 ||
+        this.stagedCallerCost + cost > 2 * MAX_SOURCE_FILE_SIZE_BYTES ||
+        this.fileCache.has(filePath)) return;
+    const bytes = Buffer.allocUnsafe(stats.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (count === 0) return;
+      offset += count;
+    }
+    this.stagedCallerSources.set(filePath, { stats, bytes });
+    this.stagedCallerCost += cost;
+  }
+
+  clearStagedCallerSources(): void {
+    this.stagedCallerSources.clear();
+    this.stagedCallerCost = 0;
+  }
+
+  rememberCallerEdge(filePath: string, ref: UnresolvedReference, edge: Edge): void {
+    let prior = this.priorCallerEdges.get(filePath);
+    if (!prior) this.priorCallerEdges.set(filePath, prior = { entries: [] });
+    prior.entries.push({ ref, edge });
+  }
+
+  private priorEdgesForDeniedRef(ref: UnresolvedRef): Edge[] | undefined {
+    const prior = this.priorCallerEdges.get(ref.filePath);
+    if (!prior) return undefined;
+    // Most callers stay readable. Index the old call sites only on failure.
+    if (!prior.byReference) {
+      prior.byReference = new Map();
+      for (const entry of prior.entries) {
+        const key = callerReferenceKey(entry.ref);
+        const edges = prior.byReference.get(key);
+        if (edges) edges.push(entry.edge);
+        else prior.byReference.set(key, [entry.edge]);
+      }
+    }
+    return prior.byReference.get(callerReferenceKey(ref));
+  }
+
+  /** Workers return read denials for the writer's caller-rebind decisions. */
+  trackWorkerReadDenials(): void {
+    this.workerReadDenials = new Set();
+  }
+
+  trackSyncCallerReadDenials(
+    deferProbedCallerRebind: (filePath: string) => boolean,
+    persistRestoredCallerRetries: (files: ReadonlySet<string>) => void
+  ): void {
+    this.deferProbedCallerRebind = deferProbedCallerRebind;
+    this.persistRestoredCallerRetries = persistRestoredCallerRetries;
+  }
+
+  finishCallerRebinds(): Set<string> {
+    this.deferProbedCallerRebind = undefined;
+    this.persistRestoredCallerRetries = undefined;
+    const denied = this.deniedCallerRebinds;
+    this.deniedCallerRebinds = new Set();
+    this.priorCallerEdges.clear();
+    return denied;
+  }
+
+  private noteCallerReadFailure(filePath: string, error: unknown): void {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'EACCES' && code !== 'EPERM') return;
+    this.workerReadDenials?.add(filePath);
+    this.recordCallerReadDenial(filePath);
+  }
+
+  private recordCallerReadDenial(filePath: string): void {
+    // A failed-ref retry can lose access before the same-name pass saves
+    // any old edges. Defer it now so later passes keep those edges in place.
+    if (this.deferProbedCallerRebind?.(filePath) || this.priorCallerEdges.has(filePath)) {
+      this.deniedCallerRebinds.add(filePath);
+    }
+  }
+
+  private readStagedCallerSource(filePath: string, fullPath: string): string | undefined {
+    const staged = this.stagedCallerSources.get(filePath);
+    if (!staged) return undefined;
+    // The sweep can yield and revisit a caller evicted from the content LRU.
+    // Validate on each miss so an edit, replacement, or permission change
+    // drops the staged bytes and sends the read through the normal path.
+    try {
+      const now = fs.statSync(fullPath, { throwIfNoEntry: false });
+      const before = staged.stats;
+      if (now && now.dev === before.dev && now.ino === before.ino && now.size === before.size &&
+          now.mtimeMs === before.mtimeMs && now.ctimeMs === before.ctimeMs) {
+        return staged.bytes.toString('utf8');
+      }
+    } catch {
+      // The normal read below handles inaccessible paths as usual.
+    }
+    this.stagedCallerSources.delete(filePath);
+    return undefined;
+  }
+
+  private noteSynthesisReadFailure(filePath: string, error: unknown): void {
+    const retry = this.synthesisReadRetry;
+    if (!retry || retry.failures.has(filePath)) return;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    // An outstanding permission retry still matters if the next synthesis
+    // encounters a different read error, such as ENOENT during a rename.
+    if (code !== 'EACCES' && code !== 'EPERM' && !retry.previous?.has(filePath)) return;
+    if (!lexicalPathWithinRoot(this.projectRoot, filePath)) return;
+    // Oversized files have no source to recover. Sync can compute their size
+    // stamp even while their contents remain unreadable.
+    const file = this.queries.getFileByPath(filePath);
+    if (file && file.size <= MAX_SOURCE_FILE_SIZE_BYTES) retry.failures.add(filePath);
+  }
+
   /** `readFile` through the LRU content cache (null = read failed, also cached). */
   private readFileCached(filePath: string): string | null {
     if (this.fileCache.has(filePath)) {
@@ -980,11 +1122,13 @@ export class ReferenceResolver {
       // for example). Reject anything extraction would not accept before UTF-8
       // decoding can multiply a large binary blob into gigabytes of V8 heap.
       // Read for names, never for a megabyte of hex (see withoutLongRuns).
-      const source = readSourceText(fullPath);
+      const source = this.readStagedCallerSource(filePath, fullPath) ?? readSourceText(fullPath);
       const content = source === null ? null : withoutLongRuns(source);
       this.fileCache.set(filePath, content);
       return content;
     } catch (error) {
+      this.noteCallerReadFailure(filePath, error);
+      this.noteSynthesisReadFailure(filePath, error);
       logDebug('Failed to read file for resolution', { filePath, error: String(error) });
       this.fileCache.set(filePath, null);
       return null;
@@ -1015,7 +1159,9 @@ export class ReferenceResolver {
       const stats = fs.statSync(fullPath);
       if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
       return fs.readFileSync(fullPath).includes(needle);
-    } catch {
+    } catch (error) {
+      this.noteCallerReadFailure(filePath, error);
+      this.noteSynthesisReadFailure(filePath, error);
       return false;
     }
   }
@@ -1026,7 +1172,9 @@ export class ReferenceResolver {
     try {
       const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
       return source === null ? null : withoutLongRuns(source);
-    } catch {
+    } catch (error) {
+      this.noteCallerReadFailure(filePath, error);
+      this.noteSynthesisReadFailure(filePath, error);
       return null;
     }
   }
@@ -1688,7 +1836,19 @@ export class ReferenceResolver {
     };
     const candidates = this.queries.getFailedPythonAttrRefKeys(closure);
     const load = (keys: typeof candidates) => this.queries.getUnresolvedReferencesByIds(keys.map((k) => k.id));
-    if (new Set(candidates.map(keyOf)).size <= ceiling) return resolvable(load(candidates));
+    const withExplicitParentCalls = (attrs: UnresolvedReference[] | null): UnresolvedReference[] | null => {
+      // Keep the existing attribute budget. Two-part calls are bounded
+      // separately by importer files and reference rows, including positions
+      // sharing a caller and spelling but with different lexical bindings.
+      const limit = Math.floor(Math.min(ceiling, 2000));
+      if (limit < 1 || closure.length === 0 || closure.length > limit) return attrs;
+      const ids = this.queries.getFailedPythonExplicitParentCallIds(closure, limit + 1);
+      if (ids.length === 0 || ids.length > limit) return attrs;
+      const calls = this.queries.getUnresolvedReferencesByIds(ids).filter(ref =>
+        ref.filePath && ref.language && pythonExplicitParentCallUsesFiles(ref as UnresolvedRef, touchedSet, this.context));
+      return calls.length > 0 ? [...(attrs ?? []), ...calls] : attrs;
+    };
+    if (new Set(candidates.map(keyOf)).size <= ceiling) return withExplicitParentCalls(resolvable(load(candidates)));
 
     const assigned = new Set<string>();
     const defined = new Set<string>();
@@ -1738,7 +1898,7 @@ export class ReferenceResolver {
       if (subclassing.has(ref.filePath) && (segs[0] === 'self' || segs[0] === 'cls')) return true;
       return calling.has(ref.filePath) && [...assignedCallees(ref.filePath, attr)].some((c) => defined.has(c));
     });
-    return new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null;
+    return withExplicitParentCalls(new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null);
   }
 
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
@@ -1770,6 +1930,59 @@ export class ReferenceResolver {
     } finally {
       this.context = outer;
     }
+  }
+
+  useIndexedShopifyJsonOwners(enabled: boolean): void {
+    this.useIndexedShopifyOwners = enabled;
+    this.shopifyOwners = undefined;
+    if (this.shopifyContexts.size > 0) {
+      this.shopifyContexts.clear();
+      advanceKernelEpoch(this.kernelSession);
+    }
+  }
+
+  private shopifyContextFor(ref: UnresolvedRef): ResolutionContext {
+    if (ref.language !== 'liquid') return this.context;
+    let root: string | null | undefined;
+    if (this.useIndexedShopifyOwners) {
+      this.shopifyOwners ??= this.queries.getShopifyJsonOwners();
+      root = this.shopifyOwners.get(ref.filePath);
+    }
+    // Each marker view delegates node lookups to the active resolution
+    // context, which can filter mocks from production references.
+    const base = this.context;
+    let views = this.shopifyContexts.get(base);
+    if (!views) {
+      views = new Map();
+      this.shopifyContexts.set(base, views);
+    }
+    const cached = views.get(root);
+    if (cached) return cached;
+
+    let fileExists: ResolutionContext['fileExists'];
+    if (root === undefined) {
+      // The Shopify matcher only probes markers. Give both resolvers real
+      // file checks even when an indexed path now names a directory.
+      const markers = new Map<string, boolean>();
+      fileExists = (file) => {
+        const cachedMarker = markers.get(file);
+        if (cachedMarker !== undefined) return cachedMarker;
+        const fullPath = lexicalPathWithinRoot(this.projectRoot, file);
+        const present = fullPath !== null && isShopifyThemeMarkerFile(fullPath);
+        if (markers.size >= 200_000) markers.clear();
+        markers.set(file, present);
+        return present;
+      };
+    } else {
+      // Expose the confirmed owner even for an indirect rebind outside the
+      // sync scope or while a marker is temporarily unreadable.
+      const marker = root === null ? null : root === '' ? 'layout/theme.liquid' : `${root}/layout/theme.liquid`;
+      fileExists = (file) => file === marker;
+    }
+    const context = { ...base, fileExists };
+    if (this.kernelSession) bindKernelContext(context, this.kernelSession);
+    views.set(root, context);
+    return context;
   }
 
   private resolveOneIn(ref: UnresolvedRef): ResolvedRef | null {
@@ -1963,7 +2176,7 @@ export class ReferenceResolver {
 
     // A section or snippet a Shopify theme's file names is that theme's own,
     // or nothing: Shopify never looks in another theme (see ./shopify-themes).
-    const themeFile = matchShopifyThemeFile(ref, this.context);
+    const themeFile = matchShopifyThemeFile(ref, this.shopifyContextFor(ref));
     if (themeFile !== undefined) return themeFile;
 
     // A TS/JS `super.run(…)` runs the method of the class's parent or a
@@ -2460,6 +2673,36 @@ export class ReferenceResolver {
     });
   }
 
+  private prepareResolutionPersistence(result: ResolutionResult): {
+    edges: Edge[];
+    restoredRowIds?: number[];
+    unresolvedForCleanup: UnresolvedRef[];
+  } {
+    this.rejectDeniedRebinds(result);
+    const edges = this.createEdges(result.resolved);
+    let restoredRowIds: number[] | undefined;
+    let restoredCallers: Set<string> | undefined;
+    let unresolvedForCleanup = result.unresolved;
+    if (this.deniedCallerRebinds.size > 0) {
+      unresolvedForCleanup = result.unresolved.filter((ref) => {
+        if (!this.deniedCallerRebinds.has(ref.filePath)) return true;
+        const previous = this.priorEdgesForDeniedRef(ref);
+        if (!previous) return true;
+        for (const edge of previous) edges.push(edge);
+
+        // A restored edge already represents this site. Consume only its
+        // exact row after writing the edge, so another config change cannot
+        // requeue both. Caller recovery still retries the file itself.
+        if (ref.rowId == null || !this.persistRestoredCallerRetries) return true;
+        (restoredCallers ??= new Set()).add(ref.filePath);
+        (restoredRowIds ??= []).push(ref.rowId);
+        return false;
+      });
+    }
+    if (restoredCallers) this.persistRestoredCallerRetries?.(restoredCallers);
+    return { edges, restoredRowIds, unresolvedForCleanup };
+  }
+
   /**
    * Split resolved refs into rows deletable by id and hand-built refs that
    * must fall back to the key-tuple delete. Rows loaded from the database
@@ -2469,11 +2712,10 @@ export class ReferenceResolver {
    * when a batch boundary split a caller's same-named call sites, the later
    * sites' edges were silently never created (#1269).
    */
-  private static partitionResolvedCleanup(resolved: ResolvedRef[]): {
+  private static partitionResolvedCleanup(resolved: ResolvedRef[], rowIds: number[] = []): {
     rowIds: number[];
     legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string }>;
   } {
-    const rowIds: number[] = [];
     const legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string }> = [];
     for (const r of resolved) {
       if (r.original.rowId != null) rowIds.push(r.original.rowId);
@@ -2533,6 +2775,7 @@ export class ReferenceResolver {
   }
 
   private deferReference(ref: UnresolvedRef, queue: UnresolvedRef[]): void {
+    if (this.deniedCallerRebinds.size > 0 && this.deniedCallerRebinds.has(ref.filePath)) return;
     queue.push(ref);
     if (ref.rowId != null) this.deferredRowIds.add(ref.rowId);
   }
@@ -2556,7 +2799,7 @@ export class ReferenceResolver {
     const result = this.resolveAll(unresolvedRefs, onProgress);
 
     // Create edges from resolved references
-    const edges = this.createEdges(result.resolved);
+    const { edges, restoredRowIds, unresolvedForCleanup } = this.prepareResolutionPersistence(result);
 
     // Insert edges into database
     if (edges.length > 0) {
@@ -2564,8 +2807,8 @@ export class ReferenceResolver {
     }
 
     // Clean up resolved refs from unresolved_refs table so metrics are accurate
-    if (result.resolved.length > 0) {
-      const { rowIds, legacyKeys } = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+    if (result.resolved.length > 0 || restoredRowIds) {
+      const { rowIds, legacyKeys } = ReferenceResolver.partitionResolvedCleanup(result.resolved, restoredRowIds);
       this.queries.deleteReferencesByRowIds(rowIds);
       this.queries.deleteSpecificResolvedReferences(legacyKeys);
     }
@@ -2579,8 +2822,8 @@ export class ReferenceResolver {
     // invariant in status form: after a COMPLETED pass nothing it processed
     // is still 'pending', so any pending row at rest belongs to an
     // interrupted run and the sweep can key off the pending count.
-    if (result.unresolved.length > 0) {
-      const { byRowId, legacyKeys } = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(result.unresolved));
+    if (unresolvedForCleanup.length > 0) {
+      const { byRowId, legacyKeys } = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(unresolvedForCleanup));
       this.queries.markReferencesFailedByRowIds(byRowId);
       this.queries.markReferencesFailed(legacyKeys);
     }
@@ -2597,28 +2840,31 @@ export class ReferenceResolver {
    * liveness-watchdog thread (#850/#1091) and a retry set is unbounded when
    * a large edit lands many popular symbol names at once.
    */
-  async resolveAndPersistListYielding(refs: UnresolvedReference[]): Promise<ResolutionResult> {
+  async resolveAndPersistListYielding(
+    refs: UnresolvedReference[],
+    warmCaches = true,
+  ): Promise<ResolutionResult> {
     const prerequisites = refs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < refs.length) {
-      const first = await this.resolveAndPersistListYielding(prerequisites);
-      const rest = await this.resolveAndPersistListYielding(refs.filter((ref) => !ReferenceResolver.isPrerequisite(ref)));
+      const first = await this.resolveAndPersistListYielding(prerequisites, warmCaches);
+      const rest = await this.resolveAndPersistListYielding(refs.filter((ref) => !ReferenceResolver.isPrerequisite(ref)), warmCaches);
       return ReferenceResolver.mergeResults(first, rest);
     }
     const maybeYield = createYielder();
-    const result = await this.resolveBatchYielding(refs, maybeYield);
+    const result = await this.resolveBatchYielding(refs, maybeYield, warmCaches);
     await this.persistResolutionResult(result, maybeYield);
     return result;
   }
 
   private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield): Promise<number> {
     const PERSIST_CHUNK = 1000;
-    const edges = this.createEdges(result.resolved);
+    const { edges, restoredRowIds, unresolvedForCleanup } = this.prepareResolutionPersistence(result);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
       this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
     }
 
-    const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+    const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved, restoredRowIds);
     for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
       this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
@@ -2628,7 +2874,7 @@ export class ReferenceResolver {
       await maybeYield();
     }
 
-    const failedCleanup = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(result.unresolved));
+    const failedCleanup = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(unresolvedForCleanup));
     for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
       this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
@@ -2738,9 +2984,10 @@ export class ReferenceResolver {
    */
   private async resolveBatchYielding(
     batch: UnresolvedReference[],
-    maybeYield: MaybeYield
+    maybeYield: MaybeYield,
+    warmCaches = true,
   ): Promise<ResolutionResult> {
-    this.warmCaches();
+    if (warmCaches) this.warmCaches();
     this.advanceSupertypeGeneration();
 
     const resolved: ResolvedRef[] = [];
@@ -2824,10 +3071,18 @@ export class ReferenceResolver {
     }
   }
 
+  private resolveReadableReference(ref: UnresolvedRef): ResolvedRef | null {
+    if (this.deniedCallerRebinds.size > 0 && this.deniedCallerRebinds.has(ref.filePath)) return null;
+    const resolved = this.resolveOne(ref);
+    return this.deniedCallerRebinds.size > 0 && this.deniedCallerRebinds.has(ref.filePath) ? null : resolved;
+  }
+
   private resolveOneTimed(ref: UnresolvedRef): ResolvedRef | null {
-    if (!this.resolveProfile) return this.resolveOne(ref);
+    if (!this.resolveProfile) {
+      return this.priorCallerEdges.size === 0 ? this.resolveOne(ref) : this.resolveReadableReference(ref);
+    }
     const t0 = process.hrtime.bigint();
-    const result = this.resolveOne(ref);
+    const result = this.resolveReadableReference(ref);
     const dt = process.hrtime.bigint() - t0;
     const key = result ? result.resolvedBy : `fail:${ref.referenceKind}`;
     const slot = this.resolveProfile.get(key);
@@ -2861,6 +3116,7 @@ export class ReferenceResolver {
     deferredChain: UnresolvedRef[];
     deferredThisMember: UnresolvedRef[];
     byMethod: Record<string, number>;
+    deniedReadPaths?: string[];
   } {
     this.warmCaches();
     this.advanceSupertypeGeneration();
@@ -2887,13 +3143,40 @@ export class ReferenceResolver {
       }
     }
     this.deferredRowIds.clear(); // the admission side now owns both queues
+    const deniedReadPaths = this.workerReadDenials?.size ? [...this.workerReadDenials] : undefined;
+    this.workerReadDenials?.clear();
     return {
       resolved,
       unresolved,
       deferredChain: this.deferredChainRefs.splice(0),
       deferredThisMember: this.deferredThisMemberRefs.splice(0),
       byMethod,
+      deniedReadPaths,
     };
+  }
+
+  /** Drain the config paths read by a worker since its last successful result. */
+  takeModuleConfigFiles(): string[] {
+    const files = [...this.moduleConfigFiles];
+    this.moduleConfigFiles.clear();
+    return files;
+  }
+
+  private rejectDeniedRebinds(result: ResolutionResult): void {
+    if (this.deniedCallerRebinds.size === 0) return;
+
+    // A worker or a deferred pass can find a same-name fallback after a
+    // permission error. Preserve the old answer and let sync retry the caller.
+    result.resolved = result.resolved.filter((ref) => {
+      if (!this.deniedCallerRebinds.has(ref.original.filePath)) return true;
+      result.unresolved.push(ref.original);
+      const remaining = result.stats.byMethod[ref.resolvedBy]! - 1;
+      if (remaining > 0) result.stats.byMethod[ref.resolvedBy] = remaining;
+      else delete result.stats.byMethod[ref.resolvedBy];
+      return false;
+    });
+    result.stats.resolved = result.resolved.length;
+    result.stats.unresolved = result.unresolved.length;
   }
 
   /**
@@ -3011,6 +3294,7 @@ export class ReferenceResolver {
     // (two sequential batches of a Kotlin project of 142,000 refs). A pool
     // engaged mid-loop keeps the loop running while it boots as well.
     let pool: ResolverPool | null = null;
+    const workerModuleConfigFiles = new Set<string>();
     let poolReady = false;
     // True once pool creation has been attempted by EITHER engage site (the
     // start before the first batch, at or near the ref-count gate, or the
@@ -3027,8 +3311,15 @@ export class ReferenceResolver {
         this.projectRoot,
         parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
         worth,
-        parallel.beforePool
+        parallel.beforePool,
+        workerModuleConfigFiles,
+        this.useIndexedShopifyOwners,
       );
+      if (p && this.deferProbedCallerRebind) {
+        p.reportReadDenials((files) => {
+          for (const file of files) this.recordCallerReadDenial(file);
+        });
+      }
       if (p && parallel.shareFrameworks) {
         const scans = this.projectScans();
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] project scans: ${scans.cpp ? 'shared' : 'none'}`);
@@ -3298,7 +3589,7 @@ export class ReferenceResolver {
       // next batch out now and inserts while it resolves: the same writes in
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
-      const edges = this.createEdges(result.resolved);
+      const { edges, restoredRowIds, unresolvedForCleanup } = this.prepareResolutionPersistence(result);
       lp('createEdges', tLp);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
@@ -3323,7 +3614,7 @@ export class ReferenceResolver {
       // attempt instead of being swept out with this batch's rows (#1269).
       tLp = Date.now();
       let removedThisBatch = 0;
-      const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+      const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved, restoredRowIds);
       for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
         removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
         await maybeYield();
@@ -3339,8 +3630,8 @@ export class ReferenceResolver {
       // only see pending rows) but stay retryable when a later sync adds a
       // symbol that could satisfy them (#1240).
       tLp = Date.now();
-      const failures = this.nonDeferredFailures(result.unresolved);
-      const deferredCount = result.unresolved.length - failures.length;
+      const failures = this.nonDeferredFailures(unresolvedForCleanup);
+      const deferredCount = unresolvedForCleanup.length - failures.length;
       const failedCleanup = ReferenceResolver.partitionFailedCleanup(failures);
       for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
         removedThisBatch += this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
@@ -3464,6 +3755,8 @@ export class ReferenceResolver {
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] callback-synthesis: ${Date.now() - tSynth}ms`);
     } finally {
       if (pool) await pool.destroy().catch(() => undefined);
+      // Workers can report in any order. Stamp their paths in a stable order.
+      for (const file of [...workerModuleConfigFiles].sort()) this.moduleConfigFiles.add(file);
     }
 
     if (loopProf) {
@@ -3524,6 +3817,16 @@ export class ReferenceResolver {
     return changed;
   }
 
+  /** A published synthesis may have skipped sources that could not be read. */
+  getSynthesisReadRetries(): ReadonlySet<string> | undefined {
+    const metadata = this.queries.getMetadata(SYNTHESIS_READ_RETRIES);
+    if (!metadata) return undefined;
+    const paths = safeJsonParse<unknown>(metadata, null);
+    return Array.isArray(paths)
+      ? new Set(paths.filter((file): file is string => typeof file === 'string'))
+      : undefined;
+  }
+
   /** Replace synthesis only after every base-resolution pass has finished. */
   async refreshSynthesis(
     dbPath: string,
@@ -3535,8 +3838,16 @@ export class ReferenceResolver {
     let fresh: ReferenceResolver | undefined;
     try {
       fresh = new ReferenceResolver(this.projectRoot, stage.queries);
+      const failures = new Set<string>();
+      fresh.synthesisReadRetry = { previous: this.getSynthesisReadRetries(), failures };
       const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, null, backpressure);
       await stage.publish(backpressure);
+      // The caller still holds the writer lock and keeps synthesis pending
+      // until the published edges and their read retries are both recorded.
+      const retries = failures.size > 0 ? JSON.stringify([...failures].sort()) : '';
+      if ((this.queries.getMetadata(SYNTHESIS_READ_RETRIES) ?? '') !== retries) {
+        this.queries.setMetadata(SYNTHESIS_READ_RETRIES, retries);
+      }
       return count;
     } finally {
       fresh?.endKernelSession();

@@ -29,6 +29,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
+import { maskCfmlQueryCommentHashes } from '../src/extraction/cfml-interpolation';
 
 const DIST = path.resolve(__dirname, '../dist');
 
@@ -46,6 +47,7 @@ function runChild(script: string, args: string[]) {
 interface Extracted {
   nodes: string[];
   refs: string[];
+  calls: Array<{ name: string; line: number; column: number; owner?: string }>;
   errors: Array<{ severity: string; code?: string; line?: number; message: string }>;
 }
 
@@ -63,9 +65,16 @@ const { extractFromSource } = require(path.join(process.argv[1], 'extraction/ind
     out[file] = [];
     for (let run = 0; run < Number(process.argv[3]); run++) {
       const r = extractFromSource(file, source);
+      const nodesById = new Map(r.nodes.map((n) => [n.id, n]));
       out[file].push({
         nodes: r.nodes.map((n) => n.kind + ':' + n.name),
         refs: r.unresolvedReferences.map((x) => x.referenceKind + ':' + x.referenceName + '@' + x.line),
+        calls: r.unresolvedReferences.filter((x) => x.referenceKind === 'calls').map((x) => ({
+          name: x.referenceName,
+          line: x.line,
+          column: x.column,
+          owner: nodesById.get(x.fromNodeId)?.qualifiedName,
+        })),
         errors: r.errors.map((e) => ({ severity: e.severity, code: e.code, line: e.line, message: e.message })),
       });
     }
@@ -82,6 +91,363 @@ const { extractFromSource } = require(path.join(process.argv[1], 'extraction/ind
 }
 
 const component = (body: string) => `component {\n\tfunction list() {\n${body}\n\t}\n}\n`;
+
+describe('CFML nested queryExecute interpolation', () => {
+  it('keeps the inner call at its original position in the enclosing method', () => {
+    const lines = [
+      'component {',
+      '  function run() {',
+      '    beforeIt();',
+      `    queryExecute("SELECT #wrap(queryExecute('select #deep()#'))# #good()#", [bindIt()]);`,
+      '    afterIt();',
+      '  }',
+      '  function again() { queryExecute("select #againIt()#"); }',
+      '}',
+    ];
+    const [result] = extractInChild({ 'Nested.cfc': lines.join('\n') })['Nested.cfc'];
+    expect(result.errors).toEqual([]);
+    const call = (name: string, line: number, method = 'run') => ({
+      name, line, column: lines[line - 1].indexOf(name + '('), owner: `Nested::${method}`,
+    });
+    // The script walk emits its calls before the query batches.
+    expect(result.calls).toEqual([
+      call('beforeIt', 3),
+      call('bindIt', 4),
+      call('afterIt', 5),
+      call('wrap', 4),
+      call('deep', 4),
+      call('good', 4),
+      call('againIt', 7, 'again'),
+    ]);
+  }, DEADLINE_MS + 10_000);
+
+  it('ignores SQL functions and escaped hashes in both query strings', () => {
+    const source = component(`queryExecute("SELECT sqlCall(), ##escaped()##, #wrap(queryExecute('select innerSql(), ##hidden()##, #deep()#'))#");`);
+    const [result] = extractInChild({ 'Controls.cfc': source })['Controls.cfc'];
+    expect(result.errors).toEqual([]);
+    expect(result.calls.map((call) => call.name)).toEqual(['wrap', 'deep']);
+  }, DEADLINE_MS + 10_000);
+
+  it('maps sibling queries and repeated calls across Unicode and CRLF', () => {
+    const lines = [
+      'component {',
+      '  function run() {',
+      `    queryExecute("select é😀 #wrap(queryExecute('select é😀 #same()#, #same()#'),`,
+      `      queryExecute('select`,
+      `        é😀 #same()#'), queryExecute('select #last()#'))#, #tail()#");`,
+      '  }',
+      '}',
+    ];
+    const [result] = extractInChild({ 'Many.cfc': lines.join('\r\n') })['Many.cfc'];
+    expect(result.errors).toEqual([]);
+    const call = (name: string, line: number, column = lines[line - 1].indexOf(name + '(')) => ({
+      name, line, column, owner: 'Many::run',
+    });
+    expect(result.calls).toEqual([
+      call('wrap', 3), call('same', 3), call('same', 3, lines[2].lastIndexOf('same(')),
+      call('same', 5), call('last', 5), call('tail', 5),
+    ]);
+  }, DEADLINE_MS + 10_000);
+
+  it.each([
+    `#bad(# FROM sqlOnly() LIMIT #wrap(queryExecute('select #safe()#'))# OFFSET #)#`,
+    `#wrap(queryExecute('select #bad(# FROM sqlOnly() LIMIT #safe()# OFFSET #)#'))#`,
+  ])('retries a failed join once without retaining SQL or duplicate calls in %s', (sql) => {
+    const source = component(`queryExecute("select ${sql}, #tail()#");`);
+    const [result] = extractInChild({ 'Retry.cfc': source })['Retry.cfc'];
+    expect(result.errors).toEqual([]);
+    const line = source.split('\n')[2];
+    expect(result.calls).toEqual(['wrap', 'safe', 'tail'].map((name) => ({
+      name, line: 3, column: line.indexOf(name + '('), owner: 'Retry::list',
+    })));
+  }, DEADLINE_MS + 10_000);
+});
+
+describe('CFML calls inside interpolation', () => {
+  it.each(['', "'é😀', "])('keeps a queryExecute interpolation at its source location and in its method with SQL prefix %j', (prefix) => {
+    const lines = [
+      'component {',
+      '  function list() {',
+      '    queryExecute("select ' + prefix + '#helper()#");',
+      '    queryExecute("select sqlFunction(), ##escapedSql()##");',
+      '  }',
+      '}',
+    ];
+    const [result] = extractInChild({ 'Query.cfc': lines.join('\n') })['Query.cfc'];
+    expect(result.nodes).toContain('method:list');
+    expect(result.calls).toEqual([
+      { name: 'helper', line: 3, column: lines[2].indexOf('helper'), owner: 'Query::list' },
+    ]);
+  }, DEADLINE_MS + 10_000);
+
+  it.each(['', 'é😀 '])('reads a dynamic tag name only at its opening tag with text prefix %j', (prefix) => {
+    const lines = [
+      '<cfcomponent>',
+      '  <cffunction name="render" output="true">',
+      '    <cfoutput>',
+      '      ' + prefix + '<div-#helper()#>',
+      '      </div-#helper()#>',
+      '      ##escapedTag()##',
+      '    </cfoutput>',
+      '  </cffunction>',
+      '</cfcomponent>',
+    ];
+    const [result] = extractInChild({ 'View.cfc': lines.join('\n') })['View.cfc'];
+    expect(result.nodes).toContain('method:render');
+    expect(result.calls).toEqual([
+      { name: 'helper', line: 4, column: lines[3].indexOf('helper'), owner: 'View::render' },
+    ]);
+  }, DEADLINE_MS + 10_000);
+});
+
+describe('CFML interpolation contexts', () => {
+  it('shields comment hashes and quotes only in queryExecute operands', () => {
+    const controls = [
+      `otherQueryExecute("select #f(/* # */ ok())#");`,
+      `db.queryExecute("select #f(/* # */ ok())#");`,
+      `db. /* receiver */ queryExecute("select #f(/* # 'quoted' */ ok())#");`,
+      `db?.\r\nqueryExecute("select #f(/* # */ ok())#");`,
+      `s = 'queryExecute("select #f(/* # */ ok())#")';`,
+      `// queryExecute("select #f(/* # */ ok())#");`,
+      `queryExecute("select /* #live()# */ #f('/* #nested()# */')#");`,
+    ].join('\r\n');
+    const source = controls + `\r\nQueryExecute ( 'select #outer(#inner(/* # "x" 'q' */ value())#)#' );`;
+    expect(maskCfmlQueryCommentHashes(source)).toBe(
+      controls + `\r\nQueryExecute ( 'select #outer(#inner(/*    x   q  */ value())#)#' );`,
+    );
+  });
+
+  it('leaves an unterminated query untouched', () => {
+    const source = `queryExecute("select #wrap(#mid(<!--- # "x" # ---> leaf())#)#`;
+    expect(maskCfmlQueryCommentHashes(source)).toBe(source);
+  });
+
+  it.each([
+    ['#wrap(#mid(<!--- # "x" # ---> leaf())#)#, sqlOnly()', ['wrap', 'mid', 'leaf']],
+    ['#bad(# FROM sqlOnly() LIMIT #safe()# OFFSET #)#', ['safe']],
+    ['😀 #bad(# FROM foo WHERE x IN (#inside()#, sqlOnly(), #after()#), sqlOnly(), #lastCol()#', ['inside', 'after', 'lastCol']],
+    ['#bad([# WHERE x = COALESCE(#arg()# + sqlOnly() + #alt()#) AND y = #nextVal()#', ['arg', 'alt', 'nextVal']],
+    ['#wrap(#combine(#arg()#, middle(), #alt()#)#)#, sqlOnly()', ['wrap', 'combine', 'arg', 'middle', 'alt']],
+  ] as const)('keeps SQL out of the last interpolation in %s', (expr, names) => {
+    const source = `queryExecute("select ${expr}");`;
+    const [result] = extractInChild({ 'Q.cfs': source })['Q.cfs'];
+    expect(result.calls).toEqual(names.map((name) => ({
+      name, line: 1, column: source.indexOf(name + '('), owner: 'Q.cfs',
+    })));
+    expect(result.errors).toEqual([]);
+  }, DEADLINE_MS + 10_000);
+
+  it('leaves a later method intact when a comment never closes', () => {
+    const source = [
+      'component {',
+      '  function first() { queryExecute("select #bad(/* oops)#, #ignored()#"); }',
+      '  function second() { queryExecute("select #later()#"); }',
+      '}',
+    ].join('\r\n');
+    const [result] = extractInChild({ 'After.cfc': source })['After.cfc'];
+    expect(result.errors).toEqual([]);
+    expect(result.calls).toEqual([
+      { name: 'later', line: 3, column: source.split('\n')[2].indexOf('later'), owner: 'After::second' },
+    ]);
+  }, DEADLINE_MS + 10_000);
+
+  it.each([
+    ['#bad(# FROM t WHERE field IN (##escaped()##, #first()#, sqlOnly(), #second()#) AND field = #last()#', ['first', 'second', 'last']],
+    ["#bad(# FROM t WHERE id IN ('#inside()#',sqlFunc(),'#after()#')", ['inside', 'after']],
+    ["1 FROM t WHERE id IN ('#inside()#',sqlFunc(),'#after()#')", ['inside', 'after']],
+    ["#wrap(#join('##escaped()##', '#inside()#', middle(), '#after()#')#)#", ['wrap', 'join', 'inside', 'middle', 'after']],
+    ['#foo(x, #bar()#, #baz()#)#', ['foo', 'bar', 'baz']],
+    ['#foo(#bar()#)#', ['foo', 'bar']],
+    ['#foo((#', []],
+    // Delimiters balance but recovery reads the batch separator into a call.
+    ['#a /#', []],
+    ['#a /#, #foo(#inner()#)#', ['foo', 'inner']],
+    ['#foo([#bar()#], {key: #baz()#})#', ['foo', 'bar', 'baz']],
+    ['#foo(#bar(/* #ignored()# */ inner())#)#', ['foo', 'bar', 'inner']],
+    ["#foo(#bar(firstArg(), 'x #quoted()#', <!--- #hidden()# ---> lastArg())#)#", ['foo', 'bar', 'firstArg', 'quoted', 'lastArg']],
+    ['#foo((#, sqlOnly(), #safe()#, #))#', ['safe']],
+    ['#bad(# AS x, sqlOnly(), #safe()# AS y, #)#', ['safe']],
+    ['#bad([# FROM sqlOnly() WHERE x = #safe(#inside()#)#, #])#', ['safe', 'inside']],
+    ['#bad(# + sqlOnly() + #safe()# + #)#', ['safe']],
+    ['#bad(# FROM sqlOnly() WHERE x BETWEEN #safe()# AND #)#', ['safe']],
+    ['#bad(# FROM sqlOnly() LIMIT #safe(#inside()#)# OFFSET #)#', ['safe', 'inside']],
+    ['#bad(# FROM sqlOnly() LIMIT #safe()# OFFSET #)#, #foo(#inner()#)#', ['safe', 'foo', 'inner']],
+    ['#bad(# FROM sqlOnly() LIMIT #safe()# OFFSET #)#', ['safe']],
+    ['#bad(# AND sqlOnly() IS NOT NULL AND #safe()# AND #)#', ['safe']],
+    ['#bad(# FROM sqlOnly() GROUP BY #safe()# ORDER BY #)#', ['safe']],
+    ['#foo(#bar(#baz()#)#)#', ['foo', 'bar', 'baz']],
+    ["#foo('don''t #quoted()#', /* #ignored()# */ #bar()#)#", ['foo', 'quoted', 'bar']],
+  ] as const)('isolates %s from later SQL expressions and methods', (expr, names) => {
+    const lines = [
+      'component {',
+      '  function first() {',
+      `    queryExecute("select é😀 ${expr}, sqlFunc(), #live()#");`,
+      '  }',
+      '  function second() {',
+      '    queryExecute("select #tail()#");',
+      '  }',
+      '}',
+    ];
+    const [result] = extractInChild({ 'Bounds.cfc': lines.join('\n') })['Bounds.cfc'];
+    expect(result.errors).toEqual([]);
+    expect(result.calls).toEqual([
+      ...[...names, 'live'].map((name) => ({ name, line: 3, column: lines[2].indexOf(name), owner: 'Bounds::first' })),
+      { name: 'tail', line: 6, column: lines[5].indexOf('tail'), owner: 'Bounds::second' },
+    ]);
+  }, DEADLINE_MS + 10_000);
+
+  it.each([
+    '<!--- hidden() --->',
+    '<!--- # "x" # --->',
+    '/* # "x" # */',
+    '// # "x" #\r\n  ',
+    '<!--- #hidden()# <!--- # ignored() ---> 😀 --->',
+    '/* # hidden() */',
+    '// # hidden()\r\n  ',
+  ])('keeps nested operands and ignores %s at their original positions', (comment) => {
+    const source = [
+      'component {',
+      '  function first() {',
+      `    queryExecute("select é😀 #foo(#bar(${comment} live())#)#, sqlOnly(), #tail()#");`,
+      '  }',
+      '  function second() { queryExecute("select #later()#"); }',
+      '}',
+    ].join('\r\n');
+    const [result] = extractInChild({ 'Nested.cfc': source })['Nested.cfc'];
+    expect(result.errors).toEqual([]);
+    expect(result.calls).toEqual(['foo', 'bar', 'live', 'tail', 'later'].map((name) => {
+      const lines = source.slice(0, source.indexOf(name + '(')).split('\n');
+      return {
+        name, line: lines.length, column: lines[lines.length - 1].length,
+        owner: name === 'later' ? 'Nested::second' : 'Nested::first',
+      };
+    }));
+  }, DEADLINE_MS + 10_000);
+
+  it('keeps valid nested arguments after an unmatched delimiter in a different method', () => {
+    const lines = [
+      'component {',
+      '  function first() { queryExecute("select #broken((#"); }',
+      '  function second() { queryExecute("select #live(#nested()#)#, #tail()#"); }',
+      '}',
+    ];
+    const [result] = extractInChild({ 'After.cfc': lines.join('\n') })['After.cfc'];
+    expect(result.errors).toEqual([]);
+    expect(result.calls).toEqual(['live', 'nested', 'tail'].map((name) => ({
+      name, line: 3, column: lines[2].indexOf(name), owner: 'After::second',
+    })));
+  }, DEADLINE_MS + 10_000);
+
+  it.each([
+    ["#wrap(<!--- don't <!--- #ignored()# ---> 😀 ---> here())#, #live()#", ['wrap', 'here', 'live']],
+    ["#wrap('<!--- #quoted()# --->')#, #live()#", ['wrap', 'quoted', 'live']],
+    ["#wrap(/* don't */ here())#, abs(3), #other(/* it's ok */ ok())#", ['wrap', 'here', 'other', 'ok']],
+    ["#wrap(// don't #ignored()#\r\n here())#, abs(3), #live()#", ['wrap', 'here', 'live']],
+    ["#wrap(/* don't #ignored()#\n 😀 */ here())#, abs(3), #live()#", ['wrap', 'here', 'live']],
+    ["#wrap(// don't\r first(), // don't\u2028 second(), // don't\u2029 third())#, #live()#", ['wrap', 'first', 'second', 'third', 'live']],
+    ["/* #first()# */ #wrap('https://host/* #nested()#')#, ##literal()##", ['first', 'wrap', 'nested']],
+    ["#foo(#bar('/* #quoted()# */', '<!--- #alsoQuoted()# --->')#)#, /* #literalSql()# */", ['foo', 'bar', 'quoted', 'alsoQuoted', 'literalSql']],
+  ] as const)('recognizes comments only inside CFScript expressions in %s', (sql, names) => {
+    const source = `component { function list(){ queryExecute("select ${sql}"); } }`;
+    const [result] = extractInChild({ 'Comments.cfc': source })['Comments.cfc'];
+    expect(result.errors).toEqual([]);
+    expect(result.calls).toEqual(names.map((name) => {
+      const lines = source.slice(0, source.indexOf(name + '(')).split('\n');
+      return { name, line: lines.length, column: lines[lines.length - 1].length, owner: 'Comments::list' };
+    }));
+  }, DEADLINE_MS + 10_000);
+
+  it.each([
+    ['Slash.cfm', '<cfset before()><cfoutput><x-#a/# /></cfoutput><cfset after()><cfset tail()>', ['before', 'after', 'tail']],
+    ['Dot.cfm', '<cfset before()><cfoutput><x-#a().# /></cfoutput><cfset after()><cfset tail()>', ['before', 'after', 'tail']],
+    ['Again.cfm', '<cfoutput>😀 <x-#one()##a().##two()# /><x-#a/# /><x-#three()# /></cfoutput><cfset tail()>', ['one', 'two', 'three', 'tail']],
+    ['Different.cfm', '<cfoutput><#first()#>ok</#second()#></cfoutput>', ['first', 'second']],
+    ['Shared.cfm', '<cfoutput><#chooseStart()#>ok</#chooseStop()#></cfoutput>', ['chooseStart', 'chooseStop']],
+    ['Same.cfm', '<cfoutput><#same()#>ok</#same()#></cfoutput>', ['same']],
+    ['Literal.cfm', '<cfset before()><x-#first()#>ok</x-#second()#><cfset after()>', ['before', 'after']],
+    ['Nested.cfm', "<cfoutput><#wrap('#nested()#')#>A</#wrap('#nested()#')#></cfoutput>", ['wrap', 'nested']],
+    ['Single.cfm', "<cfoutput><#wrap('#nested()#')# /></cfoutput>", ['wrap', 'nested']],
+    ['Scope.cfm', '<cfset startHere()><x-#literal()#>A</x-#literal()#><cfoutput><x-#live()#>B</x-#live()#></cfoutput>', ['startHere', 'live']],
+    ['Mail.cfm', '<cfmail><x-#live()# /></cfmail><x-#literal()# />', ['live']],
+    ['Cache.cfm', '<cfobjectcache><x-#live()# /></cfobjectcache><x-#literal()# />', ['live']],
+    ['Query.cfc', `component { function list(){ queryExecute("select #wrap('#nested()#')#, abs(3), #live()#"); } }`, ['wrap', 'nested', 'live']],
+    ['Quotes.cfc', `component { function list(){ queryExecute("select #wrap('it''s #nested()#')#, ##literal()##"); } }`, ['wrap', 'nested']],
+  ] as const)('%s preserves live interpolation only', (file, source, names) => {
+    const [result] = extractInChild({ [file]: source })[file];
+    expect(result.errors).toEqual([]);
+    const owner = file.endsWith('.cfc') ? file.replace('.cfc', '::list') : file;
+    expect(result.calls).toEqual(names.map((name) => ({ name, line: 1, column: source.indexOf(name), owner })));
+  }, DEADLINE_MS + 10_000);
+
+  it('keeps structural tag expressions when recovery loses the component output setting', () => {
+    const source = '<cfprocessingdirective suppresswhitespace="yes"><cfcomponent output="true">' +
+      '<cffunction name="paint"><#openIt()#>ok</#closeIt()#></cffunction></cfcomponent></cfprocessingdirective>';
+    const [result] = extractInChild({ 'WrapperProc.cfc': source })['WrapperProc.cfc'];
+    expect(result.calls).toEqual(['openIt', 'closeIt'].map((name) => ({
+      name, line: 1, column: source.indexOf(name), owner: 'WrapperProc.cfc::paint',
+    })));
+  }, DEADLINE_MS + 10_000);
+
+  it.each([
+    ["div-#pick('A')#", true],
+    ["DIV-#pick('a')#", false],
+  ] as const)('compares expressions case-sensitively in a paired tag ending with %s', (end, distinct) => {
+    const source = `<cfoutput><div-#pick('a')#>ok</${end}></cfoutput>`;
+    const [result] = extractInChild({ 'PairedCase.cfm': source })['PairedCase.cfm'];
+    expect(result.errors).toEqual([]);
+    const columns = [source.indexOf('pick')];
+    if (distinct) columns.push(source.lastIndexOf('pick'));
+    expect(result.calls).toEqual(columns.map((column) => ({ name: 'pick', line: 1, column, owner: 'PairedCase.cfm' })));
+  }, DEADLINE_MS + 10_000);
+
+  it('keeps only the changed expression from a closing tag with multiple interpolations', () => {
+    const source = "<cfoutput><div-#same()##pick('a')#>ok</DIV-#same()##pick('A')#></cfoutput>";
+    const [result] = extractInChild({ 'Multiple.cfm': source })['Multiple.cfm'];
+    expect(result.errors).toEqual([]);
+    expect(result.calls.map(({ name, column }) => [name, column])).toEqual([
+      ['same', source.indexOf('same')],
+      ['pick', source.indexOf('pick')],
+      ['pick', source.lastIndexOf('pick')],
+    ]);
+  }, DEADLINE_MS + 10_000);
+
+  it('keeps distinct closing expressions in their method even when the outer call matches', () => {
+    const lines = [
+      '<cfcomponent>',
+      '  <cffunction name="render">',
+      '    <cfoutput><#make(first())#>',
+      '      <#same()#>ok</#same()#>',
+      '      é😀 </#make(second())#></cfoutput>',
+      '  </cffunction>',
+      '</cfcomponent>',
+    ];
+    const [result] = extractInChild({ 'Pair.cfc': lines.join('\n') })['Pair.cfc'];
+    expect(result.errors).toEqual([]);
+    expect(result.calls).toEqual([
+      { name: 'make', line: 3, column: lines[2].indexOf('make'), owner: 'Pair::render' },
+      { name: 'first', line: 3, column: lines[2].indexOf('first'), owner: 'Pair::render' },
+      { name: 'same', line: 4, column: lines[3].indexOf('same'), owner: 'Pair::render' },
+      { name: 'make', line: 5, column: lines[4].indexOf('make'), owner: 'Pair::render' },
+      { name: 'second', line: 5, column: lines[4].indexOf('second'), owner: 'Pair::render' },
+    ]);
+  }, DEADLINE_MS + 10_000);
+
+  it('honors literal output on a function or its component and keeps the surrounding scope literal', () => {
+    const source = [
+      '<cfcomponent output="#true#">',
+      '  <cffunction name="fromComponent"><x-#insideComponent()# /></cffunction>',
+      '</cfcomponent>',
+      '<x-#outsideComponent()# />',
+      '<cffunction name="fromFunction" output="yes"><x-#insideFunction()# /></cffunction>',
+      '<x-#outsideFunction()# />',
+    ].join('\n');
+    const [result] = extractInChild({ 'Output.cfc': source })['Output.cfc'];
+    expect(result.calls).toEqual([
+      { name: 'insideComponent', line: 2, column: source.split('\n')[1].indexOf('insideComponent'), owner: 'Output::fromComponent' },
+      { name: 'insideFunction', line: 5, column: source.split('\n')[4].indexOf('insideFunction'), owner: 'Output.cfc::fromFunction' },
+    ]);
+  }, DEADLINE_MS + 10_000);
+});
 
 describe('CFML queryExecute with no double quote after it (cfscript scanner)', () => {
   it('reads a single-quoted queryExecute as the query a double-quoted one is, when no double quote follows it', () => {

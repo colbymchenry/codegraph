@@ -204,7 +204,7 @@ function loadEffectiveOptions(
   const dir = path.dirname(abs);
   const effective: EffectiveOptions = {};
 
-  const parents = typeof raw.extends === 'string' ? [raw.extends] : (raw.extends ?? []);
+  const parents = typeof raw.extends === 'string' ? [raw.extends] : Array.isArray(raw.extends) ? raw.extends : [];
   for (const spec of parents) {
     if (typeof spec !== 'string') continue;
     const target = resolveExtendsTarget(spec, dir);

@@ -5,6 +5,10 @@ import { TreeSitterExtractor } from './tree-sitter';
 import { getParser } from './grammars';
 import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
 import { pushAll } from '../utils';
+import { cfmlInterpolationRanges } from './cfml-interpolation';
+import { isBareScriptCfml } from './cfml-source';
+
+export { isBareScriptCfml };
 
 /** Tags whose own children include an expression: `<cfset …>`, `<cfif …>`, `<cfelseif …>`, `<cfreturn …>`, and `#…#`. */
 const TAG_EXPRESSION_PARENTS: ReadonlySet<string> = new Set([
@@ -128,6 +132,7 @@ export class CfmlExtractor {
   private unresolvedReferences: UnresolvedReference[] = [];
   private errors: ExtractionError[] = [];
   private tagExpressions: TagExpression[] = [];
+  private tagNameExpressions: TagExpression[] = [];
   private extractGrammar: ExtractGrammar;
   /**
    * `<cfscript>` bodies the tag grammar could not close, blanked for its parse
@@ -331,6 +336,7 @@ export class CfmlExtractor {
     this.unresolvedReferences = [];
     this.errors = [...warnings];
     this.tagExpressions = [];
+    this.tagNameExpressions = [];
     this.overrunScriptBodies = [];
   }
 
@@ -458,6 +464,7 @@ export class CfmlExtractor {
     this.pushInheritanceRefs(classNode.id, this.tagAttr(openTag, 'implements'), 'implements', openTag);
 
     // Walk siblings between the open tag and its close tag.
+    const hashContext = this.outputEnabled(openTag);
     let sibling = openTag.nextSibling;
     let lastNode: SyntaxNode = openTag;
     while (sibling) {
@@ -467,7 +474,7 @@ export class CfmlExtractor {
       }
       // Component scope: cffunctions are its methods, pseudo-constructor
       // code's calls (a component-level `<cfset init()>`) are the component's.
-      this.visitTag(sibling, openTag.parent?.type ?? '', classNode.id, classNode.name, true);
+      this.visitTag(sibling, openTag.parent?.type ?? '', classNode.id, classNode.name, true, hashContext);
       lastNode = sibling;
       sibling = sibling.nextSibling;
     }
@@ -484,7 +491,7 @@ export class CfmlExtractor {
    * `<cfcomponent implements="ISearchable">` resolves to it. An interface may
    * extend several interfaces, comma-separated.
    */
-  private extractInterfaceTag(tag: SyntaxNode, containerId: string): void {
+  private extractInterfaceTag(tag: SyntaxNode, containerId: string, hashContext: boolean): void {
     const startTag = this.cfStartTag(tag) ?? tag;
     const name = this.tagAttr(startTag, 'name') ?? this.componentNameFromPath();
     const id = this.nodeIds.generate(this.filePath, 'interface', name, tag.startPosition.row + 1, tag.startPosition.column);
@@ -504,7 +511,7 @@ export class CfmlExtractor {
     });
     this.edges.push({ source: containerId, target: id, kind: 'contains' });
     this.pushInheritanceRefs(id, this.tagAttr(startTag, 'extends'), 'extends', startTag);
-    this.delegateNestedTags(tag, id, name, true);
+    this.delegateNestedTags(tag, id, name, true, hashContext);
   }
 
   /** One unresolved `extends`/`implements` ref per name in a comma-separated tag attribute. */
@@ -533,7 +540,7 @@ export class CfmlExtractor {
    * `parentClassName` (`TagService::save`, the same `Class::member` shape the
    * generic extractor produces) so type-validated method resolution can match.
    */
-  private extractFunctionTag(tag: SyntaxNode, parentClassId: string | undefined, containerId: string | undefined, parentClassName?: string): void {
+  private extractFunctionTag(tag: SyntaxNode, parentClassId: string | undefined, containerId: string | undefined, parentClassName?: string, hashContext = false): void {
     const name = this.tagAttr(tag, 'name');
     if (!name) return;
 
@@ -569,7 +576,7 @@ export class CfmlExtractor {
     // Walk the body, at any depth (e.g. inside <cfif>/<cfloop>/<cftry>
     // control-flow tags): its <cfscript>/<cfquery> bodies and tag
     // expressions are this function's.
-    this.delegateNestedTags(tag, fnNode.id);
+    this.delegateNestedTags(tag, fnNode.id, undefined, false, hashContext || this.outputEnabled(tag));
   }
 
   /**
@@ -597,8 +604,11 @@ export class CfmlExtractor {
    *   expression rules as cfscript), so `parentType` (the node's parent) is
    *   enough to tell the expression from the tag around it.
    */
-  private visitTag(node: SyntaxNode, parentType: string, containerId: string, parentClassName: string | undefined, declScope: boolean): void {
+  private visitTag(node: SyntaxNode, parentType: string, containerId: string, parentClassName: string | undefined, declScope: boolean, hashContext = false): void {
     switch (node.type) {
+      case 'cf_output_tag':
+        hashContext = true;
+        break;
       case 'cf_script_tag':
         this.delegateScriptTag(node, containerId, parentClassName);
         return;
@@ -608,7 +618,7 @@ export class CfmlExtractor {
         this.delegateQueryTag(node, containerId);
         break;
       case 'cf_function_tag':
-        if (declScope) this.extractFunctionTag(node, parentClassName ? containerId : undefined, containerId, parentClassName);
+        if (declScope) this.extractFunctionTag(node, parentClassName ? containerId : undefined, containerId, parentClassName, hashContext);
         return;
       case 'cf_selfclose_tag':
         // `<cfinclude template="…">`, wherever it is written (#2651). Its
@@ -618,24 +628,33 @@ export class CfmlExtractor {
       case 'cf_tag': {
         const name = this.cfTagName(node);
         if (name === 'interface' && declScope && !parentClassName) {
-          this.extractInterfaceTag(node, containerId);
+          this.extractInterfaceTag(node, containerId, hashContext);
           return;
         }
         // `<cfloop condition="hasNext()">` — the one common tag attribute whose
         // plain-text value is a CFML expression rather than a literal.
+        if (name === 'mail' || name === 'objectcache') hashContext = true;
         if (name === 'loop') {
           const condition = this.tagAttrValueNode(this.cfStartTag(node) ?? node, 'condition');
           if (condition) this.addTagExpression(condition, containerId);
         }
         break;
       }
+      case 'tag_name':
+        if (parentType !== 'start_tag' && parentType !== 'self_closing_tag' && parentType !== 'end_tag') return;
+        if (node.namedChildCount > 0) {
+          this.delegateNestedTags(node, containerId, parentClassName, declScope, hashContext);
+        } else if (hashContext) {
+          this.addTagNameExpressions(node, containerId);
+        }
+        return;
       default:
         if (TAG_EXPRESSION_PARENTS.has(parentType) && TAG_EXPRESSION_TYPES.has(node.type)) {
           this.addTagExpression(node, containerId);
           return;
         }
     }
-    this.delegateNestedTags(node, containerId, parentClassName, declScope && node.type !== 'ERROR');
+    this.delegateNestedTags(node, containerId, parentClassName, declScope && node.type !== 'ERROR', hashContext);
   }
 
   /**
@@ -647,9 +666,84 @@ export class CfmlExtractor {
    * along so a `<cfscript>` at component scope classifies its functions as
    * methods scoped under the component.
    */
-  private delegateNestedTags(node: SyntaxNode, containerId: string, parentClassName?: string, declScope = false): void {
+  private delegateNestedTags(node: SyntaxNode, containerId: string, parentClassName?: string, declScope = false, hashContext = false): void {
     for (const child of node.namedChildren) {
-      if (child) this.visitTag(child, node.type, containerId, parentClassName, declScope);
+      if (!child) continue;
+      if (child.type === 'end_tag') {
+        if (node.type !== 'element') continue;
+        const close = child.namedChild(0);
+        if (close?.type !== 'tag_name') continue;
+        // A parsed hash_expression is live even when recovery lost the output setting.
+        // Only opaque names need an output context and a scan for embedded hashes.
+        const opaque = close.namedChildCount === 0;
+        if (opaque && !hashContext) continue;
+        const text = this.source.slice(close.startIndex, close.endIndex);
+        if (opaque && !text.includes('#')) continue;
+        const open = node.namedChild(0)?.namedChild(0);
+        if (!open) continue;
+        const opening = this.source.slice(open.startIndex, open.endIndex);
+        if (opening === text) continue;
+        if (opaque) {
+          this.addTagNameExpressions(close, containerId, opening);
+          continue;
+        }
+      }
+      this.visitTag(child, node.type, containerId, parentClassName, declScope, hashContext);
+    }
+  }
+
+  /** HTML pairs names ignoring case, but case inside an expression can change its value. */
+  private addTagNameExpressions(node: SyntaxNode, containerId: string, opening = ''): void {
+    const start = node.startIndex;
+    const text = this.source.slice(start, node.endIndex);
+    if (!opening && !text.includes('#')) return;
+    const previous = opening ? cfmlInterpolationRanges(opening)[Symbol.iterator]() : undefined;
+    for (const span of cfmlInterpolationRanges(text)) {
+      const pair = previous?.next();
+      if (pair && !pair.done && opening.slice(pair.value.start, pair.value.end) === text.slice(span.start, span.end)) continue;
+      this.tagNameExpressions.push({
+        startIndex: start + span.start,
+        endIndex: start + span.end,
+        row: node.startPosition.row,
+        column: node.startPosition.column + span.column,
+        textColumn: 0,
+        scopeId: containerId,
+      });
+    }
+  }
+
+  /** Opaque names have no expression tree. Check them in one parse before
+   * mixing them with structural tags: recovery on a dangling operator can
+   * consume the next statement. Only accept an intact, exact wrapper. */
+  private validateTagNameExpressions(): void {
+    if (!this.tagNameExpressions.length) return;
+    const parser = getParser('cfscript');
+    if (!parser) return;
+    const parts: string[] = [];
+    const candidates = new Map<number, TagExpression>();
+    let offset = 0;
+    for (const expr of this.tagNameExpressions) {
+      candidates.set(offset, expr);
+      parts.push('(', this.source.slice(expr.startIndex, expr.endIndex), ');\n');
+      offset += expr.endIndex - expr.startIndex + 4;
+    }
+    const tree = parseWithinBudget(parser, parts.join(''), indexParseBudgetMs(offset));
+    if (!tree) return;
+    try {
+      const pending = [tree.rootNode];
+      while (pending.length) {
+        const node = pending.pop()!;
+        if (!node.hasError && (node.type === 'parenthesized_expression' || node.type === 'arguments')) {
+          const expr = candidates.get(node.startIndex);
+          if (expr && node.endIndex - node.startIndex === expr.endIndex - expr.startIndex + 2) {
+            this.tagExpressions.push(expr);
+            continue;
+          }
+        }
+        for (const child of node.namedChildren) if (child) pending.push(child);
+      }
+    } finally {
+      tree.delete();
     }
   }
 
@@ -679,6 +773,7 @@ export class CfmlExtractor {
    * one is part of its scope's code.
    */
   private extractTagExpressions(): void {
+    this.validateTagNameExpressions();
     const exprs = this.tagExpressions;
     if (exprs.length === 0) return;
     exprs.sort((a, b) => a.startIndex - b.startIndex);
@@ -691,8 +786,9 @@ export class CfmlExtractor {
         parts.push(';');
         column++;
       }
+      const gap = this.source.slice(pos, expr.startIndex);
       let breaks = 0;
-      for (let at = this.source.indexOf('\n', pos); at !== -1 && at < expr.startIndex; at = this.source.indexOf('\n', at + 1)) breaks++;
+      for (let at = gap.indexOf('\n'); at !== -1; at = gap.indexOf('\n', at + 1)) breaks++;
       if (breaks > 0) {
         parts.push('\n'.repeat(breaks));
         column = 0;
@@ -975,6 +1071,21 @@ export class CfmlExtractor {
    * the value is plain text (`template="#dir#/x.cfm"`).
    */
   private tagAttrValueNode(tag: SyntaxNode, attrName: string, wholeValue = false): SyntaxNode | null | undefined {
+    const valueWrapper = this.tagAttrValueWrapper(tag, attrName);
+    if (valueWrapper === undefined) return undefined;
+    if (wholeValue && valueWrapper?.namedChildCount !== 1) return null;
+    return valueWrapper?.namedChildren.find((c: SyntaxNode) => c.type === 'attribute_value') ?? null;
+  }
+
+  /** Literal output values that enable interpolation in a component or function body. */
+  private outputEnabled(tag: SyntaxNode): boolean {
+    const value = this.tagAttrValueWrapper(tag, 'output');
+    if (!value) return false;
+    const text = this.source.slice(value.startIndex, value.endIndex).replace(/^(["'])([\s\S]*)\1$/, '$2').toLowerCase();
+    return text === 'true' || text === 'yes' || text === '#true#' || /^(?=[0-9]{1,7}$)0*[1-9][0-9]*$/.test(text);
+  }
+
+  private tagAttrValueWrapper(tag: SyntaxNode, attrName: string): SyntaxNode | null | undefined {
     const attrs: SyntaxNode[] = [];
     for (const child of tag.namedChildren) {
       if (!child) continue;
@@ -992,11 +1103,9 @@ export class CfmlExtractor {
       if (text.toLowerCase() !== attrName.toLowerCase()) continue;
       // Values come wrapped as `quoted_cf_attribute_value` (name="init") or bare
       // `cf_attribute_value` (name=init — legal and common in older CFML).
-      const valueWrapper = attr.namedChildren.find(
+      return attr.namedChildren.find(
         (c: SyntaxNode) => c.type === 'quoted_cf_attribute_value' || c.type === 'cf_attribute_value'
-      );
-      if (wholeValue && valueWrapper?.namedChildCount !== 1) return null;
-      return valueWrapper?.namedChildren.find((c: SyntaxNode) => c.type === 'attribute_value') ?? null;
+      ) ?? null;
     }
     return undefined;
   }
@@ -1005,32 +1114,4 @@ export class CfmlExtractor {
     const fileName = this.filePath.split(/[/\\]/).pop() || this.filePath;
     return fileName.replace(/\.(cfc|cfm|cfs)$/i, '');
   }
-}
-
-/**
- * Sniff whether CFML source is bare-script (`component { ... }`, modern style)
- * vs tag-based (`<cfcomponent>`, `<cfif>`, HTML). Skips a leading UTF-8 BOM
- * (endemic in CFML's Windows-editor history — 17% of ColdBox's files carry
- * one; both grammars parse fine with it once routed correctly), whitespace,
- * and `//`/`/* *\/` comments to find the first real token; tag-based files
- * start with `<`, script-based files don't.
- */
-export function isBareScriptCfml(source: string): boolean {
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i];
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\uFEFF') {
-      i++;
-    } else if (ch === '/' && source[i + 1] === '/') {
-      const nl = source.indexOf('\n', i);
-      i = nl === -1 ? len : nl + 1;
-    } else if (ch === '/' && source[i + 1] === '*') {
-      const end = source.indexOf('*/', i + 2);
-      i = end === -1 ? len : end + 2;
-    } else {
-      return ch !== '<';
-    }
-  }
-  return true; // empty/whitespace-only file — treat as script (no-op extraction either way)
 }

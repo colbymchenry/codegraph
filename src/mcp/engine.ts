@@ -28,7 +28,7 @@ import {
   readWriterLock,
   releaseWriterLock,
   tryAcquireWriterLock,
-  writerLockHeldMessage,
+  WriterLockTakenError,
 } from './writer-lock';
 import { QueryPool, resolvePoolSize } from './query-pool';
 import { endFreshnessMeasurement, endFreshnessMeasurements, isMeasuringFreshness } from './index-freshness';
@@ -152,6 +152,8 @@ export class MCPEngine {
   // Retained synchronization ownership for each cached explicit project.
   private explicitProjects = new Map<CodeGraph, ProjectLease>();
   private defaultLease: ProjectLease | null = null;
+  /** The default project's catch-up after it opened, while it runs. */
+  private catchingUp: Promise<void> | null = null;
   private opts: Required<Omit<MCPEngineOptions, 'writerLockRoot' | 'queryPoolDefaultMax' | 'onWorkBegins' | 'rebuildHandover'>> & Pick<MCPEngineOptions, 'queryPoolDefaultMax' | 'rebuildHandover'>;
   private closed = false;
   /** Looks for a `codegraph index` rebuild of the project; see {@link MCPEngineOptions.rebuildHandover}. */
@@ -191,7 +193,7 @@ export class MCPEngine {
       assertNoRebuild(opts.writerLockRoot);
       const writer = tryAcquireWriterLock(opts.writerLockRoot, 'fallback');
       if (writer.kind === 'taken') {
-        throw new Error(writerLockHeldMessage(writer.existing, writer.pidPath));
+        throw new WriterLockTakenError(writer.existing, writer.pidPath);
       }
       this.writerLockRoot = opts.writerLockRoot;
     }
@@ -278,6 +280,12 @@ export class MCPEngine {
   /** Whether this engine only reads: no watcher, no sync, no writer slot. */
   isReadOnly(): boolean {
     return this.opts.readOnly;
+  }
+
+  /** Whether a catch-up or a sync is running, which {@link stop} would wait for. */
+  isSyncing(): boolean {
+    if (this.catchingUp || this.cg?.isIndexing()) return true;
+    return [...this.explicitProjects.keys()].some((cg) => cg.isIndexing());
   }
 
   /** Project root that the engine resolved on first init (null if none). */
@@ -917,7 +925,10 @@ export class MCPEngine {
     // The lease's gate is the startup reconcile and stays settled once caught
     // up; a database reopened after a rebuild (#1902) needs a sync of its own.
     if (this.defaultLease && !afterReopen) {
-      this.toolHandler.setCatchUpGate(this.defaultLease.ready());
+      const gate = this.defaultLease.ready();
+      this.catchingUp = gate;
+      void gate.finally(() => { if (this.catchingUp === gate) this.catchingUp = null; });
+      this.toolHandler.setCatchUpGate(gate);
       return;
     }
     const p = cg

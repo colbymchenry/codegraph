@@ -46,7 +46,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { parse as parseJsonc, modify, applyEdits } from 'jsonc-parser';
+import { parse as parseJsonc } from 'jsonc-parser';
 import {
   AgentTarget,
   DetectionResult,
@@ -59,6 +59,7 @@ import {
   getMcpServerConfig,
   jsonDeepEqual,
 } from './shared';
+import { assertEditable, assertUniquePath, containsServerPath, fillServerDefaults, hasSyntaxError, leftInPlaceNotes, removeEmptyObject, removeInPlace } from './in-place-config';
 
 function vscodeUserDir(): string {
   const home = os.homedir();
@@ -112,7 +113,7 @@ function parseConfig(text: string): Record<string, any> {
   return result as Record<string, any>;
 }
 
-const FORMATTING = { tabSize: 2, insertSpaces: true, eol: '\n' };
+const SERVER_PATH = ['servers', 'codegraph'];
 
 class CopilotVscodeTarget implements AgentTarget {
   readonly id = 'copilot-vscode' as const;
@@ -125,8 +126,9 @@ class CopilotVscodeTarget implements AgentTarget {
 
   detect(loc: Location): DetectionResult {
     const file = mcpJsonPath(loc);
-    const config = parseConfig(readConfigText(file));
-    const alreadyConfigured = !!config.servers?.codegraph;
+    const text = readConfigText(file);
+    const config = parseConfig(text);
+    const alreadyConfigured = !!config.servers?.codegraph || containsServerPath(text, SERVER_PATH);
     // "Installed" heuristic: the VS Code User dir (created on first
     // launch) or ~/.vscode (extensions dir) for global; an existing
     // .vscode/ dir in the project for local.
@@ -144,7 +146,9 @@ class CopilotVscodeTarget implements AgentTarget {
   }
 
   uninstall(loc: Location): WriteResult {
-    return { files: [removeMcpEntry(loc)] };
+    const file = mcpJsonPath(loc);
+    const notes = leftInPlaceNotes(file, readConfigText(file), 'servers');
+    return { files: [removeMcpEntry(loc)], notes };
   }
 
   printConfig(loc: Location): string {
@@ -165,21 +169,22 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   if (!text.trim()) text = '{}\n';
 
   const config = parseConfig(text);
-  const before = config.servers?.codegraph;
-  const after = buildVscodeServerEntry(loc);
-
-  if (jsonDeepEqual(before, after)) {
+  const current = config.servers?.codegraph;
+  const defaults = buildVscodeServerEntry(loc);
+  if (hasSyntaxError(text) && jsonDeepEqual(current, defaults)) {
     return { path: file, action: 'unchanged' };
   }
+  assertEditable(file, text, SERVER_PATH);
 
-  // Surgical edit — preserves comments, formatting, and sibling
-  // servers ("servers" is created when missing).
-  const edits = modify(text, ['servers', 'codegraph'], after, {
-    formattingOptions: FORMATTING,
-  });
-  const updated = applyEdits(text, edits);
+
+  // Earlier global installs used a variable that is unavailable in folderless windows.
+  const base = getMcpServerConfig();
+  const outdated = loc === 'global' && (!Object.hasOwn(current ?? {}, 'command') || current.command === base.command)
+    ? { args: [...base.args, '--path', '${workspaceFolder}'] }
+    : {};
+  const updated = fillServerDefaults(file, text, SERVER_PATH, current, defaults, outdated);
+  if (updated === text) return { path: file, action: 'unchanged' };
   atomicWriteFileSync(file, updated);
-
   return { path: file, action: existed ? 'updated' : 'created' };
 }
 
@@ -188,22 +193,11 @@ function removeMcpEntry(loc: Location): WriteResult['files'][number] {
   if (!fs.existsSync(file)) return { path: file, action: 'not-found' };
   const text = readConfigText(file);
   const config = parseConfig(text);
-  if (!config.servers?.codegraph) return { path: file, action: 'not-found' };
-
-  let edits = modify(text, ['servers', 'codegraph'], undefined, {
-    formattingOptions: FORMATTING,
-  });
-  let updated = applyEdits(text, edits);
-
-  // Drop an emptied `servers` wrapper; the file itself is left in
-  // place — VS Code recreates/reads it and siblings like `inputs`
-  // may remain.
-  const afterParsed = parseConfig(updated);
-  if (afterParsed.servers && typeof afterParsed.servers === 'object' &&
-      Object.keys(afterParsed.servers).length === 0) {
-    edits = modify(updated, ['servers'], undefined, { formattingOptions: FORMATTING });
-    updated = applyEdits(updated, edits);
-  }
+  if (hasSyntaxError(text)) return { path: file, action: config.servers?.codegraph ? 'kept' : 'not-found' };
+  assertUniquePath(file, text, SERVER_PATH, true);
+  const withoutServer = removeInPlace(text, SERVER_PATH);
+  if (withoutServer === text) return { path: file, action: 'not-found' };
+  const updated = removeEmptyObject(withoutServer, ['servers']);
 
   atomicWriteFileSync(file, updated);
   return { path: file, action: 'removed' };

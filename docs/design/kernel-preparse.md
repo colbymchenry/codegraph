@@ -35,7 +35,7 @@ A few hooks change the text's length (VB.NET appends a final newline; COBOL shif
 lines); nothing is read as written for them.
 C's hook changes it too, by two faults of the reference kept as they are (see "C" below); it
 reads nothing as written either.
-C++'s hook changes it only in its dialects, where a blank can take a line feed (see "C++" below).
+C++'s hook keeps the text's length, including in CUDA and Metal.
 
 ## The module, the text model, the cheap test
 
@@ -563,11 +563,11 @@ a final `\r`, which no match reaches and which `\b` reads as the line's end), on
 bytes alike (`Seq`). A free-format file's first line gets `CGWIDE ` in front and every other line
 that is not empty seven spaces (a line of only `\r` is not empty). Then each line (split by `\n`,
 so a `\r` stays) that holds `END-EXEC`, holds no `END-EXEC\s*\.`, and matches
-`^([ \t]*(?:[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|$)`
-gets a period over the space or tab after `END-EXEC`, or appended at the line's end (`$` without
-`m`: a `\r` after `END-EXEC` is no match). The head's indent backtracks: `[ \t]*` gives a unit
-back to `[ \t]+` when no six digits follow it, so an include with no sequence number needs at
-least one space or tab before `EXEC`. Every pattern has the `i` flag and no `u` flag: checked in
+`^((?:[ \t]*[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|\r?$)`
+gets a period over the space or tab after `END-EXEC`, or at the line's end, before the `\r` a CRLF
+file has there (`$` without `m` is the end of the line's text). With no six digits after the indent the first group matches
+nothing, and `[ \t]+` takes the indent, so an include with no sequence number needs at least one
+space or tab before `EXEC`. Every pattern has the `i` flag and no `u` flag: checked in
 Node over all 65,536 units, no unit from U+0080 up matches any letter, word or class of them
 (U+017F and U+212A match `s` and `k` only with `u`); none of the four hooks calls
 `toLowerCase` or `toUpperCase`. The cheap test is exact for the shift (the deciding line on the
@@ -746,11 +746,11 @@ without `m` is the end of the string it is tested on; `^` under `m` holds after 
   space or tab before the parenthesis.
 - When the length changed and the file holds a raw string, the last `restore` gives back the text
   as written, every rewrite dropped.
-- A line that keeps its `\r` (a CRLF file) is read whole by `opensCDeclaration`'s `//.*$`, which
-  then strips no comment (`.` stops at the `\r`, and `$` is the end of the string): `int x; //
-  done\r` "ends in a type", and the return-type macro on the next line is blanked where the LF file
-  keeps it. The same with U+2028 after a `//`, and in `blankLoneMacroLines`' look at the line above
-  (whose own trailing `\r` is stripped there, but not a lone `\r` or U+2028 inside it).
+- A line with U+2028 or a lone `\r` after its `//` is read whole by `opensCDeclaration`'s
+  `//.*\r?$`, which then strips no comment (`.` stops there, and `$` is the end of the string): it
+  "ends in a type", and the return-type macro on the next line is blanked. The same in
+  `blankLoneMacroLines`' look at the line above. The `\r` that ends each line of a CRLF file is
+  not one of these: both sides cut the comment before it (`line_comment_cut`).
 - The code-point fault can leave half of a surrogate pair: a blank that lands on one NUL of a masked
   pair, and the restore gives back the other. The kernel cannot hold that text and defers
   (`preparse-ill-formed`), and the reference reads the file, as the route did when it hoisted such a
@@ -997,21 +997,17 @@ a later macro of the same run is the rest of it and ends there, and a macro insi
 arguments starts no macro of that run and is read on its own. Reading each run whole from every
 `)` before a macro took the square of a file of macro lines.
 
-**The CRLF fault, kept.** `flattenMidStatementConditionals` strips a line's comment with
-`/\/\/.*$/`; `.` stops at a `\r` and `$` is the end of the line's text, so on a CRLF file no line
-comment is stripped, and `int a = 1; // done` above a `#ifdef` reads as a statement left open: the
-directives and every branch after the first are blanked where the LF file is left alone.
+**CRLF files.** `flattenMidStatementConditionals` cuts a line's comment with `/\/\/.*\r?$/`. The
+`\r?` matters: `.` stops at a `\r` and `$` is the end of the line's text, so without it no line
+comment of a CRLF file was cut, `int a = 1; // done` above a `#ifdef` read as a statement left
+open, and the directives and every branch after the first were blanked where the LF file is left
+alone. The kernel's twin is `line_comment_cut`, shared with C's `opensCDeclaration`.
 
-**Lengths.** Every pass keeps the length. Metal's attribute pattern and CUDA's `__launch_bounds__`
-take a line feed with `\s*` and blank it; `restoreDirectiveLines` pairs the lines of `source` and the
-blanked text by their index, so after a lost line feed a directive line of `source` is written over
-the line below its own, and the text gets longer or shorter. With a raw string in the file, the
-raw strings' restore then gives back the text as written. Where the lengths stay equal, the restore
-fills a copied directive line's NUL units (its raw literal, masked) from the source's units at those
-places, which can leave half of a surrogate pair: `__launch_bounds__\n(1) void k();\n#define X R"()"\n`
-followed by a raw literal of two emoji, in a `.cu` file. The kernel defers such a text
-(`preparse-ill-formed`) and the reference reads it. The parse budget is scaled by the length of the
-text the hook wrote, as for C.
+**Lengths.** Metal attributes, CUDA launch bounds and launch configurations can span lines.
+Both readers keep every CR and LF at its original offset when blanking these spans.
+`restoreDirectiveLines` can then pair lines by index without overwriting later declarations,
+and raw literals return to their original positions. The parse budget uses the same length
+before and after the rewrite.
 
 **The path.** `filePath.toLowerCase()` writes an ASCII unit for a character outside ASCII only for
 U+0130 and U+212A (checked over every code point), neither of which ends in a letter of `.metal`,
@@ -1077,10 +1073,11 @@ rapidjson, DirectXTK, MetalPetal, an Unreal sample project and an Unreal plugin,
 - **Planted faults** (in a copy of the port, never in it): a class one unit short (the pointer
   lookahead without `~`), a run that no longer gives back (the leading run, and the export run), an
   anchor dropped (the access macro's `$` read as the end only), a cheap test narrower (`class` and
-  `struct` left out), a limit off by one (the template arguments' 4,000), the CRLF fault fixed, and a
-  resume point off by one (the pointer pass): each refused by the random texts, the hand-built texts
-  or the real files, most by all three, once the random vocabulary held the shape (the export run's
-  give-back, the 4,000-unit template list and the short texts without `_ ( ) #` were added for it).
+  `struct` left out), a limit off by one (the template arguments' 4,000), a line comment cut in a CRLF
+  file where the reference then did not (it does now, see "CRLF files"), and a resume point off by
+  one (the pointer pass): each refused by the random texts, the hand-built texts or the real files,
+  most by all three, once the random vocabulary held the shape (the export run's give-back, the
+  4,000-unit template list and the short texts without `_ ( ) #` were added for it).
   Two planted changes were refused by nothing and cannot be: the trailing pass resuming one unit
   later (the unit there is always `{`, `;`, `=`, `:`, `-` or a keyword's first letter, never the `)`
   a candidate starts at), and a span pass masking afresh instead of taking the memo's mask (the two
@@ -1603,9 +1600,8 @@ then `:column`, then `:column:k`, against every id of the walker's and of the me
   which now also keeps every namespace's `{` (`namespaceBraces`) and the named ones' intervals; the
   pass moves their offsets to units (an increasing map that keeps every comparison the intervals
   make) and builds `atNamespaceScope`'s intervals from the closes, as the reference does lazily.
-  `positionOf` reads the line starts of the text the hook wrote at offsets of the text as written:
-  where a dialect's blank of a line feed changes the length (CUDA's `__launch_bounds__`, a Metal
-  attribute), the reference's positions are read on the shifted lines, and so are the port's.
+  `positionOf` reads the line starts of the text the hook wrote at offsets of the text as written.
+  Multiline CUDA and Metal annotations leave those positions unchanged.
 - **The patterns**: the `operator` pattern of `qualifiedCallableAt` is tried alternative by alternative
   at the unit after its spaces; the third, `[^\s\w(]+`, gives nothing back (a shorter run leaves a unit
   of its class next, which is neither a space nor `(`), and takes a `[` the second cannot (`[]=`).
@@ -1657,9 +1653,10 @@ Clang's AST headers, Boost.Optional, Boost.Variant2 and {fmt}.
 - **Random-token texts** from the pass's vocabulary (every shape the brief names and each pattern's
   whole shape: continuations with CR and a lone CR, U+2028 before a `#define`, the attribute macro
   whose group no space follows, `operator` in each of its forms, raw strings with delimiters of 16
-  and 17 units, a pair outside the BMP in an argument, a CUDA or Metal text whose hook changes the
-  length, redefinitions and `#undef`s, invocations in every scope; under C++, CUDA, Metal, header and
-  `.mm` paths): two seeds of 60,000, 71,399 of them all ASCII; 21,197 mint (41,146 methods); 0
+  and 17 units, a pair outside the BMP in an argument, a CUDA or Metal text whose hook changed the
+  length at the time of the measurement, redefinitions and `#undef`s, invocations in every scope;
+  under C++, CUDA, Metal, header and `.mm` paths): two seeds of 60,000, 71,399 of them all ASCII;
+  21,197 mint (41,146 methods); 0
   differences in every function alone (`qualifiedCallableAt` and `bodyOpenAfter` also at every offset of the bodies and expansions of one text in twenty); 30,000
   of them through `extractFromSource` against `CODEGRAPH_KERNEL=0`, 0 differences (17,991 minted by
   the kernel, the rest deferred or minting nothing).
@@ -1830,11 +1827,9 @@ Clang's AST headers, Boost.Optional, Boost.Variant2 and {fmt}.
    function alone with the state the composition hands it, and with a state that differs from a
    fresh one (the tests can set the reference's own through the appended line). A hit across two
    files is the reference's order dependence and is not reproduced.
-17. **"Every rewrite keeps the length" is a claim about the composition, not the passes**: C++'s
-   passes each keep it, and the composition does not (a dialect's blank of a line feed shifts the
-   lines a later pass pairs by index). Check the composition's output length on random texts per
-   path, and search for a text whose output is not well-formed UTF-16 by the route the length
-   change opens before deciding there is none.
+17. **Check the length of the complete rewrite.** Replacing a line feed with a space once shifted
+   the lines C++ paired by index when restoring directives, even though the replacement kept the
+   same length. Check line endings, output length and well-formed UTF-16 on random texts per path.
 18. **A path read by the hook** is the reference's string operation on it: compute in Node what
    `toLowerCase()` does to every code point before comparing as ASCII.
 19. **Tests that watch the kernel's entry points**: once a language is listed, its files reach

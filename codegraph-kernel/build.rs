@@ -163,14 +163,18 @@ fn main() {
     // Swift grammar — vendored C (fifth vendored-grammar-C language): the
     // crates.io tree-sitter-swift 0.7.4 tarball's src/ (#3212), the same
     // sources the vendored wasm is built from (swift checklist §Grammar prep),
-    // with docs/grammars/tree-sitter-swift.patch applied to scanner.c: its
+    // with docs/grammars/tree-sitter-swift.patch applied. To scanner.c: its
     // out-of-memory report uses stdio, which a wasm parser lacks, and it
     // carries upstream's 0c5444e4 (in no release yet): a directive word at
     // the end of the input or before a NUL made the scanner read past the end
-    // of the word's string; both are built from one scanner. (0.7.4 also carries
+    // of the word's string; both are built from one scanner. And to two rules
+    // of grammar.json, from which parser.c is generated: a backslash before a
+    // carriage return is an escape, as one before a line feed is, and a regex
+    // literal over several lines may open before one too. (0.7.4 also carries
     // the `1ULL << FAKE_TRY_BANG` fix the previous patch added for MSVC's
     // `try!`.)
     //   parser.c  1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08
+    //   parser.c  88317a165007d85b979fa6856ca10696872fc6a9b891b894c5adc01ac8d64f4f (generated from the patched grammar.json)
     //   scanner.c b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1
     //   scanner.c c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5 (patched)
     // Flags crib the tarball's own bindings/rust/build.rs (c11). parser.c is
@@ -188,19 +192,23 @@ fn main() {
     println!("cargo:rerun-if-changed=grammars/swift");
 
     // Ruby grammar — vendored C. The crates.io tree-sitter-ruby 0.23.1
-    // tarball's src/ (tag v0.23.1, 71bd32fb76), with scanner.c taken from
+    // tarball's src/ (tag v0.23.1, 71bd32fb76), with scanner.c based on
     // upstream commit ad907a69da0c8a4f7a943a7fe012712208da6dee ("scanner: fix
     // heredoc serialization buffer overflows", in no release yet): 0.23.1
     // stores an open heredoc's word length in one byte, so a word of 256
     // characters or more fails the scanner's assertion when its state is
-    // restored, and the process aborts. The patch is
+    // restored, and the process aborts. Local changes match Unicode end words
+    // and read nested heredocs before the enclosing body resumes. Plain quoted
+    // markers preserve leading whitespace. Literal hashes do not hide the
+    // following interpolation. The patch is
     // docs/grammars/tree-sitter-ruby.patch, and
     // src/extraction/wasm/tree-sitter-ruby.wasm is built from the same files
     // (docs/grammars/tree-sitter-ruby.md). parser.c and tree_sitter/ are the
     // tarball's, unchanged (ABI 14):
     //   parser.c  4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15
     //   scanner.c e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58 (0.23.1's)
-    //   scanner.c 88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d (ad907a69's, as vendored)
+    //   scanner.c 88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d (ad907a69's)
+    //   scanner.c eb3994010f2cd283059880bdcb8f70099a9852b180f187fdc3148d5dfbadd75c (as vendored)
     // Flags crib the tarball's own bindings/rust/build.rs (c11,
     // -Wno-unused-value). parser.c is ~15 MB.
     let mut ruby = c_build();

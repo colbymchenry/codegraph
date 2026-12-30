@@ -27,6 +27,7 @@ import '../compile-cache';
 import { parentPort } from 'worker_threads';
 import { QueryBuilder } from '../db/queries';
 import { createDatabase, SqliteDatabase } from '../db/sqlite-adapter';
+import { leaveWalForFastInit } from '../db/fast-init';
 import { finalizeStoreBundle, type KernelStoreBundle, type StoreBundle } from './store-writer';
 import { decodeExtractBuffers } from './kernel/decode';
 import { collectBeforeExit } from '../worker-teardown';
@@ -83,12 +84,10 @@ port.on('message', (msg: InMessage) => {
         // durability trade the main connection applies for fresh builds.
         db.pragma('busy_timeout = 5000');
         db.pragma('foreign_keys = ON');
-        if (msg.fastInit) {
-          db.pragma('journal_mode = MEMORY');
-          db.pragma('synchronous = OFF');
-        } else {
-          db.pragma('synchronous = NORMAL');
-        }
+        // Refused if the file is back in WAL since the main connection left it:
+        // this connection then writes through the WAL like any other.
+        if (msg.fastInit) leaveWalForFastInit(db);
+        else db.pragma('synchronous = NORMAL');
         db.pragma('cache_size = -64000');
         db.pragma('temp_store = MEMORY');
         queries = new QueryBuilder(db);

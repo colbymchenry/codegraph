@@ -486,6 +486,56 @@ type LockHolder =
   | { state: 'held'; pid?: number }
   | { state: 'stale' };
 
+/** Best-effort release, retrying one transient unlink refusal after checking ownership again. */
+export function releaseOwnedFileSync(filePath: string, isOwned: () => boolean): void {
+  try {
+    if (!isOwned()) return;
+    try {
+      fs.unlinkSync(filePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if ((code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') && isOwned()) {
+        fs.unlinkSync(filePath);
+      }
+    }
+  } catch { /* best-effort */ }
+}
+
+/**
+ * Publish a complete lock record with hard links. Returns undefined when the
+ * caller must fall back to exclusive creation, or false when the slot is held.
+ */
+export function linkLockFile(filePath: string, staged: string, text: string, mode?: number): boolean | undefined {
+  let created: fs.BigIntStats | undefined;
+  const ownsStaged = (): boolean => {
+    const entry = fs.lstatSync(staged, { bigint: true, throwIfNoEntry: false });
+    return !!created && !!entry && entry.dev === created.dev && entry.ino === created.ino &&
+      entry.birthtimeNs === created.birthtimeNs;
+  };
+
+  try {
+    const fd = fs.openSync(staged, 'wx', mode);
+    try {
+      created = fs.fstatSync(fd, { bigint: true });
+      fs.writeFileSync(fd, text);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (!ownsStaged()) return undefined;
+    try {
+      fs.linkSync(staged, filePath);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    }
+  } catch {
+    // A staging name collision or unavailable hard links needs no staging file.
+  } finally {
+    if (created) releaseOwnedFileSync(staged, ownsStaged);
+  }
+  return undefined;
+}
+
 /**
  * Cross-process file lock using a lock file with PID tracking.
  *
@@ -496,7 +546,7 @@ export class FileLock {
   private lockPath: string;
   private held = false;
 
-  constructor(lockPath: string) {
+  constructor(lockPath: string, private readonly ownerTag?: string) {
     this.lockPath = lockPath;
   }
 
@@ -567,20 +617,12 @@ export class FileLock {
    * EMPTY_LOCK_GRACE_MS). False when the lock already exists.
    */
   private create(): boolean {
-    const pid = String(process.pid);
+    const record = this.ownerRecord();
     const tmp = `${this.lockPath}.${process.pid}.${threadId}.tmp`;
+    const linked = linkLockFile(this.lockPath, tmp, record);
+    if (linked !== undefined) return linked;
     try {
-      fs.writeFileSync(tmp, pid);
-      fs.linkSync(tmp, this.lockPath);
-      return true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
-      // No hard links here (or no private file): create in place instead.
-    } finally {
-      try { fs.unlinkSync(tmp); } catch { /* never written */ }
-    }
-    try {
-      fs.writeFileSync(this.lockPath, pid, { flag: 'wx' });
+      fs.writeFileSync(this.lockPath, record, { flag: 'wx' });
       return true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
@@ -591,7 +633,7 @@ export class FileLock {
   private readHolder(): LockHolder {
     let content: string;
     try {
-      content = readRegularFileSync(this.lockPath, 'utf-8').trim();
+      content = readRegularFileSync(this.lockPath, 'utf-8', 4096).trim();
     } catch (err) {
       // Unreadable (or no regular file: a FIFO would park the read) is not proof
       // the holder is gone: leave it to `codegraph unlock`.
@@ -607,9 +649,9 @@ export class FileLock {
       return age < EMPTY_LOCK_GRACE_MS ? { state: 'held' } : { state: 'stale' };
     }
     const pid = parseInt(content, 10);
-    // Malformed: no process owns it.
-    if (!(pid > 0)) return { state: 'stale' };
-    return this.isProcessAlive(pid) ? { state: 'held', pid } : { state: 'stale' };
+    // A process ID must fit the signed 32-bit range accepted by process.kill.
+    if (!(pid > 0 && pid <= 2_147_483_647)) return { state: 'stale' };
+    return this.mayBeAlive(pid) ? { state: 'held', pid } : { state: 'stale' };
   }
 
   /**
@@ -617,16 +659,37 @@ export class FileLock {
    */
   release(): void {
     if (!this.held) return;
-    try {
-      // Only remove if we still own it (check PID)
-      const content = readRegularFileSync(this.lockPath, 'utf-8').trim();
-      if (parseInt(content, 10) === process.pid) {
-        fs.unlinkSync(this.lockPath);
-      }
-    } catch {
-      // Lock file already gone - that's fine
-    }
+    releaseOwnedFileSync(this.lockPath, () => {
+      const content = readRegularFileSync(this.lockPath, 'utf-8', 4096).trim();
+      return parseInt(content, 10) === process.pid;
+    });
     this.held = false;
+  }
+
+  private ownerRecord(): string {
+    return this.ownerTag === undefined ? String(process.pid) : `${process.pid}:${this.ownerTag}`;
+  }
+
+  /** Clean up an exact tagged guard, including one left by a refused unlink. */
+  releaseTaggedGuard(): boolean {
+    if (this.ownerTag === undefined) return false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (readRegularFileSync(this.lockPath, 'utf8', 4096).trim() === this.ownerRecord()) {
+          fs.unlinkSync(this.lockPath);
+        }
+        this.held = false;
+        return true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          this.held = false;
+          return true;
+        }
+        if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') return false;
+      }
+    }
+    return false;
   }
 
   /**
@@ -653,16 +716,13 @@ export class FileLock {
     }
   }
 
-  /**
-   * Check if a process is still running
-   */
-  private isProcessAlive(pid: number): boolean {
+  private mayBeAlive(pid: number): boolean {
     try {
       process.kill(pid, 0);
       return true;
     } catch (err) {
-      // EPERM: it exists but is not ours to signal (another user's, or elevated on Windows).
-      return (err as NodeJS.ErrnoException).code === 'EPERM';
+      // Only ESRCH confirms the owner is gone. Keep the lock on EPERM or any inconclusive error.
+      return (err as NodeJS.ErrnoException | undefined)?.code !== 'ESRCH';
     }
   }
 }

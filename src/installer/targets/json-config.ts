@@ -17,7 +17,8 @@
 import * as fs from 'fs';
 import { applyEdits, modify, parse, type ParseError } from 'jsonc-parser';
 import type { WriteResult } from './types';
-import { atomicWriteFileSync, backupUnparseableJson, removeFileUnlessLinked } from './shared';
+import { assertUniquePath, assertUniqueServerSettings, containsServerPath, fillServerDefaults, hasRemoteTransport, removeEmptyObject, removeInPlace, setInPlace, withoutStrayComma } from './in-place-config';
+import { atomicWriteFileSync, backupUnparseableJson, ConfigNotEditableError, jsonDeepEqual, mcpServersForWrite, readJsonFileSnapshotForWrite, removeFileUnlessLinked, sameConfigDestination } from './shared';
 
 type FileResult = WriteResult['files'][number];
 type Edit = (text: string) => string;
@@ -52,19 +53,21 @@ export function editJson(
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const indent = /^([ \t]+)\S/m.exec(text)?.[1] ?? '  ';
   const insertSpaces = !indent.startsWith('\t');
-  return applyEdits(text, modify(text, jsonPath, value, {
+  const edited = applyEdits(text, modify(text, jsonPath, value, {
     ...options,
     formattingOptions: { tabSize: insertSpaces ? indent.length : 1, insertSpaces, eol },
   }));
+  return value === undefined ? withoutStrayComma(text, edited) : edited;
 }
 
 /**
  * Whether `file` defines CodeGraph's server. Read-only and quiet: `detect()`
  * runs this for every agent on every install (#1870).
  */
-export function hasCodegraphServer(file: string): boolean {
+export function hasCodegraphServer(file: string, strict = false): boolean {
   try {
-    return !!parseConfig(fs.readFileSync(file, 'utf-8')).config.mcpServers?.codegraph;
+    const text = fs.readFileSync(file, 'utf-8');
+    return (strict ? isStrictObject(text) : parseConfig(text).valid) && containsServerPath(text, SERVER_PATH);
   } catch {
     return false;
   }
@@ -83,6 +86,7 @@ export function upsertCodegraphServer(
   const existed = fs.existsSync(file);
   const before = existed ? fs.readFileSync(file, 'utf-8') : '';
   const { config, valid } = parseConfig(before);
+  assertUniquePath(file, before, SERVER_PATH);
   const servers: unknown = config.mcpServers;
   if (servers !== undefined && !isObject(servers)) {
     throw new Error(
@@ -93,14 +97,7 @@ export function upsertCodegraphServer(
   if (!valid) backupUnparseableJson(file);
 
   let text = valid && before.trim() !== '' ? before : '{\n}\n';
-  const current: unknown = servers?.codegraph;
-  if (isObject(current)) {
-    for (const [key, value] of Object.entries(entry)) {
-      if (!(key in current)) text = editJson(text, [...SERVER_PATH, key], value);
-    }
-  } else {
-    text = editJson(text, SERVER_PATH, entry);
-  }
+  text = fillServerDefaults(file, text, SERVER_PATH, servers?.codegraph, entry);
   text = alsoEdit(text);
 
   if (text === before) return { path: file, action: 'unchanged' };
@@ -121,11 +118,11 @@ export function removeCodegraphServer(file: string, alsoEdit: Edit = noEdit): Fi
   const { config, valid } = parseConfig(before);
   if (!valid) return { path: file, action: 'not-found' };
 
+  assertUniquePath(file, before, SERVER_PATH, true);
   let text = before;
   const servers: unknown = config.mcpServers;
-  if (isObject(servers) && 'codegraph' in servers) {
-    text = editJson(text, SERVER_PATH, undefined);
-    if (Object.keys(servers).length === 1) text = editJson(text, ['mcpServers'], undefined);
+  if (isObject(servers) && Object.hasOwn(servers, 'codegraph')) {
+    text = removeEmptyObject(removeInPlace(text, SERVER_PATH), ['mcpServers']);
   }
   text = alsoEdit(text);
 
@@ -133,4 +130,89 @@ export function removeCodegraphServer(file: string, alsoEdit: Edit = noEdit): Fi
   if (/^\s*\{\s*\}\s*$/.test(text)) removeFileUnlessLinked(file, '{}\n');
   else atomicWriteFileSync(file, text);
   return { path: file, action: 'removed' };
+}
+
+/** The older JSON clients back up malformed configs or server lists before repairing them. */
+export function upsertStrictCodegraphServer(
+  file: string,
+  entry: Record<string, unknown>,
+  knownDefaults: (current: Record<string, unknown>) => Record<string, unknown> = () => ({}),
+  legacyFile?: string,
+): FileResult {
+  const { bytes, data } = readJsonFileSnapshotForWrite(file);
+  const before = bytes?.toString('utf-8');
+  let text = before ?? '{}\n';
+  assertUniquePath(file, text, SERVER_PATH);
+  const servers: unknown = data.mcpServers;
+  const current: unknown = isObject(servers) ? servers.codegraph : undefined;
+  const legacy = legacyFile && !sameConfigDestination(file, legacyFile) && readLegacyServer(legacyFile);
+  if (legacy) {
+    const remote = hasRemoteTransport(legacy);
+    if (isObject(current) && Object.keys(current).length > 0) {
+      if (hasRemoteTransport(current) !== remote) {
+        throw new ConfigNotEditableError(file, 'has incompatible transports in its old and current CodeGraph servers');
+      }
+      for (const [key, value] of Object.entries(legacy)) {
+        assertUniquePath(file, text, [...SERVER_PATH, key]);
+        const present = Object.hasOwn(current, key);
+        if (present ? !jsonDeepEqual(current[key], value) : remote) {
+          throw new ConfigNotEditableError(file, `has conflicting "${key}" settings in its old and current CodeGraph servers`);
+        }
+      }
+    }
+    entry = remote ? legacy : { ...entry, ...legacy };
+  }
+  if (!isStrictObject(text)) {
+    backupUnparseableJson(file, bytes);
+    text = '{}\n';
+  }
+  if (servers !== undefined && !isObject(servers)) {
+    mcpServersForWrite(data, file);
+    text = setInPlace(text, ['mcpServers'], { codegraph: entry });
+  } else {
+    text = fillServerDefaults(file, text, SERVER_PATH, current, entry, isObject(current) ? knownDefaults(current) : {});
+  }
+  if (text === before) return { path: file, action: 'unchanged' };
+  atomicWriteFileSync(file, text);
+  return { path: file, action: before === undefined ? 'created' : 'updated' };
+}
+
+function readLegacyServer(file: string): Record<string, unknown> | undefined {
+  const { bytes, data } = readJsonFileSnapshotForWrite(file);
+  if (!bytes) return undefined;
+  const text = bytes.toString('utf-8');
+  assertUniquePath(file, text, SERVER_PATH);
+  const legacy: unknown = data.mcpServers?.codegraph;
+  if (legacy === undefined) return undefined;
+  if (!isObject(legacy)) throw new ConfigNotEditableError(file, 'has an old CodeGraph server that is not an object');
+  assertUniqueServerSettings(file, text, SERVER_PATH);
+  return legacy;
+}
+
+/** Validate the secondary path before uninstall edits the primary file. */
+export function preflightStrictServerRemoval(file: string): void {
+  const { bytes } = readJsonFileSnapshotForWrite(file);
+  if (bytes) assertUniquePath(file, bytes.toString('utf-8'), SERVER_PATH, true);
+}
+
+export function removeStrictCodegraphServer(file: string, deleteEmptyFile = false): FileResult {
+  let before: string;
+  try { before = fs.readFileSync(file, 'utf-8'); }
+  catch { return { path: file, action: 'not-found' }; }
+  if (!isStrictObject(before)) return { path: file, action: 'not-found' };
+  assertUniquePath(file, before, SERVER_PATH, true);
+  const withoutServer = removeInPlace(before, SERVER_PATH);
+  if (withoutServer === before) return { path: file, action: 'not-found' };
+  const text = removeEmptyObject(withoutServer, ['mcpServers']);
+  if (deleteEmptyFile && /^\s*\{\s*\}\s*$/.test(text)) {
+    if (!removeFileUnlessLinked(file, '{}\n')) return { path: file, action: 'kept' };
+  } else {
+    atomicWriteFileSync(file, text);
+  }
+  return { path: file, action: 'removed' };
+}
+
+function isStrictObject(text: string): boolean {
+  try { return isObject(JSON.parse(text)); }
+  catch { return false; }
 }

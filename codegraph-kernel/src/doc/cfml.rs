@@ -35,6 +35,7 @@ use super::parts::read_part;
 use super::text::{is_word, trim, Text};
 use super::values::{End, JVal, Result as Values, VEdge, VError, VNode, VRef};
 use crate::buffers::{edge_kind_index, node_kind_index, BoolFlags, FLAG_IS_EXPORTED, NONE, REF_LANG_FILE};
+use crate::cfscript::interpolation_ranges;
 use crate::ids::{self, NodeIdAllocator};
 
 /// Re-parses of a tag file at most (`MAX_SCRIPT_REPARSES`).
@@ -366,6 +367,7 @@ struct Walk<'a> {
     /// The first row of each node id (`this.nodes.find((n) => n.id === id)`).
     first_row: HashMap<String, u32>,
     exprs: Vec<TagExpr>,
+    tag_name_exprs: Vec<TagExpr>,
     /// Blanked `<cfscript>` bodies by where they end: their start and row.
     blanked: HashMap<usize, (usize, usize)>,
     /// The text the tag grammar parses next.
@@ -391,6 +393,7 @@ impl<'a> Walk<'a> {
             ids: NodeIdAllocator::default(),
             first_row: HashMap::new(),
             exprs: Vec::new(),
+            tag_name_exprs: Vec::new(),
             blanked: HashMap::new(),
             tag_text,
             reparses: 0,
@@ -494,6 +497,7 @@ impl<'a> Walk<'a> {
         self.ids = NodeIdAllocator::default();
         self.first_row.clear();
         self.exprs.clear();
+        self.tag_name_exprs.clear();
         self.overrun.clear();
     }
 
@@ -623,7 +627,7 @@ impl<'a> Walk<'a> {
                 i = self.extract_component(&children, i, root_type, file_row)? + 1;
                 continue;
             }
-            self.visit_tag(child, root_type, file_row, None, true, 0)?;
+            self.visit_tag(child, root_type, file_row, None, true, 0, false)?;
             i += 1;
         }
         Ok(())
@@ -648,13 +652,14 @@ impl<'a> Walk<'a> {
         let class_name: Option<Rc<str>> = (!name.is_empty()).then(|| Rc::from(name.as_str()));
         let mut last = at;
         let mut j = at + 1;
+        let hash_context = self.output_enabled(open);
         while j < siblings.len() {
             let sibling = siblings[j];
             if sibling.kind() == "cf_component_close_tag" {
                 last = j;
                 break;
             }
-            self.visit_tag(sibling, parent_type, class_row, class_name.clone(), true, 0)?;
+            self.visit_tag(sibling, parent_type, class_row, class_name.clone(), true, 0, hash_context)?;
             last = j;
             j += 1;
         }
@@ -663,7 +668,7 @@ impl<'a> Walk<'a> {
     }
 
     /// `extractInterfaceTag`.
-    fn extract_interface_tag(&mut self, tag: ts::Node, container: u32, depth: usize) -> Result<(), String> {
+    fn extract_interface_tag(&mut self, tag: ts::Node, container: u32, depth: usize, hash_context: bool) -> Result<(), String> {
         let start_tag = self.cf_start_tag(tag).unwrap_or(tag);
         let name = self.tag_attr(start_tag, "name").unwrap_or_else(|| self.component_name.clone());
         let line = row(tag) + 1;
@@ -675,7 +680,7 @@ impl<'a> Walk<'a> {
         let extends = self.tag_attr(start_tag, "extends");
         self.push_inheritance_refs(interface_row, extends, self.k.extends, start_tag);
         let class_name: Option<Rc<str>> = (!name.is_empty()).then(|| Rc::from(name.as_str()));
-        self.delegate_nested_tags(tag, interface_row, class_name, true, depth)
+        self.delegate_nested_tags(tag, interface_row, class_name, true, depth, hash_context)
     }
 
     /// `pushInheritanceRefs`: one reference per name of a comma-separated list.
@@ -692,7 +697,7 @@ impl<'a> Walk<'a> {
     }
 
     /// `extractFunctionTag`.
-    fn extract_function_tag(&mut self, tag: ts::Node, method: bool, container: u32, class_name: Option<Rc<str>>, depth: usize) -> Result<(), String> {
+    fn extract_function_tag(&mut self, tag: ts::Node, method: bool, container: u32, class_name: Option<Rc<str>>, depth: usize, hash_context: bool) -> Result<(), String> {
         let Some(name) = self.tag_attr(tag, "name").filter(|s| !s.is_empty()) else { return Ok(()) };
         let (kind, kind_name) = if method { (self.k.method, "method") } else { (self.k.function, "function") };
         let line = row(tag) + 1;
@@ -713,11 +718,11 @@ impl<'a> Walk<'a> {
         node.return_type = self.tag_attr(tag, "returntype");
         let fn_row = self.push_node(node);
         self.contains(container, fn_row);
-        self.delegate_nested_tags(tag, fn_row, None, false, depth)
+        self.delegate_nested_tags(tag, fn_row, None, false, depth, hash_context || self.output_enabled(tag))
     }
 
     /// `visitTag`.
-    fn visit_tag(&mut self, node: ts::Node, parent_type: &str, container: u32, class_name: Option<Rc<str>>, decl_scope: bool, depth: usize) -> Result<(), String> {
+    fn visit_tag(&mut self, node: ts::Node, parent_type: &str, container: u32, class_name: Option<Rc<str>>, decl_scope: bool, depth: usize, mut hash_context: bool) -> Result<(), String> {
         if crate::stack::exhausted() {
             // The stack guard defers the document when the walk returns.
             return Ok(());
@@ -727,11 +732,12 @@ impl<'a> Walk<'a> {
         }
         let kind = node.kind();
         match kind {
+            "cf_output_tag" => hash_context = true,
             "cf_script_tag" => return self.delegate_script_tag(node, container, class_name.as_deref()),
             "cf_query_tag" => self.delegate_query_tag(node, container)?,
             "cf_function_tag" => {
                 if decl_scope {
-                    self.extract_function_tag(node, class_name.is_some(), container, class_name, depth)?;
+                    self.extract_function_tag(node, class_name.is_some(), container, class_name, depth, hash_context)?;
                 }
                 return Ok(());
             }
@@ -742,7 +748,10 @@ impl<'a> Walk<'a> {
             }
             "cf_tag" => {
                 if decl_scope && class_name.is_none() && self.cf_tag_name_is(node, "interface") {
-                    return self.extract_interface_tag(node, container, depth);
+                    return self.extract_interface_tag(node, container, depth, hash_context);
+                }
+                if self.cf_tag_name_is(node, "mail") || self.cf_tag_name_is(node, "objectcache") {
+                    hash_context = true;
                 }
                 if self.cf_tag_name_is(node, "loop") {
                     let start = self.cf_start_tag(node).unwrap_or(node);
@@ -751,6 +760,18 @@ impl<'a> Walk<'a> {
                     }
                 }
             }
+            "tag_name" => {
+                if !matches!(parent_type, "start_tag" | "self_closing_tag" | "end_tag") {
+                    return Ok(());
+                }
+                if node.named_child_count() > 0 {
+                    return self.delegate_nested_tags(node, container, class_name, decl_scope, depth, hash_context);
+                }
+                if hash_context {
+                    self.add_tag_name_expressions(node, container, None);
+                }
+                return Ok(());
+            }
             _ => {
                 if TAG_EXPRESSION_PARENTS.contains(&parent_type) && TAG_EXPRESSION_TYPES.contains(&kind) {
                     self.add_tag_expression(node, container);
@@ -758,14 +779,92 @@ impl<'a> Walk<'a> {
                 }
             }
         }
-        self.delegate_nested_tags(node, container, class_name, decl_scope && kind != "ERROR", depth)
+        self.delegate_nested_tags(node, container, class_name, decl_scope && kind != "ERROR", depth, hash_context)
     }
 
     /// `delegateNestedTags`.
-    fn delegate_nested_tags(&mut self, node: ts::Node, container: u32, class_name: Option<Rc<str>>, decl_scope: bool, depth: usize) -> Result<(), String> {
+    fn delegate_nested_tags(&mut self, node: ts::Node, container: u32, class_name: Option<Rc<str>>, decl_scope: bool, depth: usize, hash_context: bool) -> Result<(), String> {
         let parent_type = node.kind();
         for child in named(node) {
-            self.visit_tag(child, parent_type, container, class_name.clone(), decl_scope, depth + 1)?;
+            if child.kind() == "end_tag" {
+                if parent_type != "element" {
+                    continue;
+                }
+                let Some(close) = child.named_child(0).filter(|n| n.kind() == "tag_name") else { continue };
+                // A parsed hash_expression survives recovery even if the output setting did not.
+                let opaque = close.named_child_count() == 0;
+                let text = &self.text.units()[si(close)..ei(close)];
+                if opaque && (!hash_context || !text.contains(&(b'#' as u16))) {
+                    continue;
+                }
+                let Some(open) = node.named_child(0).and_then(|tag| tag.named_child(0)) else { continue };
+                if &self.text.units()[si(open)..ei(open)] == text {
+                    continue;
+                }
+                if opaque {
+                    self.add_tag_name_expressions(close, container, Some(open));
+                    continue;
+                }
+            }
+            self.visit_tag(child, parent_type, container, class_name.clone(), decl_scope, depth + 1, hash_context)?;
+        }
+        Ok(())
+    }
+
+    /// `addTagNameExpressions`: compare each expression exactly even when HTML paired the names ignoring case.
+    fn add_tag_name_expressions(&mut self, node: ts::Node, container: u32, open: Option<ts::Node>) {
+        let start = si(node);
+        let text = &self.text.units()[start..ei(node)];
+        if open.is_none() && !text.contains(&(b'#' as u16)) {
+            return;
+        }
+        let opening = open.map(|n| &self.text.units()[si(n)..ei(n)]).unwrap_or_default();
+        let mut previous = interpolation_ranges(opening);
+        for span in interpolation_ranges(text) {
+            if previous.next().is_some_and(|pair| opening[pair] == text[span.clone()]) {
+                continue;
+            }
+            self.tag_name_exprs.push(TagExpr {
+                start: start + span.start,
+                end: start + span.end,
+                row: row(node),
+                column: col(node) + span.start,
+                text_column: 0,
+                scope: container,
+            });
+        }
+    }
+
+    /// Opaque names have no expression tree. Validate all of them in one
+    /// parse before a dangling operator can consume a structural tag.
+    fn validate_tag_name_expressions(&mut self) -> Result<(), String> {
+        if self.tag_name_exprs.is_empty() {
+            return Ok(());
+        }
+        let mut synth = Vec::new();
+        let mut candidates = HashMap::new();
+        for expr in self.tag_name_exprs.drain(..) {
+            candidates.insert(synth.len(), expr);
+            synth.push(b'(' as u16);
+            synth.extend_from_slice(&self.text.units()[expr.start..expr.end]);
+            synth.extend(b");\n".map(u16::from));
+        }
+        if self.script_parser.is_none() {
+            self.script_parser = Some(parser_for("cfscript")?);
+        }
+        let parser = self.script_parser.as_mut().expect("made above");
+        let tree = parse_units(parser, &synth, "tag name expressions")?;
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if !node.has_error() && matches!(node.kind(), "parenthesized_expression" | "arguments") {
+                if let Some(&expr) = candidates.get(&si(node)) {
+                    if ei(node) - si(node) == expr.end - expr.start + 2 {
+                        self.exprs.push(expr);
+                        continue;
+                    }
+                }
+            }
+            pending.extend(named(node));
         }
         Ok(())
     }
@@ -782,6 +881,7 @@ impl<'a> Walk<'a> {
     /// its own line and ended with `;`, read as one cfscript part, and each
     /// reference handed back to its expression's scope.
     fn extract_tag_expressions(&mut self) -> Result<(), String> {
+        self.validate_tag_name_expressions()?;
         if self.exprs.is_empty() {
             return Ok(());
         }
@@ -1038,6 +1138,29 @@ impl<'a> Walk<'a> {
 
     /// `tagAttrValueNode`.
     fn tag_attr_value<'t>(&self, tag: ts::Node<'t>, name: &str, whole_value: bool) -> Attr<'t> {
+        let wrapper = match self.tag_attr_value_wrapper(tag, name) {
+            Attr::Value(wrapper) => wrapper,
+            other => return other,
+        };
+        if whole_value && wrapper.named_child_count() != 1 {
+            return Attr::Null;
+        }
+        first_named(wrapper, &["attribute_value"]).map_or(Attr::Null, Attr::Value)
+    }
+
+    /// Literal output values that enable interpolation in a component or function body.
+    fn output_enabled(&self, tag: ts::Node) -> bool {
+        let Attr::Value(wrapper) = self.tag_attr_value_wrapper(tag, "output") else { return false };
+        let text = self.text.string(si(wrapper), ei(wrapper));
+        let text = match text.as_bytes().first() {
+            Some(b'\'' | b'"') if text.len() > 1 && text.as_bytes().first() == text.as_bytes().last() => &text[1..text.len() - 1],
+            _ => text.as_str(),
+        };
+        let positive = !text.is_empty() && text.len() <= 7 && text.bytes().all(|b| b.is_ascii_digit()) && text.bytes().any(|b| b != b'0');
+        positive || ["true", "yes", "#true#"].iter().any(|value| text.eq_ignore_ascii_case(value))
+    }
+
+    fn tag_attr_value_wrapper<'t>(&self, tag: ts::Node<'t>, name: &str) -> Attr<'t> {
         let mut attrs = Vec::new();
         for child in named(tag) {
             match child.kind() {
@@ -1052,14 +1175,8 @@ impl<'a> Walk<'a> {
             if !eq_ascii_ci(&self.text.units()[a..b], name) {
                 continue;
             }
-            let wrapper = first_named(attr, &["quoted_cf_attribute_value", "cf_attribute_value"]);
-            if whole_value && wrapper.map(|w| w.named_child_count()) != Some(1) {
-                return Attr::Null;
-            }
-            return match wrapper.and_then(|w| first_named(w, &["attribute_value"])) {
-                Some(v) => Attr::Value(v),
-                None => Attr::Null,
-            };
+            return first_named(attr, &["quoted_cf_attribute_value", "cf_attribute_value"])
+                .map_or(Attr::Null, Attr::Value);
         }
         Attr::Missing
     }

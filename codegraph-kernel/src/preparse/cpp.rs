@@ -32,14 +32,8 @@
 //! "changed" only when the content changed (it wrote a space or a keyword
 //! over a unit that was another), which is when the reference's `===` fails.
 //!
-//! **The length is not always kept.** Every pass keeps the text's length, but
-//! Metal's attribute pattern and CUDA's `__launch_bounds__` take a line feed
-//! with `\s*` and blank it, and `restoreDirectiveLines` then pairs the lines
-//! of `source` and of the blanked text by their index: a directive line of
-//! `source` written over a line it no longer faces makes the text longer or
-//! shorter; with a raw string in the file the restore then gives back the
-//! text as written. Nothing here assumes a length; the caller scales the
-//! parse budget by the text this writes.
+//! Metal and CUDA blanks preserve CR and LF. `restoreDirectiveLines` pairs
+//! lines by index, and raw strings are restored at their original offsets.
 
 use std::collections::HashMap;
 
@@ -389,15 +383,6 @@ fn directive_word<T: Unit>(v: &[T], a: usize, b: usize) -> Option<(usize, usize)
     (e > t).then_some((t, e))
 }
 
-/// Where `replace(/\/\/.*$/, '')` cuts the line `[a, b)`: at its first `//`
-/// with no line terminator after it (`.` stops at one, and `$` without `m`
-/// is the end of the line's text), which is the first `//` after the line's
-/// last terminator (a lone `\r`, U+2028 or U+2029 inside it); `b` when none.
-fn line_comment_cut<T: Unit>(v: &[T], a: usize, b: usize) -> usize {
-    let after_lt = (a..b).rev().find(|&k| lt_at(v, k)).map_or(a, |k| k + 1);
-    find_ascii(&v[..b], after_lt, b"//").unwrap_or(b)
-}
-
 /// From a `/*` at `q`: the end of `\/\*.*?\*\/` (the first `*/` from
 /// `q + 2` with no line terminator before it), or `None` (a terminator or
 /// the end of `[.., b)` first).
@@ -416,7 +401,7 @@ fn block_comment_end<T: Unit>(v: &[T], q: usize, b: usize) -> Option<usize> {
 }
 
 /// `code(i)` of `flattenMidStatementConditionals`: the line `[a, b)` with its
-/// line comment cut (`replace(/\/\/.*$/, '')`), every `/*…*/` with no line
+/// line comment cut (`line_comment_cut`), every `/*…*/` with no line
 /// terminator inside removed (`replace(/\/\*.*?\*\//g, '')`: a match is
 /// looked for from each `/*`, and the scan resumes after it), trimmed.
 fn line_code<T: Unit>(v: &[T], a: usize, b: usize, out: &mut Vec<T>) {
@@ -438,7 +423,7 @@ fn line_code<T: Unit>(v: &[T], a: usize, b: usize, out: &mut Vec<T>) {
     out.drain(..x);
 }
 
-/// `/\/\*(?!.*\*\/)/.test(text.replace(/\/\/.*$/, ''))`: a `/*` in the line
+/// `/\/\*(?!.*\*\/)/.test(text.replace(LINE_COMMENT_RE, ''))`: a `/*` in the line
 /// (its line comment cut) whose `.*\*\/` finds no `*/` before a line
 /// terminator or the end.
 fn opens_block_comment<T: Unit>(v: &[T], a: usize, b: usize) -> bool {
@@ -496,8 +481,7 @@ fn statement_macro<T: Unit>(s: &[T]) -> bool {
 /// place, as the reference edits its array of lines (it reads only the line
 /// it is at, which it may blank afterwards; `lastCode` is a line it left as
 /// it was): whether it changed it. A blanked line keeps its `\r` and nothing
-/// else (`replace(/[^\r]/g, ' ')`). The comment strip of `code(i)` keeps the
-/// reference's fault: on a line that keeps a `\r`, `//.*$` strips nothing.
+/// else (`replace(/[^\r]/g, ' ')`).
 pub fn flatten_mid_statement_conditionals<T: Unit>(v: &mut [T]) -> bool {
     if find(v, 0, |c| c == 0x23).is_none() {
         return false;
@@ -2196,16 +2180,16 @@ fn metal_attribute_at<T: Unit>(v: &[T], p: usize) -> Option<usize> {
 }
 
 /// `blankMetalAttributes(source)` on the buffer: whether it changed it.
-/// Every unit of a match becomes a space, a line feed included (the
-/// pattern's `\s*` may take one). A failed start moves one unit on; the
-/// next match starts after a match's end, and nothing reads behind a start.
+/// Every unit of a match except CR and LF becomes a space.
+/// A failed start moves one unit on. The next match starts after a
+/// match's end, and nothing reads behind a start.
 pub fn blank_metal_attributes<T: Unit>(v: &mut [T]) -> bool {
     let mut changed = false;
     let mut i = 0;
     while let Some(p) = find_pair(v, i, b'[', b'[') {
         match metal_attribute_at(v, p) {
             Some(e) => {
-                blank_all(v, p, e);
+                blank_keep_crlf(v, p, e);
                 changed = true;
                 i = e;
             }
@@ -2434,7 +2418,9 @@ mod tests {
         ("rewrite_cpp_access_macros", "_:", "", "_:"),
         ("rewrite_cpp_access_macros", "x A_PUBLIC:", "", "x A_PUBLIC:"),
         ("flatten_mid_statement_conditionals", "int a = 1; // done\n#ifdef X\n a\n#else\n b\n#endif\n", "", "int a = 1; // done\n#ifdef X\n a\n#else\n b\n#endif\n"),
-        ("flatten_mid_statement_conditionals", "int a = 1; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n", "", "int a = 1; // done\r\n        \r\n a\r\n     \r\n  \r\n      \r\n"),
+        ("flatten_mid_statement_conditionals", "int a = 1; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n", "", "int a = 1; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n"),
+        ("flatten_mid_statement_conditionals", "a; // b/*.c\r\nx\r\n#if A\r\ny\r\n#endif\r\n", "", "a; // b/*.c\r\nx\r\n     \r\ny\r\n      \r\n"),
+        ("flatten_mid_statement_conditionals", "a; // b\r\r\n#if A\r\ny\r\n#endif\r\n", "", "a; // b\r\r\n     \r\ny\r\n      \r\n"),
         ("flatten_mid_statement_conditionals", "foo(a,\n#if A\n b,\n#else\n c,\n#endif\n d);\n", "", "foo(a,\n     \n b,\n     \n   \n      \n d);\n"),
         ("flatten_mid_statement_conditionals", "f()\n#if A \\\n && B\n x\n#elif C\n y\n#endif\n", "", "f()\n#if A \\\n && B\n x\n#elif C\n y\n#endif\n"),
         ("flatten_mid_statement_conditionals", "template <typename T>\n#if defined(X)\nconstexpr\n#endif\nauto get();\n", "", "template <typename T>\n              \nconstexpr\n      \nauto get();\n"),
@@ -2639,18 +2625,18 @@ mod tests {
         ("blank_metal_attributes", "float4 p [[position]];", "", "float4 p             ;"),
         ("blank_metal_attributes", "x [[buffer(0), raster_order_group(0)]]", "", "x                                     "),
         ("blank_metal_attributes", "a[[]{}()]", "", "a[[]{}()]"),
-        ("blank_metal_attributes", "x [[\nbuffer(0) ]]", "", "x                "),
+        ("blank_metal_attributes", "x [[\nbuffer(0) ]]", "", "x   \n            "),
         ("blank_metal_attributes", "x [[ a(\n) ]]", "", "x [[ a(\n) ]]"),
         ("blank_metal_attributes", "x [[a(b)(c)]]", "", "x [[a(b)(c)]]"),
         ("blank_metal_attributes", "x [[a , b ,]]", "", "x [[a , b ,]]"),
         ("blank_metal_attributes", "[[[a]]", "", "[     "),
-        ("blank_metal_attributes", "x [[a(\r)]]", "", "x         "),
+        ("blank_metal_attributes", "x [[a(\r)]]", "", "x     \r   "),
         ("blank_metal_attributes", "", "", ""),
-        ("pre_parse_cpp_source_wide", "__launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n", "a.cu", "                        k();\n#define AB 1\n#define AB 1\n#define LONGER 2\n#define LONGER 2\n"),
-        ("pre_parse_cpp_source_wide", "__global__ void __launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n", "a.h", "           void                         k();\n#define AB 1\n#define AB 1\n#define LONGER 2\n#define LONGER 2\n"),
-        ("pre_parse_cpp_source_wide", "struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\n", "a.metal", "struct V { float4 p              ;\n#define AB 1\n#define AB 1\n#define LONGER 2\n#define LONGER 2\n"),
-        ("pre_parse_cpp_source_wide", "struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\nauto r = R\"(x)\";\n", "a.metal", "struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\nauto r = R\"(x)\";\n"),
-        ("pre_parse_cpp_source_wide", "class FOO_API X {};\nint x; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n", "a.cpp", "class         X {};\nint x; // done\r\n        \r\n a\r\n     \r\n  \r\n      \r\n"),
+        ("pre_parse_cpp_source_wide", "__launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n", "a.cu", "                 \n      k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n"),
+        ("pre_parse_cpp_source_wide", "__global__ void __launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n", "a.h", "           void                  \n      k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n"),
+        ("pre_parse_cpp_source_wide", "struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\n", "a.metal", "struct V { float4 p   \n          ;\n#define AB 1\nint y;\n#define LONGER 2\n};\n"),
+        ("pre_parse_cpp_source_wide", "struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\nauto r = R\"(x)\";\n", "a.metal", "struct V { float4 p   \n          ;\n#define AB 1\nint y;\n#define LONGER 2\n};\nauto r = R\"(x)\";\n"),
+        ("pre_parse_cpp_source_wide", "class FOO_API X {};\nint x; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n", "a.cpp", "class         X {};\nint x; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n"),
         ("pre_parse_cpp_source_wide", "class FOO_API X {};\nint x; // done\n#ifdef X\n a\n#else\n b\n#endif\n", "a.cpp", "class         X {};\nint x; // done\n#ifdef X\n a\n#else\n b\n#endif\n"),
         ("pre_parse_cpp_source_wide", "x [[a]]", "A.METAL", "x      "),
         ("pre_parse_cpp_source_wide", "x [[a]]", "a.metalx", "x [[a]]"),
@@ -2783,8 +2769,8 @@ mod tests {
     }
 
     /// The hook on a text's bytes and on its units writes the same units;
-    /// the cheap test passes every text the hook changes; and outside the
-    /// dialects (whose blanks can take a line feed) the length is kept.
+    /// the cheap test passes every text the hook changes, and every
+    /// dialect keeps the length.
     #[test]
     fn bytes_and_units_write_the_same_text() {
         for (k, t) in ascii_texts().into_iter().enumerate() {
@@ -2798,9 +2784,7 @@ mod tests {
             if units != input {
                 assert!(may_change(path, &t), "{t:?}");
             }
-            if d == Dialect::None && !looks_like_cuda_source(t.as_bytes()) {
-                assert_eq!(units.len(), input.len(), "{t:?}");
-            }
+            assert_eq!(units.len(), input.len(), "{t:?}");
         }
     }
 
@@ -2825,23 +2809,23 @@ mod tests {
         }
     }
 
-    /// The dialects' blanks can take a line feed, and the directive restore
-    /// then pairs lines by their index: the text gets longer; with a raw
-    /// string in the file the restore gives the text as written. And the
-    /// line pairing can put a NUL of a raw literal over half of a pair, which
-    /// the kernel cannot hold.
     #[test]
-    fn length_changes_and_half_a_pair() {
+    fn multiline_annotations_keep_directives_and_raw_strings_aligned() {
         let cu = "__launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n";
-        let out = pre_parse("a.cu", cu).unwrap().unwrap();
-        assert_eq!(out, "                        k();\n#define AB 1\n#define AB 1\n#define LONGER 2\n#define LONGER 2\n");
-        assert_eq!(out.len(), cu.len() + 16);
         let metal = "struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\n";
-        assert_ne!(pre_parse("a.metal", metal).unwrap().unwrap().len(), metal.len());
-        assert_eq!(pre_parse("a.metal", &format!("{metal}auto r = R\"(x)\";\n")), Ok(None));
-        let ill = "__launch_bounds__\n(1) void k();\n#define X R\"()\"\nR\"(bbbb\u{1F600}\u{1F600})\" +\nint z;\n";
-        assert_eq!(pre_parse("a.cu", ill), Err(super::super::ILL_FORMED.to_string()));
-        assert_eq!(pre_parse("a.cpp", ill).map(|o| o.is_some()), Ok(false));
+        let pairs = "__launch_bounds__\n(1) void k();\n#define X R\"()\"\nR\"(bbbb\u{1F600}\u{1F600})\" +\nint z;\n";
+        for eol in ["\n", "\r\n"] {
+            let cu = cu.replace('\n', eol);
+            let metal = metal.replace('\n', eol);
+            let pairs = pairs.replace('\n', eol);
+            let raw = format!("{metal}auto r = R\"(x)\";{eol}");
+            let blanked = metal.replace("[[", "  ").replace("position]]", "          ");
+            assert_eq!(pre_parse("a.cu", &cu), Ok(Some(cu.replace("__launch_bounds__", "                 ").replace("(256)", "     "))));
+            assert_eq!(pre_parse("a.metal", &metal), Ok(Some(blanked.clone())));
+            assert_eq!(pre_parse("a.metal", &raw), Ok(Some(format!("{blanked}auto r = R\"(x)\";{eol}"))));
+            assert_eq!(pre_parse("a.cu", &pairs), Ok(Some(pairs.replace("__launch_bounds__", "                 ").replace("(1)", "   "))));
+            assert_eq!(pre_parse("a.cpp", &pairs), Ok(None));
+        }
     }
 
     /// A span pass takes the memo's mask when it holds one: a mask that

@@ -67,6 +67,59 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixes
 
 - Java, Kotlin and Scala packages named `coverage`, `dist`, `obj`, `out`, `target` or `vendor` are now indexed, as packages named `build` already were; before, Spring's `org.springframework.aop.target`, for example, was left out as build output.
+- ColdFusion caller searches now find functions used inside a query nested in another query’s SQL string.
+- ColdFusion callers now include calls inside SQL string interpolations and dynamic tag names.
+- CodeGraph now finds calls in Ruby heredocs when a literal `#` separates two interpolations.
+- CodeGraph now leaves the index locked when it can't tell whether another process is still writing to it.
+- Ruby heredocs with quoted markers that start with a space or tab now close correctly, so methods and calls after them are indexed.
+- Ruby files with heredocs opened inside another heredoc's interpolation now retain the methods and calls that follow them.
+- Ruby heredocs now close at the correct line when a quoted end marker contains Unicode or a body line adds text or whitespace after the marker.
+- Indexing Swift files now keeps declarations that follow interpolated or multiline raw strings with long `#` delimiters.
+- On macOS and Linux, Pascal modules with a missing declaration name keep literal backslashes from the filename in their indexed name.
+- The native engine preserves literal backslashes in Unix filenames when displaying file nodes.
+- The TypeScript fallback reader no longer loses calls and later declarations in deeply nested arrow functions assigned to variables.
+- The TypeScript fallback reader now retains calls and later declarations when parameter defaults contain deeply nested functions.
+- The fallback reader indexes deeply nested TypeScript and TSX declarations faster by reusing export checks.
+- Kotlin files with anonymous objects nested deeply in constructor arguments now index all the way to the end.
+- Deeply nested expressions at file scope no longer stop the fallback parser from indexing the rest of the file.
+- When functions share a line and the index records their full column ranges, Explore now shows dynamic calls under the correct function.
+- Explore no longer reports a dynamic call under the wrong function after its source file changes.
+- Liquid templates now follow the right sections and snippets after a theme marker appears or disappears, even when the template itself hasn’t changed.
+- A Python subclass with an explicitly imported base now uses functions imported directly into its class body ahead of inherited methods with the same name.
+- Shopify templates and section groups no longer link to the wrong theme when a folder has the name of a theme file.
+- Sync removes stale symbols and links when a directory replaces a source file at the same path.
+- `codegraph_node` and `codegraph_explore` no longer show the wrong symbol's code when an edit moves symbols without changing the file size or modification time.
+- When a TypeScript or JavaScript file becomes unreadable during sync after a path alias change, CodeGraph reports the file and keeps its last known links until it can read the file again.
+- Python class method calls follow explicitly imported base classes, so they no longer point to methods on unrelated classes with the same name.
+- Sync keeps JavaScript and TypeScript calls linked to their definitions when the calling file loses read access during an update, reports the affected file, and retries when access returns.
+- A restarting CodeGraph daemon keeps its writer lock if its launcher releases the lock at the same time.
+- Live updates can resume after a database write lock clears and catch up on edits made while watching was paused.
+- Read commands now explain when the index needs recovery after an interruption and how to retry with write access.
+- Reinstalling or refreshing CodeGraph preserves your custom server settings, and uninstalling it leaves the surrounding JSON intact.
+- `codegraph init` can retry after an early interruption without failing on a duplicate database entry.
+- CodeGraph's fallback reader now indexes deeply nested expressions without dropping calls or later declarations in the file.
+- CodeGraph's fallback reader now indexes deeply nested TypeScript functions and keeps their calls in the right scope.
+- Sync now refreshes links when configuration files used during parallel indexing change.
+- Suggestions for including ignored repositories treat question marks in folder names literally, so similarly named repositories stay excluded.
+- `codegraph index` preserves an existing database when it cannot verify the database or another process is writing to it.
+- Sync restores inferred call links when temporarily unreadable source files become readable again.
+- Sync preserves existing symbols when it cannot inspect files or directories because of permissions and reports which paths need attention.
+- Sync keeps untracked files and their call links in the index when directory permissions prevent Git from listing them.
+- Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
+- Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
+- Sync updates Shopify JSON section links when a template or section group moves under a different theme.
+- CodeGraph no longer overwrites or deletes existing files when an MCP session starts watching a project or hands it over to another session.
+- `codegraph uninit` now asks you to retry if another process is building or updating the project index.
+- Checking MCP status during an index rebuild no longer interrupts the rebuild.
+- `codegraph uninit` now refuses to remove a parent project's index when a nested index is being rebuilt or the selected index changes.
+- When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
+- Refreshing agent settings now continues with other agents when one configuration cannot be read.
+- The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
+- The installer now reports a partial Claude Code setup when it changes some files but cannot finish configuring the agent.
+- Updating agent settings during installation now leaves existing neighboring files intact.
+- When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
+- If the session updating the index closes, another session on the same project can take over automatic updates.
+- Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
@@ -79,6 +132,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
 - A Ruby file with a very long heredoc word, or a long string written right after `<<`, no longer stops indexing or a running server, and no longer makes every Ruby file after it fail to parse.
 - On Linux ARM, a Ruby file with an accented letter in a heredoc's end word, like `<<'é'`, a Terraform file with a heredoc whose name is longer than 127 characters, and a Swift file with a raw string written with 128 or more `#` are now read the same way as on every other platform.
+- Swift properties no longer disappear from the index when two regular expressions such as `#/a/#` and `#/b/#` share a line.
+- CodeGraph now finds Swift methods and properties after regular expressions such as `#// a/#` without mistaking text inside `##//x/#; let ghost = 0/##` for a property, even with Windows line endings.
 - A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
 - In a long-running session, an edited Erlang module could keep the exported flags it had before the edit, and a module with a single function could lose that function and its calls when the file was synced again; an edited Erlang file is now indexed as if it were read for the first time.
 - Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
@@ -87,9 +142,33 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
 - Fixed a rare crash on Windows where indexing could stop partway with exit code 0xC0000409 and a `UV_HANDLE_CLOSING` assertion.
 - A CodeGraph server without the shared daemon (`CODEGRAPH_NO_DAEMON=1`) that your agent starts while `codegraph index` is running no longer exits: it says the index is being built, and serves the project as soon as that is done.
-- Fixed `codegraph init` failing with "database is locked", and leaving an incomplete index, when your agent started or made a CodeGraph call while the first index was still running.
+- Fixed `codegraph init` and `codegraph index` failing with "database is locked", and leaving an incomplete or empty index, when your agent started or made a CodeGraph call, or another CodeGraph command checked the project, while the index was being built.
 - Fixed a fault where `codegraph index` or `codegraph init` could fail with "database is locked", and leave an incomplete index, when `codegraph sync` ran at the same time, for example from the git hooks after a commit.
-
+- `codegraph install`, `install --refresh` and `uninstall` no longer write into a VS Code, JetBrains or opencode config file that has a syntax error, such as a missing brace, where CodeGraph's server could end up in the wrong place: they leave the file as it is and name it, and an install still sets up your other agents and exits with code 1.
+- A VS Code, JetBrains or opencode config that is not a JSON object, such as an empty list, no longer stops `codegraph install` for every agent after it: that agent is skipped and its file named.
+- `codegraph uninstall` could leave an agent's JSON config with a stray comma, so that it no longer parsed, when CodeGraph was the only thing in it and a trailing comma followed; the comma is now removed too.
+- `codegraph install` no longer breaks a VS Code, JetBrains or opencode config that holds a byte order mark and only a comment.
+- `codegraph uninstall` now ends by naming the agents whose config it had to leave as it was, where it said CodeGraph was removed or had not been configured.
+- C and C++ files with Windows (CRLF) line endings no longer lose code below a line that ends in a `//` comment: the `#else` branch of a conditional in C++, and a C function whose return type is written as a macro; re-index such projects to pick it up.
+- Fixed `codegraph init` and `codegraph sync` failing with "EACCES: permission denied" (on Windows, "EPERM: operation not permitted") in a C or C++ project that has a `build`, `out`, `cmake-build-debug` or `cmake-build-release` folder you don't have permission to open.
+- In projects with Windows (CRLF) line endings, a call on a Go or TypeScript field is no longer linked to the wrong class because a comment beside the field names another type, and calls on a parameter of a Ruby method whose parameter list runs over several lines with a bracket in a comment, and Python methods passed as values, are no longer left without a link; re-index such projects to pick it up.
+- Swift files with Windows (CRLF) line endings no longer lose types and functions around a multi-line string that continues a line with a backslash; re-index such projects to pick them up.
+- COBOL files with Windows (CRLF) line endings no longer lose the paragraphs and `PERFORM` calls below an `EXEC SQL INCLUDE … END-EXEC` written without a period; re-index such projects to pick them up.
+- `codegraph install` no longer fails with a JavaScript error, or reports "Updated" without writing anything, when the config file of Claude Code, Cursor, Gemini CLI, Kiro, Antigravity or GitHub Copilot CLI holds JSON that is not an object, such as `null` or a list: the file is copied to a `.backup` beside it and replaced with a working config, and `install --refresh` and `uninstall` now leave such a file alone instead of failing.
+- When the installer replaces a config file it cannot use, an earlier `.backup` of that file is no longer overwritten (the new copy is named `.backup.1`, `.backup.2` and so on), and if no backup can be made the file is left as it is and that agent is reported as not installed.
+- A malformed translation of a Shopify section name no longer stops indexing the entire project.
+- In C projects with numbered folders, calls to functions behind feature flags no longer link to different definitions depending on file order (re-index such projects to pick it up).
+- Declarations below multiline CUDA launch bounds or Metal attributes no longer disappear from the index when preprocessor directives follow (re-index such projects to pick it up).
+- Indexing spends far less time on long lines with many short comments, or with repeated slashes that look like the start of an unfinished regular expression.
+- Indexing a Ruby file no longer slows sharply as more classes in it use mixins.
+- Swift files with Windows (CRLF) line endings no longer lose the type around a regex literal written over several lines (`#/` … `/#`) and the members below it; re-index such projects to pick them up.
+- With the native engine turned off or not available, a COBOL file with a very long run of blanks before an `END-EXEC` no longer holds up indexing for seconds.
+- Luau function signatures no longer show a comment as the return type (re-index such projects to pick it up).
+- Indexing PHP no longer fails with “Maximum call stack size exceeded” when classes in one file use different capitalization for the same method name and a call targets a class without that method.
+- Indexing no longer fails on calls inside Kotlin types or their extensions when the type name matches a built-in JavaScript property (re-index such projects to pick it up).
+- A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
+- Looking up a function again right after an edit no longer shows another function’s code under its name.
+- Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
 
 ## [1.6.7] - 2026-11-30
 

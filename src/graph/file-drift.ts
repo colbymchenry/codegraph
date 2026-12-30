@@ -9,7 +9,7 @@
  */
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, statSync } from 'fs';
-import { indexedHashInput } from '../file-limits';
+import { indexedHashInput, MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { lexicalPathWithinRoot, validatePathWithinRoot } from '../utils';
 
 /** What the check reads from an open index. */
@@ -18,41 +18,78 @@ export interface DriftIndex {
   getFile(filePath: string): { size: number; modifiedAt: number; contentHash: string } | null;
 }
 
+export function sourceContentHash(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+/**
+ * Verify the exact text from a renderer's already-contained source read.
+ * A matching content hash needs no second lookup of the path on disk.
+ * Mismatches still use the normal stat and size-stamp checks.
+ */
+export function containedSourceDrift(
+  index: DriftIndex, relPath: string, content: string, digest = sourceContentHash(content),
+): ReturnType<typeof fileDrift> {
+  return checkFileDrift(index, relPath, content, digest);
+}
+
 /**
  * How `relPath` on disk compares with the version the index holds:
  * - `current`: the same bytes;
  * - `changed`: other bytes, so indexed line ranges may point at other code;
+ * - `changed-same-stat`: other bytes despite a matching size and mtime;
+ * - `changed-unverified-stat`: the read text differs and its later stat could not be verified;
  * - `missing`: indexed, and gone from disk;
  * - `unknown`: not in the index, outside the project, or unreadable.
  *
- * One stat per file, the sync fast path's test (equal size and floored mtime
- * means unchanged). Only a mismatch reads and hashes the file, sha256 over its
- * UTF-8 text as extraction's `hashContent` does (mcp-stale-slice.test.ts pins
- * the parity), so a checkout that rewrote identical bytes is still `current`.
- * A file over the index's size limit is stored as its size stamp (#1910) and
- * compared as one, without a read. `content`, when the caller already holds
- * the file's text, saves that read.
+ * Metadata-only callers use the sync fast path: equal size and floored mtime
+ * need no read or hash. When the caller supplies text for a source slice, hash
+ * it even if both stats match, since an edit can preserve them. The hash is
+ * SHA-256 over the UTF-8 text, as in extraction. Files over the index's size
+ * limit use their size stamp (#1910).
  *
  * The stat goes by the lexical path, which reads no bytes. The link-following
  * check that keeps a read inside the project (#527) costs about a millisecond
- * a file on Windows, so only a file that has to be read pays it.
+ * a file on Windows, so the stat-only fast path skips it.
  */
-export function fileDrift(index: DriftIndex, relPath: string, content?: string): 'current' | 'changed' | 'missing' | 'unknown' {
+export function fileDrift(
+  index: DriftIndex,
+  relPath: string,
+  content?: string,
+): 'current' | 'changed' | 'changed-same-stat' | 'changed-unverified-stat' | 'missing' | 'unknown' {
+  return checkFileDrift(index, relPath, content);
+}
+
+function checkFileDrift(
+  index: DriftIndex, relPath: string, content?: string, containedDigest?: string,
+): ReturnType<typeof fileDrift> {
+  let unavailable: 'unknown' | 'changed-unverified-stat' = 'unknown';
   try {
     const rec = index.getFile(relPath);
     if (!rec) return 'unknown';
+    if (containedDigest !== undefined && rec.size <= MAX_SOURCE_FILE_SIZE_BYTES) {
+      if (rec.contentHash === containedDigest) return 'current';
+      // Later metadata can explain a mismatch, but cannot make these bytes
+      // safe to slice if the path disappears before that check.
+      unavailable = 'changed-unverified-stat';
+    }
     const root = index.getProjectRoot();
     const lexical = lexicalPathWithinRoot(root, relPath);
-    if (!lexical) return 'unknown';
-    if (!existsSync(lexical)) return 'missing';
+    if (!lexical) return unavailable;
+    if (!existsSync(lexical)) return unavailable === 'unknown' ? 'missing' : unavailable;
     const st = statSync(lexical);
-    if (st.size === rec.size && Math.floor(st.mtimeMs) === Math.floor(rec.modifiedAt)) return 'current';
+    const statMatches = st.size === rec.size && Math.floor(st.mtimeMs) === Math.floor(rec.modifiedAt);
+    if (content === undefined && statMatches) return 'current';
     const absPath = validatePathWithinRoot(root, relPath);
-    if (!absPath) return 'unknown';
-    const data = indexedHashInput(st.size, () => content ?? readFileSync(absPath, 'utf-8'));
-    return createHash('sha256').update(data).digest('hex') === rec.contentHash ? 'current' : 'changed';
+    if (!absPath) return unavailable;
+    if (unavailable === 'changed-unverified-stat') return statMatches ? 'changed-same-stat' : 'changed';
+    const digest = st.size <= MAX_SOURCE_FILE_SIZE_BYTES && containedDigest !== undefined
+      ? containedDigest
+      : sourceContentHash(indexedHashInput(st.size, () => content ?? readFileSync(absPath, 'utf-8')));
+    if (digest === rec.contentHash) return 'current';
+    return statMatches ? 'changed-same-stat' : 'changed';
   } catch {
-    return 'unknown';
+    return unavailable;
   }
 }
 

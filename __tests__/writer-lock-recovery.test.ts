@@ -1,0 +1,734 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  getWriterPidPath,
+  markWriterReady,
+  readWriterLock,
+  releaseWriterLock,
+  swapWriterLock,
+  tryAcquireWriterLock,
+  type WriterAcquireResult,
+} from '../src/mcp/writer-lock';
+import { FileLock } from '../src/utils';
+
+vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
+
+const DEAD_PID = 2147483646;
+const EMPTY_FILE_AGE_MS = 10_200;
+
+function fsError(code: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(code), { code });
+}
+
+describe('writer lock recovery', () => {
+  let root: string;
+  let pidPath: string;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-writer-recovery-'));
+    pidPath = getWriterPidPath(root);
+    fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function writeDeadRecord(pid: number) {
+    fs.writeFileSync(pidPath, JSON.stringify({ pid, mode: 'fallback', startedAt: 0 }));
+  }
+
+  function denyOneUnlink(target: string, onRefusal?: () => void) {
+    const unlinkSync = fs.unlinkSync;
+    let denied = false;
+    vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+      if (file === target && !denied) {
+        denied = true;
+        onRefusal?.();
+        throw fsError('EPERM');
+      }
+      return unlinkSync(file);
+    });
+    return () => denied;
+  }
+
+  function disableHardLinks() {
+    vi.spyOn(fs, 'linkSync').mockImplementation(() => { throw fsError('ENOTSUP'); });
+  }
+
+  it('retries stale writer takeover on the next claim after one unlink refusal', () => {
+    writeDeadRecord(DEAD_PID);
+    const denied = denyOneUnlink(pidPath);
+
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('taken');
+    expect(denied()).toBe(true);
+    expect(fs.existsSync(`${pidPath}.break`)).toBe(false);
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    expect(readWriterLock(root)?.pid).toBe(process.pid);
+  });
+
+  it('takes over the next dead writer immediately after one breaker unlink refusal', () => {
+    writeDeadRecord(DEAD_PID);
+    denyOneUnlink(`${pidPath}.break`);
+
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    writeDeadRecord(DEAD_PID - 1);
+
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    expect(readWriterLock(root)?.pid).toBe(process.pid);
+  });
+
+  it('removes its writer record despite one unlink refusal during release', () => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const denied = denyOneUnlink(pidPath);
+
+    releaseWriterLock(root);
+
+    expect(denied()).toBe(true);
+    expect(fs.existsSync(pidPath)).toBe(false);
+  });
+
+  it('does not let a daemon take a writer slot while its launcher is releasing it', () => {
+    expect(tryAcquireWriterLock(root, 'handover').kind).toBe('acquired');
+    const successor = { pid: process.ppid, mode: 'daemon', startedAt: 1, ready: false };
+    const unlinkSync = fs.unlinkSync;
+    let swapped: boolean | undefined;
+    vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+      if (file === pidPath && swapped === undefined) {
+        swapped = swapWriterLock(root, process.pid, successor);
+      }
+      return unlinkSync(file);
+    });
+
+    releaseWriterLock(root);
+
+    expect(readWriterLock(root)).toEqual(swapped ? successor : null);
+    expect(swapped).toBe(false);
+  });
+
+  it('releases its own record after a writer guard becomes free', () => {
+    expect(tryAcquireWriterLock(root, 'handover').kind).toBe('acquired');
+    const guardPath = `${pidPath}.break`;
+    const guard = new FileLock(guardPath);
+    guard.acquire();
+    const linkSync = fs.linkSync;
+    let attempts = 0;
+    vi.spyOn(fs, 'linkSync').mockImplementation((source, target) => {
+      if (target === guardPath && ++attempts === 2) guard.release();
+      return linkSync(source, target);
+    });
+
+    try {
+      releaseWriterLock(root);
+      expect(attempts).toBe(2);
+      expect(readWriterLock(root)).toBeNull();
+      expect(fs.existsSync(guardPath)).toBe(false);
+    } finally {
+      guard.release();
+    }
+  });
+
+  it('releases the writer after a busy guard clears beyond the immediate retries', async () => {
+    expect(tryAcquireWriterLock(root, 'handover').kind).toBe('acquired');
+    const guard = new FileLock(`${pidPath}.break`);
+    guard.acquire();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      releaseWriterLock(root);
+      expect(readWriterLock(root)?.pid).toBe(process.pid);
+      guard.release();
+      await vi.runAllTimersAsync();
+      expect(readWriterLock(root)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      guard.release();
+    }
+  });
+
+  it.each(['reentry', 'different PID', 'same lease on a new inode'] as const)(
+    'keeps the writer after a deferred release is superseded by %s', async (replacement) => {
+      const first = tryAcquireWriterLock(root, 'handover');
+      expect(first.kind).toBe('acquired');
+      if (first.kind !== 'acquired') return;
+      const guard = new FileLock(`${pidPath}.break`);
+      guard.acquire();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        releaseWriterLock(root);
+        const next = replacement === 'different PID' ? { ...first.info, pid: process.ppid } : first.info;
+        if (replacement === 'reentry') {
+          expect(tryAcquireWriterLock(root, 'handover')).toEqual(first);
+        } else {
+          const staged = path.join(root, 'replacement');
+          fs.writeFileSync(staged, JSON.stringify(next));
+          fs.renameSync(staged, pidPath);
+        }
+        guard.release();
+        await vi.runAllTimersAsync();
+        expect(readWriterLock(root)).toEqual(next);
+      } finally {
+        vi.useRealTimers();
+        guard.release();
+      }
+    },
+  );
+
+  function refuseGuardUnlink() {
+    const unlinkSync = fs.unlinkSync;
+    return vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+      if (file === `${pidPath}.break`) throw fsError('EBUSY');
+      return unlinkSync(file);
+    });
+  }
+
+  it.each([[850, 450], [5_000, 1_000]])(
+    'clears the released writer’s guard after %i ms of unlink refusals', async (busy, recovery) => {
+      // An independent writer has a different guard tag, even with the same PID.
+      vi.resetModules();
+      const next = await import('../src/mcp/writer-lock');
+      expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const refused = refuseGuardUnlink();
+        releaseWriterLock(root);
+        expect(fs.existsSync(pidPath)).toBe(false);
+        await vi.advanceTimersByTimeAsync(busy);
+        expect(fs.existsSync(`${pidPath}.break`)).toBe(true);
+        refused.mockRestore();
+        await vi.advanceTimersByTimeAsync(recovery);
+        expect(fs.existsSync(`${pidPath}.break`)).toBe(false);
+        expect(next.tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+        expect(next.markWriterReady(root)).toBe(true);
+        next.releaseWriterLock(root);
+        expect(fs.existsSync(pidPath)).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('releases a hard-linked writer that closed while the preceding writer guard was busy', async () => {
+    vi.resetModules();
+    const next = await import('../src/mcp/writer-lock');
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const guardPath = `${pidPath}.break`;
+    const unlinkSync = fs.unlinkSync;
+    const link = vi.spyOn(fs, 'linkSync');
+    let claim: WriterAcquireResult | undefined;
+    let writerWasGone = false;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const refused = vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+        if (file === guardPath) {
+          if (!claim) {
+            writerWasGone = !fs.existsSync(pidPath);
+            // Start the successor's release timer before the guard cleanup timer.
+            claim = next.tryAcquireWriterLock(root, 'fallback');
+            next.releaseWriterLock(root);
+          }
+          throw fsError('EBUSY');
+        }
+        return unlinkSync(file);
+      });
+
+      releaseWriterLock(root);
+
+      expect(writerWasGone).toBe(true);
+      expect(claim?.kind).toBe('acquired');
+      expect(link).toHaveBeenCalledWith(expect.any(String), pidPath);
+      expect(vi.getTimerCount()).toBe(2);
+      await vi.advanceTimersByTimeAsync(11_100);
+      expect(fs.existsSync(guardPath)).toBe(true);
+      expect(fs.existsSync(pidPath)).toBe(true);
+      refused.mockRestore();
+      await vi.advanceTimersByTimeAsync(1_900);
+
+      expect(fs.existsSync(guardPath)).toBe(false);
+      expect(fs.existsSync(pidPath)).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(next.tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+      next.releaseWriterLock(root);
+      expect(fs.existsSync(pidPath)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives a new release guard its own cleanup window after a long readiness cleanup', async () => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const guardPath = `${pidPath}.break`;
+    const unlinkSync = fs.unlinkSync;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const refused = refuseGuardUnlink();
+      expect(markWriterReady(root)).toBe(true);
+      await vi.advanceTimersByTimeAsync(11_100);
+      expect(fs.existsSync(guardPath)).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
+      refused.mockRestore();
+
+      // Release can remove the readiness guard, then its own guard gets busy.
+      const busy = vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+        if (file === guardPath && !fs.existsSync(pidPath)) throw fsError('EBUSY');
+        return unlinkSync(file);
+      });
+      releaseWriterLock(root);
+      expect(fs.existsSync(pidPath)).toBe(false);
+      await vi.advanceTimersByTimeAsync(850);
+      expect(fs.existsSync(guardPath)).toBe(true);
+      busy.mockRestore();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fs.existsSync(guardPath)).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves a replacement guard alone during delayed release cleanup', async () => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const guardPath = `${pidPath}.break`;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const refused = refuseGuardUnlink();
+      releaseWriterLock(root);
+      await vi.advanceTimersByTimeAsync(850);
+      expect(vi.getTimerCount()).toBe(1);
+      refused.mockRestore();
+      const foreign = `${process.pid}:another-thread`;
+      fs.writeFileSync(guardPath, foreign);
+      await vi.runAllTimersAsync();
+      expect(fs.readFileSync(guardPath, 'utf8')).toBe(foreign);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cleans a released writer guard that stays busy until the last millisecond of the retry window', async () => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const guardPath = `${pidPath}.break`;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const refused = refuseGuardUnlink();
+      releaseWriterLock(root);
+      expect(fs.existsSync(pidPath)).toBe(false);
+      await vi.advanceTimersByTimeAsync(11_999);
+      expect(fs.existsSync(guardPath)).toBe(true);
+
+      refused.mockRestore();
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(fs.existsSync(guardPath)).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+      releaseWriterLock(root);
+      expect(fs.readdirSync(path.dirname(pidPath))).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds guard cleanup and retries again when readiness finds the same busy guard', async () => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const refused = refuseGuardUnlink();
+      expect(markWriterReady(root)).toBe(true);
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(markWriterReady(root)).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      refused.mockRestore();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fs.existsSync(`${pidPath}.break`)).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['own tagged guard', 'another guard'] as const)(
+    'checks ownership when retrying cleanup of %s after readiness', async (replacement) => {
+      expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+      const guardPath = `${pidPath}.break`;
+      const unlinkSync = fs.unlinkSync;
+      let attempts = 0;
+      vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+        if (file === guardPath && ++attempts <= 3) throw fsError('EBUSY');
+        return unlinkSync(file);
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        expect(markWriterReady(root)).toBe(true);
+        expect(fs.existsSync(guardPath)).toBe(true);
+        const foreign = `${process.pid}:another-thread`;
+        if (replacement === 'another guard') {
+          unlinkSync(guardPath);
+          fs.writeFileSync(guardPath, foreign, { flag: 'wx' });
+        }
+        await vi.runAllTimersAsync();
+        if (replacement === 'another guard') expect(fs.readFileSync(guardPath, 'utf8')).toBe(foreign);
+        else expect(fs.existsSync(guardPath)).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    ['openSync', 1],
+    ['unlinkSync', 2],
+  ] as const)('can release after readiness faces %s guard refusals (%s)', (operation, refusals) => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const guardPath = `${pidPath}.break`;
+    let attempts = 0;
+    const openSync = fs.openSync;
+    const unlinkSync = fs.unlinkSync;
+    const refuse = (file: fs.PathLike) => {
+      if (file === guardPath && ++attempts <= refusals) throw fsError('EBUSY');
+    };
+    if (operation === 'openSync') {
+      vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+        refuse(file);
+        return openSync(file, flags, mode);
+      });
+    } else {
+      vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+        refuse(file);
+        return unlinkSync(file);
+      });
+    }
+
+    expect(markWriterReady(root)).toBe(true);
+    expect.soft(fs.existsSync(guardPath)).toBe(false);
+    releaseWriterLock(root);
+    releaseWriterLock(root);
+    expect(readWriterLock(root)).toBeNull();
+    expect(fs.existsSync(guardPath)).toBe(false);
+  });
+
+  it.for(['case', 'Unicode'] as const)('cancels a deferred release after re-entry through a %s alias', async (kind, context) => {
+    const project = path.join(root, 'Project-é');
+    const alias = kind === 'case' ? path.join(root, 'project-é') : project.normalize('NFD');
+    fs.mkdirSync(project);
+    if (!fs.existsSync(alias)) context.skip();
+    const first = tryAcquireWriterLock(project, 'handover');
+    expect(first.kind).toBe('acquired');
+    const guard = new FileLock(`${getWriterPidPath(project)}.break`);
+    guard.acquire();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      releaseWriterLock(project);
+      expect(tryAcquireWriterLock(alias, 'handover').kind).toBe('acquired');
+      guard.release();
+      await vi.runAllTimersAsync();
+      expect(readWriterLock(project)?.pid).toBe(process.pid);
+    } finally {
+      guard.release();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['release', 'reentry'] as const)('preserves a reentered lease when a directory stat fails during %s', async (phase) => {
+    expect(tryAcquireWriterLock(root, 'handover').kind).toBe('acquired');
+    const guard = new FileLock(`${pidPath}.break`);
+    const statSync = fs.statSync;
+    const directory = path.dirname(pidPath);
+    let refused = false;
+    let releasing = true;
+    vi.spyOn(fs, 'statSync').mockImplementation((file, options) => {
+      if (file === directory && options?.bigint && releasing === (phase === 'release') &&
+          (phase === 'release' || !refused)) {
+        refused = true;
+        throw fsError('EBUSY');
+      }
+      return statSync(file, options);
+    });
+    guard.acquire();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      releaseWriterLock(root);
+      releasing = false;
+      expect(tryAcquireWriterLock(root, 'handover').kind).toBe('acquired');
+      guard.release();
+      await vi.runAllTimersAsync();
+      expect(readWriterLock(root)?.pid).toBe(process.pid);
+    } finally {
+      guard.release();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([1, 4])('handles %i transient writer identity refusals while reentering', async (refusals) => {
+    expect(tryAcquireWriterLock(root, 'handover').kind).toBe('acquired');
+    const guard = new FileLock(`${pidPath}.break`);
+    guard.acquire();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      releaseWriterLock(root);
+      const lstatSync = fs.lstatSync;
+      let attempts = 0;
+      const lstat = vi.spyOn(fs, 'lstatSync').mockImplementation((file, options) => {
+        if (file === pidPath && options?.bigint && ++attempts <= refusals) throw fsError('EBUSY');
+        return lstatSync(file, options);
+      });
+      expect(tryAcquireWriterLock(root, 'handover').kind).toBe(refusals === 1 ? 'acquired' : 'taken');
+      expect(attempts).toBeGreaterThanOrEqual(refusals);
+      lstat.mockRestore();
+      guard.release();
+      await vi.runAllTimersAsync();
+      expect(readWriterLock(root)?.pid ?? null).toBe(refusals === 1 ? process.pid : null);
+    } finally {
+      guard.release();
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels the reentered writer release without canceling another writer release', async () => {
+    const other = path.join(root, 'other');
+    fs.mkdirSync(other);
+    expect(tryAcquireWriterLock(root, 'handover').kind).toBe('acquired');
+    expect(tryAcquireWriterLock(other, 'handover').kind).toBe('acquired');
+    const guards = [root, other].map(project => new FileLock(`${getWriterPidPath(project)}.break`));
+    for (const guard of guards) guard.acquire();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      releaseWriterLock(root);
+      releaseWriterLock(other);
+      expect(tryAcquireWriterLock(root, 'handover').kind).toBe('acquired');
+      for (const guard of guards) guard.release();
+      await vi.runAllTimersAsync();
+      expect(readWriterLock(root)?.pid).toBe(process.pid);
+      expect(readWriterLock(other)).toBeNull();
+    } finally {
+      for (const guard of guards) guard.release();
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases the original lease after a guard stays busy through the fast retries', async () => {
+    expect(tryAcquireWriterLock(root, 'handover').kind).toBe('acquired');
+    const guard = new FileLock(`${pidPath}.break`);
+    guard.acquire();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      releaseWriterLock(root);
+      await vi.advanceTimersByTimeAsync(750);
+      guard.release();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(readWriterLock(root)).toBeNull();
+    } finally {
+      guard.release();
+      vi.useRealTimers();
+    }
+  });
+
+  it.runIf(!!fs.constants.O_NOFOLLOW && !!fs.constants.O_NONBLOCK)(
+    'releases its writer after the initial identity reads are temporarily refused', () => {
+      expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+      const lstatSync = fs.lstatSync;
+      let refusals = 0;
+      vi.spyOn(fs, 'lstatSync').mockImplementation((file, options) => {
+        if (file === pidPath && options?.bigint && refusals < 4) {
+          refusals++;
+          throw fsError('EBUSY');
+        }
+        return lstatSync(file, options);
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        releaseWriterLock(root);
+        expect(refusals).toBe(4);
+        expect(readWriterLock(root)).toBeNull();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.runIf(!!fs.constants.O_NOFOLLOW && !!fs.constants.O_NONBLOCK)(
+    'retains the opened writer identity while pathname stats remain temporarily refused', async () => {
+      expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+      const lstatSync = fs.lstatSync;
+      let refusals = 0;
+      vi.spyOn(fs, 'lstatSync').mockImplementation((file, options) => {
+        if (file === pidPath && options?.bigint && refusals < 9) {
+          refusals++;
+          throw fsError('EBUSY');
+        }
+        return lstatSync(file, options);
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        releaseWriterLock(root);
+        expect(readWriterLock(root)?.pid).toBe(process.pid);
+        await vi.runAllTimersAsync();
+        expect(refusals).toBe(9);
+        expect(readWriterLock(root)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.runIf(!!fs.constants.O_NOFOLLOW && !!fs.constants.O_NONBLOCK)(
+    'leaves a replacement with identical contents in place after opening the original', () => {
+      expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+      const replacement = path.join(root, 'replacement');
+      fs.copyFileSync(pidPath, replacement);
+      const replacementEntry = fs.lstatSync(replacement, { bigint: true });
+      const { lstatSync, openSync, closeSync } = fs;
+      let refusals = 0;
+      let opened: number | undefined;
+      let flagsUsed: number | undefined;
+      vi.spyOn(fs, 'lstatSync').mockImplementation((file, options) => {
+        if (file === pidPath && options?.bigint && refusals < 4) {
+          refusals++;
+          throw fsError('EBUSY');
+        }
+        return lstatSync(file, options);
+      });
+      vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+        const fd = openSync(file, flags, mode);
+        if (file === pidPath && typeof flags === 'number') {
+          flagsUsed = flags;
+          opened = fd;
+        }
+        return fd;
+      });
+      vi.spyOn(fs, 'closeSync').mockImplementation((fd) => {
+        closeSync(fd);
+        if (fd === opened) {
+          opened = undefined;
+          fs.renameSync(replacement, pidPath);
+        }
+      });
+
+      releaseWriterLock(root);
+
+      expect(flagsUsed).toBe(fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      expect(fs.lstatSync(pidPath, { bigint: true }).ino).toBe(replacementEntry.ino);
+    },
+  );
+
+  it('retries a transient refusal on the second writer-record read during release', () => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const openSync = fs.openSync;
+    let reads = 0;
+    vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+      if (file === pidPath && ++reads === 2) throw fsError('EBUSY');
+      return openSync(file, flags, mode);
+    });
+
+    releaseWriterLock(root);
+
+    expect(reads).toBeGreaterThan(2);
+    expect(readWriterLock(root)).toBeNull();
+  });
+
+  describe.each(['stale takeover', 'exclusive creation'] as const)('%s guard cleanup', (operation) => {
+    it.each(['read', 'unlink'] as const)('clears the guard despite a transient %s refusal', (refusal) => {
+      if (operation === 'stale takeover') writeDeadRecord(DEAD_PID);
+      else disableHardLinks();
+      const guardPath = `${pidPath}.break`;
+      let attempts = 0;
+      if (refusal === 'read') {
+        const openSync = fs.openSync;
+        vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+          if (file === guardPath && ++attempts === 1) throw fsError('EBUSY');
+          return openSync(file, flags, mode);
+        });
+      } else {
+        const unlinkSync = fs.unlinkSync;
+        vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+          if (file === guardPath && ++attempts <= 2) throw fsError('EBUSY');
+          return unlinkSync(file);
+        });
+      }
+
+      expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+      expect(attempts).toBeGreaterThan(refusal === 'read' ? 1 : 2);
+      expect(fs.existsSync(guardPath)).toBe(false);
+    });
+  });
+
+  it('still throws actual writer-record errors from exclusive creation', () => {
+    disableHardLinks();
+    const openSync = fs.openSync;
+    vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+      if (file === pidPath && flags === 'wx') throw fsError('ENOSPC');
+      return openSync(file, flags, mode);
+    });
+
+    expect(() => tryAcquireWriterLock(root, 'fallback')).toThrow('ENOSPC');
+    expect(fs.existsSync(`${pidPath}.break`)).toBe(false);
+  });
+
+  it('stops trying to release a record after a permanent read error', () => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const openSync = fs.openSync;
+    let reads = 0;
+    const read = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+      if (file === pidPath && ++reads === 2) throw fsError('EIO');
+      return openSync(file, flags, mode);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      releaseWriterLock(root);
+      expect(reads).toBe(2);
+      expect(vi.getTimerCount()).toBe(0);
+      read.mockRestore();
+      expect(readWriterLock(root)?.pid).toBe(process.pid);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves a replacement writer alone when retrying a refused release', () => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    denyOneUnlink(pidPath, () => {
+      fs.writeFileSync(pidPath, JSON.stringify({ pid: process.ppid, mode: 'daemon' }));
+    });
+    releaseWriterLock(root);
+    expect(readWriterLock(root)?.pid).toBe(process.ppid);
+  });
+
+  it('immediately recovers an abandoned empty exclusive-create record without hard links', () => {
+    disableHardLinks();
+    fs.writeFileSync(`${pidPath}.break`, String(DEAD_PID));
+    fs.writeFileSync(pidPath, '', { flag: 'wx' });
+    vi.spyOn(Date, 'now').mockReturnValue(fs.statSync(pidPath).mtimeMs);
+
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    expect(readWriterLock(root)?.pid).toBe(process.pid);
+  });
+
+  it('keeps a paused exclusive creator as sole writer past the old grace period', () => {
+    disableHardLinks();
+    const openSync = fs.openSync;
+    const now = vi.spyOn(Date, 'now');
+    let paused = false;
+    let contender: WriterAcquireResult | undefined;
+    vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+      const fd = openSync(file, flags, mode);
+      if (file === pidPath && flags === 'wx' && !paused) {
+        paused = true;
+        expect(fs.readFileSync(pidPath, 'utf8')).toBe('');
+        now.mockReturnValue(fs.statSync(pidPath).mtimeMs + EMPTY_FILE_AGE_MS);
+        contender = tryAcquireWriterLock(root, 'contender');
+      }
+      return fd;
+    });
+
+    const creator = tryAcquireWriterLock(root, 'creator');
+    expect(contender).toMatchObject({ kind: 'taken', existing: null });
+    expect(creator.kind).toBe('acquired');
+    expect(readWriterLock(root)?.mode).toBe('creator');
+  });
+});

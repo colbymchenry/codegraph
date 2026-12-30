@@ -166,7 +166,8 @@ function wslSharedIndexGuidance(err: WslSharedIndexError): string {
  */
 export { PathRefusalError } from '../errors';
 import { PathRefusalError } from '../errors';
-import { fileDrift } from '../graph/file-drift';
+import { containedSourceDrift, fileDrift, sourceContentHash } from '../graph/file-drift';
+import { readSourceText } from '../file-limits';
 import { resolve as resolvePath, relative as relativePath, dirname } from 'path';
 
 /** Maximum output length to prevent context bloat (characters) */
@@ -1067,6 +1068,34 @@ function resolveCatchUpGateTimeoutMs(): number {
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) return DEFAULT_CATCHUP_GATE_TIMEOUT_MS;
   return Math.floor(n);
+}
+
+const SOURCE_LINE_STRIDE = 256;
+const MAX_SOURCE_LINE_OFFSETS = 256;
+const MAX_SOURCE_LINE_TABLES = 16;
+
+/** Slice the indexed line range without splitting the rest of the source. */
+function sourceLineRange(content: string, startLine: number, endLine: number, offsets?: number[]): string {
+  const firstLine = Math.max(1, startLine);
+  if (endLine < firstLine) return '';
+  const checkpoint = offsets
+    ? Math.min(Math.floor((firstLine - 1) / SOURCE_LINE_STRIDE), offsets.length - 1)
+    : 0;
+  let start = offsets?.[checkpoint] ?? 0;
+  for (let line = checkpoint * SOURCE_LINE_STRIDE + 1; line < firstLine; line++) {
+    const newline = content.indexOf('\n', start);
+    if (newline === -1) return '';
+    start = newline + 1;
+    if (offsets && line % SOURCE_LINE_STRIDE === 0 && offsets.length < MAX_SOURCE_LINE_OFFSETS) {
+      offsets.push(start);
+    }
+  }
+  let end = start - 1;
+  for (let line = firstLine; line <= endLine; line++) {
+    end = content.indexOf('\n', end + 1);
+    if (end === -1) return content.slice(start);
+  }
+  return content.slice(start, end);
 }
 
 /**
@@ -2266,6 +2295,19 @@ function sectionRange(total: number, offset: number, limit: number): string {
   return `- (${offset + 1}-${Math.min(total, offset + limit)} of ${total})`;
 }
 
+type StaleFile = 'changed' | 'changed-same-stat' | 'changed-unverified-stat';
+
+function staleFileStatus(drift: ReturnType<typeof fileDrift>): StaleFile | false {
+  return drift === 'current' || drift === 'missing' || drift === 'unknown' ? false : drift;
+}
+
+interface NodeFileCheck {
+  path: string;
+  content?: string | null;
+  verifiedDigest?: string;
+  stale: StaleFile | false;
+}
+
 /**
  * Tool handler that executes tools against a CodeGraph instance
  *
@@ -2273,6 +2315,8 @@ function sectionRange(total: number, offset: number, limit: number): string {
  * Other projects are opened on-demand and cached for performance.
  */
 export class ToolHandler {
+  // Recent verified contents, ordered by late lookup. Offsets contain no source text.
+  private nodeLineOffsets?: Map<string, number[]>;
   // Cache of opened CodeGraph instances for cross-project queries, keyed by the
   // CANONICAL (realpath) index root. Map insertion order doubles as LRU order:
   // a hit re-inserts, and `MAX_CACHED_PROJECTS` bounds the size (#1835).
@@ -3145,8 +3189,6 @@ export class ToolHandler {
    * Cost when nothing is pending — the common case — is one boolean check.
    * No I/O, no parsing of markdown beyond a per-pending-file substring scan.
    */
-  private driftCache = new Map<string, { at: number; stale: boolean }>();
-  private static readonly DRIFT_TTL_MS = 2000;
   /**
    * On-disk drift check for a single indexed file (issue #1474). The code
    * renderers slice CURRENT bytes at INDEXED line ranges; when the file
@@ -3157,35 +3199,24 @@ export class ToolHandler {
    * watcher, by construction), so freshness is verified here, at the point
    * of emission, from data the index already stores.
    *
-   * Cheap and precise: one stat() per file (size + mtime, the same
-   * comparison the sync fast path uses); only on a stat mismatch is the
-   * content hashed (sha256, matching extraction's `hashContent`) so a
-   * touch/checkout that rewrote identical bytes never false-positives.
-   * Results are memoized briefly so one response rendering the same file in
-   * several sections pays for the check once.
+   * When a renderer already has source text, verify that text even if the
+   * file stats match. Metadata-only checks use the sync stat fast path.
+   * Hash comparisons still treat a touch or identical rewrite as current.
+   * A new read needs its own check. An explore fallback can read a different
+   * version of a file even within the same request.
    *
-   * Returns true when the on-disk file differs from what was indexed —
-   * i.e. indexed line ranges for it are NOT trustworthy. Any failure
-   * (missing files-table row, stat/read error) reports false: those cases
-   * are handled by the existing not-found paths, and a wrong "stale" flag
-   * would needlessly push the agent back to Read.
+   * Returns the kind of change when indexed line ranges are untrustworthy.
+   * Missing files and failed checks are handled by the existing read paths.
    */
-  private isFileStaleOnDisk(cg: CodeGraph, relPath: string, content?: string): boolean {
-    let root: string;
-    try {
-      root = cg.getProjectRoot();
-    } catch {
-      return false;
-    }
-    const key = `${root}\0${relPath}`;
-    const now = Date.now();
-    const hit = this.driftCache.get(key);
-    if (hit && now - hit.at < ToolHandler.DRIFT_TTL_MS) return hit.stale;
-    // The check itself is shared with the CLI's read commands (#3260). A file
-    // gone from disk isn't flagged here: the not-found paths answer for it.
-    const stale = fileDrift(cg, relPath, content) === 'changed';
-    this.driftCache.set(key, { at: now, stale });
-    return stale;
+  private fileStaleOnDisk(cg: CodeGraph, relPath: string, content?: string, digest?: string): StaleFile | false {
+    const drift = content === undefined
+      ? fileDrift(cg, relPath)
+      : containedSourceDrift(cg, relPath, content, digest);
+    return staleFileStatus(drift);
+  }
+
+  private isFileStaleOnDisk(cg: CodeGraph, relPath: string, content?: string, digest?: string): boolean {
+    return this.fileStaleOnDisk(cg, relPath, content, digest) !== false;
   }
 
   private answerResult(cg: CodeGraph, text: string, paths: Iterable<string>): ToolResult {
@@ -6178,6 +6209,7 @@ export class ToolHandler {
     // instead of a different symbol's code under the requested name.
     const staleRendered: string[] = [];
     const staleOmitted: string[] = [];
+    let hasUncertainSync = false;
     // Anti-abandonment hold-back (CG-18). The first file dedup suppressed
     // ENTIRELY, kept with its real section so it can be put back if the loop
     // ends with no new source anywhere. A response made only of pointers is the
@@ -6477,7 +6509,8 @@ export class ToolHandler {
       // agent's copy is wrong, so nothing is withheld. Every render path below
       // routes its spans through `dedupeSpans`, which is the only place a span
       // is ever dropped.
-      const fingerprint = fileFingerprint(fileContent);
+      const digest = sourceContentHash(fileContent);
+      const fingerprint = fileFingerprint(fileContent, digest);
       const served = dedupEnabled ? servedRangesForFile(priorCalls, filePath, fingerprint) : [];
       if (served.length > 0) heldByFile.set(filePath, served);
       /** Render one line span exactly as the render paths do. */
@@ -6798,9 +6831,10 @@ export class ToolHandler {
       };
 
       // Disk-drift gate (#1474): every render branch below except whole-file
-      // slices fileContent (CURRENT bytes) at INDEXED line ranges. Content is
-      // already in hand, so the check costs one stat (hash only on mismatch).
-      const fileStale = this.isFileStaleOnDisk(cg, filePath, fileContent);
+      // slices current text at indexed line ranges. Verify the text already
+      // read for this section before using those ranges.
+      const fileStale = this.fileStaleOnDisk(cg, filePath, fileContent, digest);
+      if (fileStale && fileStale !== 'changed') hasUncertainSync = true;
 
       // Adaptive sizing (CODEGRAPH_ADAPTIVE_EXPLORE, default on): collapse a file
       // to a per-symbol view when it's a redundant member of a polymorphic family.
@@ -7151,7 +7185,7 @@ export class ToolHandler {
       // renders something. Skipping outright was the trade the funding pool
       // exists to refuse: a clustered section traded for no section at all.
       let renderedWhole = false;
-      if (fileLines.length <= WHOLE_FILE_MAX_LINES && buysWhole) {
+      if (fileStale !== 'changed-unverified-stat' && fileLines.length <= WHOLE_FILE_MAX_LINES && buysWhole) {
         const body = fileContent.replace(/\n+$/, '');
         const wholeRange: ExploreLineRange = { start: 1, end: body.split('\n').length };
         const fullSection = withLineNumbers ? numberSourceLines(body, 1) : body;
@@ -7222,7 +7256,8 @@ export class ToolHandler {
       // never render a possibly-wrong slice.
       if (fileStale) {
         staleOmitted.push(filePath);
-        const staleHeader = fileSectionHeader(filePath, '⚠ changed on disk after the last index sync — source omitted (indexed line ranges no longer match, so a slice could show the wrong code). Read this file directly for current content; the change is picked up on that project\'s next index sync.');
+        const syncNote = fileStale === 'changed' ? "; the change is picked up on that project's next index sync." : '.';
+        const staleHeader = fileSectionHeader(filePath, '⚠ changed on disk after the last index sync — source omitted (indexed line ranges no longer match, so a slice could show the wrong code). Read this file directly for current content' + syncNote);
         lines.push(staleHeader, '');
         totalChars += staleHeader.length + 2;
         diag?.recordRender(filePath, 'stale-omitted', 0, true);
@@ -8293,9 +8328,12 @@ export class ToolHandler {
     }
     const staleAll = [...new Set([...staleOmitted, ...staleRendered])];
     if (staleAll.length > 0) {
+      const syncNote = hasUncertainSync
+        ? ''
+        : ` until that project's next sync re-indexes ${staleAll.length === 1 ? 'it' : 'them'}`;
       lines.push(
         '',
-        `> ⚠ Changed on disk after the last index sync: ${staleAll.join(', ')}. Line numbers referencing ${staleAll.length === 1 ? 'this file' : 'these files'} elsewhere in this response (flow steps, blast radius, symbol lists) may be shifted until that project's next sync re-indexes ${staleAll.length === 1 ? 'it' : 'them'}.`,
+        `> ⚠ Changed on disk after the last index sync: ${staleAll.join(', ')}. Line numbers referencing ${staleAll.length === 1 ? 'this file' : 'these files'} elsewhere in this response (flow steps, blast radius, symbol lists) may be shifted${syncNote}.`,
       );
     }
 
@@ -8588,16 +8626,20 @@ export class ToolHandler {
 
     // Each file read once, and only trusted when it still matches the index:
     // a changed file's indexed line numbers can point at other code (#1474).
-    const read = new Map<string, { content: string; lines: string[] } | null>();
+    type Source = { fingerprint: string; lines: string[] };
+    const read = new Map<string, Source | null>();
     const readFile = (filePath: string) => {
       const held = read.get(filePath);
       if (held !== undefined) return held;
-      let entry: { content: string; lines: string[] } | null = null;
+      let entry: Source | null = null;
       try {
         const abs = validatePathWithinRoot(projectRoot, filePath);
         if (abs && existsSync(abs)) {
           const content = readFileSync(abs, 'utf-8');
-          if (!this.isFileStaleOnDisk(cg, filePath, content)) entry = { content, lines: content.split(/\r?\n/) };
+          const digest = sourceContentHash(content);
+          if (!this.isFileStaleOnDisk(cg, filePath, content, digest)) {
+            entry = { fingerprint: fileFingerprint(content, digest), lines: content.split(/\r?\n/) };
+          }
         }
       } catch {
         entry = null;
@@ -8631,15 +8673,12 @@ export class ToolHandler {
       ?.finishDirect('one-symbol answer (#3407)', answer.text, budget.maxOutputChars);
 
     const result = this.answerResult(cg, answer.text, answer.files);
-    const files: ExploreFileEmission[] = answer.shown.map((s) => {
-      const content = readFile(s.filePath)?.content;
-      return {
-        path: s.filePath,
-        ranges: [{ start: s.start, end: s.end }],
-        bytes: s.chars,
-        fingerprint: content === undefined ? undefined : fileFingerprint(content),
-      };
-    });
+    const files: ExploreFileEmission[] = answer.shown.map((s) => ({
+      path: s.filePath,
+      ranges: [{ start: s.start, end: s.end }],
+      bytes: s.chars,
+      fingerprint: readFile(s.filePath)?.fingerprint,
+    }));
     result[EXPLORE_EMISSION_KEY] = {
       projectRoot,
       query,
@@ -8768,13 +8807,14 @@ export class ToolHandler {
     // render in full rather than relegating the one the agent wanted to a
     // bodiless list. Only a set of many LARGE bodies hits the char budget first.
     const HARD_CAP = 16;
+    const lastCheckedFile: { current?: NodeFileCheck } = {};
     type Body = { node: Node; section: string };
     let rendered: Body[] = [];
     let notRendered: Node[] = [];
     let used = 0;
     for (const n of matches) {
       if (rendered.length >= HARD_CAP) { notRendered.push(n); continue; }
-      const section = await this.renderNodeSection(cg, n, true);
+      const section = await this.renderNodeSection(cg, n, true, lastCheckedFile);
       // Always emit the first; emit the rest only while within the char budget.
       if (rendered.length === 0 || used + section.length <= BODY_BUDGET) {
         rendered.push({ node: n, section });
@@ -8817,7 +8857,7 @@ export class ToolHandler {
     for (const n of [...notRendered]) {
       if (languagesWithBody.has(n.language) || isGenerated(n.filePath)) continue;
       languagesWithBody.add(n.language);
-      const bodies = [...rendered, { node: n, section: await this.renderNodeSection(cg, n, true) }];
+      const bodies = [...rendered, { node: n, section: await this.renderNodeSection(cg, n, true, lastCheckedFile) }];
       const rest = notRendered.filter((m) => m !== n);
       if (compose(bodies, rest).length <= MAX_OUTPUT_LENGTH) {
         rendered = bodies;
@@ -9015,29 +9055,67 @@ export class ToolHandler {
     return this.textResult(out.join('\n'));
   }
 
-  /** Render one symbol: details + (optional) body/outline + its caller/callee trail. */
-  private async renderNodeSection(cg: CodeGraph, node: Node, includeCode: boolean): Promise<string> {
-    // Disk-drift gate (issue #1474): the body below is CURRENT bytes sliced at
-    // INDEXED line ranges. If the file changed since its last index sync, that
-    // slice can be a DIFFERENT symbol's code served under this node's name —
-    // confidently wrong, with no watcher banner to catch it on a `projectPath`
-    // (cross-project) target. Never emit a slice from a drifted file.
-    if (this.isFileStaleOnDisk(cg, node.filePath)) {
-      return this.renderStaleNodeSection(cg, node, includeCode);
+  /** Read source for a node body or the whole-file fallback. */
+  private readNodeFile(cg: CodeGraph, relPath: string): string | null {
+    try {
+      const absolutePath = validatePathWithinRoot(cg.getProjectRoot(), relPath, { readOnly: true });
+      return absolutePath === null ? null : readSourceText(absolutePath);
+    } catch {
+      return null;
     }
+  }
+
+  private recentLineOffsets(digest: string): number[] {
+    const tables = this.nodeLineOffsets ??= new Map<string, number[]>();
+    const offsets = tables.get(digest) ?? [0];
+    tables.delete(digest);
+    tables.set(digest, offsets);
+    if (tables.size > MAX_SOURCE_LINE_TABLES) {
+      const oldest = tables.keys().next();
+      if (!oldest.done) tables.delete(oldest.value);
+    }
+    return offsets;
+  }
+
+  /** Render one symbol: details + (optional) body/outline + its caller/callee trail. */
+  private async renderNodeSection(
+    cg: CodeGraph, node: Node, includeCode: boolean, lastCheckedFile?: { current?: NodeFileCheck },
+  ): Promise<string> {
+    // A container with indexed members only needs a structural outline.
+    const outline = includeCode && CONTAINER_NODE_KINDS.has(node.kind)
+      ? this.buildContainerOutline(cg, node)
+      : null;
+    const configLeaf = isConfigLeafNode(node);
+    const needsSource = includeCode && !outline && !configLeaf;
+    let file = lastCheckedFile?.current;
+    if (file?.path !== node.filePath || (needsSource && file.content === undefined)) {
+      const content = needsSource ? this.readNodeFile(cg, node.filePath) : undefined;
+      // Hash the same source that will be sliced. Metadata-only answers and
+      // config leaves keep their stat check and need no source for the body.
+      const digest = content == null ? undefined : sourceContentHash(content);
+      const drift = content == null
+        ? fileDrift(cg, node.filePath)
+        : containedSourceDrift(cg, node.filePath, content, digest);
+      file = {
+        path: node.filePath,
+        content,
+        verifiedDigest: drift === 'current' ? digest : undefined,
+        stale: staleFileStatus(drift),
+      };
+      // Adjacent overloads can share one read without retaining every file.
+      if (lastCheckedFile) lastCheckedFile.current = file;
+    }
+    if (file.stale) return this.renderStaleNodeSection(cg, node, includeCode, file.stale, file.content);
+
     let code: string | null = null;
-    let outline: string | null = null;
-    if (includeCode) {
-      // For container symbols (class/interface/struct/…), the full body is the
-      // sum of every method body — a wall of source. Return a structural outline
-      // (members + signatures + line numbers) instead; leaf symbols return their
-      // full body.
-      if (CONTAINER_NODE_KINDS.has(node.kind)) {
-        outline = this.buildContainerOutline(cg, node);
+    if (needsSource && file.content != null) {
+      let offsets: number[] | undefined;
+      if (file.verifiedDigest && node.startLine > SOURCE_LINE_STRIDE) {
+        offsets = this.recentLineOffsets(file.verifiedDigest);
       }
-      if (!outline) {
-        code = await cg.getCode(node.id);
-      }
+      code = sourceLineRange(file.content, node.startLine, node.endLine, offsets);
+    } else if (includeCode && !outline && configLeaf) {
+      code = await cg.getCode(node.id); // The existing key-only config rendering.
     }
     return this.formatNodeDetails(node, code, outline) + this.formatTrail(cg, node);
   }
@@ -9059,7 +9137,9 @@ export class ToolHandler {
    * Location/signature stay (they're the index's answer) but are flagged as
    * possibly shifted.
    */
-  private renderStaleNodeSection(cg: CodeGraph, node: Node, includeCode: boolean): string {
+  private renderStaleNodeSection(
+    cg: CodeGraph, node: Node, includeCode: boolean, stale: StaleFile, checkedContent?: string | null,
+  ): string {
     const lines: string[] = [
       `**${node.name}** (${node.kind})`,
       '',
@@ -9070,33 +9150,29 @@ export class ToolHandler {
     }
     lines.push('');
     let embedded = false;
-    if (includeCode) {
-      try {
-        const absPath = validatePathWithinRoot(cg.getProjectRoot(), node.filePath);
-        if (absPath && existsSync(absPath) && !isConfigLeafNode(node)) {
-          const content = readFileSync(absPath, 'utf-8');
-          const body = content.replace(/\n+$/, '');
-          if (
-            body.length <= ToolHandler.STALE_WHOLE_FILE_MAX_CHARS &&
-            body.split('\n').length <= ToolHandler.STALE_WHOLE_FILE_MAX_LINES
-          ) {
-            lines.push(
-              `> ⚠ \`${node.filePath}\` changed on disk after it was last indexed, so the indexed line range for this symbol may no longer match. Showing the file's full CURRENT source instead (Read-parity — treat it as already Read):`,
-              '',
-              '```' + (node.language || ''),
-              numberSourceLines(body, 1),
-              '```',
-            );
-            embedded = true;
-          }
+    if (includeCode && stale !== 'changed-unverified-stat' && !isConfigLeafNode(node)) {
+      const content = checkedContent === undefined ? this.readNodeFile(cg, node.filePath) : checkedContent;
+      if (content !== null) {
+        const body = content.replace(/\n+$/, '');
+        if (
+          body.length <= ToolHandler.STALE_WHOLE_FILE_MAX_CHARS &&
+          body.split('\n').length <= ToolHandler.STALE_WHOLE_FILE_MAX_LINES
+        ) {
+          lines.push(
+            `> ⚠ \`${node.filePath}\` changed on disk after it was last indexed, so the indexed line range for this symbol may no longer match. Showing the file's full CURRENT source instead (Read-parity — treat it as already Read):`,
+            '',
+            '```' + (node.language || ''),
+            numberSourceLines(body, 1),
+            '```',
+          );
+          embedded = true;
         }
-      } catch {
-        /* fall through to the notice */
       }
     }
     if (!embedded) {
+      const syncNote = stale === 'changed' ? " The change is picked up automatically on that project's next index sync." : '';
       lines.push(
-        `> ⚠ \`${node.filePath}\` changed on disk after it was last indexed — the indexed line range for this symbol no longer reliably matches, so its body is omitted rather than risk showing a different symbol's code. For current content, call codegraph_node with \`file: "${node.filePath}"\` (no symbol; \`offset\`/\`limit\` narrow it like Read), or Read the file. The change is picked up automatically on that project's next index sync.`,
+        `> ⚠ \`${node.filePath}\` changed on disk after it was last indexed — the indexed line range for this symbol no longer reliably matches, so its body is omitted rather than risk showing a different symbol's code. For current content, call codegraph_node with \`file: "${node.filePath}"\` (no symbol; \`offset\`/\`limit\` narrow it like Read), or Read the file.${syncNote}`,
       );
     }
     return lines.join('\n') + this.formatTrail(cg, node);

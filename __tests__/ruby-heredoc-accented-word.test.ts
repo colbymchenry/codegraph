@@ -1,22 +1,7 @@
 /**
- * A Ruby heredoc whose quoted end word has a Latin-1 letter (`<<'é'`), read the
- * same way on every platform (docs/design/kernel-error-trees.md, "Signed
- * characters").
- *
- * tree-sitter-ruby's scanner keeps the heredoc's end word in `char`s and
- * compares each with the lexer's full character. A letter of U+0080 to U+00FF
- * kept in a signed `char` is negative and never equals the lexer's character,
- * so the heredoc never closes and the rest of the file is its body; kept in an
- * unsigned `char` it equals, and the heredoc closes. `char` is signed in the
- * WebAssembly build the reference runs and on macOS, Windows and x86-64 Linux;
- * it is unsigned on Linux ARM64. There, before every C file of the kernel was
- * compiled with `-fsigned-char`, the kernel closed the heredoc where the
- * reference did not: both trees clean, not the same tree, and a different
- * graph (the `def` after the heredoc a method natively, heredoc body in the
- * reference). The tests of the quoted Latin-1 words below failed on Linux ARM64
- * on that build and passed on every other platform; they pass everywhere now.
- * (That such a heredoc never closes is the grammar's own fault, upstream's
- * matter: both engines now agree on it, on every platform.)
+ * A quoted Ruby heredoc end word must match its full Unicode characters.
+ * The old scanner truncated each code point to a char, swallowing methods
+ * after valid end words and closing some heredocs at the wrong line.
  *
  * For each text, built from strings, LF and CRLF:
  * 1. the kernel's extraction runs in a child process, which must exit 0;
@@ -76,7 +61,7 @@ function heredoc(opener: string, end: string | null, indent = ''): string {
   );
 }
 
-/** The quoted words with a letter of U+0080 to U+00FF: the class that differed on Linux ARM64. */
+/** Quoted words with a character of U+0080 to U+00FF. */
 const LATIN1: Record<string, string> = {
   "<<'é'": heredoc("'é'", 'é'),
   '<<"é"': heredoc('"é"', 'é'),
@@ -89,8 +74,6 @@ const LATIN1: Record<string, string> = {
   "<<'ÿ' (U+00FF, the last)": heredoc("'ÿ'", 'ÿ'),
   '<<"DÉBUT" (ASCII and Latin-1 mixed)': heredoc('"DÉBUT"', 'DÉBUT'),
   "<<~'fin_é1' (ASCII, Latin-1, digit)": heredoc("~'fin_é1'", 'fin_é1', '      '),
-  "<<'é' never closed": heredoc("'é'", null),
-  "<<'é' and an end line with another letter (è)": heredoc("'é'", 'è'),
   'two openers on a line': [
     'def before',
     '  setup(0)',
@@ -117,6 +100,10 @@ const LATIN1: Record<string, string> = {
     'end',
     '',
   ].join('\n'),
+};
+
+// Compare native and WASM trees when a nested heredoc has a Unicode end word.
+const NESTED_HEREDOC = {
   'an opener inside the interpolation of a heredoc body': [
     'def before',
     '  setup(0)',
@@ -134,14 +121,146 @@ const LATIN1: Record<string, string> = {
   ].join('\n'),
 };
 
-/** Controls: the same on every platform before the change and after it. */
-const CONTROLS: Record<string, string> = {
+const TRAILING_WHITESPACE: Record<string, string> = {};
+for (const word of ['MARK', 'é']) {
+  for (const { operator, indent } of [
+    { operator: '', indent: '' },
+    { operator: '-', indent: '  ' },
+    { operator: '~', indent: '\t' },
+  ]) {
+    const opener = `${operator}'${word}'`;
+    for (const { name, suffix } of [{ name: 'space', suffix: ' ' }, { name: 'tab', suffix: '\t' }]) {
+      TRAILING_WHITESPACE[`<<${opener} after trailing ${name} on a body line`] = heredoc(
+        opener,
+        `${word}${suffix}\ndef decoy; end\n${indent}${word}`,
+        indent
+      );
+    }
+  }
+}
+
+const MATCHES: Record<string, string> = {
+  ...LATIN1,
+  ...TRAILING_WHITESPACE,
+  'resume: Unicode marker after interpolation': heredoc('"é"', '#{1}é\ndef decoy; end\né'),
+  'resume: Unicode marker after an escape': heredoc('"é"', '\\té\ndef decoy; end\né'),
+  'CR in permitted indentation': heredoc("-'MARK'", '\rMARK'),
+  'interpolation-shaped marker after a continuation': heredoc('"#{2}"', '\\\n#{2}'),
+  'Unicode marker after control escape consumes newline': heredoc(
+    '"é"', '\\c\né\ndef decoy; end\né'
+  ),
+  'continuation in a partial marker': heredoc(
+    '"é\\Z"', 'é\\\né\\Z\ndef decoy; end\né\\Z'
+  ),
+  'control escape diverging from a partial marker': heredoc(
+    '"é\\Q"', 'é\\c\né\\Q\ndef decoy; end\né\\Q'
+  ),
+  'meta escape diverging from a partial marker': heredoc(
+    '"終\\cQ"', '終\\M-\n終\\cQ\ndef decoy; end\n終\\cQ'
+  ),
+  'nested control escape diverging from a partial marker': heredoc(
+    '"😀\\M-\\Q"', '😀\\M-\\C-\n😀\\M-\\Q\ndef decoy; end\n😀\\M-\\Q'
+  ),
+  'continued text after interpolation before an interpolation-shaped marker': heredoc(
+    '"#{β}"', '#{3}a\\\n#{β}\ndef decoy; end\n#{β}'
+  ),
+  'continued text after a global variable before an interpolation-shaped marker': heredoc(
+    '"#{β}"', '#$!x\\\n#{β}\ndef decoy; end\n#{β}'
+  ),
+  'continued text before an interpolation-shaped marker in a dash heredoc': heredoc(
+    '-"#{β}"', 'text\\\n#{β}\ndef decoy; end\n#{β}'
+  ),
+  'continued text before an interpolation-shaped marker in a squiggly heredoc': heredoc(
+    '~"#{β}"', 'text\\c\n#{β}\ndef decoy; end\n#{β}'
+  ),
+  'continued text on a later line after interpolation': heredoc(
+    '"#{β}"', '#{1}\ntext\\\n#{β}\ndef decoy; end\n#{β}'
+  ),
+  'continued text with an escape immediately before interpolation': heredoc(
+    '"#{β}"', '\\t#{2}a\\\n#{β}\ndef decoy; end\n#{β}'
+  ),
+  'continued text ending in a control escape in a dash heredoc': heredoc(
+    '-"#{β}"', '\\c\n#{β}'
+  ),
+  'continued text followed by a meta escape in a squiggly heredoc': heredoc(
+    '~"#{β}"', '\\\n\\M-\n#{β}'
+  ),
+  'continued text after interpolation followed by a meta escape in a dash heredoc': heredoc(
+    '-"#{β}"', '#{8}\n\\\n\\M-\n#{β}'
+  ),
+  'continued text beginning with a hash on the first line': heredoc(
+    '"#{β}"', '#literal\\\n#{β}\ndef decoy; end\n#{β}'
+  ).replace('body line\n', ''),
+  'continued text beginning with a hash on a later line': heredoc(
+    '"#{β}"', '#literal\\\n#{β}'
+  ),
+  'continued text in a squiggly heredoc with nonzero indentation': heredoc(
+    '~"#{β}"', 'text\\\n\\M-\n#{β}\ndef decoy; end\n#{β}', '  '
+  ),
+  'squiggly heredoc with a leading bare CR before text': heredoc(
+    '~"#{3}"', ' \\\n\\c\n#{3}'
+  ).replace('body line', '\ra'),
+  'squiggly heredoc with a leading bare CR before a Unicode line': heredoc(
+    '~"#{δ}"', '  \\\n \\M-\n#{δ}'
+  ).replace('body line', '\r雪'),
+  'squiggly heredoc with a blank first line': heredoc(
+    '~"#{δ}"', '  \\\n\\c\n#{δ}\ndef decoy; end\n#{δ}'
+  ).replace('body line', ''),
+  'squiggly heredoc with a tab before a bare CR': heredoc(
+    '~"#{δ}"', '  \\\n\\c\n#{δ}\ndef decoy; end\n#{δ}'
+  ).replace('body line', '\t\ra'),
+  'paired backslashes in a partial marker': heredoc('"\\s"', '\\\\\n\\s'),
+  'global interpolation introducer after a continuation': heredoc('"#$"', '\\\n#$'),
+  'an indented interpolation introducer stays in the continued body': heredoc(
+    '~"#{2}"', '\\\n #{2}\ndef decoy; end\n  #{2}'
+  ),
+  'resume: Unicode marker after an escaped newline': heredoc('"é"', '\\\né\ndef decoy; end\né'),
+  'resume: Unicode marker after three backslashes and a newline': heredoc(
+    '"é"', '\\'.repeat(3) + '\né\ndef decoy; end\né'
+  ),
+  'resume: real marker after two backslashes and a newline': heredoc('"é"', 'é').replace('body line', '\\'.repeat(2)),
+  'resume: real marker after a literal backslash and a newline': heredoc("'é'", 'é').replace('body line', '\\'),
+  'resume: indented ASCII marker after interpolation': heredoc('~"MARK"', '#{1}MARK\ndef decoy; end\n  MARK', '  '),
+  'resume: bare CR after a marker': heredoc("'é'", 'é\rmore\ndef decoy; end\né'),
+  'resume: bare CR before a marker': heredoc("'é'", 'body\ré\ndef decoy; end\né'),
   "<<'EOS' (an ASCII word)": heredoc("'EOS'", 'EOS'),
+  "<<'EOS' after an ASCII repeated marker": heredoc("'EOS'", 'EOSEOS\ndef decoy; end\nEOS'),
   '<<~EOS (an ASCII bare word)': heredoc('~EOS', 'EOS', '      '),
-  "<<'Ω' (outside Latin-1: its truncated char matches on no platform)": heredoc("'Ω'", 'Ω'),
+  "<<'Ω' (outside Latin-1)": heredoc("'Ω'", 'Ω'),
   "<<'日本' (outside Latin-1)": heredoc("'日本'", '日本'),
-  // U+0161 kept in a char is 0x61, 'a', on every platform: an end line `a` closes it in both engines.
-  "<<'š' and an end line `a` (outside Latin-1, its low byte ASCII)": heredoc("'š'", 'a'),
+  "<<'A😀Z' (a supplementary character)": heredoc("'A😀Z'", 'A😀Z'),
+  '<<"é" with interpolation in its body': heredoc('"é"', 'é').replace('body line', 'body #{f(1)}'),
+  "<<'é' after an indented near miss": heredoc("'é'", '  é\ndef decoy; end\né'),
+  "<<'éΩ' after prefix and suffix near misses": heredoc("'éΩ'", 'é\néΩextra\néΩéΩ\ndef decoy; end\néΩ'),
+  "<<'š' after a near miss with the same low byte": heredoc("'š'", 'a\ndef decoy; end\nš'),
+  "<<-'MARK WORD' after a near miss with an internal tab": heredoc(
+    "-'MARK WORD'",
+    'MARK\tWORD\ndef decoy; end\n  MARK WORD',
+    '  '
+  ),
+  "<<~'é\t終' after a near miss with an internal space": heredoc(
+    "~'é\t終'",
+    'é 終\ndef decoy; end\n\té\t終',
+    '\t'
+  ),
+  "<<'MARK ' where the space is part of the marker": heredoc("'MARK '", 'MARK\ndef decoy; end\nMARK '),
+  '1,014 ASCII bytes': heredoc("'" + 'A'.repeat(1014) + "'", 'A'.repeat(1014)),
+  '1,014 mixed UTF-8 bytes': heredoc("'" + 'A'.repeat(1008) + "é😀'", 'A'.repeat(1008) + 'é😀'),
+};
+
+const OVERSIZED: Record<string, string> = {};
+for (const { name, word } of [{ name: 'two-byte', word: 'ü'.repeat(508) }, { name: 'four-byte', word: '😀'.repeat(254) }]) {
+  OVERSIZED['resume: over-capacity ' + name + ' marker'] = heredoc("'" + word + "'", word)
+    .replace('body line', 'def decoy; end')
+    .replace('def after\n  helper(1)\nend\n', '');
+}
+
+const MISSES: Record<string, string> = {
+  "<<'é' never closed": heredoc("'é'", null),
+  "<<'é' and a line with another letter (è)": heredoc("'é'", 'è'),
+  "<<'é' and a line with a combining accent": heredoc("'é'", 'e\u0301'),
+  "<<'é' and a line that repeats the marker": heredoc("'é'", 'éé'),
+  "<<'š' and a line with the same low byte": heredoc("'š'", 'a'),
 };
 
 /**
@@ -221,9 +340,15 @@ function viaReference(source: string): ExtractionResult {
   }
 }
 
-const methodNames = (r: ExtractionResult): string[] => r.nodes.filter((n) => n.kind === 'method' || n.kind === 'function').map((n) => n.name);
+const EOF_MARKER = heredoc("'é'", 'é').split('\ndef after')[0]!;
 
-describe('a Ruby heredoc word with a Latin-1 letter', () => {
+function methods(result: ExtractionResult) {
+  return result.nodes
+    .filter((node) => node.kind === 'method' || node.kind === 'function')
+    .map(({ name, startLine, endLine }) => ({ name, startLine, endLine }));
+}
+
+describe('quoted Ruby heredoc end words', () => {
   let dir: string;
   let childScript: string;
 
@@ -318,7 +443,7 @@ describe('a Ruby heredoc word with a Latin-1 letter', () => {
   }
 
   it('the texts have the shapes they are named for', () => {
-    for (const [name, text] of Object.entries(LATIN1)) {
+    for (const [name, text] of Object.entries({ ...LATIN1, ...NESTED_HEREDOC })) {
       expect(/[\u0080-ÿ]/.test(text), `${name}: a Latin-1 letter`).toBe(true);
       expect(/[Ā-￿]/.test(text), `${name}: nothing beyond Latin-1`).toBe(false);
     }
@@ -326,27 +451,104 @@ describe('a Ruby heredoc word with a Latin-1 letter', () => {
     expect(LATIN1["<<'ÿ' (U+00FF, the last)"]).toContain("<<'ÿ'\n");
     expect(LATIN1['<<`é`']).toContain('x = <<`é`\nbody line\né\n');
     expect(LATIN1['two openers on a line']).toContain(`x = [<<'é', <<"ü"]\n`);
-    expect(LATIN1['an opener inside the interpolation of a heredoc body']).toContain(`#{f(<<'é')}`);
-    for (const text of Object.values(CONTROLS).slice(0, 2)) expect(isAscii(text)).toBe(true);
+    expect(NESTED_HEREDOC['an opener inside the interpolation of a heredoc body']).toContain(`#{f(<<'é')}`);
+    expect(isAscii(MATCHES["<<'EOS' (an ASCII word)"]!)).toBe(true);
+    expect(isAscii(MATCHES['<<~EOS (an ASCII bare word)']!)).toBe(true);
     expect('š'.charCodeAt(0) & 0xff).toBe('a'.charCodeAt(0));
   });
 
-  it('the reference never closes a quoted heredoc whose word has a letter outside ASCII (the grammar\'s own reading)', () => {
-    // The method after the heredoc is heredoc body: only `before` is a method. An ASCII word closes.
-    expect(methodNames(viaReference(LATIN1["<<'é'"]!))).toEqual(['before']);
-    expect(methodNames(viaReference(LATIN1["<<'ÿ' (U+00FF, the last)"]!))).toEqual(['before']);
-    expect(methodNames(viaReference(CONTROLS["<<'EOS' (an ASCII word)"]!))).toEqual(['before', 'after']);
+  for (const [name, text] of Object.entries(MATCHES)) {
+    const methodStart = text.split('\n').length - 3;
+    it(`closes ${name} at the matching line`, () => {
+      for (const source of [text, crlf(text)]) {
+        expect(wasmDump(source)[0]).toBe('C');
+        expect(methods(viaReference(source))).toEqual([
+          { name: 'before', startLine: 1, endLine: 3 },
+          { name: 'after', startLine: methodStart, endLine: methodStart + 2 },
+        ]);
+      }
+    });
+  }
+  for (const [name, text] of Object.entries({ ...MISSES, ...OVERSIZED })) {
+    it(`leaves ${name} open`, () => {
+      for (const source of [text, crlf(text)]) {
+        expect(methods(viaReference(source))).toEqual([{ name: 'before', startLine: 1, endLine: 3 }]);
+      }
+    });
+  }
+
+  for (const word of ['#{read_value(3)}', "#{read_value('雪')}"]) {
+    for (const [operator, head, closingLine] of [['~', ' ', 8], ['~', 'x', 6], ['-', ' ', 6]] as const) {
+      const text = [
+        'def wrapper; doc = <<' + operator + '"' + word + '"',
+        head,
+        '\\c',
+        '  \\',
+        '\\M-',
+        word,
+        'def probe; hidden_value(4); end',
+        word,
+        'end',
+        'def finish; finish_value(5); end',
+        '',
+      ].join('\n');
+      for (const [ending, source] of [['LF', text], ['CRLF', crlf(text)]] as const) {
+        it('chained control escapes close <<' + operator + word + ' at line ' + closingLine + ' with ' + ending, () => {
+          const tree = parseWithinBudget(getParser('ruby')!, source, BUDGET_MS)!;
+          try {
+            expect(tree.rootNode.hasError).toBe(false);
+            expect(tree.rootNode.descendantsOfType('heredoc_end').map((n) => n.startPosition.row + 1)).toEqual([closingLine]);
+          } finally {
+            tree.delete();
+          }
+          const result = viaReference(source);
+          const wrapper = { name: 'wrapper', startLine: 1, endLine: 9 };
+          const finish = { name: 'finish', startLine: 10, endLine: 10 };
+          const probe = { name: 'probe', startLine: 7, endLine: 7 };
+          expect(methods(result)).toEqual(closingLine === 8 ? [wrapper, finish] : [wrapper, probe, finish]);
+          const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls');
+          expect(calls.map((r) => [r.referenceName, r.line])).toEqual([
+            closingLine === 8 ? ['read_value', 6] : ['hidden_value', 7],
+            ['finish_value', 10],
+          ]);
+          if (kernelBuilt) expect(assertKernelHolds(word, source)).toBe('read');
+        });
+      }
+    }
+  }
+
+  it('continued text with an empty line before a control escape respects LF and CRLF', () => {
+    const text = heredoc('-"#{β}"', '\\\n\n\\C-\n#{β}\ndef middle; end\n#{β}');
+    const before = { name: 'before', startLine: 1, endLine: 3 };
+    const middle = { name: 'middle', startLine: 10, endLine: 10 };
+    const after = { name: 'after', startLine: 12, endLine: 14 };
+    expect(methods(viaReference(text))).toEqual([before, middle, after]);
+    expect(methods(viaReference(crlf(text)))).toEqual([before, after]);
+    if (kernelBuilt) {
+      expect(assertKernelHolds('continued LF', text)).toBe('read');
+      expect(assertKernelHolds('continued CRLF', crlf(text))).toBe('read');
+    }
+  });
+
+  it('recognizes a complete marker at EOF', () => {
+    for (const source of [EOF_MARKER, crlf(EOF_MARKER)]) {
+      const tree = parseWithinBudget(getParser('ruby')!, source, BUDGET_MS)!;
+      try {
+        expect(tree.rootNode.hasError).toBe(false);
+        expect(tree.rootNode.descendantsOfType('heredoc_end').map((node) => node.text)).toEqual(['é']);
+      } finally {
+        tree.delete();
+      }
+    }
   });
 
   describe.skipIf(!kernelBuilt)('the kernel reads the text as the reference does', () => {
-    for (const [name, text] of Object.entries(LATIN1)) {
+    it('recognizes a complete marker at EOF', () => {
+      expect(assertKernelHolds('marker at EOF', EOF_MARKER)).toBe('read');
+      expect(assertKernelHolds('marker at EOF (CRLF)', crlf(EOF_MARKER))).toBe('read');
+    });
+    for (const [name, text] of Object.entries({ ...MATCHES, ...MISSES, ...OVERSIZED, ...NESTED_HEREDOC })) {
       it(name, () => {
-        expect(assertKernelHolds(name, text)).toBe('read');
-        expect(assertKernelHolds(`${name} (CRLF)`, crlf(text))).toBe('read');
-      });
-    }
-    for (const [name, text] of Object.entries(CONTROLS)) {
-      it(`control: ${name}`, () => {
         expect(assertKernelHolds(name, text)).toBe('read');
         expect(assertKernelHolds(`${name} (CRLF)`, crlf(text))).toBe('read');
       });
@@ -357,12 +559,18 @@ describe('a Ruby heredoc word with a Latin-1 letter', () => {
         expect(['read', 'deferred']).toContain(assertKernelHolds(`${name} (CRLF)`, crlf(text), true));
       });
     }
-    it("the kernel, like the reference, reads the method after `<<'é'` as heredoc body", () => {
+    it("extracts both methods around a quoted <<'é' heredoc in the native kernel", () => {
       process.env.CODEGRAPH_KERNEL_LANGS = 'ruby';
       delete process.env.CODEGRAPH_KERNEL;
-      const viaKernel = tryKernelExtract(FILE, LATIN1["<<'é'"]!, 'ruby');
-      expect(viaKernel).not.toBeNull();
-      expect(methodNames(viaKernel!)).toEqual(['before']);
+      const text = LATIN1["<<'é'"]!;
+      for (const source of [text, crlf(text)]) {
+        const viaKernel = tryKernelExtract(FILE, source, 'ruby');
+        expect(viaKernel).not.toBeNull();
+        expect(methods(viaKernel!)).toEqual([
+          { name: 'before', startLine: 1, endLine: 3 },
+          { name: 'after', startLine: 7, endLine: 9 },
+        ]);
+      }
     });
   });
 });

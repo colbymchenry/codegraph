@@ -28,6 +28,7 @@ import * as path from 'path';
 import CodeGraph from '../src/index';
 import { LONGEST_NAME_RUN, MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../src/file-limits';
 import { cExtractor, cppExtractor } from '../src/extraction/languages/c-cpp';
+import { cobolExtractor } from '../src/extraction/languages/cobol';
 import type { Node } from '../src/types';
 
 vi.setConfig({ testTimeout: 240_000, hookTimeout: 60_000 });
@@ -196,6 +197,37 @@ describe('a large file indexes in the time its size asks for', () => {
       expect(rewritten, file).toHaveLength(text.length);
       expect(rewritten.match(/PLAIN_/g), file).toBeNull();
       expect(rewritten.match(/FOO_X\d+/g)!.length, file).toBe(declared(text));
+    }
+  });
+
+  it('C and C++ files with CRLF line endings, a comment at the end of the line above each macro and each #ifdef', async () => {
+    // The comment read as code, so C's return-type macro was blanked and left a function with no
+    // type, each looking for a macro of its name in everything above it: six seconds for 140 KB,
+    // and the square of that here. C++ lost what each #else holds.
+    const c = fill(1.2 * MB, (i) => `static int v${i}; // note ${i}\r\nAPI(int) thing${i}(void) { return v${i}; }\r\n`, '#define API(type) type\r\n');
+    const cpp = fill(1.2 * MB, (i) => `int v${i} = ${i}; // note ${i}\r\n#ifdef WIDE\r\nint wide${i}() { return 1; }\r\n#else\r\nint thing${i}() { return v${i}; }\r\n#endif\r\n`);
+    expect(await index({ 'src/big.c': c.text, 'src/big.cpp': cpp.text })).toBeLessThan(ALLOWED_MS);
+    expect(inFile('src/big.c', 'function')).toHaveLength(c.count);
+    expect(inFile('src/big.cpp', 'function').filter((n) => /^thing\d+$/.test(n.name))).toHaveLength(cpp.count);
+  });
+
+  it('a COBOL line of blanks before an END-EXEC that ends no include: read once, at 25, 100 and 400 KB', () => {
+    // The pattern for `EXEC SQL INCLUDE … END-EXEC` could split the blanks at the line's start in
+    // as many ways as there are blanks, and tried each to the end: five to ten seconds at 100 KB.
+    // Only the TypeScript reader is asked: the native kernel has a reader of its own.
+    const program = (line: string) => `       IDENTIFICATION DIVISION.\n       PROGRAM-ID. A.\n${line}\n`;
+    for (const size of [25_000, 100_000, 400_000]) {
+      const blanks = ' '.repeat(size);
+      for (const [name, line, written] of [
+        ['a statement', `${blanks}EXEC SQL COMMIT END-EXEC`, null],
+        ['a statement after a sequence number', `000100${blanks}EXEC SQL COMMIT END-EXEC`, null],
+        ['an include', `${blanks}EXEC SQL INCLUDE A END-EXEC`, `${blanks}EXEC SQL INCLUDE A END-EXEC.`],
+      ] as const) {
+        const started = Date.now();
+        const rewritten = cobolExtractor.preParse!(program(line), 'src/a.cbl');
+        expect(Date.now() - started, `${name}, ${size} blanks`).toBeLessThan(2_000);
+        expect(rewritten === program(written ?? line), `${name}, ${size} blanks: the text`).toBe(true);
+      }
     }
   });
 

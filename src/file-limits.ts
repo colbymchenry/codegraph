@@ -69,14 +69,26 @@ function notRegularFile(file: string): NodeJS.ErrnoException {
  * parks `readFileSync` until one arrives, and `init` and `sync` with it
  * (#3308); a device can answer without end. Checked on the open file, as
  * readSourceText does, with O_NONBLOCK keeping the open itself from waiting.
- * No size limit, unlike readSourceText: a compile database runs to megabytes.
+ * Callers may set a byte limit. Without one, this also supports larger files
+ * such as compile databases.
  */
 export function readRegularFileSync(file: string): Buffer;
-export function readRegularFileSync(file: string, encoding: BufferEncoding): string;
-export function readRegularFileSync(file: string, encoding?: BufferEncoding): string | Buffer {
+export function readRegularFileSync(file: string, encoding: BufferEncoding, maxBytes?: number): string;
+export function readRegularFileSync(file: string, encoding?: BufferEncoding, maxBytes?: number): string | Buffer {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
     if (!fs.fstatSync(fd).isFile()) throw notRegularFile(file);
+    if (maxBytes !== undefined) {
+      const buffer = Buffer.allocUnsafe(maxBytes + 1);
+      let size = 0;
+      while (size < buffer.length) {
+        const read = fs.readSync(fd, buffer, size, buffer.length - size, null);
+        if (read === 0) break;
+        size += read;
+      }
+      if (size > maxBytes) throw new Error(`File exceeds ${maxBytes} bytes: ${file}`);
+      return buffer.subarray(0, size).toString(encoding);
+    }
     return encoding ? fs.readFileSync(fd, encoding) : fs.readFileSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -200,9 +212,11 @@ export async function readBoundedSource(file: string): Promise<BoundedSource> {
   }
 }
 
-/** Synchronous {@link readBoundedSource}. */
-export function readBoundedSourceSync(file: string): BoundedSource {
-  const initial = fs.statSync(file);
+/**
+ * Synchronous {@link readBoundedSource}. Reuse an immediately preceding stat
+ * when provided. The opened file's type and size are still checked.
+ */
+export function readBoundedSourceSync(file: string, initial = fs.statSync(file)): BoundedSource {
   assertRegularFile(initial);
   if (initial.size > MAX_SOURCE_FILE_SIZE_BYTES) return { stats: initial, bytes: null };
   const fd = fs.openSync(file, 'r');

@@ -48,7 +48,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { parse as parseJsonc, modify, applyEdits } from 'jsonc-parser';
+import { parse as parseJsonc } from 'jsonc-parser';
 import {
   AgentTarget,
   DetectionResult,
@@ -58,10 +58,14 @@ import {
 } from './types';
 import {
   atomicWriteFileSync,
+  ConfigNotEditableError,
+  isJsonObject,
   jsonDeepEqual,
   removeMarkedSection,
+  sameConfigDestination,
   upsertInstructionsEntry,
 } from './shared';
+import { assertEditable, assertUniquePath, assertUniqueServerSettings, containsServerPath, fillServerDefaults, hasRemoteTransport, hasSyntaxError, leftInPlaceNotes, removeEmptyObject, removeInPlace, setInPlace } from './in-place-config';
 import {
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
@@ -148,7 +152,8 @@ function hasCodegraphEntry(config: Record<string, any>): boolean {
   return !!(config.mcp?.servers?.codegraph || config.mcp?.codegraph);
 }
 
-const FORMATTING = { tabSize: 2, insertSpaces: true, eol: '\n' };
+const SERVER_PATH = ['mcp', 'servers', 'codegraph'];
+const LEGACY_SERVER_PATH = ['mcp', 'codegraph'];
 
 class OpencodeTarget implements AgentTarget {
   readonly id = 'opencode' as const;
@@ -161,8 +166,10 @@ class OpencodeTarget implements AgentTarget {
 
   detect(loc: Location): DetectionResult {
     const file = configPath(loc);
-    const config = parseConfig(readConfigText(file));
-    const alreadyConfigured = hasCodegraphEntry(config);
+    const text = readConfigText(file);
+    const config = parseConfig(text);
+    const alreadyConfigured = hasCodegraphEntry(config) ||
+      containsServerPath(text, SERVER_PATH) || containsServerPath(text, LEGACY_SERVER_PATH);
     // Global: the XDG dir is what current opencode creates on first run; the
     // legacy %APPDATA% dir still counts as "opencode present" so a re-install
     // can sweep the stale pre-#535 entry out of it.
@@ -175,28 +182,37 @@ class OpencodeTarget implements AgentTarget {
 
   install(loc: Location, _opts: InstallOptions): WriteResult {
     const files: WriteResult['files'] = [];
-    files.push(writeMcpEntry(loc));
+    const active = configPath(loc);
+    const agents = instructionsPath(loc);
+    const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
+    preflightLegacyWindowsState(legacy, active, false);
+    files.push(writeMcpEntry(active));
 
     // AGENTS.md gets the short marker-fenced CodeGraph block (#704):
     // subagents and non-MCP harnesses read AGENTS.md but never the MCP
     // initialize instructions. Upsert self-heals a stale pre-#529 block, and
     // the plain block an earlier install wrote. OpenCode's block names the
     // tool as OpenCode lists it, `codegraph_codegraph_explore` (#1267).
-    files.push(upsertInstructionsEntry(instructionsPath(loc), OPENCODE_INSTRUCTIONS_BLOCK));
+    files.push(upsertInstructionsEntry(agents, OPENCODE_INSTRUCTIONS_BLOCK));
 
     // Self-heal a pre-#535 install that wrote to %APPDATA%/opencode —
     // opencode never reads it, so anything of ours there is stale.
-    if (loc === 'global') files.push(...cleanupLegacyWindowsState());
+    files.push(...cleanupLegacyWindowsState(legacy, active, agents, false));
 
     return { files };
   }
 
   uninstall(loc: Location): WriteResult {
     const files: WriteResult['files'] = [];
-    files.push(removeMcpEntryAt(configPath(loc)));
+    const file = configPath(loc);
+    const agents = instructionsPath(loc);
+    const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
+    preflightLegacyWindowsState(legacy, file, true);
+    const notes = leftInPlaceNotes(file, readConfigText(file), 'mcp');
+    files.push(removeMcpEntryAt(file));
     files.push(removeInstructionsEntry(loc));
-    if (loc === 'global') files.push(...cleanupLegacyWindowsState());
-    return { files };
+    files.push(...cleanupLegacyWindowsState(legacy, file, agents, true));
+    return { files, notes };
   }
 
   printConfig(loc: Location): string {
@@ -213,8 +229,7 @@ class OpencodeTarget implements AgentTarget {
   }
 }
 
-function writeMcpEntry(loc: Location): WriteResult['files'][number] {
-  const file = configPath(loc);
+function writeMcpEntry(file: string): WriteResult['files'][number] {
   const existed = fs.existsSync(file);
   let text = readConfigText(file);
 
@@ -226,39 +241,87 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   }
 
   const config = parseConfig(text);
-  const before = config.mcp?.servers?.codegraph;
-  const after = getOpencodeServerEntry();
-  const hasLegacy = !!config.mcp?.codegraph;
+  const current = config.mcp?.servers?.codegraph;
+  const legacy: unknown = config.mcp?.codegraph;
+  const defaults: Record<string, unknown> = getOpencodeServerEntry();
 
-  // Native entry already matches and no v1 leftover → nothing to do.
-  if (jsonDeepEqual(before, after) && !hasLegacy) {
+  if (hasSyntaxError(text) && jsonDeepEqual(current, defaults) && legacy === undefined) {
+    return { path: file, action: 'unchanged' };
+  }
+
+  assertEditable(file, text, SERVER_PATH);
+  assertUniquePath(file, text, LEGACY_SERVER_PATH);
+  const original = text;
+  let remoteFields: Record<string, unknown> | undefined;
+
+  if (legacy !== undefined) {
+    if (!isJsonObject(legacy)) {
+      throw new ConfigNotEditableError(file, 'has an old CodeGraph server that is not an object');
+    }
+    assertUniqueServerSettings(file, text, LEGACY_SERVER_PATH);
+    assertUniqueServerSettings(file, text, SERVER_PATH);
+    const remote = hasRemoteTransport(legacy);
+    const native = isJsonObject(current) ? current : undefined;
+    const nativeRemote = native !== undefined && hasRemoteTransport(native);
+    const transportSpecified = native && (nativeRemote || Object.hasOwn(native, 'type') || Object.hasOwn(native, 'command'));
+    if ((remote && (legacy.type === 'local' || Object.hasOwn(legacy, 'command'))) ||
+        (native && nativeRemote && (native.type === 'local' || Object.hasOwn(native, 'command'))) ||
+        (transportSpecified && nativeRemote !== remote)) {
+      throw new ConfigNotEditableError(file, 'has incompatible transports in its old and current CodeGraph servers');
+    }
+    // Translate the old switch and carry over custom settings before removing the old key.
+    const { enabled, ...migrated } = legacy;
+    if (enabled !== undefined && typeof enabled !== 'boolean') {
+      throw new ConfigNotEditableError(file, 'has a non-boolean "enabled" setting in its old CodeGraph server');
+    }
+    if (typeof enabled === 'boolean') {
+      if (Object.hasOwn(migrated, 'disabled') && migrated.disabled !== !enabled) {
+        throw new ConfigNotEditableError(file, 'sets conflicting "enabled" and "disabled" values for the old CodeGraph server');
+      }
+      migrated.disabled = !enabled;
+    }
+    if (remote && migrated.type === undefined) migrated.type = 'remote';
+    for (const [key, value] of Object.entries(migrated)) {
+      if (native) {
+        const present = Object.hasOwn(native, key);
+        if (present && !jsonDeepEqual(native[key], value)) {
+          if (!remote && jsonDeepEqual(defaults[key], value) && key !== 'disabled' && key !== 'codemode') continue;
+          throw new ConfigNotEditableError(file, `sets conflicting "${key}" values in its old and current CodeGraph servers`);
+        }
+      }
+      Object.defineProperty(defaults, key, { value, enumerable: true, writable: true, configurable: true });
+    }
+    if (remote) {
+      // Carry only the old remote settings into an existing entry. A new
+      // remote entry gets the native switches without any local launch fields.
+      remoteFields = native && Object.keys(native).length > 0 ? migrated : {
+        disabled: defaults.disabled, codemode: defaults.codemode, ...migrated,
+      };
+    }
+  }
+
+  if (legacy === undefined && isJsonObject(current) && hasRemoteTransport(current)) {
     return { path: file, action: 'unchanged' };
   }
 
   // Add $schema if the user's existing file is missing it.
-  if (!config.$schema) {
-    const schemaEdits = modify(text, ['$schema'], 'https://opencode.ai/config.json', {
-      formattingOptions: FORMATTING,
-    });
-    text = applyEdits(text, schemaEdits);
+  if (!Object.hasOwn(config, '$schema')) {
+    text = setInPlace(text, ['$schema'], 'https://opencode.ai/config.json');
   }
 
   // Migrate pre-#1698 `mcp.codegraph` (+ enabled) off the file so OpenCode 2
   // keeps only the native entry where `codemode` survives normalization.
-  if (hasLegacy) {
-    const legacyEdits = modify(text, ['mcp', 'codegraph'], undefined, {
-      formattingOptions: FORMATTING,
-    });
-    text = applyEdits(text, legacyEdits);
+  if (remoteFields && isJsonObject(current)) {
+    for (const [key, value] of Object.entries(remoteFields)) {
+      if (!Object.hasOwn(current, key)) text = setInPlace(text, [...SERVER_PATH, key], value);
+    }
+  } else {
+    text = fillServerDefaults(file, text, SERVER_PATH, current, remoteFields ?? defaults);
   }
+  if (legacy !== undefined) text = removeInPlace(text, LEGACY_SERVER_PATH);
 
-  // Surgical edit — preserves comments, formatting, and order of
-  // every key we don't touch.
-  const edits = modify(text, ['mcp', 'servers', 'codegraph'], after, {
-    formattingOptions: FORMATTING,
-  });
-  const updated = applyEdits(text, edits);
-  atomicWriteFileSync(file, updated);
+  if (text === original && existed) return { path: file, action: 'unchanged' };
+  atomicWriteFileSync(file, text);
 
   return { path: file, action: existed ? 'updated' : 'created' };
 }
@@ -272,67 +335,73 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
  */
 function removeMcpEntryAt(file: string): WriteResult['files'][number] {
   if (!fs.existsSync(file)) return { path: file, action: 'not-found' };
-  let text = readConfigText(file);
+  const text = readConfigText(file);
   const config = parseConfig(text);
-  if (!hasCodegraphEntry(config)) return { path: file, action: 'not-found' };
-
-  let updated = text;
-  if (config.mcp?.servers?.codegraph) {
-    const edits = modify(updated, ['mcp', 'servers', 'codegraph'], undefined, {
-      formattingOptions: FORMATTING,
-    });
-    updated = applyEdits(updated, edits);
-  }
-  // Re-parse after the native removal so a file that held BOTH shapes
-  // (unusual, but possible mid-migration) still drops the v1 leftover.
-  const mid = parseConfig(updated);
-  if (mid.mcp?.codegraph) {
-    const edits = modify(updated, ['mcp', 'codegraph'], undefined, {
-      formattingOptions: FORMATTING,
-    });
-    updated = applyEdits(updated, edits);
-  }
-
-  // If `mcp.servers` is now an empty object, drop that wrapper.
-  let afterParsed = parseConfig(updated);
-  if (afterParsed.mcp?.servers && typeof afterParsed.mcp.servers === 'object' &&
-      Object.keys(afterParsed.mcp.servers).length === 0) {
-    const edits = modify(updated, ['mcp', 'servers'], undefined, {
-      formattingOptions: FORMATTING,
-    });
-    updated = applyEdits(updated, edits);
-    afterParsed = parseConfig(updated);
-  }
-
-  // If `mcp` is now an empty object, drop the wrapper too.
-  if (afterParsed.mcp && typeof afterParsed.mcp === 'object' &&
-      Object.keys(afterParsed.mcp).length === 0) {
-    const edits = modify(updated, ['mcp'], undefined, { formattingOptions: FORMATTING });
-    updated = applyEdits(updated, edits);
-  }
+  if (hasSyntaxError(text)) return { path: file, action: hasCodegraphEntry(config) ? 'kept' : 'not-found' };
+  assertUniquePath(file, text, SERVER_PATH, true);
+  assertUniquePath(file, text, LEGACY_SERVER_PATH, true);
+  const withoutServer = removeInPlace(removeInPlace(text, SERVER_PATH), LEGACY_SERVER_PATH);
+  if (withoutServer === text) return { path: file, action: 'not-found' };
+  const updated = removeEmptyObject(removeEmptyObject(withoutServer, ['mcp', 'servers']), ['mcp']);
 
   atomicWriteFileSync(file, updated);
   return { path: file, action: 'removed' };
 }
 
-/**
- * Remove whatever a pre-#535 install left in `%APPDATA%/opencode` — an MCP
- * entry opencode never reads, plus our marker-fenced AGENTS.md block. Returns
- * only files actually changed, so install output stays quiet when there is
- * nothing to heal. Never touches anything else in the legacy dir: a user may
- * genuinely keep other tools' state under %APPDATA%.
- */
-function cleanupLegacyWindowsState(): WriteResult['files'] {
-  const dir = legacyWindowsConfigDir();
-  if (!dir || !fs.existsSync(dir)) return [];
+const HISTORICAL_APPDATA_ENTRY = {
+  type: 'local', command: ['codegraph', 'serve', '--mcp'], enabled: true,
+};
+
+function legacyWindowsFiles(dir: string | null): string[] {
+  return dir ? ['opencode.jsonc', 'opencode.json'].map((name) => path.join(dir, name)) : [];
+}
+
+function assertLegacyWindowsConfig(file: string, removing: boolean): void {
+  const text = readConfigText(file);
+  assertUniquePath(file, text, SERVER_PATH, removing);
+  assertUniquePath(file, text, LEGACY_SERVER_PATH, removing);
+  assertUniqueServerSettings(file, text, SERVER_PATH, removing);
+  assertUniqueServerSettings(file, text, LEGACY_SERVER_PATH, removing);
+  if (removing) return;
+
+  const config = parseConfig(text);
+  const legacy: unknown = config.mcp?.codegraph;
+  const native: unknown = config.mcp?.servers?.codegraph;
+  if (legacy === undefined && native === undefined &&
+      leftInPlaceNotes(file, text, 'mcp').length === 0) return;
+  if (hasSyntaxError(text) || native !== undefined || !jsonDeepEqual(legacy, HISTORICAL_APPDATA_ENTRY)) {
+    throw new ConfigNotEditableError(
+      `${file} may contain custom CodeGraph settings. Move the entry to your active OpenCode config or remove it from the old file before retrying the install.`,
+    );
+  }
+}
+
+function preflightLegacyWindowsState(dir: string | null, active: string, removing: boolean): void {
+  for (const file of legacyWindowsFiles(dir)) {
+    if (!sameConfigDestination(active, file)) assertLegacyWindowsConfig(file, removing);
+  }
+}
+
+/** Remove historical defaults or explicitly uninstalled entries, skipping aliases of the active files. */
+function cleanupLegacyWindowsState(
+  dir: string | null,
+  active: string,
+  activeAgents: string,
+  removing: boolean,
+): WriteResult['files'] {
+  if (!dir) return [];
   const out: WriteResult['files'] = [];
-  for (const name of ['opencode.jsonc', 'opencode.json']) {
-    const res = removeMcpEntryAt(path.join(dir, name));
-    if (res.action === 'removed') out.push(res);
+  for (const file of legacyWindowsFiles(dir)) {
+    if (sameConfigDestination(active, file)) continue;
+    assertLegacyWindowsConfig(file, removing);
+    const result = removeMcpEntryAt(file);
+    if (result.action === 'removed') out.push(result);
   }
   const agents = path.join(dir, 'AGENTS.md');
-  const action = removeMarkedSection(agents, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-  if (action === 'removed') out.push({ path: agents, action });
+  if (!sameConfigDestination(activeAgents, agents)) {
+    const action = removeMarkedSection(agents, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
+    if (action === 'removed') out.push({ path: agents, action });
+  }
   return out;
 }
 

@@ -35,10 +35,8 @@ import {
 } from './types';
 import {
   getMcpServerConfig,
-  jsonDeepEqual,
-  readJsonFile,
-  writeJsonFile,
 } from './shared';
+import { hasCodegraphServer, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 
 function configDir(loc: Location): string {
   return loc === 'global'
@@ -63,8 +61,7 @@ class KiroTarget implements AgentTarget {
 
   detect(loc: Location): DetectionResult {
     const file = mcpJsonPath(loc);
-    const config = readJsonFile(file);
-    const alreadyConfigured = !!config.mcpServers?.codegraph;
+    const alreadyConfigured = hasCodegraphServer(file, true);
     const installed = loc === 'global'
       ? fs.existsSync(configDir('global')) || fs.existsSync(file)
       : fs.existsSync(file) || fs.existsSync(configDir('local'));
@@ -100,17 +97,7 @@ class KiroTarget implements AgentTarget {
     const files: WriteResult['files'] = [];
 
     const file = mcpJsonPath(loc);
-    const config = readJsonFile(file);
-    if (config.mcpServers?.codegraph) {
-      delete config.mcpServers.codegraph;
-      if (Object.keys(config.mcpServers).length === 0) {
-        delete config.mcpServers;
-      }
-      writeJsonFile(file, config);
-      files.push({ path: file, action: 'removed' });
-    } else {
-      files.push({ path: file, action: 'not-found' });
-    }
+    files.push(removeStrictCodegraphServer(file));
 
     files.push(removeSteeringEntry(loc));
 
@@ -130,22 +117,7 @@ class KiroTarget implements AgentTarget {
 
 function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   const file = mcpJsonPath(loc);
-  const dir = path.dirname(file);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-  const existing = readJsonFile(file);
-  const before = existing.mcpServers?.codegraph;
-  const after = getMcpServerConfig();
-
-  if (jsonDeepEqual(before, after)) {
-    return { path: file, action: 'unchanged' };
-  }
-  const action: 'created' | 'updated' =
-    before ? 'updated' : (fs.existsSync(file) ? 'updated' : 'created');
-  if (!existing.mcpServers) existing.mcpServers = {};
-  existing.mcpServers.codegraph = after;
-  writeJsonFile(file, existing);
-  return { path: file, action };
+  return upsertStrictCodegraphServer(file, getMcpServerConfig());
 }
 
 /**

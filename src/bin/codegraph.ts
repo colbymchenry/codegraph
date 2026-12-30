@@ -51,9 +51,10 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
-import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
+import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphRemovalSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
+import { isWslWindowsDrive } from '../sync/watch-policy';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
 import { getGlyphs } from '../ui/glyphs';
@@ -151,7 +152,9 @@ installFatalHandlers();
 if (process.argv.length === 2) {
   import('../installer').then(({ runInstaller }) =>
     runInstaller()
-  ).catch((err) => {
+  ).then(({ notInstalled }) => {
+    if (notInstalled.length > 0) process.exitCode = 1;
+  }).catch((err) => {
     console.error('Installation failed:', err instanceof Error ? err.message : String(err));
     process.exit(1);
   });
@@ -293,6 +296,173 @@ function resolveProjectPath(pathArg?: string): string {
 
   // Not found - return original path (will fail later with helpful error)
   return absolutePath;
+}
+
+type UninitTarget = {
+  projectPath: string;
+  indexDir: string;
+  projectIdentity: string;
+  entryIdentity: string;
+  entryIsLink: boolean;
+  directoryIdentity: string;
+  databaseIdentity: string;
+};
+
+function uninitFileIdentity(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+function uninitStat(file: string, allowNonDirectory = false): fs.BigIntStats | undefined {
+  try {
+    return fs.statSync(file, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || (allowNonDirectory && code === 'ENOTDIR')) return;
+    throw new Error(`Could not inspect ${file}. Check access and retry.`, { cause: err });
+  }
+}
+
+class UninitVerificationError extends Error {}
+
+/**
+ * Destructive commands cannot use the read lookup's best-effort absence check.
+ * Keep skipped directories to check for rebuild markers only below the target.
+ * The second lookup is bounded by the original target.
+ */
+function findUninitTarget(startPath: string, stopPath = path.parse(startPath).root): UninitTarget | undefined {
+  const skipped: string[] = [];
+  for (let current = startPath; ; current = path.dirname(current)) {
+    const wslFallback = !process.env.CODEGRAPH_DIR?.trim() && isWslWindowsDrive(current);
+    const preferredDir = path.join(current, wslFallback ? WSL_CODEGRAPH_DIR : codeGraphDirName());
+    const preferredStat = uninitStat(preferredDir, true);
+    // A legacy WSL index may disappear from its usual lookup during rebuild.
+    const checkLegacy = wslFallback && !preferredStat?.isDirectory();
+    const indexDir = checkLegacy ? path.join(current, DEFAULT_CODEGRAPH_DIR) : preferredDir;
+    const directory = checkLegacy ? uninitStat(indexDir, true) : preferredStat;
+
+    if (directory?.isDirectory()) {
+      const project = uninitStat(current);
+      let entry: fs.BigIntStats | undefined;
+      try {
+        // Cleanup unlinks a directory link and recursively removes a real
+        // directory. Both can still point the schema probe at the same DB.
+        entry = fs.lstatSync(indexDir, { bigint: true, throwIfNoEntry: false });
+      } catch (err) {
+        throw new Error(`Could not inspect ${indexDir}. Check access and retry.`, { cause: err });
+      }
+      if (!project?.isDirectory() || !entry || (!entry.isSymbolicLink() && !entry.isDirectory())) {
+        throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+      }
+
+      const database = path.join(indexDir, 'codegraph.db');
+      const stat = uninitStat(database);
+      if (stat) {
+        const schema = inspectCodeGraphRemovalSchema(database, stat);
+        if (schema === 'unknown') throw new Error(`Could not inspect ${database}. Check access and retry.`);
+        if (schema === 'unverified') {
+          throw new UninitVerificationError(`Could not verify ${database} as a CodeGraph index. Removal cancelled.`);
+        }
+        if (schema === 'schema') {
+          for (const descendantDir of skipped) {
+            const marker = path.join(descendantDir, 'rebuild.pid');
+            try {
+              // Presence is enough to make fallback ambiguous. Never open a
+              // marker, which may be a link, pipe or device.
+              fs.lstatSync(marker);
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException).code;
+              if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+              throw new Error(`Could not inspect ${marker}. Check access and retry.`, { cause: err });
+            }
+            throw new Error(
+              `An index build may be in progress in ${path.dirname(descendantDir)}. ` +
+              'Retry when it finishes or run uninit from the intended project root.'
+            );
+          }
+          return {
+            projectPath: current, indexDir,
+            projectIdentity: uninitFileIdentity(project),
+            entryIdentity: uninitFileIdentity(entry), entryIsLink: entry.isSymbolicLink(),
+            directoryIdentity: uninitFileIdentity(directory), databaseIdentity: uninitFileIdentity(stat),
+          };
+        }
+      }
+    }
+
+    skipped.push(indexDir);
+    if (checkLegacy) skipped.push(preferredDir);
+    if (current === stopPath) return;
+  }
+}
+
+function assertUninitTarget(startPath: string, target: UninitTarget): void {
+  const current = findUninitTarget(startPath, target.projectPath);
+  if (!current || current.projectPath !== target.projectPath || current.indexDir !== target.indexDir ||
+    current.projectIdentity !== target.projectIdentity ||
+    current.entryIdentity !== target.entryIdentity || current.entryIsLink !== target.entryIsLink ||
+    current.directoryIdentity !== target.directoryIdentity || current.databaseIdentity !== target.databaseIdentity) {
+    throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+  }
+}
+
+class UninitCleanupError extends Error {}
+
+async function removeUninitTarget(startPath: string, target: UninitTarget): Promise<void> {
+  const { holdIndexForRemoval } = await import('../mcp/writer-lock');
+  const { FileLock } = await import('../utils');
+  assertUninitTarget(startPath, target);
+  const directory = fs.realpathSync(target.indexDir);
+  const stat = fs.statSync(directory, { bigint: true });
+  if (uninitFileIdentity(stat) !== target.directoryIdentity) {
+    throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+  }
+
+  const databaseName = 'codegraph.db';
+  const lockName = 'codegraph.lock';
+  const rebuildName = 'rebuild.pid';
+  let databaseRemoved = false;
+  try {
+    const release = holdIndexForRemoval(directory);
+    try {
+      const lock = new FileLock(path.join(directory, lockName));
+      lock.acquire();
+      try {
+        // Recheck identity and schema under both locks. A rebuild or schema
+        // change may have finished between confirmation and the claim.
+        assertUninitTarget(startPath, target);
+        if (target.entryIsLink) {
+          fs.unlinkSync(target.indexDir);
+          return;
+        }
+
+        const names = new Set(fs.readdirSync(directory));
+        // Unlink the selected database first. A failed unlink must leave all
+        // of SQLite's sidecars intact, including commits still only in WAL.
+        fs.unlinkSync(path.join(directory, databaseName));
+        databaseRemoved = true;
+        for (const name of names) {
+          const folded = name.toLowerCase();
+          // On case-insensitive filesystems the on-disk name may differ from
+          // the lookup name. Keep the held locks and skip the deleted DB. A
+          // separate case variant can exist only alongside the exact name.
+          if ((folded === databaseName || folded === lockName || folded === rebuildName) &&
+              (folded === name || !names.has(folded))) continue;
+          fs.rmSync(path.join(directory, name), { recursive: true, force: true });
+        }
+      } finally {
+        lock.release();
+      }
+    } finally {
+      release();
+    }
+    // A new init can start as soon as we release the slot. If it has already
+    // created anything, this fails without touching the new index.
+    fs.rmdirSync(directory);
+  } catch (err) {
+    if (!databaseRemoved) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new UninitCleanupError(`The selected CodeGraph index was removed, but its directory could not be cleared. ${detail}`);
+  }
 }
 
 /**
@@ -734,10 +904,19 @@ async function recordIndexTelemetry(
 // Commands
 // =============================================================================
 
+function gitignoreMetadata(projectPath: string): fs.BigIntStats | undefined {
+  try {
+    return fs.lstatSync(path.join(getCodeGraphDir(projectPath), '.gitignore'), { bigint: true, throwIfNoEntry: false });
+  } catch {
+    return undefined;
+  }
+}
+
 /** `init --local-only`: make the project's `.gitignore` ignore itself, and say what happened. */
 function applyLocalOnlyGitignore(
   clack: { log: { success(message: string): void; info(message: string): void; warn(message: string): void } },
   projectPath: string,
+  beforeRepair: fs.BigIntStats | undefined,
   result = makeGitignoreLocalOnly(projectPath),
 ): void {
   const file = `${path.basename(getCodeGraphDir(projectPath))}/.gitignore`;
@@ -751,9 +930,22 @@ function applyLocalOnlyGitignore(
     case 'customized':
       clack.log.warn(`Left ${file} as it is because it has your own rules. A lone * in it would keep the whole folder out of git.`);
       break;
-    case 'tracked':
-      clack.log.warn(`Left ${file} as it is because it is committed to this repository, so changing it would show up in git.`);
+    case 'linked':
+      clack.log.warn(`Left ${file} as it is because it is a link. Index files may still appear in git status.`);
       break;
+    case 'tracked': {
+      // The normal init/open path still restores a missing or stale default.
+      const afterRepair = gitignoreMetadata(projectPath);
+      if (beforeRepair && afterRepair &&
+          beforeRepair.dev === afterRepair.dev && beforeRepair.ino === afterRepair.ino &&
+          beforeRepair.size === afterRepair.size &&
+          beforeRepair.mtimeNs === afterRepair.mtimeNs && beforeRepair.ctimeNs === afterRepair.ctimeNs) {
+        clack.log.warn(`Left ${file} as it is because it is committed to this repository, so changing it would show up in git.`);
+      } else {
+        clack.log.warn(`Skipped local-only conversion of ${file} because Git tracks it.`);
+      }
+      break;
+    }
   }
 }
 
@@ -828,6 +1020,7 @@ async function runInit(
       return;
     }
 
+    const ignoreBeforeRepair = options.localOnly ? gitignoreMetadata(projectPath) : undefined;
     if (isInitialized(projectPath)) {
       // `.codegraph/` alone isn't a working index: a first run that was killed
       // or failed partway leaves it behind, and "Already initialized" then reads
@@ -843,7 +1036,7 @@ async function runInit(
           ? 'An index rebuild ("codegraph index") is running in another process.'
           : 'Use "codegraph index" to re-index or "codegraph sync" to update');
       }
-      if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath);
+      if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath, ignoreBeforeRepair);
       try {
         const { offerWatchFallback } = await import('../installer');
         await offerWatchFallback(clack, projectPath, { yes: options.yes });
@@ -861,7 +1054,7 @@ async function runInit(
       return;
     }
     if (hasSchemalessDb(projectPath)) {
-      clack.log.warn(`Found a codegraph.db without the codegraph schema in ${getCodeGraphDir(projectPath)} (left by an interrupted init?) — rebuilding it.`);
+      clack.log.warn(`Found a codegraph.db without the codegraph schema in ${getCodeGraphDir(projectPath)} (left by an interrupted init?).`);
     }
     const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
     // The folder's .gitignore first, so the lock files below never show in git;
@@ -875,7 +1068,7 @@ async function runInit(
     release = await holdProjectForIndexing(projectPath);
     const cg = await CodeGraph.init(projectPath, { index: false });
     clack.log.success(`Initialized in ${projectPath}`);
-    if (localOnly) applyLocalOnlyGitignore(clack, projectPath, localOnly);
+    if (localOnly) applyLocalOnlyGitignore(clack, projectPath, ignoreBeforeRepair, localOnly);
     // A fresh index on a Windows drive under WSL gets its own directory (#995).
     // It isn't the documented name, so say where it went and why.
     const dataDir = path.basename(getCodeGraphDir(projectPath));
@@ -961,13 +1154,15 @@ program
   .description('Remove CodeGraph from a project (deletes .codegraph/ directory)')
   .option('-f, --force', 'Skip confirmation prompt')
   .action(async (pathArg: string | undefined, options: { force?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg);
+    const startPath = path.resolve(pathArg || process.cwd());
 
     try {
-      if (!isInitialized(projectPath)) {
-        warn(`CodeGraph is not initialized in ${projectPath}`);
+      const target = findUninitTarget(startPath);
+      if (!target) {
+        warn(`CodeGraph is not initialized in ${startPath}`);
         return;
       }
+      const { projectPath } = target;
 
       if (!options.force) {
         // Confirm with user
@@ -987,9 +1182,14 @@ program
         }
       }
 
-      const { default: CodeGraph } = await loadCodeGraph();
-      const cg = CodeGraph.openSync(projectPath);
-      cg.uninitialize();
+      try {
+        await removeUninitTarget(startPath, target);
+      } catch (err) {
+        if (err instanceof UninitCleanupError || err instanceof UninitVerificationError) throw err;
+        const reason = err instanceof Error ? err.message : String(err);
+        if (/\bretry\b/i.test(reason)) throw err;
+        throw new Error(`${reason} Retry after any other CodeGraph process finishes.`);
+      }
 
       // Clean up any git sync hooks we installed (no-op if none / not a repo).
       try {
@@ -1009,7 +1209,8 @@ program
         await getTelemetry().flushNow();
       } catch { /* non-fatal */ }
     } catch (err) {
-      error(`Failed to uninitialize: ${err instanceof Error ? err.message : String(err)}`);
+      const message = err instanceof Error ? err.message : String(err);
+      error(err instanceof UninitCleanupError ? message : `Failed to uninitialize: ${message}`);
       process.exit(1);
     }
   });
@@ -1261,9 +1462,10 @@ program
         // little changed. It warns and carries on: the git hooks discard this
         // output, so a refusal would quietly stop them after every upgrade.
         const staleIndex = cg.isIndexStale();
+        const denied = result.permissionDeniedPaths;
 
         if (totalChanges === 0 && !result.pendingRefsProcessed) {
-          clack.log.info(staleIndex ? 'No files changed' : 'Already up to date');
+          clack.log.info(staleIndex || denied?.length ? 'No files changed' : 'Already up to date');
         } else if (totalChanges > 0) {
           clack.log.success(`Synced ${formatNumber(totalChanges)} changed files`);
           const details: string[] = [];
@@ -1281,6 +1483,10 @@ program
 
         if (staleIndex) {
           clack.log.warn('This index was built by an older CodeGraph engine, and sync only re-reads changed files. Run "codegraph index" for a full rebuild.');
+        }
+
+        if (denied?.length) {
+          clack.log.warn(`Permission denied for ${samplePaths(denied)}. Sync coverage is incomplete.`);
         }
 
         // Up to date and still not whole: the files left out for their size,
@@ -3461,12 +3667,14 @@ program
           ? true
           : undefined;
 
-      await runInstallerWithOptions({
+      const { notInstalled } = await runInstallerWithOptions({
         target: opts.target,
         location: opts.location as 'global' | 'local' | undefined,
         autoAllow,
         yes: opts.yes,
       });
+      // The other agents were installed, and --init below still runs.
+      if (notInstalled.length > 0) process.exitCode = 1;
     } catch (err) {
       error(err instanceof Error ? err.message : String(err));
       process.exit(1);

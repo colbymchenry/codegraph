@@ -1139,15 +1139,23 @@ fn is_c_return_type_macro<T: Unit>(v: &[T], line_start: usize, open: usize, end:
     declarator_tail_at(v, close + 1) && !opens_c_declaration(v, line_start)
 }
 
+/// Where `replace(LINE_COMMENT_RE, '')`, `/\/\/.*\r?$/`, cuts the line
+/// `[a, b)`; `b` when it holds no such comment. The pattern has no `m` flag:
+/// `.` stops at a line terminator and `$` is the end of the line's text, so,
+/// the `\r` a CRLF file leaves at the line's end aside, the cut is at the
+/// first `//` after the line's last terminator (a lone `\r`, U+2028 or U+2029
+/// inside it).
+pub fn line_comment_cut<T: Unit>(v: &[T], a: usize, b: usize) -> usize {
+    let e = if b > a && is(v, b - 1, b'\r') { b - 1 } else { b };
+    let after_lt = (a..e).rev().find(|&k| lt_at(v, k)).map_or(a, |k| k + 1);
+    find_ascii(&v[..e], after_lt, b"//").unwrap_or(b)
+}
+
 /// `opensCDeclaration(source, lineStart)`: the line above, from the unit
 /// after the last `\n` at or before `lineStart - 2` (`lastIndexOf` clamps a
 /// negative start to 0) to the unit before `lineStart` (whatever line
-/// terminator stands there), with its first `//` comment removed by
-/// `replace(/\/\/.*$/, '')` and trimmed, is not empty, no directive, and
-/// ends in a word unit or `*`. That pattern has no `m` flag: `.` stops at a
-/// line terminator and `$` is the end of the line's text, so it removes from
-/// the first `//` after the line's last line terminator; a line that keeps a
-/// `\r` (a CRLF file) or holds U+2028 after its `//` loses no comment there.
+/// terminator stands there), with its `//` comment cut (`line_comment_cut`)
+/// and trimmed, is not empty, no directive, and ends in a word unit or `*`.
 fn opens_c_declaration<T: Unit>(v: &[T], line_start: usize) -> bool {
     if line_start == 0 {
         return false;
@@ -1157,11 +1165,7 @@ fn opens_c_declaration<T: Unit>(v: &[T], line_start: usize) -> bool {
     if from >= to {
         return false;
     }
-    let mut end = to;
-    let after_lt = (from..to).rev().find(|&k| lt_at(v, k)).map_or(from, |k| k + 1);
-    if let Some(c) = find_ascii(&v[..to], after_lt, b"//") {
-        end = c;
-    }
+    let end = line_comment_cut(v, from, to);
     let (a, b) = trim_range(v, from, end);
     a < b && !is(v, a, b'#') && (word_at(v, b - 1) || is(v, b - 1, b'*'))
 }
@@ -1513,15 +1517,14 @@ const CUDA_SPECIFIERS: [&[u8]; 10] = [
 /// `blankCudaConstructs(source)` on the buffer: whether it wrote. Three
 /// `replace` calls in a row, each over the last one's output.
 ///
-/// 1. `\b__launch_bounds__\s*\([^()\n]*\)`, every unit of a match a space
-///    (a line feed `\s*` took too): greedy runs followed by units outside
-///    them.
+/// 1. `\b__launch_bounds__\s*\([^()\n]*\)`, preserving CR and LF so
+///    directive lines still match by index.
 /// 2. `\b__(?:global|…|launch_bounds)__\b`: every unit of the pattern is a
 ///    word unit and `\b` ends it, so a match is a whole run of word units
 ///    (with a boundary before it) that is one of the ten names.
 /// 3. `<<<[^;]{0,400}?>>>`, the lazy run the shortest that reaches a `>>>`
 ///    with no `;` in it and at most 400 units; a match whose braces balance
-///    is written as spaces but its line feeds. A failed start moves one unit
+///    is written as spaces except for CR and LF. A failed start moves one unit
 ///    on.
 ///
 /// Each pass finds a match after the last one's end; the unit before a
@@ -1545,7 +1548,7 @@ pub fn blank_cuda_constructs<T: Unit>(v: &mut [T]) -> bool {
             if !is(v, c, b')') {
                 continue;
             }
-            blank_all(v, k, c + 1);
+            blank_keep_crlf(v, k, c + 1);
             changed = true;
             i = c + 1;
         }
@@ -1595,11 +1598,7 @@ pub fn blank_cuda_constructs<T: Unit>(v: &mut [T]) -> bool {
                 }
             }
             if balanced && depth == 0 {
-                for c in &mut v[k..end] {
-                    if c.u() != 0x0A {
-                        *c = T::of(b' ');
-                    }
-                }
+                blank_keep_crlf(v, k, end);
                 changed = true;
             }
             i = end;
