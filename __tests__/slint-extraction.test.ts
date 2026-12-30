@@ -8,6 +8,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
+import { extractImportMappings, extractReExports } from '../src/resolution/import-resolver';
 import {
   detectLanguage,
   getSupportedLanguages,
@@ -53,7 +54,7 @@ global AppState {
     in-out property <int> counter: 0;
     callback increment(int);
 
-    public function bump(delta: int) -> int {
+    public function bump(delta: int, scale: int) -> int {
         counter += delta;
         return counter;
     }
@@ -71,7 +72,7 @@ export component MainWindow inherits Window {
     callback accepted(string);
 
     function handle-click(name: string) {
-        AppState.bump(1);
+        AppState.bump(1, 1);
         accepted(name);
     }
 
@@ -95,7 +96,7 @@ export component MainWindow inherits Window {
     expect(byName.get('enum_member:Light')?.qualifiedName).toBe('Mode::Light');
     expect(byName.get('class:AppState')?.language).toBe('slint');
     expect(byName.get('property:counter')?.qualifiedName).toBe('AppState::counter');
-    expect(byName.get('method:bump')?.signature).toBe('(delta: int) -> int');
+    expect(byName.get('method:bump')?.signature).toBe('(delta: int, scale: int) -> int');
     expect(byName.get('interface:Greeter')?.isExported).toBe(true);
     expect(byName.get('method:greet')?.qualifiedName).toBe('Greeter::greet');
     expect(byName.get('component:MainWindow')?.isExported).toBe(true);
@@ -135,7 +136,7 @@ export component MainWindow inherits Window {
         expect.objectContaining({ fromNodeId: main?.id, referenceKind: 'extends', referenceName: 'Window' }),
         expect.objectContaining({ fromNodeId: main?.id, referenceKind: 'implements', referenceName: 'Greeter' }),
         expect.objectContaining({ fromNodeId: main?.id, referenceKind: 'references', referenceName: 'Button' }),
-        expect.objectContaining({ fromNodeId: main?.id, referenceKind: 'calls', referenceName: 'handle-click' }),
+        expect.objectContaining({ fromNodeId: main?.id, referenceKind: 'calls', referenceName: 'root.handle-click' }),
         expect.objectContaining({ fromNodeId: handler?.id, referenceKind: 'calls', referenceName: 'accepted' }),
       ])
     );
@@ -230,5 +231,103 @@ export component Parent inherits Legacy {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+
+  it('resolves qualified and bare calls and executable property bindings to exact owners', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-slint-calls-'));
+    let graph: CodeGraph | undefined;
+    const code = `
+global AppState {
+    public function bump(v: int) -> int { return v; }
+}
+export component Main inherits Rectangle {
+    out property <int> total: compute();
+    out property <int> block: { return compute(); }
+    in property <int> declaration;
+    function compute() -> int { return AppState.bump(bump()); }
+    function bump() -> int { return 1; }
+    function root-call() -> int { return root.bump(); }
+    function missing-call() -> int { return missing.bump(); }
+}
+`;
+    try {
+      fs.writeFileSync(path.join(dir, 'main.slint'), code);
+      graph = await CodeGraph.init(dir, { index: true });
+      const nodes = graph.getNodesInFile('main.slint');
+      const calls = (name: string) => {
+        const node = nodes.find((n) => n.qualifiedName === name)!;
+        expect(node).toBeDefined();
+        return graph!.getOutgoingEdges(node.id).filter((e) => e.kind === 'calls')
+          .map((e) => graph!.getNode(e.target)?.qualifiedName).sort();
+      };
+      expect.soft(calls('Main::compute')).toEqual(['AppState::bump', 'Main::bump']);
+      expect.soft(calls('Main::total')).toEqual(['Main::compute']);
+      expect.soft(calls('Main::block')).toEqual(['Main::compute']);
+      expect.soft(calls('Main::declaration')).toEqual([]);
+      expect.soft(calls('Main::root-call')).toEqual(['Main::bump']);
+      expect.soft(calls('Main::missing-call')).toEqual([]);
+    } finally {
+      graph?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('resolves relative aliased imports and re-exports without choosing namesakes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-slint-alias-'));
+    let graph: CodeGraph | undefined;
+    try {
+      const write = (file: string, content: string) => {
+        const filename = path.join(dir, file);
+        fs.mkdirSync(path.dirname(filename), { recursive: true });
+        fs.writeFileSync(filename, content);
+      };
+      write('ui/widgets.slint', 'export component WidgetButton inherits Rectangle {}\nexport global Settings { public function bump() -> int { return 2; } }');
+      write('other/widgets.slint', 'export component WidgetButton inherits Rectangle {}');
+      write('ui/barrel.slint', 'export { WidgetButton as PublicButton } from "widgets.slint";');
+      write('ui/local.slint', 'import { WidgetButton as Local } from "./widgets.slint";\nexport { Local as FurtherButton };');
+      write('ui/direct.slint', 'import { WidgetButton as DirectButton, Settings as State } from "widgets.slint";\nexport component Direct inherits DirectButton { function bump() -> int { return 1; } function run() -> int { return State.bump(); } }');
+      write('ui/further.slint', 'import { FurtherButton } from "local.slint";\nexport component Further inherits FurtherButton {}');
+      write('ui/screens/main.slint', 'import { PublicButton as LocalButton } from "../barrel.slint";\nexport component Screen inherits LocalButton {}');
+      graph = await CodeGraph.init(dir, { index: true });
+      const screen = graph.getNodesInFile('ui/screens/main.slint').find((n) => n.kind === 'component')!;
+      const targets = graph.getOutgoingEdges(screen.id).filter((e) => e.kind === 'extends')
+        .map((e) => graph!.getNode(e.target)?.filePath);
+      expect(targets).toEqual(['ui/widgets.slint']);
+      for (const file of ['ui/direct.slint', 'ui/further.slint']) {
+        const component = graph.getNodesInFile(file).find((n) => n.kind === 'component')!;
+        expect(graph.getOutgoingEdges(component.id).filter((e) => e.kind === 'extends')
+          .map((e) => graph!.getNode(e.target)?.filePath)).toEqual(['ui/widgets.slint']);
+      }
+      const run = graph.getNodesInFile('ui/direct.slint').find((n) => n.qualifiedName === 'Direct::run')!;
+      expect(graph.getOutgoingEdges(run.id).filter((e) => e.kind === 'calls')
+        .map((e) => graph!.getNode(e.target)?.qualifiedName)).toEqual(['Settings::bump']);
+      const barrel = graph.getNodesInFile('ui/barrel.slint').find((n) => n.kind === 'file')!;
+      expect(graph.getOutgoingEdges(barrel.id).filter((e) => e.kind === 'imports')
+        .map((e) => graph!.getNode(e.target)?.filePath)).toContain('ui/widgets.slint');
+    } finally {
+      graph?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('maps hyphenated bindings and skips nested comments and strings', () => {
+    const code = `
+/* outer /* nested import { Nope } from "wrong.slint"; */ still comment */
+import { Original-Name as Renamed, Other, } from "widgets.slint";
+export { Renamed as Public-Name };
+export { Direct as Routed } from "./barrel.slint";
+component Main inherits Rectangle {
+    in property <string> text: "import { Fake } from \\"wrong.slint\\";";
+}
+`;
+    expect(extractImportMappings('main.slint', code, 'slint')).toEqual([
+      { localName: 'Renamed', exportedName: 'Original-Name', source: 'widgets.slint', isDefault: false, isNamespace: false },
+      { localName: 'Other', exportedName: 'Other', source: 'widgets.slint', isDefault: false, isNamespace: false },
+    ]);
+    expect(extractReExports(code, 'slint')).toEqual([
+      { kind: 'named', originalName: 'Renamed', exportedName: 'Public-Name', source: '' },
+      { kind: 'named', originalName: 'Direct', exportedName: 'Routed', source: './barrel.slint' },
+    ]);
+  });
 
 });

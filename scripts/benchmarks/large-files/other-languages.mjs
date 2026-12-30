@@ -63,6 +63,7 @@ const GO_HEAD = 'package big\n\ntype T struct{}\n\nfunc (t *T) Add(x any) {}\nfu
 
 const CASES = {
   // --- languages -----------------------------------------------------------------------------
+  'slint/component-members': () => one('ui/Big.slint', fill((i) => `    in property <int> value-${i}: ${i};\n`, 'export component Big inherits Rectangle {\n', '}\n')),
   'arkts/mixed': () => one('src/big.ets', fill((i) => `function thing${i}(name: string): string {\n  const value = helper(name);\n  return thing${p(i)}(value);\n}\n\n`, 'function helper(x: string) { return x; }\n\n')),
   'arkts/components': () => one('src/big.ets', fill((i) => `@Component\nstruct View${i} {\n  @State count: number = ${i}\n  build() {\n    Column() {\n      Text('x${i}')\n      View${p(i)}()\n    }\n  }\n}\n\n`)),
   'tsx/components': () => one('src/big.tsx', fill((i) => `export function Comp${i}(props: { name: string }) {\n  const value = helper(props.name);\n  return <div><Comp${p(i)} name={value} /></div>;\n}\n\n`, "import React from 'react';\nfunction helper(x: string) { return x; }\n\n")),

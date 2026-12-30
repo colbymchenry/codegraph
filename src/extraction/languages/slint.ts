@@ -4,11 +4,8 @@ import type { LanguageExtractor } from '../tree-sitter-types';
 
 function slintSignature(node: SyntaxNode, source: string): string | undefined {
   const args: string[] = [];
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
-    if (child && node.fieldNameForNamedChild(i) === 'arguments') {
-      args.push(getNodeText(child, source));
-    }
+  for (const child of node.childrenForFieldName('arguments')) {
+    if (child?.isNamed) args.push(getNodeText(child, source));
   }
   const returnType = getChildByField(node, 'return_type');
   const params = `(${args.join(', ')})`;
@@ -18,9 +15,8 @@ function slintSignature(node: SyntaxNode, source: string): string | undefined {
 function slintVisibility(node: SyntaxNode): 'public' | 'private' | 'protected' | undefined {
   const visibility = getChildByField(node, 'visibility');
   if (!visibility) {
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
-      if (child?.type === 'function_visibility') {
+    for (const child of node.namedChildren) {
+      if (child.type === 'function_visibility') {
         const text = child.text;
         if (text === 'public' || text === 'private' || text === 'protected') return text;
       }
@@ -57,7 +53,7 @@ function slintReExportInfo(node: SyntaxNode, source: string): { moduleName: stri
   if (!moduleName) return null;
   const names = node.namedChildren
     .filter((c) => c.type === 'export_type')
-    .map((c) => getChildByField(c, 'local_name') ?? c.namedChildren.find((n) => n.type === 'user_type_identifier'))
+    .map((c) => getChildByField(c, 'export_name') ?? getChildByField(c, 'local_name') ?? c.namedChildren.find((n) => n.type === 'user_type_identifier'))
     .filter((c): c is SyntaxNode => !!c);
   return names.length > 0 ? { moduleName, names } : null;
 }
@@ -72,7 +68,7 @@ export const slintExtractor: LanguageExtractor = {
   enumMemberTypes: ['user_type_identifier'],
   typeAliasTypes: [],
   importTypes: ['import_statement'],
-  callTypes: ['function_call'],
+  callTypes: ['function_call', 'member_access'],
   variableTypes: [],
   propertyTypes: ['property', 'binding_alias'],
   fieldTypes: ['struct_field_definition'],
@@ -81,6 +77,27 @@ export const slintExtractor: LanguageExtractor = {
   paramsField: 'arguments',
   returnField: 'return_type',
   visitNode: (node, ctx) => {
+    if (node.type === 'import_statement') {
+      const moduleName = slintImportModule(node, ctx.source);
+      if (!moduleName) return false;
+      ctx.createNode('import', moduleName, node, { signature: getNodeText(node, ctx.source).trim() });
+      const fromNodeId = ctx.nodeStack[ctx.nodeStack.length - 1];
+      if (!fromNodeId) return true;
+      ctx.addUnresolvedReference({
+        fromNodeId, referenceName: moduleName, referenceKind: 'imports',
+        line: node.startPosition.row + 1, column: node.startPosition.column,
+      });
+      for (const child of node.namedChildren) {
+        if (child.type !== 'import_type') continue;
+        const binding = getChildByField(child, 'local_name') ?? getChildByField(child, 'import_name');
+        if (binding) ctx.addUnresolvedReference({
+          fromNodeId, referenceName: getNodeText(binding, ctx.source), referenceKind: 'imports',
+          line: binding.startPosition.row + 1, column: binding.startPosition.column,
+        });
+      }
+      return true;
+    }
+
     if (node.type === 'export_statement') {
       const reExport = slintReExportInfo(node, ctx.source);
       if (!reExport) return false;
@@ -131,10 +148,7 @@ export const slintExtractor: LanguageExtractor = {
       ctx.pushScope(component.id);
       const body = getChildByField(node, 'body') ?? node.namedChildren.find((c) => c.type === 'block');
       if (body) {
-        for (let i = 0; i < body.namedChildCount; i++) {
-          const child = body.namedChild(i);
-          if (child) ctx.visitNode(child);
-        }
+        for (const child of body.namedChildren) ctx.visitNode(child);
       }
       ctx.popScope();
       return true;
@@ -169,9 +183,8 @@ export const slintExtractor: LanguageExtractor = {
           column: typeNode.startPosition.column,
         });
       }
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
-        if (child && child.type !== 'user_type_identifier') ctx.visitNode(child);
+      for (const child of node.namedChildren) {
+        if (child.type !== 'user_type_identifier') ctx.visitNode(child);
       }
       return true;
     }
@@ -211,13 +224,5 @@ export const slintExtractor: LanguageExtractor = {
   extractPropertyName: (node, source) => {
     const name = getChildByField(node, 'name');
     return name ? getNodeText(name, source) : null;
-  },
-  extractImport: (node, source) => {
-    const moduleName = slintImportModule(node, source);
-    if (!moduleName) return null;
-    return {
-      moduleName,
-      signature: getNodeText(node, source).trim(),
-    };
   },
 };
