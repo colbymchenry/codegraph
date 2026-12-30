@@ -27,6 +27,7 @@ import {
   getDaemonSocketCandidates,
   decodeLockInfo,
   canProbeDaemonIdentity,
+  checkDaemonIdentity,
   probeDaemonIdentity,
   type DaemonLockInfo,
 } from './daemon-paths';
@@ -100,18 +101,23 @@ export function registerDaemon(rec: DaemonRecord): void {
 }
 
 /**
- * Best-effort: drop this daemon's record on graceful shutdown. With `pid`, a
- * record that names another daemon is left alone: one record per project, and
- * a daemon that finds another has taken its project over must not hide the
- * live one from `list` and `stop --all` on its way out (#3245).
+ * Best-effort: drop a daemon's registry record. A shutdown supplies its PID to
+ * preserve another daemon's record (#3245). Pruning after a probe supplies the
+ * inspected record to preserve replacements, even when the OS reuses a PID.
  */
-export function deregisterDaemon(root: string, pid?: number): void {
+export function deregisterDaemon(root: string, expected?: number | DaemonRecord): void {
   const file = recordPath(root);
   try {
-    if (pid !== undefined) {
-      let named: unknown;
-      try { named = (JSON.parse(fs.readFileSync(file, 'utf8')) as { pid?: unknown } | null)?.pid; } catch { named = undefined; }
-      if (typeof named === 'number' && named !== pid) return;
+    if (expected !== undefined) {
+      let current: DaemonRecord | null = null;
+      try { current = JSON.parse(fs.readFileSync(file, 'utf8')) as DaemonRecord; } catch { /* missing or corrupt */ }
+      if (typeof expected === 'number') {
+        if (typeof current?.pid === 'number' && current.pid !== expected) return;
+      } else if (current?.root !== expected.root || current.pid !== expected.pid ||
+                 current.socketPath !== expected.socketPath || current.version !== expected.version ||
+                 current.startedAt !== expected.startedAt) {
+        return;
+      }
     }
     fs.unlinkSync(file);
   } catch {
@@ -162,12 +168,12 @@ export async function listVerifiedDaemons(opts: { prune?: boolean } = {}): Promi
   const candidates = listDaemons({ prune });
   const checks = await Promise.all(candidates.map(async (rec) => ({
     rec,
-    verified: await probeDaemonIdentity(rec),
+    status: await checkDaemonIdentity(rec),
   })));
   const verified: DaemonRecord[] = [];
   for (const check of checks) {
-    if (check.verified) verified.push(check.rec);
-    else if (prune) deregisterDaemon(check.rec.root);
+    if (check.status === 'verified') verified.push(check.rec);
+    else if (prune && check.status === 'stale') deregisterDaemon(check.rec.root, check.rec);
   }
   return verified;
 }
@@ -176,6 +182,7 @@ export async function listVerifiedDaemons(opts: { prune?: boolean } = {}): Promi
 function cleanupDaemonArtifacts(
   root: string,
   expectedLockContents: string | null,
+  regularSocket?: DaemonLockInfo,
 ): boolean {
   // A daemon owns writer.pid before binding or relocating its socket. Claiming
   // the writer slot therefore freezes every legitimate daemon artifact writer
@@ -185,14 +192,18 @@ function cleanupDaemonArtifacts(
   if (claim.kind === 'taken') return false;
 
   try {
-    return removeDaemonArtifacts(root, expectedLockContents);
+    return removeDaemonArtifacts(root, expectedLockContents, regularSocket);
   } finally {
     releaseWriterLock(root);
   }
 }
 
 /** The removal behind {@link cleanupDaemonArtifacts}, for a caller already holding the writer slot. */
-function removeDaemonArtifacts(root: string, expectedLockContents: string | null): boolean {
+function removeDaemonArtifacts(
+  root: string,
+  expectedLockContents: string | null,
+  regularSocket?: DaemonLockInfo,
+): boolean {
   const pidPath = getDaemonPidPath(root);
   if (expectedLockContents === null) {
     if (fs.existsSync(pidPath)) return false;
@@ -203,23 +214,39 @@ function removeDaemonArtifacts(root: string, expectedLockContents: string | null
       return false;
     }
   }
-  // POSIX sockets are real files; Windows named pipes vanish with the process.
-  // Sweep every candidate before releasing daemon.pid, so no successor can
-  // acquire the lock and bind a socket that this cleanup then removes.
-  if (process.platform !== 'win32') {
+  if (regularSocket) {
+    // Explicit unlock can recover the recorded endpoint if it is a regular
+    // file at one of this project's socket paths. Recheck under the writer
+    // lock and leave every other candidate alone.
+    const { socketPath } = regularSocket;
+    if (process.platform === 'win32' || (
+      !getDaemonSocketCandidates(root).includes(socketPath) &&
+      !getDaemonSocketCandidates(canonicalProjectRoot(root)).includes(socketPath)
+    )) return false;
+    try {
+      if (!fs.lstatSync(socketPath).isFile()) return false;
+      fs.unlinkSync(socketPath);
+    } catch {
+      return false;
+    }
+  } else if (process.platform !== 'win32') {
+    // Sweep stale POSIX sockets before releasing daemon.pid.
     for (const candidate of getDaemonSocketCandidates(root)) {
       try { fs.unlinkSync(candidate); } catch { /* gone */ }
     }
   }
-  deregisterDaemon(root);
+  deregisterDaemon(root, regularSocket && { root: canonicalProjectRoot(root), ...regularSocket });
   try { fs.unlinkSync(pidPath); } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return false;
   }
   return true;
 }
 
-/** Remove daemon artifacts only when no matching daemon answers the socket hello. */
-export async function clearStaleDaemonArtifacts(root: string): Promise<boolean> {
+/** Remove daemon artifacts when the recorded daemon is gone or its identity is stale. */
+export async function clearStaleDaemonArtifacts(
+  root: string,
+  options: { recoverRegularSocket?: boolean } = {},
+): Promise<boolean> {
   const pidPath = getDaemonPidPath(root);
   const hadArtifacts = fs.existsSync(pidPath) || (
     process.platform !== 'win32' && getDaemonSocketCandidates(root).some((p) => fs.existsSync(p))
@@ -233,7 +260,11 @@ export async function clearStaleDaemonArtifacts(root: string): Promise<boolean> 
   } catch { /* missing/corrupt */ }
   if (info && isProcessAlive(info.pid)) {
     if (canProbeDaemonIdentity(info)) {
-      if (await probeDaemonIdentity(info)) return false;
+      const status = await checkDaemonIdentity(info);
+      if (status === 'not-socket' && options.recoverRegularSocket) {
+        return cleanupDaemonArtifacts(root, lockContents, info);
+      }
+      if (status !== 'stale') return false;
     } else if (!await holderIsForeign(info.pid)) {
       // A live legacy holder has no socket path to probe. That is inconclusive,
       // not proof of PID reuse, so preserve its lock rather than risk two
@@ -302,8 +333,9 @@ export interface StopResult {
  * Stop the daemon serving `root`: SIGTERM, wait, then SIGKILL if it won't go,
  * then sweep its artifacts. `root` must be realpath'd (match how the daemon
  * keys its socket/lockfile). Resolves the pid from the authoritative lockfile,
- * falling back to the registry. Rebuild callers preserve unverified live locks
- * instead of interpreting a failed probe as permission to discard the database.
+ * falling back to the registry. An inconclusive hello leaves the live lock and
+ * socket in place. Rebuild callers also preserve live locks unless the OS
+ * identifies the holder as another program.
  * A daemon still finishing its own shutdown is waited for, up to
  * `shutdownGraceMs` more (default {@link DAEMON_SHUTDOWN_GRACE_MS}; tests
  * shorten it), before it is reported `still-running`.
@@ -345,13 +377,15 @@ export async function stopDaemonAt(
   if (!identity || !canProbeDaemonIdentity(identity)) {
     return await clearForeignHolder(root, pid, lockContents) ?? { root, pid, outcome: 'unverified' };
   }
-  if (!await probeDaemonIdentity(identity)) {
+  const status = await checkDaemonIdentity(identity);
+  if (status === 'stale') {
     if (options.preserveUnverified) {
       return await clearForeignHolder(root, pid, lockContents) ?? { root, pid, outcome: 'unverified' };
     }
     const removed = cleanupDaemonArtifacts(root, lockContents);
     return { root, pid, outcome: removed ? 'not-running' : 'unverified' };
   }
+  if (status !== 'verified') return { root, pid, outcome: 'unverified' };
   return stopVerifiedDaemon(root, identity, lockContents, options.shutdownGraceMs);
 }
 

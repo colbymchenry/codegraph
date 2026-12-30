@@ -2998,7 +2998,7 @@ program
         removed = true;
       }
       const { clearStaleDaemonArtifacts } = await import('../mcp/daemon-registry');
-      removed = await clearStaleDaemonArtifacts(projectPath) || removed;
+      removed = await clearStaleDaemonArtifacts(projectPath, { recoverRegularSocket: true }) || removed;
       if (removed) success('Removed stale lock artifacts. You can now run indexing again.');
       else info(`No stale lock files found ${getGlyphs().dash} nothing to do`);
     } catch (err) {
