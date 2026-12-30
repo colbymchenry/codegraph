@@ -443,6 +443,38 @@ instance Show Cube where
       expect(calls('walk')).toEqual(['Walk::walk::advance']);
     });
 
+    it('never reaches a definition its module\'s export list leaves out', async () => {
+      const calls = await callsAmong({
+        'Closed.hs': 'module Closed\n  ( open -- the only way in\n  , (-->) , Box (..), Jar (lid), Tin\n  , size#\n  , Kit (.., Handy), (:*:) (..)\n  ) where\n\n' +
+          'open :: Int -> Int\nopen n = helper n\n\nhelper :: Int -> Int\nhelper n = n\n\n' +
+          '(-->) :: Int -> Int -> Int\na --> b = a\n\nsize# :: Int -> Int\nsize# n = n\n\n' +
+          'data Box = Box { side :: Int }\ndata Jar = Jar { lid :: Int, glass :: Int }\ndata Tin = Tin { rim :: Int }\n' +
+          'data Kit = Kit { tools :: Int }\ndata a :*: b = Pair { left :: a, right :: b }\n\npattern Handy :: Kit\npattern Handy = Kit 1\n',
+        'Shared.hs': 'module Shared (helper) where\n\nhelper :: Int -> Int\nhelper n = n\n',
+        'Whole.hs': 'module Whole (module Whole) where\n\nwhole :: Int -> Int\nwhole n = n\n',
+        'Use.hs': 'module Use where\n\nimport Closed\nimport Shared\nimport Whole\nimport qualified Closed as C\n\n' +
+          'one = helper 1\ntwo = open 2\nthree = 3 --> 4\nfour = side 4\nfive = lid 5\nsix = glass 6\nseven = rim 7\n' +
+          'eight = size# 8\nnine = whole 9\nten = C.helper 10\neleven = C.open 11\n' +
+          'twelve = tools 12\nthirteen = left 13\n',
+      });
+      expect(calls('one')).toEqual(['Shared::helper']);
+      expect(calls('two')).toEqual(['Closed::open']);
+      expect(calls('three')).toEqual(['Closed::-->']);
+      expect(calls('four')).toEqual(['Closed::Box::side']);
+      expect(calls('five')).toEqual(['Closed::Jar::lid']);
+      expect(calls('six')).toEqual([]);
+      expect(calls('seven')).toEqual([]);
+      expect(calls('eight')).toEqual(['Closed::size#']);
+      expect(calls('nine')).toEqual(['Whole::whole']);
+      expect(calls('ten')).toEqual([]);
+      expect(calls('eleven')).toEqual(['Closed::open']);
+      // `(..)` with a pattern beside it, and of a type that is an operator.
+      expect(calls('twelve')).toEqual(['Closed::Kit::tools']);
+      expect(calls('thirteen')).toEqual(['Closed:::*:::left']);
+      // Inside the module the export list hides nothing.
+      expect(calls('open')).toEqual(['Closed::helper']);
+    });
+
     it('never links a call to a same-named definition in another language', async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-haskell-'));
       fs.writeFileSync(path.join(dir, 'Main.hs'), 'module Main where\n\nmain :: IO ()\nmain = report 1\n');

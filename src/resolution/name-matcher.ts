@@ -39437,8 +39437,8 @@ function overloadSetOf(id: string, context: ResolutionContext): { name: string; 
 
 /** What a Haskell file's header and imports say about the names it can use. */
 interface HaskellFile {
-  /** Its `module` name; null for a script, which no file can import. */
-  module: string | null;
+  /** Its `module` header; null for a script, which no file can import. */
+  header: Node | null;
   /** The modules each qualifier names: `import qualified Data.Map as M` makes `M` and `Data.Map` name `Data.Map`. */
   qualifiers: Map<string, string[]>;
   /** The modules whose names it uses bare: every import but `import qualified M` and `import M ()`. */
@@ -39454,6 +39454,8 @@ interface HaskellExports {
   names: Set<string>;
   /** The types and classes it lists with `(..)` and does not declare: their constructors, fields or methods. */
   owners: Set<string>;
+  /** What it lists of its own; null when it exports all it declares, with no list or with `module` itself in it. */
+  own: { names: Set<string>; owners: Set<string> } | null;
 }
 
 /** What a name written in a file can be: a definition of one of `modules`, or one of the names or members other modules pass on. */
@@ -39467,6 +39469,8 @@ interface HaskellScope {
 interface HaskellScopes {
   files: Map<string, HaskellFile>;
   exports: Map<string, HaskellExports>;
+  /** By file, since two packages can each have a module of one name. */
+  fileExports: Map<string, HaskellExports>;
   scopes: Map<string, HaskellScope>;
   /** By name: the definitions it can reach, and how many it has, imports aside. */
   named: Map<string, { reachable: Node[]; all: number }>;
@@ -39476,7 +39480,7 @@ const HASKELL_SCOPES = new WeakMap<ResolutionContext, HaskellScopes>();
 
 function haskellScopes(context: ResolutionContext): HaskellScopes {
   let state = HASKELL_SCOPES.get(context);
-  if (!state) HASKELL_SCOPES.set(context, (state = { files: new Map(), exports: new Map(), scopes: new Map(), named: new Map() }));
+  if (!state) HASKELL_SCOPES.set(context, (state = { files: new Map(), exports: new Map(), fileExports: new Map(), scopes: new Map(), named: new Map() }));
   return state;
 }
 
@@ -39484,9 +39488,9 @@ function haskellFile(filePath: string, context: ResolutionContext): HaskellFile 
   const { files } = haskellScopes(context);
   const known = files.get(filePath);
   if (known) return known;
-  const file: HaskellFile = { module: null, qualifiers: new Map(), open: [], defined: new Set() };
+  const file: HaskellFile = { header: null, qualifiers: new Map(), open: [], defined: new Set() };
   for (const n of context.getNodesInFile(filePath)) {
-    if (n.kind === 'namespace') file.module ??= n.name;
+    if (n.kind === 'namespace') file.header ??= n;
     if (n.kind !== 'import') {
       if (n.kind !== 'namespace' && n.kind !== 'file') file.defined.add(n.name);
       continue;
@@ -39507,6 +39511,13 @@ function haskellFile(filePath: string, context: ResolutionContext): HaskellFile 
 /** Words of an export list that name nothing: `type (+)`, `pattern P`. */
 const HASKELL_EXPORT_KEYWORDS = new Set(['type', 'pattern']);
 
+/** A type or class with its members: `T (..)`, `T (.., P)` with a pattern beside them, `(:+:) (A, (:|))`. */
+const HASKELL_EXPORTED_MEMBERS =
+  /(?:(\p{Lu}[\p{L}\p{N}_']*#*)|\(\s*([^\p{L}\p{N}\s_'"(),;[\]`{}]+)\s*\))\s*\(((?:[^()]|\([^()]*\))*)\)/gu;
+
+/** A `--` comment, but not an operator that holds the dashes: `(-->)`. */
+const HASKELL_LINE_COMMENT = /(^|[^!#$%&*+.\/<=>?@\\^|~:-])--+(?![!#$%&*+.\/<=>?@\\^|~:-]).*$/;
+
 /**
  * What a project module's export list passes on:
  * `module Hasql.Connection (Connection, acquire, (<+>), module Hasql.Session) where`.
@@ -39516,28 +39527,61 @@ function haskellExports(module: string, context: ResolutionContext): HaskellExpo
   const { exports } = haskellScopes(context);
   const known = exports.get(module);
   if (known) return known;
-  const found: HaskellExports = { modules: [], names: new Set(), owners: new Set() };
-  exports.set(module, found);
   const header = context.getNodesByQualifiedName(module).find((n) => n.kind === 'namespace' && HASKELL_FAMILY.has(n.language));
-  if (!header) return found;
+  const found = header ? haskellFileExports(header, context) : { modules: [], names: new Set<string>(), owners: new Set<string>(), own: null };
+  exports.set(module, found);
+  return found;
+}
+
+/** The export list of the module that `header`, a file's namespace, opens. */
+function haskellFileExports(header: Node, context: ResolutionContext): HaskellExports {
+  const { fileExports } = haskellScopes(context);
+  const known = fileExports.get(header.filePath);
+  if (known) return known;
+  const found: HaskellExports = { modules: [], names: new Set(), owners: new Set(), own: null };
+  fileExports.set(header.filePath, found);
   const lines = context.getFileLines?.(header.filePath) ?? context.readFile(header.filePath)?.split(/\r?\n/) ?? [];
   let text = '';
   for (let at = header.startLine - 1; at < lines.length; at++) {
-    const line = lines[at]!.replace(/--.*$/, '');
+    const line = lines[at]!.replace(HASKELL_LINE_COMMENT, '$1');
     text += ` ${line}`;
     if (/\bwhere\b/.test(line)) break;
   }
-  const list = /\(([\s\S]*)\)\s*where\b/.exec(text.replace(/\{-[\s\S]*?-\}/g, ''))?.[1] ?? '';
+  const list = /\(([\s\S]*)\)\s*where\b/.exec(text.replace(/\{-[\s\S]*?-\}/g, ''))?.[1];
+  if (list === undefined) return found;
   const { defined } = haskellFile(header.filePath, context);
-  for (const m of list.matchAll(/\bmodule\s+([A-Z][\w'.]*)/g)) if (m[1] !== module) found.modules.push(m[1]!);
-  for (const m of list.matchAll(/([A-Z][\w']*)\s*\(\s*\.\.\s*\)/g)) if (!defined.has(m[1]!)) found.owners.add(m[1]!);
-  for (const [, operator] of list.matchAll(/\(\s*([!#$%&*+.\/<=>?@\\^|~:-]+)\s*\)/g)) {
-    if (operator !== '..' && !defined.has(operator!)) found.names.add(operator!);
+  const own = { names: new Set<string>(), owners: new Set<string>() };
+  const listed = (name: string, kind: 'names' | 'owners') => (defined.has(name) ? own : found)[kind].add(name);
+  let whole = false;
+  for (const m of list.matchAll(/\bmodule\s+([A-Z][\w'.]*)/g)) {
+    if (m[1] === header.name) whole = true;
+    else found.modules.push(m[1]!);
   }
-  for (const [name] of list.replace(/\bmodule\s+[A-Z][\w'.]*/g, '').matchAll(/[A-Za-z_][\w']*/g)) {
-    if (!HASKELL_EXPORT_KEYWORDS.has(name) && !defined.has(name)) found.names.add(name);
+  for (const [, name, operator, members] of list.matchAll(HASKELL_EXPORTED_MEMBERS)) {
+    if (/(?:^|,)\s*\.\.\s*(?:,|$)/.test(members!)) listed((name ?? operator)!, 'owners');
   }
+  for (const [, operator] of list.matchAll(/\(\s*([^\p{L}\p{N}\s_'"(),;[\]`{}]+)\s*\)/gu)) {
+    if (operator !== '..') listed(operator!, 'names');
+  }
+  for (const [name] of list.replace(/\bmodule\s+[A-Z][\w'.]*/g, '').matchAll(/[\p{L}_][\p{L}\p{N}_']*#*/gu)) {
+    if (!HASKELL_EXPORT_KEYWORDS.has(name)) listed(name, 'names');
+  }
+  if (!whole) found.own = own;
   return found;
+}
+
+/** Whether the module `header` opens lets other files name its own definition `n`. */
+function haskellExportsOwn(header: Node, n: Node, context: ResolutionContext): boolean {
+  const { own } = haskellFileExports(header, context);
+  return own === null || own.names.has(n.name) || own.owners.has(haskellOwner(header, n));
+}
+
+/**
+ * The type or class `n` is a member of, '' at the top level. Cut from both
+ * ends, since a type can be an operator that holds colons: `M:::*:::left`.
+ */
+function haskellOwner(header: Node, n: Node): string {
+  return n.qualifiedName.slice(header.name.length + 2, -(n.name.length + 2));
 }
 
 /**
@@ -39572,18 +39616,18 @@ function haskellScope(filePath: string, qualifier: string | undefined, context: 
 /**
  * Whether `n`, in another Haskell-family file, is a definition `ref` cannot
  * name: a helper of another definition's `where` or `let`, or one that neither
- * its module nor its name (or, for a constructor, field or method, its type's
- * `T (..)`) brings into the file.
+ * its module, unless the export list there leaves it out, nor its name (or, for
+ * a constructor, field or method, its type's `T (..)`) brings into the file.
  */
 function isOutOfHaskellScope(n: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (n.filePath === ref.filePath || ref.referenceKind === 'imports' || !HASKELL_FAMILY.has(n.language) || !HASKELL_FAMILY.has(ref.language)) return false;
-  const module = haskellFile(n.filePath, context).module;
-  if (module === null) return true;
-  if (n.kind === 'function' && n.qualifiedName !== `${module}::${n.name}`) return true;
+  const { header } = haskellFile(n.filePath, context);
+  if (header === null) return true;
+  if (n.kind === 'function' && n.qualifiedName !== `${header.name}::${n.name}`) return true;
   const qualifier = /^((?:[A-Z][\w']*\.)+)[^.]+$/.exec(ref.referenceName)?.[1]?.slice(0, -1);
   const scope = haskellScope(ref.filePath, qualifier, context);
-  const owner = n.qualifiedName.split('::').at(-2);
-  return !scope.modules.has(module) && !scope.names.has(n.name) && !(owner !== undefined && scope.owners.has(owner));
+  if (scope.modules.has(header.name) && haskellExportsOwn(header, n, context)) return false;
+  return !scope.names.has(n.name) && !scope.owners.has(haskellOwner(header, n));
 }
 
 /**
