@@ -39541,9 +39541,10 @@ function haskellExports(module: string, context: ResolutionContext): HaskellExpo
 }
 
 /**
- * What a name written in `filePath` can be: a definition of the file's own
- * module or of one its imports open (or, for `Q.x`, one `Q` names), and
- * whatever those pass on, whole or by name. Prelude is always open.
+ * What a name written in `filePath` can be in another file: a definition of a
+ * module its imports open (or, for `Q.x`, one `Q` names), and whatever those
+ * pass on, whole or by name. Prelude is always open. The file's own module is
+ * not: every program's is `Main`, and they share nothing.
  */
 function haskellScope(filePath: string, qualifier: string | undefined, context: ResolutionContext): HaskellScope {
   const { scopes } = haskellScopes(context);
@@ -39553,7 +39554,7 @@ function haskellScope(filePath: string, qualifier: string | undefined, context: 
   const file = haskellFile(filePath, context);
   const scope: HaskellScope = { modules: new Set(), names: new Set(), owners: new Set() };
   const pending = qualifier === undefined
-    ? [...file.open, 'Prelude', ...(file.module ? [file.module] : [])]
+    ? [...file.open, 'Prelude']
     : [...(file.qualifiers.get(qualifier) ?? [])];
   while (pending.length > 0) {
     const module = pending.pop()!;

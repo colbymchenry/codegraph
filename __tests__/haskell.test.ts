@@ -406,6 +406,28 @@ instance Show Cube where
       expect(out('eight', 'instantiates')).toEqual([]);
     });
 
+    /** What each definition calls, by name, once the files are indexed. */
+    async function callsAmong(files: Record<string, string>): Promise<(name: string) => string[]> {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-haskell-'));
+      for (const [file, code] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+        fs.writeFileSync(path.join(dir, file), code);
+      }
+      cg = await CodeGraph.init(dir, { index: true });
+      cg.resolveReferences();
+      return (name) => cg!.getOutgoingEdges(cg!.getNodesByName(name)[0]!.id)
+        .filter((e) => e.kind === 'calls').map((e) => cg!.getNode(e.target)!.qualifiedName).sort();
+    }
+
+    it('keeps the definitions of one Main from another, though both modules have the name', async () => {
+      const calls = await callsAmong({
+        'app/Main.hs': 'module Main where\n\nimport Data.Char (toUpper)\n\nshout = map toUpper "a"\nloud = toUpper \'b\'\n',
+        'bench/Main.hs': 'module Main where\n\ntoUpper :: Char -> Char\ntoUpper c = c\n\nquiet = toUpper \'c\'\n',
+      });
+      expect(calls('loud')).toEqual([]);
+      expect(calls('quiet')).toEqual(['Main::toUpper']);
+    });
+
     it('never links a call to a same-named definition in another language', async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-haskell-'));
       fs.writeFileSync(path.join(dir, 'Main.hs'), 'module Main where\n\nmain :: IO ()\nmain = report 1\n');
