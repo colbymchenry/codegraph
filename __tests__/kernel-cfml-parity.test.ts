@@ -404,6 +404,193 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     expect(result.errors.map((e) => e.code)).toContain('partial_parse');
   });
 
+  it('agrees on live interpolations with the whole document, its parts and WASM', () => {
+    const sql = [
+      'component {',
+      '  function list() {',
+      "    queryExecute(\"select 'é😀', #first()##second()#, sqlFunction(), ##escapedSql()##, #",
+      '      third()#");',
+      '  }',
+      '}',
+    ];
+    const tags = [
+      '<cfcomponent>',
+      '  <cffunction name="render" output="true">',
+      '    <cfoutput>',
+      '      é😀 <div-#first()##second()#>',
+      '      </div-#first()##second()#>',
+      '      ##escapedTag()##',
+      '    </cfoutput>',
+      '  </cffunction>',
+      '</cfcomponent>',
+    ];
+    const fixtures = [
+      { file: 'Query.cfc', lines: sql, owner: 'Query::list', expected: [['first', 3], ['second', 3], ['third', 4]] as const },
+      { file: 'View.cfc', lines: tags, owner: 'View::render', expected: [['first', 4], ['second', 4]] as const },
+      {
+        file: 'Damaged.cfm',
+        lines: [
+          '<cfset before()><cfoutput><x-#a/# /></cfoutput><cfset after()><cfset tail()>',
+          '<cfset before()><cfoutput><x-#a().# /></cfoutput><cfset after()><cfset tail()>',
+          '<cfoutput>😀 <x-#one()##a().##two()# /><x-#a/# /><x-#three()# /></cfoutput><cfset tail()>',
+        ],
+        owner: 'Damaged.cfm',
+        expected: [
+          ['before', 1], ['after', 1], ['tail', 1], ['before', 2], ['after', 2], ['tail', 2],
+          ['one', 3], ['two', 3], ['three', 3], ['tail', 3],
+        ] as const,
+      },
+      {
+        file: 'Different.cfm',
+        lines: ['<cfoutput><#first()#>ok</#second()#></cfoutput>'],
+        owner: 'Different.cfm',
+        expected: [['first', 1], ['second', 1]] as const,
+      },
+      {
+        file: 'WrapperProc.cfc',
+        lines: [
+          '<cfprocessingdirective suppresswhitespace="yes"><cfcomponent output="true">',
+          '<cffunction name="paint"><#openIt()#>ok</#closeIt()#></cffunction></cfcomponent></cfprocessingdirective>',
+        ],
+        owner: 'WrapperProc.cfc::paint',
+        expected: [['openIt', 2], ['closeIt', 2]] as const,
+      },
+      {
+        file: 'PairedCase.cfm',
+        lines: [
+          "<cfoutput><div-#pick('a')#>ok",
+          "</div-#pick('A')#>",
+          "<div-#pick('a')#>ok</DIV-#pick('a')#>",
+          "<div-#same()##pick('a')#>ok",
+          "</DIV-#same()##pick('A')#></cfoutput>",
+          "<div-#literal('a')#>ok</div-#literal('A')#>",
+        ],
+        owner: 'PairedCase.cfm',
+        expected: [['pick', 1], ['pick', 2], ['pick', 3], ['same', 4], ['pick', 4], ['pick', 5]] as const,
+      },
+      {
+        file: 'Pair.cfc',
+        lines: [
+          '<cfcomponent>',
+          '  <cffunction name="render">',
+          '    <cfoutput><#make(first())#>',
+          '      <#same()#>ok</#same()#>',
+          '      é😀 </#make(second())#></cfoutput>',
+          '    <x-#literalStart()#>ok</x-#literalEnd()#>',
+          '  </cffunction>',
+          '</cfcomponent>',
+        ],
+        owner: 'Pair::render',
+        expected: [['make', 3], ['first', 3], ['same', 4], ['make', 5], ['second', 5]] as const,
+      },
+      { file: 'Nested.cfm', lines: ["<cfoutput><#wrap('#nested()#')# /></cfoutput>"], owner: 'Nested.cfm', expected: [['wrap', 1], ['nested', 1]] as const },
+      { file: 'Context.cfm', lines: ['<cfset startHere()><x-#literal()# /><cfoutput><x-#live()# /></cfoutput>'], owner: 'Context.cfm', expected: [['startHere', 1], ['live', 1]] as const },
+      {
+        file: 'QuotedComment.cfs',
+        lines: ['queryExecute("select #wrap(#mid(<!--- # "x" # ---> leaf())#)#, sqlOnly()");'],
+        owner: 'QuotedComment.cfs',
+        expected: [['wrap', 1], ['mid', 1], ['leaf', 1]] as const,
+      },
+      {
+        file: 'Grouped.cfs',
+        lines: [
+          'queryExecute("SELECT 😀 #bad(# FROM foo WHERE x IN (#inside()#, sqlOnly(), #after()#), sqlOnly(), #lastCol()#");',
+          'queryExecute("SELECT #wrap(#combine(#arg()#, middle(), #alt()#)#)#, sqlOnly()");',
+          'queryExecute("SELECT 😀 #bad(# FROM t WHERE field IN (##escaped()##, #first()#, sqlOnly(), #second()#) AND field = #last()#, sqlEnd(), #live()#");',
+          `queryExecute("SELECT #bad(# FROM t WHERE id IN ('#inside()#',sqlFunc(),'#after()#'), sqlEnd(), #live()#");`,
+          `queryExecute("SELECT #wrap(#join('##escaped()##', '#inside()#', middle(), '#after()#')#)#");`,
+        ],
+        owner: 'Grouped.cfs',
+        expected: [
+          ['inside', 1], ['after', 1], ['lastCol', 1],
+          ['wrap', 2], ['combine', 2], ['arg', 2], ['middle', 2], ['alt', 2],
+          ['first', 3], ['second', 3], ['last', 3], ['live', 3],
+          ['inside', 4], ['after', 4], ['live', 4],
+          ['wrap', 5], ['join', 5], ['inside', 5], ['middle', 5], ['after', 5],
+        ] as const,
+      },
+      {
+        file: 'Recovered.cfs',
+        lines: ['queryExecute("select #bad(# FROM sqlOnly() LIMIT #safe()# OFFSET #)#");'],
+        owner: 'Recovered.cfs',
+        expected: [['safe', 1]] as const,
+      },
+      { file: 'Quotes.cfs', lines: [`queryExecute("select #wrap('it''s #nested()#')#, ##literal()##");`], owner: 'Quotes.cfs', expected: [['wrap', 1], ['nested', 1]] as const },
+      {
+        file: 'Comments.cfs',
+        lines: [
+          `queryExecute("select #wrap(/* don't */ here())#, abs(3), #other(/* it's ok */ ok())#");`,
+          `queryExecute("select #second(// don't #ignored()#\r`,
+          `  inner())#, abs(3), #live()#");`,
+          `queryExecute("select #last(// don't\u2028 finalCall())#, abs(3), #after()#");`,
+          `queryExecute("select #wrap(<!--- don't <!--- #ignored()# ---> 😀 ---> here())#, #live()#");`,
+          `queryExecute("select #a /#, #after()#, #tail()#");`,
+        ],
+        owner: 'Comments.cfs',
+        expected: [
+          ['wrap', 1], ['here', 1], ['other', 1], ['ok', 1], ['second', 2], ['inner', 3], ['live', 3],
+          ['last', 4], ['finalCall', 4], ['after', 4], ['wrap', 5], ['here', 5], ['live', 5], ['after', 6], ['tail', 6],
+        ] as const,
+      },
+    ];
+    for (const { file, lines, owner, expected } of fixtures) {
+      const source = lines.join('\n');
+      const parts = assertEngineParity(file, source);
+      expect(parts.calls).toContainEqual({ language: 'cfscript', deferred: false });
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      countingKernelCalls((calls) => {
+        const result = extractFromSource(file, source);
+        expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+        expect(canon(result)).toEqual(canon(parts.result));
+        const method = result.nodes.find((node) => node.qualifiedName === owner);
+        expect(method).toBeDefined();
+        expect(result.unresolvedReferences.map((ref) => [ref.referenceName, ref.line, ref.column, ref.fromNodeId])).toEqual(
+          expected.map(([name, line]) => [name, line, lines[line - 1].indexOf(name + '('), method?.id]),
+        );
+      });
+    }
+  });
+
+  it('keeps nested SQL interpolation calls in their methods across a malformed expression', () => {
+    const lines = [
+      'component {',
+      '  function first() {',
+      '    queryExecute("select é😀 #foo(x, #bar()#, #baz()#)#, #broken((#");',
+      '    queryExecute("select #outer(#inner(<!--- #hidden()# <!--- # ---> 😀 ---> ok())#)#, #later()#");',
+      '    queryExecute("select #wrap(#child(/* # hidden() */ firstArg(), // # hidden()',
+      '        lastArg())#)#, #after()#");',
+      '    queryExecute("select #bad(# AS x, sqlOnly(), #safe()# AS y, #)#, #endHere()#");',
+      '    queryExecute("select 😀 #wrap(#mid(<!--- # "x" # ---> leaf())#)#, sqlOnly(), #lastCol()#");',
+      '    queryExecute("select #bad(# AND sqlOnly() IS NOT NULL AND #safe()# AND #)#, #tailCol(#nested()#)#");',
+      '  }',
+      '  function second() {',
+      '    queryExecute("select #live()#, literal(), #tail()#");',
+      '  }',
+      '}',
+    ];
+    const file = 'Bounds.cfc';
+    const source = lines.join('\r\n');
+    const parts = assertEngineParity(file, source);
+    expect(parts.calls).toEqual([{ language: 'cfscript', deferred: false }]);
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    countingKernelCalls((calls) => {
+      const result = extractFromSource(file, source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      expect(canon(result)).toEqual(canon(parts.result));
+      const owners = new Map(result.nodes.map((node) => [node.id, node.qualifiedName]));
+      expect(result.unresolvedReferences.map((ref) => [ref.referenceKind, ref.referenceName, ref.line, ref.column, owners.get(ref.fromNodeId)])).toEqual([
+        ...['foo', 'bar', 'baz'].map((name) => ['calls', name, 3, lines[2].indexOf(name), 'Bounds::first']),
+        ...['outer', 'inner', 'ok', 'later'].map((name) => ['calls', name, 4, lines[3].indexOf(name), 'Bounds::first']),
+        ...['wrap', 'child', 'firstArg'].map((name) => ['calls', name, 5, lines[4].indexOf(name), 'Bounds::first']),
+        ...['lastArg', 'after'].map((name) => ['calls', name, 6, lines[5].indexOf(name), 'Bounds::first']),
+        ...['safe', 'endHere'].map((name) => ['calls', name, 7, lines[6].indexOf(name), 'Bounds::first']),
+        ...['wrap', 'mid', 'leaf', 'lastCol'].map((name) => ['calls', name, 8, lines[7].indexOf(name), 'Bounds::first']),
+        ...['safe', 'tailCol', 'nested'].map((name) => ['calls', name, 9, lines[8].indexOf(name), 'Bounds::first']),
+        ...['live', 'tail'].map((name) => ['calls', name, 12, lines[11].indexOf(name), 'Bounds::second']),
+      ]);
+    });
+  });
+
   it('files with parse errors are read by the kernel (they deferred before): the reference result, part and engine path', () => {
     const broken = 'component {\n  function a() { var x = ; }\n  function b() { ok(); }\n}\n';
     process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
