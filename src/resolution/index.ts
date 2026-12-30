@@ -21,6 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
+import { refreshMpx } from '../mpx/storage';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, pythonExplicitParentCallUsesFiles, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
@@ -121,7 +122,7 @@ const CHAIN_LANGUAGES = new Set(['java', 'kotlin', 'csharp', 'swift', 'rust', 'g
 const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
-const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
+const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'mpx', 'svelte', 'astro']);
 
 /** The extractor's chained-receiver encoding: `<inner>().<method>`. */
 const CHAIN_SHAPE = /^(.+)\(\)\.(\w+)$/;
@@ -3777,6 +3778,20 @@ export class ReferenceResolver {
     return new FlowChange(this.queries);
   }
 
+  /** Explicit file indexing otherwise leaves the new script refs pending. */
+  async resolveIndexedMpxFiles(files: readonly string[]) {
+    const components = files.filter(file => file.endsWith('.mpx'));
+    if (components.length) {
+      await this.resolveAndPersistListYielding(this.queries.getUnresolvedReferencesByFiles(components));
+    }
+    return this.resolveMpx(undefined, files);
+  }
+
+  /** Run after script resolution so a heuristic cannot replace a proven call. */
+  async resolveMpx(visible?: Set<string>, reindexed?: 'all' | readonly string[]) {
+    return refreshMpx(this.projectRoot, this.queries, visible, reindexed);
+  }
+
   /**
    * Move each call on a parameter whose class its call sites settle to that
    * class's method, and put back through resolution a call whose flow is gone
@@ -4357,7 +4372,7 @@ export class ReferenceResolver {
     const name = ref.referenceName;
     const isJsTs = ref.language === 'typescript' || ref.language === 'javascript'
       || ref.language === 'tsx' || ref.language === 'jsx' || ref.language === 'arkts'
-      || ref.language === 'vue' || ref.language === 'svelte' || ref.language === 'astro';
+      || ref.language === 'vue' || ref.language === 'mpx' || ref.language === 'svelte' || ref.language === 'astro';
 
     // JavaScript/TypeScript built-ins — unless the file imports its own
     // binding of that name (`import Map from './Map.svelte'`).
@@ -5011,6 +5026,17 @@ export class ReferenceResolver {
       // `const`/`let`/`var` or a `function` declaration is a lexical binding,
       // never what `this.cast()` names (see isLexicalBindingOfJsThisCall).
       if (target && isLexicalBindingOfJsThisCall(target, ref, this.context)) return null;
+      // Only a template registration and selector can identify a child.
+      // A unique method name elsewhere is insufficient, even on this.$refs.
+      if (target?.kind === 'method' && target.language === 'mpx' &&
+          target.qualifiedName === `${path.posix.basename(target.filePath, '.mpx')}::${target.name}`) {
+        if (target.filePath !== ref.filePath) return null;
+        // A standalone helper has its own receiver, even in the same SFC.
+        if (isJsThisCall(ref, this.context) && this.nodeById(ref.fromNodeId)?.kind === 'function') return null;
+      }
+      // In login.mpx, this.login() calls an instance member (possibly a
+      // mapped store action). The component named by the file isn't one.
+      if (target?.kind === 'component' && target.language === 'mpx' && isJsThisCall(ref, this.context)) return null;
     }
 
     // A TypeScript interface or type alias is no value: nothing calls one or

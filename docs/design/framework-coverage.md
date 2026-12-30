@@ -96,7 +96,7 @@ the template rather than only inside its block.
 Ordered by cost-to-value. Each row says what is missing, not merely that
 something is.
 
-### 1. Astro — the last web framework with routes but no navigation
+### 1. Astro — file routes without navigation
 
 **Has:** `src/pages/` file routes (`.astro` pages + `.ts` endpoints,
 `[param]`/`[...rest]`), in `frameworks/astro.ts`.
@@ -216,6 +216,21 @@ reaches the Screens tab.
 **Size:** an edge-kind change plus route nodes for `pages/` entries — no new
 analysis.
 
+### 5. Mpx — static page entries and template bindings
+
+**Has:** [Mpx extraction](../../src/extraction/mpx-extractor.ts) reads an
+inline JS or TS script from a single-file component. The
+[framework analysis](../../src/mpx/project.ts) resolves static `pages` and
+`usingComponents` for each build and mount. It links a route to its page
+and a registration to its definition. A tag that uses the
+registration adds a component call. A literal event binding can call a unique
+local handler. See [the route and binding tests](../../__tests__/mpx.test.ts).
+
+The [Mpx graph writer](../../src/mpx/graph.ts) links resolved child events
+to their listeners, as well as static navigation, lifecycle, store and request
+relationships. Use [the ordinary query commands](mpx-coverage.md) in either
+direction. Dynamic targets and conflicting instance bindings can leave gaps.
+
 ---
 
 ## Languages
@@ -234,7 +249,7 @@ the first two inherit the C rules and the third has none.)
 **No rules** — boxes draw, arrows carry no condition, and no arguments or
 trigger labels are read: PHP, Ruby, Rust, Scala, Dart, Erlang, Lua, Luau, R,
 Solidity, COBOL, CFML, VB.NET, Nix, Terraform, Pascal/Delphi, Liquid, Razor,
-Twig, ArkTS, and the `.svelte` / `.vue` / `.astro` template languages.
+Twig, ArkTS, and the `.svelte` / `.vue` / `.mpx` / `.astro` template languages.
 
 A language with no rules yields **nothing**, never a wrong label — that is the
 design, so an absent row here is a missing feature, not a bug.

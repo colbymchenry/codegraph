@@ -27,6 +27,7 @@ import { detectGeneratedFile } from './generated-detection';
 import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure, createShopifyJsonClassifier, type ShopifyJsonClassification } from './grammars';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { isCodeGraphDataDir } from '../directory';
+import { isMpxSideInputPath } from '../mpx/input';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot, safeJsonParse, lexicalPathWithinRoot } from '../utils';
 import ignore, { Ignore } from 'ignore';
@@ -364,7 +365,7 @@ const DEFAULT_IGNORE_PATTERNS: string[] = [
  * C++, PHP and Java are left out: setuptools and frozen apps copy `.py` into
  * `build/`, CMake generates C and C++ there, WordPress builds `build/*.php`.
  */
-const HAND_WRITTEN_SOURCE = /\.(?:[mc]?ts|tsx|ets|jsx|vue|svelte|astro|go|cs|rs)$/i;
+const HAND_WRITTEN_SOURCE = /\.(?:[mc]?ts|tsx|ets|jsx|vue|mpx|svelte|astro|go|cs|rs)$/i;
 /** TypeScript declarations, which `tsc` writes beside its JavaScript. */
 const DECLARATION_FILE = /\.d\.(?:[mc]?ts|ets)$/i;
 /** Matches the JVM packages named `build`, whose whole subtree stays indexed. */
@@ -704,7 +705,7 @@ function loadIncludeIgnoredMatcher(rootDir: string): Ignore | null {
  * workspace, including inside embedded repos (excluding `static/` means gone
  * everywhere). Built once per scan/sync/scope operation from the scan root.
  */
-function loadExcludeMatcher(rootDir: string): Ignore | null {
+export function loadExcludeMatcher(rootDir: string): Ignore | null {
   const patterns = loadExcludePatterns(rootDir);
   return patterns.length > 0 ? ignore().add(patterns) : null;
 }
@@ -1258,11 +1259,15 @@ export class ScopeIgnore {
     return this.include !== null && !this.defaults.ignores(rel) && this.include.ignores(rel);
   }
 
+  excludesFile(rel: string): boolean {
+    return this.exclude?.ignores(rel) ?? false;
+  }
+
   ignores(rel: string, recoveredRepo?: EmbeddedGitScope | null): boolean {
     // User `exclude` (#999) is checked first and against the full root-relative
     // path: it must drop git-TRACKED paths (which `.gitignore` can't) and apply
     // everywhere, including ancestors of embedded repos.
-    if (this.exclude && this.exclude.ignores(rel)) return true;
+    if (this.excludesFile(rel)) return true;
     // An inaccessible Git boundary leaves only project exclusions certain.
     if (recoveredRepo === null) return false;
     // User `include`: force first-party source in despite `.gitignore`. Never
@@ -2238,18 +2243,19 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
  */
 export function scanDirectory(
   rootDir: string,
-  onProgress?: (current: number, file: string) => void
+  onProgress?: (current: number, file: string) => void,
+  isSource = isSourceFile,
 ): string[] {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
   // Fast path: use git to get all visible files (respects .gitignore everywhere)
-  const gitFiles = getGitVisibleFiles(rootDir);
+  const gitFiles = getGitVisibleFiles(rootDir, undefined, isSource);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
     for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides, rootDir)) {
+      if (isSource(filePath, overrides, rootDir)) {
         files.push(filePath);
         count++;
         onProgress?.(count, filePath);
@@ -2259,7 +2265,7 @@ export function scanDirectory(
   }
 
   // Fallback: walk filesystem for non-git projects
-  return scanDirectoryWalk(rootDir, onProgress);
+  return scanDirectoryWalk(rootDir, onProgress, undefined, isSource);
 }
 
 /**
@@ -2295,12 +2301,19 @@ export async function scanDirectoryAsync(
   onManifestEvidence?: (evidence: ManifestEvidence) => void,
   isSource = isSourceFile,
   denials?: ScanAccessDenials,
+  onVisible?: (files: Set<string>) => void,
 ): Promise<string[]> {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
-  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, isSource, denials);
+  // Forced includes are discovered outside git's file list. Keep template
+  // inputs visible to framework resolution without indexing them as source.
+  const discover: typeof isSourceFile = onVisible
+    ? (file, overrides, root) => isMpxSideInputPath(file) || isSource(file, overrides, root)
+    : isSource;
+  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, discover, denials);
   if (gitFiles) {
+    onVisible?.(gitFiles);
     const files: string[] = [];
     let count = 0;
     for (const filePath of gitFiles) {
@@ -2319,7 +2332,16 @@ export async function scanDirectoryAsync(
     return files;
   }
 
-  return scanDirectoryWalk(rootDir, onProgress, stats, isSource, denials);
+  if (!onVisible) return scanDirectoryWalk(rootDir, onProgress, stats, isSource, denials);
+  // The fallback walk visits included paths too. Capture companions in
+  // the same pass instead of walking the project again during resolution.
+  const companions = new Set<string>();
+  const files = scanDirectoryWalk(rootDir, onProgress, stats, (file, overrides, root) => {
+    if (isMpxSideInputPath(file)) companions.add(file);
+    return isSource(file, overrides, root);
+  }, denials);
+  onVisible(companions);
+  return files;
 }
 
 /**
@@ -2622,6 +2644,15 @@ export class ExtractionOrchestrator {
   private detectionInputs: { sourceFiles: Set<string>; diskPaths: Map<string, string> } | null = null;
   /** Files were added or removed since the last detection: the file list it read is out of date. */
   private detectionFileListChanged = false;
+  // Reuse the full scan for Mpx templates and companion files that the
+  // normal language filter does not index. Never reuse it on a later sync.
+  private visibleFiles?: Set<string>;
+  takeVisibleFiles() {
+    const files = this.visibleFiles;
+    this.visibleFiles = undefined;
+    return files;
+  }
+
   /**
    * What the last full scan's git listings said about the package manifests
    * (see ManifestEvidence): null when it listed no git repository, or before
@@ -2975,6 +3006,7 @@ export class ExtractionOrchestrator {
     // Phase attribution to stderr (same opt-in as the synthesis timings):
     // early-run 5-10s single stalls were observed on 95k-file repos but never
     // attributed — these labels settle scan vs framework-detect vs grammars.
+    this.visibleFiles = undefined;
     const tScan = Date.now();
     const skipStats: ScanSkipStats = { unsupportedByExtension: new Map() };
     this.manifestEvidence = null;
@@ -2985,7 +3017,9 @@ export class ExtractionOrchestrator {
         total: 0,
         currentFile: file,
       });
-    }, skipStats, (evidence) => { this.manifestEvidence = evidence; });
+    }, skipStats, (evidence) => { this.manifestEvidence = evidence; }, undefined, undefined,
+      visible => { this.visibleFiles = visible; },
+    );
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] scan: ${Date.now() - tScan}ms (${files.length} files)`);
     /** Only meaningful when nothing was indexable — see IndexResult (#1502). */
     const skipSummary = (): Pick<IndexResult, 'filesSkippedUnsupported' | 'topUnsupportedExtensions'> => {
@@ -4628,6 +4662,7 @@ export class ExtractionOrchestrator {
     // whether or not the project uses git, and crucially also catches committed
     // changes from `git pull`/`checkout`/`merge`/`rebase` — which `git status`
     // cannot see, because the working tree is clean afterward.
+    this.visibleFiles = undefined;
     const tSyncScan = Date.now();
     let currentFiles: string[];
     let trackedFiles: FileRecord[];
@@ -4674,6 +4709,7 @@ export class ExtractionOrchestrator {
       scanDenials = new ScanAccessDenials(permissionDeniedPaths);
       currentFiles = await scanDirectoryAsync(
         this.rootDir, undefined, undefined, (evidence) => { this.manifestEvidence = evidence; }, isSource, scanDenials,
+        visible => { this.visibleFiles = visible; },
       );
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-scan: ${Date.now() - tSyncScan}ms (${currentFiles.length} files)`);
       filesChecked = currentFiles.length;

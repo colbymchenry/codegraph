@@ -104,6 +104,7 @@ export const LANGUAGES = [
   'dart',
   'svelte',
   'vue',
+  'mpx',
   'astro',
   'liquid',
   'pascal',

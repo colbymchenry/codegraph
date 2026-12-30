@@ -40,6 +40,7 @@ import { loadExtensionOverrides, PROJECT_CONFIG_FILENAME } from '../project-conf
 import { LockUnavailableError, logDebug, logWarn } from '../errors';
 import { escapesRoot, normalizePath } from '../utils';
 import { isCodeGraphDataDir } from '../directory';
+import { isMpxBuildInputPath, MPX_BUILD_INPUTS } from '../mpx/input';
 import { watchDisabledReason } from './watch-policy';
 
 /**
@@ -401,7 +402,8 @@ export class FileWatcher {
     projectRoot: string,
     syncFn: (paths?: string[]) => Promise<{ filesChanged: number; durationMs: number }>,
     options: WatchOptions = {},
-    isFileStateCurrent?: (relativePath: string) => boolean
+    isFileStateCurrent?: (relativePath: string) => boolean,
+    private readonly isAdditionalInput?: (relativePath: string) => boolean,
   ) {
     this.projectRoot = projectRoot;
     this.syncFn = syncFn;
@@ -631,7 +633,7 @@ export class FileWatcher {
     // Churn under an ignored directory (node_modules, dist, .git) is dropped
     // before any per-event fs call; `.git/info/exclude` still reaches the scope
     // refresh in handleChange (#1728).
-    if (rel !== '.git/info/exclude' && this.shouldIgnoreDir(path.dirname(full))) return;
+    if (rel !== '.git/info/exclude' && this.shouldIgnoreDir(path.dirname(full), rel)) return;
     try {
       if (fs.statSync(full).isDirectory()) {
         if (this.shouldIgnoreDir(full)) return;
@@ -672,7 +674,7 @@ export class FileWatcher {
       this.refreshScope(rel);
       return;
     }
-    if (this.ignoreMatcher && this.ignoreMatcher.ignores(rel)) return;
+    if (this.ignoreMatcher?.ignores(rel) && !this.watchesBuildInput(rel)) return;
     // A nested `.gitignore` (an embedded child repo's own rules, #514, or a
     // subdirectory rule the git-backed full scan honors) is only a scope
     // change when it sits INSIDE the current scope — checked after the matcher
@@ -683,7 +685,8 @@ export class FileWatcher {
       this.refreshScope(rel);
       return;
     }
-    if (!isSourceFile(rel, loadExtensionOverrides(this.projectRoot), this.projectRoot)) {
+    if (!isSourceFile(rel, loadExtensionOverrides(this.projectRoot), this.projectRoot) &&
+        !this.isAdditionalInput?.(rel)) {
       this.maybeScheduleForRemovedDir(rel);
       return;
     }
@@ -836,17 +839,31 @@ export class FileWatcher {
     return rel.split('/').some(part => isCodeGraphDataDir(part) || part === '.git');
   }
 
+  // The Mpx resolver reads two config files under a package's default-
+  // ignored build directory. Watch just those inputs, never excluded
+  // packages, explicit file exclusions or the rest of a build tree.
+  private watchesBuildInput(rel: string): boolean {
+    if (!isMpxBuildInputPath(rel) || this.ignoreMatcher?.excludesFile(rel)) return false;
+    const manifest = path.posix.join(path.posix.dirname(rel), '..', 'package.json');
+    return !this.ignoreMatcher?.ignores(manifest) && !!this.isAdditionalInput?.(rel) &&
+      fs.existsSync(path.join(this.projectRoot, manifest));
+  }
+
   /**
    * True for any directory that should NOT be watched (used while building the
    * Linux per-directory watch tree). Tests the directory form of the path so a
    * dir-only ignore rule like `build/` matches.
    */
-  private shouldIgnoreDir(dirPath: string): boolean {
+  private shouldIgnoreDir(dirPath: string, eventPath?: string): boolean {
     const rel = normalizePath(path.relative(this.projectRoot, dirPath));
     if (!rel || rel === '.' || escapesRoot(rel)) return false; // root / outside
     if (this.isAlwaysIgnored(rel)) return true;
-    if (!this.ignoreMatcher) return false;
-    return this.ignoreMatcher.ignores(rel + '/');
+    if (!this.ignoreMatcher?.ignores(rel + '/')) return false;
+    // A directory walk needs the parent watch for a config that may be
+    // created later. An actual event already identifies the file to check.
+    if (path.posix.basename(rel) !== 'build') return true;
+    if (eventPath) return !this.watchesBuildInput(eventPath);
+    return !MPX_BUILD_INPUTS.some(name => this.watchesBuildInput(rel + '/' + name));
   }
 
   /**

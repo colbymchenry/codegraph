@@ -78,6 +78,7 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   // (`./lib` → `./lib/index.ts`). Without a list, relative imports from a
   // `.svelte`/`.vue` file resolve to nothing, so barrel callers vanish (#629).
   svelte: ['.ts', '.js', '.svelte', '.tsx', '.jsx', '/index.ts', '/index.js', '/index.svelte'],
+  mpx: ['.ts', '.js', '.mpx', '/index.ts', '/index.js', '/index.mpx'],
   vue: ['.ts', '.js', '.vue', '.tsx', '.jsx', '/index.ts', '/index.js', '/index.vue'],
   astro: ['.ts', '.js', '.astro', '.tsx', '.jsx', '/index.ts', '/index.js', '/index.astro'],
   python: ['.py', '/__init__.py'],
@@ -1570,7 +1571,7 @@ const C_CPP_STDLIB_HEADERS = new Set([
  * external" for every npm specifier in an SFC.
  */
 export const ESM_IMPORT_LANGUAGES: ReadonlySet<Language> = new Set<Language>([
-  'typescript', 'tsx', 'javascript', 'jsx', 'arkts', 'svelte', 'vue', 'astro',
+  'typescript', 'tsx', 'javascript', 'jsx', 'arkts', 'svelte', 'vue', 'mpx', 'astro',
 ]);
 
 /**
@@ -1791,7 +1792,7 @@ function findSourceForEmittedSpecifier(
 
 /** Languages whose import specifiers can name the emitted `.js` of a `.ts` source. */
 const EMITTED_SPECIFIER_LANGUAGES: ReadonlySet<string> = new Set([
-  'typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro', 'arkts',
+  'typescript', 'tsx', 'javascript', 'jsx', 'vue', 'mpx', 'svelte', 'astro', 'arkts',
 ]);
 
 /**
@@ -2369,7 +2370,7 @@ export function extractImportMappings(
   // file of some hundred thousand imports overflowed the stack.
   if (language === 'typescript' || language === 'javascript' || language === 'tsx' || language === 'jsx' || language === 'arkts') {
     return extractJSImports(content);
-  } else if (language === 'svelte' || language === 'vue' || language === 'astro') {
+  } else if (language === 'svelte' || language === 'vue' || language === 'mpx' || language === 'astro') {
     // Svelte/Vue single-file components import via plain ES6 inside their
     // `<script>` block (Astro: the `---` frontmatter). Without this, a
     // `.svelte`/`.vue`/`.astro` consumer produces

@@ -18,6 +18,7 @@
  */
 import type CodeGraph from '../index';
 import type { Edge, EdgeKind, Node, NodeKind, UnresolvedReference } from '../types';
+import { expandCallSites, externalCallSiteFile } from './call-sites';
 import { goPackageReaderFor } from './go-package';
 
 /** How a site depends on the definition, in the order an answer lists them. */
@@ -157,6 +158,7 @@ const SYNTAX: Partial<Record<string, Syntax>> = {
   erlang: { line: ['%'], block: [], quotes: ['"'] },
   vbnet: { line: ["'"], block: [], quotes: ['"'] },
   vue: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
+  mpx: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
   svelte: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
   astro: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
 };
@@ -430,12 +432,19 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
   const bodiesToScan = new Map<string, Node>();
   /** What each linked symbol writes in front of the name when it reaches the definition through something (`termui` in `termui.prompt(…)`). */
   const writtenThrough = new Map<string, Set<string>>();
-  for (const edge of linked) {
+  for (const edge of expandCallSites(linked)) {
     const source = sources.get(edge.source);
     if (!source) continue;
     const relation = RELATION_OF[edge.kind]!;
-    const filePath = source.filePath;
     const atFileLevel = source.kind === 'file';
+    const external = externalCallSiteFile(edge);
+    if (external && edge.line && edge.line > 0) {
+      // The component owns the call, but the line belongs to another file.
+      // Scanning the component's body would count the definition as a use.
+      add({ relation, filePath: external, line: edge.line, owner: atFileLevel ? null : source, edge });
+      continue;
+    }
+    const filePath = source.filePath;
     const through = writtenQualifier(edge.metadata?.refName, def.name);
     if (through) {
       let words = writtenThrough.get(source.id);
@@ -446,6 +455,9 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
     if (!atFileLevel) filesWithSymbolSites.add(filePath);
     if (typeof edge.line === 'number' && edge.line > 0) {
       add({ relation, filePath, line: edge.line, owner: atFileLevel ? null : ownerAt(source, edge.line), edge });
+      // A component spans the entire SFC. Its template bindings already
+      // carry exact sites; scanning markup and declarations invents uses.
+      if (source.kind === 'component' && edge.metadata?.framework === 'mpx') continue;
       if (BODY_SCANNED_KINDS.has(source.kind) && BODY_SCANNED_RELATIONS.has(relation)
           && bodiesToScan.size < MAX_BODIES_SCANNED) bodiesToScan.set(source.id, source);
       continue;

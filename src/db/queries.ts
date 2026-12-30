@@ -955,6 +955,20 @@ export class QueryBuilder {
     return this.db.transaction(fn)();
   }
 
+  /** Only synthesized declarations have a framework-owned containment edge.
+   * A config-only edit can invalidate links between otherwise unchanged files. */
+  clearFrameworkLinks(framework: string, files?: ReadonlySet<string>): void {
+    const scope = files ? ' AND source IN (SELECT id FROM nodes WHERE file_path IN (SELECT value FROM json_each(?)))' : '';
+    const args = files ? [framework, JSON.stringify([...files])] : [framework];
+    const owned = `provenance = 'heuristic' AND
+      CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.framework') END = ?${scope}`;
+    this.db.prepare(`DELETE FROM nodes WHERE id IN (
+      SELECT target FROM edges WHERE kind = 'contains' AND ${owned}
+    )`).run(...args);
+    this.db.prepare(`DELETE FROM edges WHERE ${owned}`).run(...args);
+    this.clearCache();
+  }
+
   /**
    * Store one file's whole extraction bundle — nodes, edges, unresolved refs,
    * and the file record — in a SINGLE transaction. The bulk-index path calls

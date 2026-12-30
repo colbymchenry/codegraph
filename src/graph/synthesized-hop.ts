@@ -38,12 +38,24 @@ export interface SynthesizedHop {
  */
 export function describeSynthesizedHop(edge: Edge | null | undefined): SynthesizedHop | null {
   const m = edge?.provenance === 'heuristic' ? (edge.metadata as Record<string, unknown> | undefined) : undefined;
-  const by = m?.synthesizedBy;
+  // Build-specific links are published with the index, independently
+  // of the whole-graph synthesis stage that owns synthesizedBy edges.
+  const by = m?.framework === 'mpx' ? (m.channel === 'http' ? 'http-client' : 'mpx') : m?.synthesizedBy;
   if (!m || typeof by !== 'string') return null;
   const registeredAt = typeof m.registeredAt === 'string' ? m.registeredAt : undefined;
   const hop = (summary: string, detail = ''): SynthesizedHop => ({ summary, detail, registeredAt });
   const quoted = (value: unknown, otherwise: string): string => (value ? `\`${String(value)}\`` : otherwise);
   switch (by) {
+    case 'mpx':
+      if (m.via === 'emits' || m.via === 'binds') return hop('Mpx event ' + quoted(m.event, 'handler'));
+      if (m.via === 'uses') return hop('Mpx component ' + quoted(m.tag, 'use') + (m.condition === 'loaded' ? ' once loaded' : ''));
+      if (m.via === 'placeholder') return hop('Mpx placeholder ' + quoted(m.tag, 'component') + ' while loading');
+      if (m.via === 'may_trigger') return hop('Mpx watch may trigger this handler');
+      if (m.via === 'registers') return hop('Mpx lifecycle hook');
+      if (m.via === 'routes_to') return hop('Mpx page route');
+      if (m.via === 'initializes') return hop('Mpx page initialization');
+      if (m.via === 'navigates') return hop('Mpx navigation');
+      return m.via === 'calls' ? hop('Mpx call') : null;
     case 'callback':
       return hop(`callback via ${quoted(m.via, 'a registrar')}`);
     case 'http-client': {

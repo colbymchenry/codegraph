@@ -21,7 +21,7 @@ import type { Node } from '../types';
 import type { UnresolvedRef } from './types';
 
 /** Languages a class expression's class and the references to its name can be written in: TS/JS, and the scripts of Vue, Svelte and Astro files. */
-export const CLASS_EXPRESSION_REF_LANGUAGES: ReadonlySet<string> = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'arkts', 'vue', 'svelte', 'astro']);
+export const CLASS_EXPRESSION_REF_LANGUAGES: ReadonlySet<string> = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'arkts', 'vue', 'mpx', 'svelte', 'astro']);
 
 /** What the resolver knows of the classes named class expressions declare (ReferenceResolver.classExpressions). */
 export interface ClassExpressionIndex {

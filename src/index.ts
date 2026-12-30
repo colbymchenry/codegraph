@@ -905,6 +905,9 @@ export class CodeGraph {
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] vocab-prune: ${Date.now() - tPrune}ms`);
         }
 
+        if (result.success) await this.resolver.resolveMpx(this.orchestrator.takeVisibleFiles(), 'all');
+        else engine().invalidateMpx(this.queries);
+
         // Refresh planner stats + checkpoint the WAL after bulk writes.
         // Off-thread (worker connection): on a multi-GB index this is minutes
         // of IO, and inline it starved the #850 watchdog AFTER a fully
@@ -990,6 +993,9 @@ export class CodeGraph {
         // as the run's, leaving out resolution and linking (#2334).
         result.durationMs = Date.now() - startedAt;
         return result;
+      } catch (e) {
+        engine().invalidateMpx(this.queries);
+        throw e;
       } finally {
         this.builtResolver?.useIndexedShopifyJsonOwners(false);
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
@@ -1034,8 +1040,14 @@ export class CodeGraph {
         // are stored, as indexAll and sync hold it: returned unawaited, the
         // promise left the `try` at once and the `finally` let the lock go as
         // soon as indexing started, so another process could write meanwhile.
-        return await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
+        const result = await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
           .finally(() => this.resolver.clearCaches());
+        if (result.success) await this.resolver.resolveIndexedMpxFiles(filePaths);
+        else engine().invalidateMpx(this.queries);
+        return result;
+      } catch (e) {
+        engine().invalidateMpx(this.queries);
+        throw e;
       } finally {
         this.fileLock.release();
       }
@@ -2034,10 +2046,24 @@ export class CodeGraph {
         // The config files this sync's resolution read join the snapshot, and
         // a changed one is recorded as it is now (#2977).
         this.stampModuleConfigSnapshotIfMoved();
+        const inputs = await this.resolver.resolveMpx(this.orchestrator.takeVisibleFiles(), result.changedFilePaths);
+        if (inputs) {
+          result.filesAdded += inputs.added.length;
+          result.filesModified += inputs.modified.length;
+          result.filesRemoved += inputs.removed.length;
+          const changed = [...inputs.added, ...inputs.modified];
+          result.filesChecked += changed.length + inputs.removed.length;
+          if (changed.length) (result.changedFilePaths ??= []).push(...changed);
+          if (inputs.added.length) (result.addedFilePaths ??= []).push(...inputs.added);
+          if (inputs.removed.length) (result.removedFilePaths ??= []).push(...inputs.removed);
+        }
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         syncComplete = true;
         return result;
+      } catch (e) {
+        engine().invalidateMpx(this.queries);
+        throw e;
       } finally {
         try {
           this.resolver.clearStagedCallerSources();
@@ -2214,7 +2240,8 @@ export class CodeGraph {
       options,
       process.platform === 'win32'
         ? (filePath) => this.isIndexedFileStateCurrent(filePath)
-        : undefined
+        : undefined,
+      filePath => engine().isMpxSideInput(filePath, this.queries),
     );
 
     // A watching graph detects frameworks again as files change: keep what
@@ -2298,7 +2325,14 @@ export class CodeGraph {
    * Get files that have changed since last index
    */
   getChangedFiles(): { added: string[]; modified: string[]; removed: string[] } {
-    return this.orchestrator.getChangedFiles();
+    const changes = this.orchestrator.getChangedFiles();
+    const inputs = engine().pendingMpxInputs(this.projectRoot, this.queries);
+    if (inputs) {
+      for (const kind of ['added', 'modified', 'removed'] as const) {
+        changes[kind] = [...new Set([...changes[kind], ...inputs[kind]])];
+      }
+    }
+    return changes;
   }
 
   /**

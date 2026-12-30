@@ -1,0 +1,168 @@
+import type { Node as SyntaxNode } from 'web-tree-sitter';
+import type { ExtractionResult, Node } from '../types';
+import { declaration, isActive } from '../mpx/conditions';
+import { optionMembers } from '../mpx/options';
+import { makeLineAt } from '../resolution/synth-utils';
+import { foldScriptResult, sfcFileNode, sfcMarkupElements, sfcScriptLanguage } from './sfc-script';
+import { TreeSitterExtractor } from './tree-sitter';
+import { generateNodeId } from './tree-sitter-helpers';
+
+// Only the page/component options and their methods are instance members.
+// A same-named import, nested callback or function in another file cannot
+// satisfy a template event. Keep source ranges for calls on the same line.
+function instanceMethods(root: SyntaxNode, owner: Node,
+  result: Pick<ExtractionResult, 'nodes' | 'edges' | 'unresolvedReferences'>): void {
+  const statements = root.namedChildren;
+  const factories = statements
+    .filter(s => s.type === 'expression_statement')
+    .map(s => s.firstNamedChild)
+    .filter(s => s?.type === 'call_expression' && /^(?:create)?(App|Page|Component)$/.test(s.childForFieldName('function')?.text ?? ''));
+  const options = factories[0]?.childForFieldName('arguments')?.namedChildren.find(n => n.type !== 'comment');
+  if (factories.length !== 1 || options?.type !== 'object' || options.hasError) return;
+  // Native constructors are globals. An import or local declaration with
+  // the same spelling belongs to the script, not to the template.
+  const factoryName = factories[0]!.childForFieldName('function')!.text;
+  for (const statement of statements) {
+    if (statement.type === 'import_statement') {
+      const clause = statement.namedChildren.find(child => child.type === 'import_clause');
+      if (!clause) continue;
+      if (clause.firstNamedChild?.text === factoryName) return;
+      for (const spec of clause.descendantsOfType(['import_specifier', 'namespace_import'])) {
+        if (spec.lastNamedChild?.text !== factoryName) continue;
+        if (statement.childForFieldName('source')?.text.slice(1, -1) !== '@mpxjs/core' ||
+            spec.childForFieldName('name')?.text !== factoryName) return;
+      }
+    }
+    const decl = statement.childForFieldName('declaration') ?? statement;
+    if (decl.childForFieldName('name')?.text === factoryName) return;
+    if (decl.type !== 'lexical_declaration' && decl.type !== 'variable_declaration') continue;
+    for (const item of decl.namedChildren) {
+      const id = item.childForFieldName('name');
+      if (id?.text === factoryName || id?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])
+        .some(part => part.text === factoryName)) return;
+    }
+  }
+  const members = new Map<number, Node[]>();
+  function visit(object: SyntaxNode, nested: boolean) {
+    for (const [name, item] of optionMembers(object)) {
+      const value = item.childForFieldName('value');
+      if (!nested && name === 'methods') {
+        if (value?.type === 'object') visit(value, true);
+        continue;
+      }
+      if (item.type !== 'method_definition' && value?.type !== 'arrow_function' && value?.type !== 'function_expression') continue;
+      if (/^(get|set)\s/.test(item.text)) continue;
+      const startLine = item.startPosition.row + 1;
+      const node: Node = {
+        id: generateNodeId(owner.filePath, 'method', owner.name + '.' + name + '@' + item.startPosition.column, startLine),
+        name, qualifiedName: owner.name + '::' + name, kind: 'method', language: 'mpx', filePath: owner.filePath,
+        startLine, startColumn: item.startPosition.column, endLine: item.endPosition.row + 1,
+        endColumn: item.endPosition.column, updatedAt: owner.updatedAt,
+      };
+      result.nodes.push(node);
+      for (let i = startLine; i <= node.endLine; i++) {
+        const row = members.get(i) ?? [];
+        row.push(node);
+        members.set(i, row);
+      }
+    }
+  }
+  visit(options, false);
+  const at = (line: number, col: number) => members.get(line)?.find(n =>
+    (line > n.startLine || col >= n.startColumn) && (line < n.endLine || col < n.endColumn));
+  const file = 'file:' + owner.filePath;
+  for (const ref of result.unresolvedReferences) {
+    if (ref.fromNodeId === file) ref.fromNodeId = at(ref.line, ref.column)?.id ?? file;
+  }
+  for (const edge of result.edges) {
+    if (edge.source === file && edge.kind !== 'contains' && edge.line) edge.source = at(edge.line, edge.column ?? 0)?.id ?? file;
+  }
+}
+
+// A script reference resolved here would survive a config-only sync.
+// Leave calls controlled by Mpx build defines to the selected profile.
+// The script pass handles direct calls inside functions and instance
+// methods. Keep unrelated JS calls (including classes) in normal resolution.
+function deferBuildCalls(root: SyntaxNode, refs: ExtractionResult['unresolvedReferences']) {
+  // Apart from this.method(), connectBody only follows member calls
+  // through default and namespace imports. Local objects keep JS resolution.
+  const modules = new Set<string>();
+  for (const clause of root.descendantsOfType('import_clause')) {
+    for (const part of clause.namedChildren) {
+      if (part.type === 'identifier') modules.add(part.text);
+      if (part.type === 'namespace_import' && part.lastNamedChild) modules.add(part.lastNamedChild.text);
+    }
+  }
+  const deferred = new Set<string>();
+  for (const call of root.descendantsOfType('call_expression')) {
+    const callee = call.childForFieldName('function');
+    const receiver = callee?.type === 'member_expression' ? callee.childForFieldName('object') : callee;
+    if (!receiver || (receiver.type !== 'identifier' && receiver.type !== 'this') || isActive(undefined, call)) continue;
+    if (callee?.type === 'member_expression' && receiver.type !== 'this' &&
+        (!modules.has(receiver.text) || declaration(receiver, receiver.text))) continue;
+    let scope = call.parent;
+    while (scope && !/^(?:function_declaration|function_expression|method_definition|arrow_function)$/.test(scope.type)) {
+      scope = scope.parent;
+    }
+    if (!scope || scope.parent?.type === 'class_body') continue;
+    const { row, column } = call.startPosition;
+    deferred.add(`${row + 1}:${column}`);
+  }
+  if (!deferred.size) return;
+  let kept = 0;
+  for (const ref of refs) {
+    if (ref.referenceKind === 'calls' && deferred.has(`${ref.line}:${ref.column}`)) continue;
+    refs[kept++] = ref;
+  }
+  refs.length = kept;
+}
+
+// Check uniqueness on the element before resolving handlers. A dynamic
+// listener can conflict with a static one, even under another binding prefix.
+export function mpxListeners<T>(attrs: Iterable<T>, nameOf: (attr: T) => string) {
+  const listeners: { attr: T; event: string; binding: string; proxy: boolean; ambiguous: boolean }[] = [];
+  const first = new Map<string, number>();
+  for (const attr of attrs) {
+    const match = /^((?:capture-)?(?:bind|catch)):?([\w-]+)(\.proxy)?$/.exec(nameOf(attr));
+    if (!match) continue;
+    const event = match[2]!;
+    const prior = first.get(event);
+    if (prior === undefined) first.set(event, listeners.length);
+    else listeners[prior]!.ambiguous = true;
+    listeners.push({ attr, event, binding: match[1]!, proxy: !!match[3], ambiguous: prior !== undefined });
+  }
+  return listeners;
+}
+
+export function extractMpx(filePath: string, source: string): ExtractionResult {
+  const start = Date.now();
+  const file = sfcFileNode(filePath, source, 'mpx');
+  const name = file.name.replace(/\.mpx$/i, '');
+  const owner: Node = { ...file, kind: 'component', name, qualifiedName: filePath + '::' + name,
+    id: generateNodeId(filePath, 'component', name, 1), isExported: true };
+  const result: ExtractionResult = { nodes: [file, owner], errors: [], unresolvedReferences: [], durationMs: 0,
+    edges: [{ source: file.id, target: owner.id, kind: 'contains' }] };
+  const line = makeLineAt(source, 1);
+  const col = (i: number) => i - source.lastIndexOf('\n', i - 1) - 1;
+  // Use the brace-aware SFC scanner to skip comments and quoted markup.
+  const blocks = sfcMarkupElements(source, 'svelte');
+  const scripts = blocks.filter(b => b.tag === 'script');
+  // Configuration and template links depend on the selected build and
+  // package mounts. Only the project resolver declares them.
+  const code = scripts.filter(b => !/\s(?:name|type)\s*=/.test(b.attrs));
+  // Each block retains its physical coordinates, including when two
+  // platforms declare the same method. Resolution selects active bindings.
+  for (const script of code) {
+    if (!script.content || /\ssrc\s*=/.test(script.attrs)) continue;
+    const language = sfcScriptLanguage(script.attrs, 'mpx');
+    const body = '\n'.repeat(line(script.contentIndex!) - 1) + ' '.repeat(col(script.contentIndex!)) + script.content;
+    const parsed = new TreeSitterExtractor(filePath, body, language).extract(undefined, (root, result) => {
+      instanceMethods(root, owner, result);
+      if (/__\w+__/.test(body)) deferBuildCalls(root, result.unresolvedReferences);
+    });
+    foldScriptResult(parsed, { filePath, componentNodeId: owner.id, lineOffset: 0,
+      language: 'mpx', perInstance: false }, result);
+  }
+  result.durationMs = Date.now() - start;
+  return result;
+}

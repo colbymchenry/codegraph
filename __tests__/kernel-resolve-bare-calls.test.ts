@@ -81,9 +81,9 @@ describe.skipIf(!kernelBuilt)('bare calls in the native kernel', () => {
     newQueries += expectSame('family shapes', queries, 'bare', kernel());
   });
 
-  it("(f) holds the reference's JS_FAMILY to exactly the seven languages the lib writes out", () => {
+  it("(f) holds the reference's JS_FAMILY to exactly the eight languages the lib writes out", () => {
     expect([...R.JS_FAMILY].sort()).toEqual([...JS_FAMILY_LANGUAGES].sort());
-    expect(JS_FAMILY_LANGUAGES).toHaveLength(7);
+    expect(JS_FAMILY_LANGUAGES).toHaveLength(8);
   });
 
   it('(g) gives the reference answer on the lines of a text read through readFile only, LF and CRLF, from the lib\'s own split', () => {

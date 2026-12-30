@@ -99,7 +99,7 @@ function frameQueries(rows) {
  * reference's set must reach the answers, not be carried into the port's flag. The test holds the
  * reference's JS_FAMILY to exactly this list.
  */
-export const JS_FAMILY_LANGUAGES = ['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro'];
+export const JS_FAMILY_LANGUAGES = ['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'mpx', 'svelte', 'astro'];
 const JS_FAMILY_SET = new Set(JS_FAMILY_LANGUAGES);
 
 /** The frame of `bareCall`: bit 0 is `calls`, bit 1 is the language's membership in the JS/TS family (JS_FAMILY_LANGUAGES). */

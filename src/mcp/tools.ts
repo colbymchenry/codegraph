@@ -57,7 +57,7 @@ import { findDynamicBoundaries, type BoundarySite } from '../graph/dynamic-bound
 import { countImplementers } from '../graph/type-hierarchy';
 import { testCodeReading } from '../graph/test-code';
 import { describeSynthesizedHop } from '../graph/synthesized-hop';
-import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
+import { formatCallerLocation, nonTestFirst } from '../graph/call-sites';
 import { DEFAULT_IMPACT_MAX_EDGES, DEFAULT_IMPACT_MAX_NODES, type CallSiteRow } from '../graph/traversal';
 import { isCopybookInclude, MAX_COPYBOOK_INCLUDES, type NamedCopybook } from '../graph/cobol-copybooks';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
@@ -1254,7 +1254,7 @@ export function elidedBodyNote(filePath: string, name: string, from: number, to:
  * (`入口`, `로그인`), deduped, at most 16.
  */
 export function exploreQueryTokens(query: string): string[] {
-  const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
+  const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|mpx|svelte|astro|erl|hrl)$/i;
   return [...new Set(
     query.split(/[\s,()[\]]+/)
       .map((t) => t.replace(FILE_EXT, '').trim())
@@ -3791,7 +3791,7 @@ export class ToolHandler {
           if (label) labels.set(c.node.id, label);
         }
       }
-      const locations = new Map(callers.map((n) => [n.id, this.callSiteLocation(n, sites.get(n.id) ?? [])]));
+      const locations = new Map(callers.map((n) => [n.id, formatCallerLocation(n, sites.get(n.id) ?? [], MCP_CALL_SITES_SHOWN)]));
       return { callers: nonTestFirst(callers, isTest), labels, locations, recursive };
     };
 
@@ -4003,7 +4003,7 @@ export class ToolHandler {
    * unreadable, or the grammar for that language is not loaded.
    */
   private whenLabel(cg: CodeGraph, caller: Node, edge: Edge): string {
-    if (!edge.line || !supportsBranchGuards(caller.language)) return '';
+    if (!edge.line || edge.metadata?.sourceFile || !supportsBranchGuards(caller.language)) return '';
     try {
       const rec = cg.getFile(caller.filePath);
       if (!rec) return '';
@@ -4531,7 +4531,7 @@ export class ToolHandler {
   ): string {
     const ROOT_CAP = 5; // only the symbols the query actually targeted
     const FILE_CAP = 4; // caller files listed per symbol before "+N more"
-    const TEMPLATE_VIEW_FILE = /\.(?:cshtml|razor|vue|svelte|astro)$/i;
+    const TEMPLATE_VIEW_FILE = /\.(?:cshtml|razor|vue|mpx|svelte|astro)$/i;
     const MEANINGFUL = new Set<string>([
       'function', 'method', 'class', 'interface', 'struct', 'union', 'trait', 'protocol',
       'enum', 'type_alias', 'component', 'constant', 'variable', 'property', 'field',
@@ -7361,7 +7361,7 @@ export class ToolHandler {
       for (const node of group.nodes) {
         const outgoing = cg.getOutgoingEdges(node.id);
         for (const edge of outgoing) {
-          if (!edge.line || edge.line <= 0 || edge.kind === 'contains') continue;
+          if (!edge.line || edge.line <= 0 || edge.kind === 'contains' || edge.metadata?.sourceFile) continue;
           // (See isCMemberTypeEdge: a window per member would take the budget
           // of the code around them.)
           if (edge.kind === 'references' && isCFamily(node) && TYPE_KINDS.has(node.kind)) continue;
@@ -9205,9 +9205,8 @@ export class ToolHandler {
     if (callees.length === 0 && callers.length === 0) return '';
     const callee = (row: CallSiteRow) => fmt(row, `${row.node.filePath}:${row.node.startLine}`);
     const caller = (row: CallSiteRow) => {
-      const sites = callSiteLines(row.edges);
-      const at = sites.length > 0 ? formatCallSiteLines(sites, TRAIL_CALL_SITES) : String(row.node.startLine);
-      return fmt(row, `${row.node.filePath}:${at}${row.recursive ? ', calls itself' : ''}`);
+      const at = formatCallerLocation(row.node, row.edges, TRAIL_CALL_SITES);
+      return fmt(row, `${at}${row.recursive ? ', calls itself' : ''}`);
     };
     const lines: string[] = ['', '**Trail — codegraph_node any of these to follow it (no Read needed)**'];
     if (callees.length > 0) {
@@ -9727,21 +9726,10 @@ export class ToolHandler {
     locations?: Map<string, string>,
     recursive?: Set<string>,
   ): string {
-    const location = locations?.get(node.id) ?? (node.startLine ? `:${node.startLine}` : '');
+    const location = locations?.get(node.id) ?? node.filePath + (node.startLine ? `:${node.startLine}` : '');
     const label = labels?.get(node.id);
     const itself = recursive?.has(node.id) ? ' — calls itself' : '';
-    return `- ${node.name} (${node.kind}) - ${node.filePath}${location}${label ? ` — via ${label}` : ''}${itself}`;
-  }
-
-  /**
-   * `:9, 10` — where a caller's calls sit, the lines to edit when the symbol
-   * changes (#2909), capped at {@link MCP_CALL_SITES_SHOWN}; the caller's own
-   * line when its edges carry none.
-   */
-  private callSiteLocation(node: Node, edges: readonly Edge[]): string {
-    const lines = callSiteLines(edges);
-    if (lines.length > 0) return `:${formatCallSiteLines(lines, MCP_CALL_SITES_SHOWN)}`;
-    return node.startLine ? `:${node.startLine}` : '';
+    return `- ${node.name} (${node.kind}) - ${location}${label ? ` — via ${label}` : ''}${itself}`;
   }
 
   /**

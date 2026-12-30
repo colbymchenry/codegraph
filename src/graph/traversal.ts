@@ -6,6 +6,7 @@
 
 import { Node, Edge, Subgraph, TraversalOptions, EdgeKind, NodeKind, ImpactOptions } from '../types';
 import { QueryBuilder } from '../db/queries';
+import { callSiteKey, edgePosition, expandCallSites } from './call-sites';
 
 /**
  * Default traversal options
@@ -40,11 +41,6 @@ interface TraversalStep {
  * so the instantiation site is a caller of the class (#774).
  */
 const CALL_EDGE_KINDS: EdgeKind[] = ['calls', 'references', 'imports', 'instantiates', 'navigates'];
-
-/** One edge's site: two edges are the same only on source, target, kind and position. */
-function edgeSite(e: Edge): string {
-  return `${e.source}|${e.target}|${e.kind}|${e.line ?? -1}|${e.column ?? -1}`;
-}
 
 /**
  * A direct caller (or callee) of a symbol with every edge between them, from
@@ -179,7 +175,7 @@ export class GraphTraverser {
         // adjacency scan (rather than once per dequeue) is what preserves
         // parallel edges to the same target (#1090); `nextNode` is guaranteed
         // to be in `nodes` at this point (just added, or already in-set).
-        const ek = edgeSite(adjEdge);
+        const ek = edgePosition(adjEdge);
         if (!seenEdges.has(ek)) {
           seenEdges.add(ek);
           edges.push(adjEdge);
@@ -459,10 +455,10 @@ export class GraphTraverser {
     const nodes = this.queries.getNodesByIds(edges.map(neighbour));
     const rows = new Map<string, CallSiteRow>();
     const sites = new Set<string>();
-    for (const edge of edges) {
+    for (const edge of expandCallSites(edges)) {
       const node = nodes.get(neighbour(edge));
       if (!node) continue;
-      const site = edgeSite(edge);
+      const site = callSiteKey(edge);
       if (sites.has(site)) continue;
       sites.add(site);
       let row = rows.get(node.id);
