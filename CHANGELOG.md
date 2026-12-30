@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- In a Drupal project, an event subscriber's methods now show up when you ask who calls them, instead of looking unused. (#3492)
 - A busy CodeGraph daemon stays reachable when a stop or cleanup command times out waiting for it to respond.
 - On Windows, starting a direct MCP session or rebuilding an index now waits briefly if another program still has the previous session’s lock file open.
 - ColdFusion components keep their methods and calls when a prefixed tag name contains a nested interpolation.
