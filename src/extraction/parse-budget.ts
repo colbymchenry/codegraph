@@ -82,7 +82,11 @@ export const PARSE_CHUNK_UNITS = (10 * 1024 - 2) / 2;
  * node's text is one slice and not many reads joined.
  */
 export function parseWithinBudget(parser: Parser, source: string, budgetMs = REQUEST_PARSE_BUDGET_MS): Tree | null {
-  const deadline = Date.now() + budgetMs;
+  return parseBeforeDeadline(parser, source, Date.now() + budgetMs);
+}
+
+/** Parse again within the same deadline when repairing a file's tree. */
+export function parseBeforeDeadline(parser: Parser, source: string, deadline: number): Tree | null {
   // The runtime hands the callback's return value to the parser: `true` cancels.
   const cancel = (() => Date.now() > deadline) as unknown as () => void;
   let parsing = true;
