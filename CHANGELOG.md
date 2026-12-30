@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- ColdFusion now keeps calls inside nested SQL queries when arguments contain comments or quotes that match the SQL string.
 - Uninstall now finishes writing its report and error message to a pipe before exiting.
 - If `codegraph uninstall` stops with an error, it now lists the files it already changed and warns about settings it could not remove.
 - `codegraph uninstall` now warns when it cannot remove the last CodeGraph entry from GitHub Copilot CLI or an older Claude Code project configuration.

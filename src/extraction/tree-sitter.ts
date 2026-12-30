@@ -1218,8 +1218,8 @@ export class TreeSitterExtractor {
         this.source = preParsed;
         parsed = preParsed;
       }
-      if (this.language === 'cfscript' && !this.cfmlQueryBounds) {
-        parsed = maskCfmlQueryCommentHashes(parsed);
+      if (this.language === 'cfscript') {
+        parsed = maskCfmlQueryCommentHashes(parsed, this.cfmlQueryBounds);
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
@@ -6107,7 +6107,7 @@ export class TreeSitterExtractor {
     const text = this.source.slice(node.startIndex, node.endIndex);
     if (!text.includes('#')) return;
     const { row, column } = node.startPosition;
-    for (const span of cfmlQueryExpressions(text)) {
+    for (const span of cfmlQueryExpressions(text, false, this.source[node.startIndex - 1])) {
       this.cfmlQueryExpressions.push({
         text: span.text,
         joined: span.joined,

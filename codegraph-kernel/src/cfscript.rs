@@ -394,29 +394,49 @@ pub(crate) fn interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
 ) -> impl Iterator<Item = Range<usize>> {
     let mut comments = Vec::new();
     let grouped = prefixed_name || tag_starts.is_some();
-    scan_interpolation_ranges(text, grouped.then_some(&mut comments), None, false, None, tag_starts).into_iter().map(|(range, _)| range)
+    scan_interpolation_ranges(text, grouped.then_some(&mut comments), None, false, None, tag_starts, None).into_iter().map(|(range, _)| range)
 }
 
-/// The grammar pairs hashes and quotes even in comments. Shield these
-/// delimiters so it sees the real SQL closing quote. Read all node text
-/// from the unchanged source.
-fn mask_query_comment_hashes(source: &str) -> Cow<'_, str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryMask {
+    Direct,
+    Batch,
+    Comments,
+}
+
+/// The grammar pairs hashes flat, so a comment or a quoted argument in
+/// #duo(#alpha(')')#)# can end the SQL early. Shield the delimiters for
+/// parsing only. The original text supplies the expressions and positions.
+fn mask_query_comment_hashes<'a>(source: &'a str, lines: Option<&[QueryLine]>) -> Cow<'a, str> {
     static QUERY: OnceLock<Regex> = OnceLock::new();
     let query = QUERY.get_or_init(|| Regex::new(r#"(?i-u:\bqueryexecute[ \t\r\n]*\([ \t\r\n]*['"])"#).unwrap());
-    if !query.is_match(source) || !source.contains('#')
-        || !(source.contains("<!---") || source.contains("/*") || source.contains("//"))
-    {
+    if !query.is_match(source) || !source.contains('#') {
         return Cow::Borrowed(source);
     }
-    let delimiters = scan_interpolation_ranges(source.as_bytes(), None, Some(source), false, None, None);
-    if delimiters.is_empty() {
-        return Cow::Borrowed(source);
+    let mut masked = None;
+    let mode = if lines.is_some() { QueryMask::Batch } else { QueryMask::Direct };
+    let mut mask = |text: &str, offset: usize| {
+        if !text.contains('#') {
+            return;
+        }
+        for (mark, _) in scan_interpolation_ranges(text.as_bytes(), None, Some((text, mode)), false, None, None, None) {
+            masked.get_or_insert_with(|| source.as_bytes().to_vec())[offset + mark.start] = b' ';
+        }
+    };
+    if let Some(lines) = lines {
+        // One range per site, independent of malformed sibling expressions.
+        for (row, line) in lines.iter().enumerate() {
+            if line.first == row {
+                mask(&source[line.range.clone()], line.range.start);
+            }
+        }
+    } else {
+        mask(source, 0);
     }
-    let mut masked = source.as_bytes().to_vec();
-    for (delimiter, _) in delimiters {
-        masked[delimiter.start] = b' ';
+    match masked {
+        Some(bytes) => Cow::Owned(String::from_utf8(bytes).expect("only ASCII delimiters replaced")),
+        None => Cow::Borrowed(source),
     }
-    Cow::Owned(String::from_utf8(masked).expect("only ASCII delimiters replaced"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -426,16 +446,80 @@ struct Fragment {
     operand: bool,
 }
 
+// Mirror scan_query_text in the grammar. A tentative comment mask can
+// leave an odd hash, causing the parser to consume the following method.
+fn closes_at<T: Copy + Eq + From<u8>>(
+    text: &[T],
+    mut at: usize,
+    end: usize,
+    marks: impl Iterator<Item = usize>,
+) -> bool {
+    let mut in_hash = false;
+    let mut marks = marks.peekable();
+    let quote = text[end];
+    while at < end {
+        if marks.peek() == Some(&at) {
+            marks.next();
+        } else if text[at] == T::from(b'#') {
+            in_hash = !in_hash;
+        } else if !in_hash && text[at] == quote {
+            if at + 1 >= end || text[at + 1] != quote || marks.peek() == Some(&(at + 1)) {
+                return false;
+            }
+            at += 1;
+        }
+        at += 1;
+    }
+    !in_hash
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OperandHead {
+    Name,
+    Named,
+    Call,
+}
+
+#[derive(Default)]
+struct QuotedGroup {
+    // A nested #operand# must close separately from its host's arguments.
+    closers: Vec<u8>,
+    head: Option<OperandHead>,
+    operand_start: usize,
+}
+
+#[derive(Default)]
+struct Recovery {
+    unjoined: HashSet<usize>,
+    quoted: HashSet<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryTrailer {
+    Literal,
+    Arguments,
+    ClosedCall,
+}
+
 fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     text: &[T],
     mut query_comments: Option<&mut Vec<Range<usize>>>,
-    script_source: Option<&str>,
+    script_source: Option<(&str, QueryMask)>,
     split_first: bool,
-    split_at: Option<&HashSet<usize>>,
+    split_at: Option<&Recovery>,
     tag_starts: Option<&[usize]>,
+    query_text_quote: Option<T>,
 ) -> Vec<(Range<usize>, bool)> {
     static QUERY_START: OnceLock<Regex> = OnceLock::new();
     let mut query_quote = None;
+    let mut query_offset = 0;
+    let mut query_body = 0;
+    let mut batch_split = false;
+    let mut split_operand = false;
+    let mut recovery_quote = query_text_quote;
+    let mut trailer = None;
+    let mut trailer_string = None;
+    let mask_mode = script_source.map(|(_, mode)| mode);
     let mut committed_masks = 0;
     let hash = T::from(b'#');
     let single = T::from(b'\'');
@@ -444,14 +528,36 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     let slash = T::from(b'/');
     let star = T::from(b'*');
     let mut contexts = Vec::new();
+    // Each interpolation inside a quoted string has its own call depth.
+    // Parentheses inside its arguments must never close an enclosing call.
+    let mut quoted_groups: Vec<QuotedGroup> = Vec::new();
     let mut cursor = 0;
     // In #foo(#bar()#, #baz()#)# a matching ')' joins the fragments back
     // to "foo(". Until then keep any independently balanced spans so an
     // unmatched opener cannot hide a later #live()#.
     let mut ranges = Vec::new();
+    let collect_trailer_string = |
+        (start, before_string): (usize, usize), end: usize, query_comments: &mut Vec<Range<usize>>,
+        ranges: &mut Vec<(Range<usize>, bool)>,
+    | {
+        // A binding or a sibling query argument can contain live hashes.
+        // Each string contributes a disjoint range to this scan.
+        let mut comments = Vec::new();
+        for (range, joined) in scan_interpolation_ranges(
+            &text[start..end], Some(&mut comments), None, false, None, None, None,
+        ) {
+            ranges.push((start + range.start..start + range.end, joined));
+        }
+        query_comments.truncate(before_string);
+        query_comments.extend(comments.into_iter().map(|c| start + c.start..start + c.end));
+    };
     // Until a join succeeds, its intervening text might be SQL. In particular
     // ## and hashes inside quotes have different meanings in the two contexts.
-    let mut unjoined = HashSet::new();
+    let mut retry = Recovery::default();
+    // The root can remain unfinished even after a nested operand closes.
+    // Retry failed roots without any of their speculative descendants.
+    let mut root = 0;
+    let mut invalid_quote = false;
     let mut open = Fragment { start: 0, pending: 0, operand: false };
     let mut groups = Vec::new();
     // A group in SQL after #bad(# can look like a nested call. Only
@@ -463,11 +569,49 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     let mut incomplete = false;
     let mut comment_depth = 0;
     let mut comment_start = 0;
+    let mut comment_hash = 0;
     let mut tag = 0;
     while let Some(&ch) = text.get(cursor) {
         let at = cursor;
         cursor += 1;
-        let context = contexts.last().copied();
+        let mut context = contexts.last().copied();
+        // Let the normal comment paths below consume trivia before the
+        // name and '('. Never look ahead through a comment from each hash.
+        if context == Some(hash) && comment_depth == 0 && !b" \t\r\n".map(T::from).contains(&ch)
+            && !text[at..].starts_with(&b"<!---".map(T::from))
+            && !(ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star))
+        {
+            if let Some(group) = quoted_groups.last_mut().filter(|g| matches!(g.head, Some(OperandHead::Name | OperandHead::Named))) {
+                let name_unit = |unit: T| {
+                    u8::try_from(Into::<u32>::into(unit)).map_or(true, |c| {
+                        !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'$' | b'_' | b'.')
+                    })
+                };
+                if group.head == Some(OperandHead::Name) && name_unit(ch) {
+                    group.head = Some(OperandHead::Named);
+                    while text.get(cursor).is_some_and(|&c| name_unit(c)) {
+                        cursor += 1;
+                    }
+                    continue;
+                }
+                if group.head == Some(OperandHead::Named) && ch == T::from(b'(') {
+                    group.head = Some(OperandHead::Call);
+                } else if group.head == Some(OperandHead::Named) && ch == hash {
+                    // A variable is complete. Still check the next operand's head.
+                    group.closers.pop();
+                    group.head = None;
+                    continue;
+                } else {
+                    // Replay would expose any comment hash that the split just consumed.
+                    if ch != T::from(b',') || comment_hash < group.operand_start {
+                        invalid_quote = true;
+                    }
+                    quoted_groups.pop();
+                    contexts.pop();
+                    context = contexts.last().copied();
+                }
+            }
+        }
         if let Some(starts) = tag_starts.filter(|_| comment_depth == 0) {
             if context.is_none() && (ch != hash || text.get(cursor) == Some(&hash)) {
                 break;
@@ -494,15 +638,25 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
         if script && comment_depth == 0 && !text[at..].starts_with(&b"<!---".map(T::from))
             && !(ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star))
         {
-            let source = script_source.unwrap();
+            let (source, _) = script_source.unwrap();
             if source.is_char_boundary(at) && !source[at..].chars().next().is_some_and(is_js_space) {
                 after_dot = ch == T::from(b'.');
             }
         }
-        if query_quote.is_some() && (ch == hash || ch == single || ch == double)
-            && (comment_depth > 0 || context == Some(slash) || context == Some(star))
-        {
-            ranges.push((at..cursor, false));
+        if ch == hash && (comment_depth > 0 || context == Some(slash) || context == Some(star)) {
+            comment_hash = at;
+        }
+        if query_quote.is_some() && (ch == hash || ch == single || ch == double) {
+            // An unmatched #bad(# can leave SQL in a speculative operand.
+            // Shield only argument quotes inside that operand's own group.
+            let argument = mask_mode != Some(QueryMask::Comments) && query_quote == Some(ch)
+                && ((open.operand && groups.last().is_some_and(|&(_, start)| start == open))
+                    || quoted_groups.last().is_some_and(|group| !group.closers.is_empty()))
+                && !(context == Some(ch) && text.get(cursor) == Some(&ch));
+            let comment = comment_depth > 0 || context == Some(slash) || context == Some(star);
+            if argument || comment {
+                ranges.push((at..cursor, argument && !comment));
+            }
         }
         if (query_comments.is_some() || script_source.is_some()) && (context == Some(hash) || script)
             && text[at..].starts_with(&b"<!---".map(T::from))
@@ -525,12 +679,14 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
         } else if context == Some(slash) {
             // U+2028 and U+2029 end line comments in both UTF-16 tag names and UTF-8 queries.
             let unit: u32 = ch.into();
-            if matches!(unit, 0x0a | 0x0d | 0x2028 | 0x2029)
-                || (std::mem::size_of::<T>() == 1
-                    && unit == 0xe2
-                    && text.get(cursor) == Some(&T::from(0x80))
-                    && matches!(text.get(cursor + 1).copied().map(Into::<u32>::into), Some(0xa8 | 0xa9)))
-            {
+            let utf8_separator = std::mem::size_of::<T>() == 1
+                && unit == 0xe2
+                && text.get(cursor) == Some(&T::from(0x80))
+                && matches!(text.get(cursor + 1).copied().map(Into::<u32>::into), Some(0xa8 | 0xa9));
+            if utf8_separator {
+                cursor += 2;
+            }
+            if utf8_separator || matches!(unit, 0x0a | 0x0d | 0x2028 | 0x2029) {
                 contexts.pop();
             }
         } else if context == Some(star) {
@@ -544,46 +700,141 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     cursor += 1;
                 } else {
                     contexts.pop();
+                    if contexts.len() == 1 {
+                        if let (Some((start, before_string)), Some(query_comments)) =
+                            (trailer_string.take(), query_comments.as_deref_mut())
+                        {
+                            collect_trailer_string((start, before_string), at, query_comments, &mut ranges);
+                        }
+                    }
                 }
             } else if ch == hash {
                 if text.get(cursor) == Some(&hash) {
                     cursor += 1;
                 } else {
                     contexts.push(hash);
+                    quoted_groups.push(QuotedGroup::default());
                 }
             }
         } else if script && !member && (ch == T::from(b'q') || ch == T::from(b'Q')) {
-            let source = script_source.unwrap();
+            let (source, _) = script_source.unwrap();
             let prev = at.checked_sub(1).map(|i| source.as_bytes()[i]);
             if !prev.is_some_and(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')) {
                 let re = QUERY_START.get_or_init(|| Regex::new(r#"^(?i-u:queryexecute[ \t\r\n]*\([ \t\r\n]*['"])"#).unwrap());
                 if let Some(found) = re.find(&source[at..]) {
+                    query_offset = at;
                     cursor = at + found.end();
                     query_quote = Some(text[cursor - 1]);
+                    query_body = cursor;
                 }
             }
         } else if context.is_none() && query_quote == Some(ch) {
             if text.get(cursor) == Some(&ch) {
                 cursor += 1;
             } else {
+                let pending = &ranges[committed_masks..];
+                // Preserve the argument quotes when the flat query lexer
+                // already reaches the closing quote using only comment masks.
+                let comments_suffice = pending.iter().any(|(_, argument)| *argument)
+                    && closes_at(text, query_body, at, pending.iter().filter_map(|(mark, argument)| {
+                        (!argument).then_some(mark.start)
+                    }));
+                if comments_suffice {
+                    let mut keep = committed_masks;
+                    for index in committed_masks..ranges.len() {
+                        if !ranges[index].1 {
+                            ranges.swap(keep, index);
+                            keep += 1;
+                        }
+                    }
+                    ranges.truncate(keep);
+                } else if (!pending.is_empty() || batch_split) && mask_mode != Some(QueryMask::Comments)
+                    && !closes_at(text, query_body, at, pending.iter().map(|(mark, _)| mark.start))
+                {
+                    // A damaged literal without a confirmed boundary can reach a
+                    // sibling. Keep the remainder of this batch site intact.
+                    if batch_split {
+                        break;
+                    }
+                    // Restore the original direct comment mask for this closed literal.
+                    ranges.truncate(committed_masks);
+                    if mask_mode == Some(QueryMask::Direct) {
+                        let literal = &script_source.unwrap().0[query_offset..cursor];
+                        for (mark, _) in scan_interpolation_ranges(
+                            &text[query_offset..cursor], None, Some((literal, QueryMask::Comments)), false, None, None, None,
+                        ) {
+                            ranges.push((mark.start + query_offset..mark.end + query_offset, false));
+                        }
+                    }
+                }
                 committed_masks = ranges.len();
+                batch_split = false;
                 query_quote = None;
+            }
+        } else if context.is_none() && split_operand && (ch == single || ch == double) && recovery_quote == Some(ch) {
+            if text.get(cursor) == Some(&ch) {
+                cursor += 1;
+            } else {
+                // A broken interpolation can make the flat query token overrun its
+                // closing quote. Read the enclosing CFScript until its closing hash.
+                recovery_quote = None;
+                split_operand = false;
+                trailer = Some(QueryTrailer::Literal);
+                broken = false;
+                root = at;
+                contexts.push(hash);
             }
         } else if !script && ch == hash {
             if context == Some(hash) {
-                contexts.pop();
-                if !contexts.is_empty() {
+                if contexts.len() > 1 {
+                    if let Some(group) = quoted_groups.last_mut().filter(|group| {
+                        (query_comments.is_some() || query_quote.is_some()) && mask_mode != Some(QueryMask::Comments)
+                            && !group.closers.is_empty() && !split_at.is_some_and(|set| set.quoted.contains(&root))
+                    }) {
+                        if group.closers.last() == Some(&b'#') {
+                            group.closers.pop();
+                        } else {
+                            if group.head.is_none() {
+                                if split_at.is_none() && trailer.is_none() {
+                                    retry.quoted.insert(root);
+                                }
+                                group.head = Some(OperandHead::Name);
+                                group.operand_start = cursor;
+                            }
+                            group.closers.push(b'#');
+                        }
+                        continue;
+                    }
+                    quoted_groups.pop();
+                    contexts.pop();
                     continue;
                 }
+                if let Some(state) = trailer {
+                    if state == QueryTrailer::Literal {
+                        break;
+                    }
+                    if state == QueryTrailer::ClosedCall && groups.is_empty() {
+                        contexts.pop();
+                        trailer = None;
+                    } else {
+                        contexts.push(hash);
+                        quoted_groups.push(QuotedGroup::default());
+                    }
+                    continue;
+                }
+                contexts.pop();
                 let balanced = groups.last().map(|&(_, start)| start) != Some(open);
+                if !broken && balanced && standalone && groups.is_empty() && !invalid_quote {
+                    retry.quoted.remove(&root);
+                }
                 if !broken && balanced && standalone && script_source.is_none() {
-                    unjoined.remove(&open.start);
+                    retry.unjoined.remove(&open.start);
                     ranges.truncate(open.pending);
                     ranges.push((open.start..at, last_operand > open.start));
                 }
                 // On a failed join, retry with the first unmatched
                 // expression ending here and the following SQL opaque.
-                if !balanced && ((split_first && open.start == 1) || split_at.is_some_and(|set| set.contains(&open.start))) {
+                if !balanced && ((split_first && open.start == 1) || split_at.is_some_and(|set| set.unjoined.contains(&open.start))) {
                     groups.clear();
                     continue;
                 }
@@ -599,10 +850,15 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                             continue;
                         }
                     } else if incomplete {
+                        // Keep the split if replay would expose a consumed comment hash.
+                        if let Some((_, root_open)) = groups.first().filter(|_| comment_hash >= open.start) {
+                            retry.unjoined.remove(&root_open.start);
+                            split_operand = true;
+                        }
                         groups.clear();
                     }
                     if !balanced && query_comments.is_some() && split_at.is_none() && groups[0].1 == open {
-                        unjoined.insert(open.start);
+                        retry.unjoined.insert(open.start);
                     }
                     incomplete = false;
                     standalone = !standalone;
@@ -612,25 +868,61 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             } else if text.get(cursor) == Some(&hash) {
                 cursor += 1;
             } else {
+                root = at;
+                invalid_quote = false;
                 open = Fragment { start: cursor, pending: ranges.len(), operand: false };
                 standalone = true;
                 broken = false;
                 contexts.push(hash);
             }
         } else if (script || context == Some(hash)) && (ch == single || ch == double) {
+            if trailer == Some(QueryTrailer::Literal) {
+                break;
+            }
+            if trailer.is_some() && contexts.len() == 1 {
+                if let Some(comments) = query_comments.as_deref() {
+                    trailer_string = Some((cursor, comments.len()));
+                }
+            }
             incomplete = false;
             contexts.push(ch);
         } else if (script || context == Some(hash)) && ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star) {
             contexts.push(text[cursor]);
             cursor += 1;
+        } else if (query_comments.is_some() || query_quote.is_some()) && contexts.len() > 1 && context == Some(hash) {
+            if let Some(group) = quoted_groups.last_mut() {
+                if b"([{".map(T::from).contains(&ch) {
+                    group.closers.push(if ch == T::from(b'(') { b')' } else if ch == T::from(b'[') { b']' } else { b'}' });
+                } else if b")]}".map(T::from).contains(&ch) && group.closers.pop().map(T::from) != Some(ch) {
+                    invalid_quote |= group.head.is_some();
+                    group.closers.clear();
+                }
+            }
         } else if (query_comments.is_some() || query_quote.is_some()) && contexts.len() == 1 && context == Some(hash) && !broken {
+            if trailer.is_some() && groups.is_empty() {
+                if ch == T::from(b',') {
+                    trailer = Some(QueryTrailer::Arguments);
+                } else if ch == T::from(b';') {
+                    break;
+                }
+            }
+            if trailer == Some(QueryTrailer::Literal) && ch != T::from(b')') && !b" \t\r\n".map(T::from).contains(&ch) {
+                break;
+            }
             if !b" \t\r\n".map(T::from).contains(&ch) {
                 incomplete = b"=+-&*/%?:!<>".map(T::from).contains(&ch)
                     && !((ch == T::from(b'+') || ch == T::from(b'-')) && text[at - 1] == ch);
             }
-            if ch == T::from(b',') && open.operand && groups.last().map(|&(_, start)| start) != Some(open) {
+            if trailer.is_none() && ch == T::from(b',') && open.operand && groups.last().map(|&(_, start)| start) != Some(open) {
                 // A comma can separate nested arguments but cannot occur
-                // at the top level of a single hash operand.
+                // at the top level of a single hash operand. In a batch,
+                // confirm this literal's close before masking its siblings.
+                batch_split = mask_mode == Some(QueryMask::Batch);
+                split_operand = true;
+                // Keep this split if replay would expose a comment's hash in the operand as SQL.
+                if let Some((_, root_open)) = groups.first().filter(|_| comment_hash >= open.start) {
+                    retry.unjoined.remove(&root_open.start);
+                }
                 groups.clear();
                 contexts.pop();
             } else if ch == T::from(b'(') || ch == T::from(b'[') || ch == T::from(b'{') {
@@ -639,6 +931,9 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             } else if ch == T::from(b')') || ch == T::from(b']') || ch == T::from(b'}') {
                 match groups.pop() {
                     Some((close, start)) if close == ch => open = start,
+                    None if trailer.is_some() && ch == T::from(b')') => trailer = Some(QueryTrailer::ClosedCall),
+                    None if trailer == Some(QueryTrailer::ClosedCall) => {}
+                    _ if trailer.is_some() => break,
                     _ => {
                         broken = true;
                         groups.clear();
@@ -647,13 +942,19 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             }
         }
     }
-    if !unjoined.is_empty() {
+    // The flat query token can end just before the next argument's quote.
+    if contexts.len() == 2 && contexts.last().copied() == query_text_quote {
+        if let (Some(string), Some(query_comments)) = (trailer_string, query_comments.as_deref_mut()) {
+            collect_trailer_string(string, text.len(), query_comments, &mut ranges);
+        }
+    }
+    if !retry.unjoined.is_empty() || !retry.quoted.is_empty() {
         // Discard speculative spans and comment masks together. Split every
         // unmatched outer opener in one rescan, never once per broken group.
-        if let Some(comments) = query_comments {
+        if let Some(comments) = &mut query_comments {
             comments.clear();
-            return scan_interpolation_ranges(text, Some(comments), None, split_first, Some(&unjoined), tag_starts);
         }
+        return scan_interpolation_ranges(text, query_comments, script_source, split_first, Some(&retry), tag_starts, query_text_quote);
     }
     // An unterminated comment can run into the next method. Commit
     // masks only after seeing the end of the query string.
@@ -733,7 +1034,7 @@ fn extract_impl(file_path: &str, source: &str, language: &str, mut query_lines: 
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let parsed = if !query && query_lines.is_none() { mask_query_comment_hashes(source) } else { Cow::Borrowed(source) };
+    let parsed = if !query { mask_query_comment_hashes(source, query_lines.as_deref()) } else { Cow::Borrowed(source) };
     let tree = crate::tree::parse(&mut parser, &parsed, language)?;
     if let Some(lines) = query_lines.as_deref_mut().filter(|_| tree.root_node().has_error()) {
         // Recovery can put the next wrapper inside an ERROR or read
@@ -1843,9 +2144,12 @@ impl<'t> Walker<'t> {
 
     fn add_query_expressions(&mut self, input: Range<usize>, owner: u32, retry_site: Option<usize>) {
         let offset = input.start;
+        let query_text_quote = (retry_site.is_none() && offset > 0).then(|| self.src.as_bytes()[offset - 1]);
         let text = &self.src[input];
         let mut comments = Vec::new();
-        let ranges = scan_interpolation_ranges(text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None, None);
+        let ranges = scan_interpolation_ranges(
+            text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None, None, query_text_quote,
+        );
         let mut comments = comments.into_iter().peekable();
         for (range, joined) in ranges {
             // CFML comments are statements in the grammar. Blank them inside
