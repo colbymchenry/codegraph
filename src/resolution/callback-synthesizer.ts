@@ -41,6 +41,7 @@ import { tanstackLinkEdges } from './tanstack-router-synthesizer';
 import { vueRouterLinkEdges } from './vue-router-synthesizer';
 import { angularTemplateEdges } from './angular-template-synthesizer';
 import { svelteKitLinkEdges, svelteKitPageComponentEdges } from './sveltekit-synthesizer';
+import { inertiaPropEdges } from './inertia-prop-synthesizer';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges } from './tier-synthesizer';
 import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
@@ -5445,6 +5446,10 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'svelteKitPageEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitPageComponentEdges(c, y) },
   { name: 'svelteKitLinkEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLinkEdges(c, y) },
   { name: 'nixOptionEdges', gate: (has) => has('nix'), run: (q, _c, y) => nixOptionPathEdges(q, y) },
+  // Inertia prop map to the page component that reads it. The render call is
+  // PHP, Ruby or Elixir, so a project with none of them is skipped here; the
+  // pass itself returns at once unless the project declares Inertia.
+  { name: 'inertiaPropEdges', gate: (has) => has('php', 'ruby', 'elixir'), run: (_q, c, y) => inertiaPropEdges(c, y) },
 ];
 
 /**
