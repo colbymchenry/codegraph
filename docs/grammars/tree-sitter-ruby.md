@@ -3,19 +3,20 @@
 The kernel's vendored C (`codegraph-kernel/grammars/ruby/`) is the `src/` of the
 [tree-sitter/tree-sitter-ruby](https://github.com/tree-sitter/tree-sitter-ruby) (MIT) **0.23.1
 crates.io tarball** (tag `v0.23.1`, commit `71bd32fb7607035768799732addba884a37a6210`). The
-four scanner changes are recorded in `tree-sitter-ruby.patch`. The first is upstream's
+five scanner changes are recorded in `tree-sitter-ruby.patch`. The first is upstream's
 heredoc serialization fix at commit
 [`ad907a69da0c8a4f7a943a7fe012712208da6dee`](https://github.com/tree-sitter/tree-sitter-ruby/commit/ad907a69da0c8a4f7a943a7fe012712208da6dee)
 (2026-03-10). The second fixes Unicode heredoc end words. The third reads nested heredocs
 in the order Ruby processes their bodies. The fourth matches leading spaces
-and tabs in plain quoted end markers. `LICENSE` is upstream's from
+and tabs in plain quoted end markers. The fifth preserves interpolations after
+literal hashes. `LICENSE` is upstream's from
 the same commit. `src/extraction/wasm/tree-sitter-ruby.wasm` uses the same scanner as the
 native kernel.
 
 | file | upstream sha256 (the 0.23.1 tarball) | as vendored |
 |---|---|---|
 | `src/parser.c` | `4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15` | unchanged |
-| `src/scanner.c` | `e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58` | `f50293e8649e344df2cc6fb70b4d5baa5dfd42d8e57cfc0557c3d58685ed9800` |
+| `src/scanner.c` | `e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58` | `eb3994010f2cd283059880bdcb8f70099a9852b180f187fdc3148d5dfbadd75c` |
 | `src/tree_sitter/alloc.h` | `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea` | unchanged |
 | `src/tree_sitter/array.h` | `4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1` | unchanged |
 | `src/tree_sitter/parser.h` | `a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a` | unchanged |
@@ -123,6 +124,13 @@ one space followed by `MARK`. The scanner starts matching at the first character
 of the line, so it can match the space as part of the marker. Heredocs opened
 with `<<-` or `<<~` still skip indentation before matching the marker.
 
+## Adjacent interpolations
+
+In `#{first()}##{second()}`, the first hash after the closing brace is literal
+text. The scanner marks the end of that text so the parser can start the next
+interpolation at the following hash. This also applies while a nested heredoc
+is waiting for the line to end.
+
 ## Building it
 
 The kernel compiles `parser.c` and `scanner.c` in `codegraph-kernel/build.rs` (`std c11` and
@@ -143,8 +151,8 @@ cp src/parser.c src/scanner.c path/to/codegraph/codegraph-kernel/grammars/ruby/
 cp src/tree_sitter/*.h path/to/codegraph/codegraph-kernel/grammars/ruby/tree_sitter/
 ```
 
-Two builds produce the same 2,110,036 bytes with sha256
-`f3f7bcb4f22897ee703bf84d6340b922d0c2529ec715716360945e684c686881`. The earlier build,
+Two builds produce the same 2,110,043 bytes with sha256
+`df2b5ff31f7e8b520350f8f6f3a576ee638af71848404f3387d791ce1bd11d28`. The earlier build,
 with the serialization overflow fix alone, reproduces as
 `9d3e452753d7767495a48fd464fc73660268f725c901c21866acf9d8304ee3c0` (2,106,313 bytes).
 The parser tables come from the same ABI 14 `parser.c` with 5,989 states. A reproducible
@@ -173,6 +181,9 @@ made with a different one.
 - `__tests__/ruby-heredoc-marker-space.test.ts` checks space- and tab-prefixed
   quoted markers, near misses, and indented heredocs with LF and CRLF. It checks
   that the following method and call are indexed in both WASM and the native kernel.
+- `__tests__/ruby-heredoc-adjacent.test.ts` checks interpolation positions and
+  calls across literal hashes, including a pending nested heredoc, escaped
+  text and single-quoted heredocs with LF and CRLF.
 - For the earlier serialization overflow fix, a corpus comparison covered every `.rb` and `.rake`
   file of 17 Ruby repositories (rails, discourse, ruby/ruby, truffleruby, sorbet, ruby/spec,
   rubocop and ten more, 47,644 files) and
@@ -188,7 +199,7 @@ made with a different one.
 
 ## When the patch can go
 
-When an upstream release contains all four fixes, the kernel can take the crate again
+When an upstream release contains all five fixes, the kernel can take the crate again
 (`=` the new version in `codegraph-kernel/Cargo.toml`, `tree_sitter_ruby::LANGUAGE` in
 `src/langs.rs`, the vendored `ruby` block out of `build.rs`). Rebuild the wasm from that
 release's tarball in the same change, as `kernel-grammar-parity.test.ts` demands. A

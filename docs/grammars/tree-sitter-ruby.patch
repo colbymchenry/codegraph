@@ -245,14 +245,14 @@
 +        bytes[1] = 0x80 | ((character >> 6) & 0x3f);
 +        bytes[2] = 0x80 | (character & 0x3f);
 +        return 3;
-+    }
+     }
 +    bytes[0] = 0xf0 | (character >> 18);
 +    bytes[1] = 0x80 | ((character >> 12) & 0x3f);
 +    bytes[2] = 0x80 | ((character >> 6) & 0x3f);
 +    bytes[3] = 0x80 | (character & 0x3f);
 +    return 4;
-+}
-+
+ }
+
 +static inline void append_heredoc_character(HeredocWord *word, uint32_t character) {
 +    if (character <= 0x7f) {
 +        array_push(word, character);
@@ -260,9 +260,9 @@
 +        uint8_t bytes[4];
 +        size_t length = encode_heredoc_character(character, bytes);
 +        array_extend(word, length, bytes);
-     }
- }
-
++    }
++}
++
 +// Return the number of marker bytes matched by one lookahead character.
 +static inline size_t match_heredoc_character(const HeredocWord *word, size_t position, uint32_t character) {
 +    const uint8_t *suffix = word->contents + position;
@@ -551,7 +551,7 @@
                  if (has_content) {
                      lexer->result_symbol = HEREDOC_CONTENT;
                      return true;
-@@ -722,33 +1042,29 @@
+@@ -722,33 +1042,32 @@
              if (heredoc->allows_interpolation && lexer->lookahead == '#') {
                  lexer->mark_end(lexer);
                  advance(lexer);
@@ -582,9 +582,12 @@
 -                } else {
 -                    advance(lexer);
 -                }
++                // A literal '#' can be the only content between two interpolations.
+                 has_content = true;
++                lexer->mark_end(lexer);
 +            } else if (lexer->lookahead == '\n') {
 +                advance(lexer);
-                 has_content = true;
++                has_content = true;
 +                start_heredoc_line(heredoc, lexer, false);
 +                // Leading whitespace can be part of a plain quoted marker.
 +                if (heredoc->indent) scan_heredoc_indentation(lexer);
@@ -598,7 +601,7 @@
                  lexer->mark_end(lexer);
              } else {
                  has_content = true;
-@@ -759,12 +1075,21 @@
+@@ -759,12 +1078,21 @@
      }
  }
 
@@ -621,7 +624,7 @@
          if (stop_on_space && iswspace(lexer->lookahead)) {
              if (has_content) {
                  lexer->mark_end(lexer);
-@@ -817,10 +1142,18 @@
+@@ -817,10 +1145,18 @@
                      lexer->result_symbol = STRING_CONTENT;
                      return true;
                  }
@@ -641,7 +644,7 @@
 
          } else if (lexer->eof(lexer)) {
              advance(lexer);
-@@ -840,10 +1173,10 @@
+@@ -840,10 +1176,10 @@
      // Contents of literals, which match any character except for some close delimiter
      if (!valid_symbols[STRING_START]) {
          if ((valid_symbols[STRING_CONTENT] || valid_symbols[STRING_END]) && scanner->literal_stack.size > 0) {
@@ -654,7 +657,7 @@
          }
      }
 
-@@ -1051,8 +1384,8 @@
+@@ -1051,8 +1387,8 @@
 
              Heredoc heredoc = {0};
              if (lexer->lookahead == '-' || lexer->lookahead == '~') {
@@ -664,7 +667,7 @@
              }
 
              scan_heredoc_word(lexer, &heredoc);
-@@ -1060,7 +1393,7 @@
+@@ -1060,7 +1396,7 @@
                  array_delete(&heredoc.word);
                  return false;
              }
