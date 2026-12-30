@@ -2,19 +2,18 @@
 
 The kernel's vendored C (`codegraph-kernel/grammars/ruby/`) is the `src/` of the
 [tree-sitter/tree-sitter-ruby](https://github.com/tree-sitter/tree-sitter-ruby) (MIT) **0.23.1
-crates.io tarball** (tag `v0.23.1`, commit `71bd32fb7607035768799732addba884a37a6210`), with
-`src/scanner.c` replaced by upstream's at commit
+crates.io tarball** (tag `v0.23.1`, commit `71bd32fb7607035768799732addba884a37a6210`). The
+two scanner changes are recorded in `tree-sitter-ruby.patch`. The first is upstream's
+heredoc serialization fix at commit
 [`ad907a69da0c8a4f7a943a7fe012712208da6dee`](https://github.com/tree-sitter/tree-sitter-ruby/commit/ad907a69da0c8a4f7a943a7fe012712208da6dee)
-("scanner: fix heredoc serialization buffer overflows", 2026-03-10). That commit is in no release
-yet: 0.23.1 is still the newest tag and the newest crate. The difference between the two scanners
-is that fix and nothing else; it is recorded as `tree-sitter-ruby.patch`. `LICENSE` is upstream's
-at the same commit (the tarball ships none). `src/extraction/wasm/tree-sitter-ruby.wasm` is built
-from the same files, so the native kernel and the wasm parser run one scanner.
+(2026-03-10). The second fixes Unicode heredoc end words. `LICENSE` is upstream's from
+the same commit. `src/extraction/wasm/tree-sitter-ruby.wasm` uses the same scanner as the
+native kernel.
 
 | file | upstream sha256 (the 0.23.1 tarball) | as vendored |
 |---|---|---|
 | `src/parser.c` | `4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15` | unchanged |
-| `src/scanner.c` | `e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58` | `88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d` (upstream's at `ad907a69`) |
+| `src/scanner.c` | `e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58` | `6987ebf05a4d79337ef54a288f4b4dacf31409fa84ceeddf6a266814e75ccac5` |
 | `src/tree_sitter/alloc.h` | `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea` | unchanged |
 | `src/tree_sitter/array.h` | `4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1` | unchanged |
 | `src/tree_sitter/parser.h` | `a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a` | unchanged |
@@ -24,15 +23,17 @@ from the same files, so the native kernel and the wasm parser run one scanner.
 `parser.c` at `ad907a69` is the tarball's byte for byte: the fix regenerated nothing.) `parser.c`
 is ABI 14, as the tag's generator wrote it; it is never regenerated here.
 
-Until this change the kernel took the grammar from the `tree-sitter-ruby` crate, which builds the
-unpatched scanner and cannot be patched; the grammar is now carried here as Swift's is, and the
-crate dependency is gone.
+The scanner at `ad907a69`, before the Unicode fix, has sha256
+`88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d`.
 
-## What the patch fixes
+The kernel began vendoring the grammar for the serialization fix so it could build
+the same patched scanner as the wasm.
+
+## Heredoc serialization overflow
 
 The external scanner saves its state between tokens (`serialize`) and restores it (`deserialize`).
-For each open heredoc it saves three flags, the length of the heredoc's end word and the word
-itself. 0.23.1 wrote the length in **one byte** (`buffer[size++] = (char)heredoc->word.size`), and
+For each open heredoc it saves indentation and interpolation flags, the body state, and the end
+word with its length. 0.23.1 wrote the length in **one byte** (`buffer[size++] = (char)heredoc->word.size`), and
 its room test let a word of up to about 1,019 characters into the 1,024-byte state. A word of 256
 characters or more came back short; `deserialize` then read the rest of the word as more state and
 failed its own `assert(size == length)`:
@@ -49,23 +50,55 @@ does (the previous build parsed every one of them natively and in wasm), but ran
 did (two in 41,618).
 
 Upstream's fix writes and reads the length as a `uint32_t` (`memcpy`, four bytes) and widens the
-room test to `size + 3 + sizeof(uint32_t) + word.size`. A word that does not fit (from 1,015
-characters, with nothing else open) is not saved at all: `serialize` returns 0 and the state
-restores as empty, which is what 0.23.1 already did for a word of 1,020 characters or more. So
-words of 256 to 1,014 characters now round-trip, and 1,015 to 1,019 move from an abort to the
-empty state. The `memcpy` is alignment-safe on every target, and the state stays within
-`TREE_SITTER_SERIALIZATION_BUFFER_SIZE`.
+room test to `size + 3 + sizeof(uint32_t) + word.size`. With a single open heredoc and no
+other literal state, a word of at most 1,014 bytes round-trips. From 1,015 bytes,
+`serialize` returns 0 and the state restores as empty. The `memcpy` is alignment-safe
+on every target and the state stays within `TREE_SITTER_SERIALIZATION_BUFFER_SIZE`.
 
-## Known about the scanner
+## Unicode heredoc end words
 
-The heredoc's end word is kept in `char`s and compared with the lexer's full character, so a
-heredoc whose word has a character outside ASCII (`<<'é'`) is never closed by a line that repeats
-the word, in both engines and on every platform, now that the kernel compiles its C with a signed
-`char` as the wasm build does (`docs/design/kernel-error-trees.md`, "Signed characters"). It is
-the grammar's fault and known upstream:
-[tree-sitter/tree-sitter-ruby issue 305](https://github.com/tree-sitter/tree-sitter-ruby/issues/305),
-open since 2026-11-15 (a pull request with a fix, 309, was closed unmerged). Upstream's scanner at
-its newest commit, `ad907a69`, is the vendored one byte for byte.
+The scanner used to store each code point in one `char` and compare that byte with the
+lexer's full code point. For example, `<<'é'` could swallow later definitions as heredoc
+body. A truncation could also close a heredoc early, as when a line of `a` matched the
+opener `<<'š'`. The upstream report is
+[tree-sitter-ruby issue 305](https://github.com/tree-sitter/tree-sitter-ruby/issues/305).
+
+The scanner now captures the end word as UTF-8 bytes and compares the bytes for each
+lookahead code point against the corresponding bytes in the word. The end word must
+reach the line ending. Extra text, spaces or tabs after the word keep the line in the
+body. Indented heredocs allow ASCII whitespace before the end word.
+
+When a possible end word includes an escape or interpolation, the scanner
+checks the rest of the word before committing to the match. If it fails, the
+next token starts before the candidate word, so the body scanner sees the
+entire escape or interpolation. A backslash, control escape or meta escape can
+consume a newline. A carriage return only ends a line as part of CRLF. An
+exact end word can also reach EOF.
+
+Ruby can recognize a marker beginning with an interpolation introducer
+immediately after a continued newline. This depends on whether Ruby is
+reading literal text or resuming after interpolation. In an indented heredoc,
+a backslash followed by a newline starts a new literal segment. A control or
+meta escape consumes its operand directly. In a `<<~` heredoc, Ruby counts
+spaces and tabs across blank lines until it reaches text. Once text has
+zero indentation, the next backslash-newline resumes like a `<<-` heredoc.
+A bare carriage return counts as text. Ruby treats a CRLF pair as a line
+ending.
+The existing indentation and body-state bytes record these distinctions.
+The tests include an empty line at the restart, where Ruby 2.6.10 treats LF
+and CRLF differently.
+
+The serialized word length counts bytes and the payload round-trips directly. The
+existing 1,024-byte scanner state limit and the 1,014-byte capacity for a lone ASCII
+marker still apply. The C library's `iswalnum` still decides which characters can
+appear in a bare end word.
+
+When the queue contains a Unicode end word and does not fit in the saved state,
+the scanner keeps the remaining heredoc body opaque through EOF. This can hide
+later code in the same file. It prevents text inside a heredoc from being indexed
+as Ruby code.
+The scanner before Unicode matching also missed the later method in all 20
+checked over-capacity Unicode cases that contained one.
 
 ## Building it
 
@@ -79,7 +112,7 @@ The wasm: tree-sitter-cli 0.25.10 and emsdk 4.0.4 (what the CLI's Docker fallbac
 ```bash
 curl -sL https://crates.io/api/v1/crates/tree-sitter-ruby/0.23.1/download -o ts-ruby-0.23.1.crate
 tar xzf ts-ruby-0.23.1.crate && cd tree-sitter-ruby-0.23.1
-git apply path/to/codegraph/docs/grammars/tree-sitter-ruby.patch   # src/scanner.c becomes ad907a69's
+git apply path/to/codegraph/docs/grammars/tree-sitter-ruby.patch
 # with emsdk 4.0.4 active (emsdk_env), from the tarball's root (grammar.js, tree-sitter.json, src/):
 npx --package tree-sitter-cli@0.25.10 tree-sitter build --wasm -o tree-sitter-ruby.wasm .
 cp tree-sitter-ruby.wasm path/to/codegraph/src/extraction/wasm/
@@ -87,19 +120,18 @@ cp src/parser.c src/scanner.c path/to/codegraph/codegraph-kernel/grammars/ruby/
 cp src/tree_sitter/*.h path/to/codegraph/codegraph-kernel/grammars/ruby/tree_sitter/
 ```
 
-Two builds give the same bytes: sha256
-`9d3e452753d7767495a48fd464fc73660268f725c901c21866acf9d8304ee3c0`, 2,106,313 bytes (the wasm it
-replaces, 2,106,097 bytes, was built from the unpatched tarball with another emscripten). Every
-table of the new wasm equals the old one's (read through web-tree-sitter: ABI 14, 5,989 states,
-every node kind with its named and visible flags, every field, the supertypes, and every
-next-state entry and lookahead set of every state), and so do those of the unpatched tarball
-rebuilt with the same toolchain: only the scanner's code differs. A build is reproducible per
-toolchain, not across them; prove a rebuild elsewhere by tables and trees, not by hash.
+Two builds produce the same 2,108,659 bytes with sha256
+`eea2c13779beecf65b223e88b4268d3300368253ee621562e69e320a692a0c3c`. The preceding build,
+with the serialization overflow fix alone, reproduces as
+`9d3e452753d7767495a48fd464fc73660268f725c901c21866acf9d8304ee3c0` (2,106,313 bytes).
+The parser tables come from the same ABI 14 `parser.c` with 5,989 states. A reproducible
+hash depends on the toolchain, so compare tables and trees when verifying a build
+made with a different one.
 
 ## Re-verify
 
 - `git apply tree-sitter-ruby.patch` on the 0.23.1 tarball's `src/scanner.c` gives the vendored
-  `scanner.c` (sha256 above); every other vendored file is the tarball's.
+  `scanner.c` (sha256 above). The vendored parser and headers match the tarball.
 - `__tests__/kernel-grammar-parity.test.ts`: the kernel's and the wasm's ABI, node-kind and field
   tables are equal.
 - `__tests__/ruby-heredoc-long-word.test.ts`: the texts that aborted (words of 256 to 1,019
@@ -107,8 +139,13 @@ toolchain, not across them; prove a rebuild elsewhere by tables and trees, not b
   a heredoc body's interpolation, LF and CRLF, one outside ASCII). The native extraction runs in a
   child process, which must exit 0; the reference must not throw, and a clean file after it must
   still extract; the native tree must be the wasm tree, and the two extractions equal.
-- The trees did not move. Over every `.rb` and `.rake` file of 17 Ruby repositories (rails,
-  discourse, ruby/ruby, truffleruby, sorbet, ruby/spec, rubocop and ten more; 47,644 files) and
+- `__tests__/ruby-heredoc-accented-word.test.ts` checks Unicode quotes, indentation,
+  interpolation, continuations, partial and repeated markers, whitespace inside and
+  after markers, LF and CRLF, and a marker at the size limit. It checks exact lines
+  for the method after the heredoc and compares native and wasm trees and extraction.
+- For the earlier serialization overflow fix, a corpus comparison covered every `.rb` and `.rake`
+  file of 17 Ruby repositories (rails, discourse, ruby/ruby, truffleruby, sorbet, ruby/spec,
+  rubocop and ten more, 47,644 files) and
   the 10 such files of two repositories of other languages, 47,654 files in all, 717 of them with
   an error in their tree: the new wasm's tree equals the old wasm's on every file, node for node
   (kind, field, positions, the named, missing, error, has-error and extra flags); the kernel's
@@ -121,10 +158,8 @@ toolchain, not across them; prove a rebuild elsewhere by tables and trees, not b
 
 ## When the patch can go
 
-When upstream releases a version that holds `ad907a69` (a tag after v0.23.1, and the crate of the
-same version), the vendored copy and the patch can go: the kernel takes the crate again (`=` the
-new version in `codegraph-kernel/Cargo.toml`, `tree_sitter_ruby::LANGUAGE` in `src/langs.rs`, the
-`ruby` block out of `build.rs`), and the wasm is rebuilt from that release's tarball in the same
-change, crate and wasm moving together as `kernel-grammar-parity.test.ts` demands. A release that
-also regenerates `parser.c` (ABI 15, other tables) is a grammar bump with its own gates, not this
-patch's removal.
+When an upstream release contains both fixes, the kernel can take the crate again
+(`=` the new version in `codegraph-kernel/Cargo.toml`, `tree_sitter_ruby::LANGUAGE` in
+`src/langs.rs`, the vendored `ruby` block out of `build.rs`). Rebuild the wasm from that
+release's tarball in the same change, as `kernel-grammar-parity.test.ts` demands. A
+release with regenerated parser tables also needs the grammar bump checks.
