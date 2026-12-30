@@ -1,0 +1,2185 @@
+====rules: null-return
+module M
+type I =
+    abstract GetValue : key : string -> string | null
+====rules: null-let
+module M
+let f () =
+    let mutable failure: ExceptionDispatchInfo | null = null
+    failure
+====rules: null-alias
+module M
+type S<'T> =
+    seq<'T> | null
+====rules: null-param
+module M
+let g (x: string | null) = x
+====rules: case-attr-one
+module M
+type A =
+    | [<Rest>] Rest_Arg of int
+    | Other
+====rules: case-attr-two
+module M
+type A =
+    | [<Rest; ParseCSV>] Rest_Arg of int
+    | Other
+====rules: inline-il
+module M
+let inline retype (x: 'T) : 'U = (# "" x: 'U #)
+====rules: tvar-static
+module M
+let inline p<'T when 'T :> System.IParsable<'T>> (value: string) =
+    let mutable r = Unchecked.defaultof<'T>
+    if ('T.TryParse(value, null, &r)) then Some r else None
+====rules: num-typearg
+module M
+let col2 = Matrix.Col<2>.AsVector m
+====rules: generic-app
+module M
+let isNoCommandLine = hasAttribute2<NoCommandLineAttribute> attrs declaringTypeAttrs
+====rules: lt-after-mul
+module M
+let ok = differenceSD * normInv99_995 < meanPointFivePercent
+====rules: srtp-backtick
+module M
+let inline f (x: '``Monad<'T>``) = x
+====rules: srtp-call
+module M
+let inline bind (source: '``Monad<'T>``) (binder: 'T -> '``Monad<'U>``) : '``Monad<'U>`` =
+    ((^``Monad<'T>`` or ^``Monad<'U>``) : (static member (>>=) : _*_ -> _) source, binder)
+====rules: srtp-new
+module M
+let inline make x = (^R : (new : seq<'t> -> ^R) x)
+====rules: srtp-decl
+module M
+let inline zero< ^Monoid when (Zero or ^Monoid) : (static member Zero : ^Monoid * Zero -> ^Monoid) > : ^Monoid = Zero.Invoke ()
+====rules: typed-paren-fn
+module M
+let h = (result: list<'a> -> 'M) (x::xs)
+====rules: typed-paren-fn2
+module M
+let r = { Map = (id: 'T option -> 'T option) }
+====rules: prime-bind
+module M
+let k m m' = m >>= fun (x: 'a) -> m' >>= fun xs -> ret (x::xs)
+====rules: and-abbrev
+module M
+type A<'T> = { V: 'T }
+and F<'T> = A<'T> list
+====rules: backtick-op-member
+module M
+type T =
+    static member ``|||`` (f: int, g: int) = f + g
+====rules: module-attr-after
+module [<AutoOpen>] E1 =
+    let x = 1
+====rules: for-wildcard
+module M
+let f n =
+    for _ = 1 to n do
+        ()
+====rules: directive-in-union
+module M
+type A =
+    | One of bool
+#nowarn 44 // Obsolete attributes
+    | [<Rest; ParseCSV>] Rest_Arg of int
+#warnon 44
+    | Last of int
+====rules: nowarn-number
+module M
+#nowarn 44
+let x = 1
+====rules: warnon
+module M
+#warnon 44
+let x = 1
+====rules: and-op-then-let
+module M
+let close s1 s2 =
+    let m = (s1 + s2) * 0.5
+    abs (s1 - s2) < m
+    &&
+      let d = sqrt (s1 / s2)
+      d * 2.0 < m
+====rules: comment-then-deeper
+module M =
+  let private hide = "x"
+  let pause f =
+    f ()
+
+  (* The above corresponds to:
+
+      let pause f =
+        lock isRunning <| fun () -> f ()
+
+  *)
+
+  let other f =
+    lock isRunning (fun () ->
+      if true then false
+      else true)
+====rules: paren-seq-lines
+module M
+let f c (stream: S) =
+    let mutable c1 = '\u0000'
+    if    c <> '0'
+       || (c1 <- stream.SkipAndPeek();
+              c1 <= '9'
+           || c1 = 'e')
+    then 1
+    else 2
+====rules: union-same-line
+module M
+type Json = JString of string
+          | JNumber of float
+          | JNull
+====rules: union-same-line-private
+module M
+type private IntType = U2
+                     | U4
+                     | U8
+====rules: union-comment-after-eq
+module M
+type B<'T> = //{ Root: 'T }
+    | Nil
+    | Node of 'T * B<'T>
+====rules: line-directive
+module M
+let token lexbuf =
+  match lexbuf with
+  | 0 -> ( 
+# 54 "lex.fsl"
+                              token lexbuf 
+# 139 "lex.fs"
+          )
+  | _ -> 1
+====rules: line-directive-array
+module M
+let reductions ()  =    [| 
+# 184 "pars.fs"
+        (fun (s : int) ->
+            s + 1);
+# 190 "pars.fs"
+        (fun (s : int) ->
+            s + 2);
+|]
+====rules: module-then-nowarn
+
+module AsyncSeqTests
+
+#nowarn "44" // suppress
+
+open System
+let x = 1
+====rules: extern-private
+module M
+open System.Runtime.InteropServices
+module private W =
+    [<DllImport("Kernel32")>]
+    extern void* private GetStdHandle(int _nStdHandle)
+
+    [<DllImport("Kernel32")>]
+    extern bool private GetConsoleMode(void* _hConsoleHandle, int* _lpMode)
+====rules: extern-plain
+module M
+[<DllImport("Kernel32")>]
+extern bool GetConsoleMode(nativeint h, int m)
+====rules: function-undented
+module M
+let f tasks =
+    tasks
+    |> Seq.iteri (fun i t ->
+        let continuation = function
+        | A    -> 1
+        | B e  -> 2
+        continuation t)
+====rules: index-nodot-match
+module M
+let g (format: string) =
+    let mutable i = 0
+    while i < String.length format do
+        match format[i] with
+        | '%' ->
+            i <- i + 1
+            while
+                match format[i] with
+                | '-' -> true
+                | _ -> false
+                do i <- i + 1
+        | _ -> i <- i + 1
+====rules: seq-pipe-member
+module M
+type T() =
+    member this.Base() =
+        if this.threads = 1 then
+            failwith "x"
+        seq {
+            for _ = 1 to this.times do
+                yield 1
+                yield 2 }
+        |> sequence0
+        |> Async.RunSynchronously
+====rules: doc-after-pipe
+module M
+let a =
+    [
+        1
+    ]
+    |> Map.ofList
+
+/// The source line ranges of each `let functionTests =` block in a file.
+let private companionBlocks =
+    let cache = 1
+
+    fun (document: string) ->
+        cache
+====rules: literate
+(*** hide ***)
+module M
+(**
+# Title
+
+Some `code` and *text*
+*)
+let x = 1
+(**
+more
+*)
+====rules: null-return (2)
+module M
+type I =
+    abstract GetValue : key : string -> string | null
+====rules: null-let (2)
+module M
+let f () =
+    let mutable failure: ExceptionDispatchInfo | null = null
+    failure
+====rules: null-alias (2)
+module M
+type S<'T> =
+    seq<'T> | null
+====rules: null-param (2)
+module M
+let g (x: string | null) = x
+====rules: case-attr-one (2)
+module M
+type A =
+    | [<Rest>] Rest_Arg of int
+    | Other
+====rules: case-attr-two (2)
+module M
+type A =
+    | [<Rest; ParseCSV>] Rest_Arg of int
+    | Other
+====rules: inline-il (2)
+module M
+let inline retype (x: 'T) : 'U = (# "" x: 'U #)
+====rules: tvar-static (2)
+module M
+let inline p<'T when 'T :> System.IParsable<'T>> (value: string) =
+    let mutable r = Unchecked.defaultof<'T>
+    if ('T.TryParse(value, null, &r)) then Some r else None
+====rules: num-typearg (2)
+module M
+let col2 = Matrix.Col<2>.AsVector m
+====rules: generic-app (2)
+module M
+let isNoCommandLine = hasAttribute2<NoCommandLineAttribute> attrs declaringTypeAttrs
+====rules: lt-after-mul (2)
+module M
+let ok = differenceSD * normInv99_995 < meanPointFivePercent
+====rules: srtp-backtick (2)
+module M
+let inline f (x: '``Monad<'T>``) = x
+====rules: srtp-call (2)
+module M
+let inline bind (source: '``Monad<'T>``) (binder: 'T -> '``Monad<'U>``) : '``Monad<'U>`` =
+    ((^``Monad<'T>`` or ^``Monad<'U>``) : (static member (>>=) : _*_ -> _) source, binder)
+====rules: srtp-new (2)
+module M
+let inline make x = (^R : (new : seq<'t> -> ^R) x)
+====rules: srtp-decl (2)
+module M
+let inline zero< ^Monoid when (Zero or ^Monoid) : (static member Zero : ^Monoid * Zero -> ^Monoid) > : ^Monoid = Zero.Invoke ()
+====rules: typed-paren-fn (2)
+module M
+let h = (result: list<'a> -> 'M) (x::xs)
+====rules: typed-paren-fn2 (2)
+module M
+let r = { Map = (id: 'T option -> 'T option) }
+====rules: prime-bind (2)
+module M
+let k m m' = m >>= fun (x: 'a) -> m' >>= fun xs -> ret (x::xs)
+====rules: and-abbrev (2)
+module M
+type A<'T> = { V: 'T }
+and F<'T> = A<'T> list
+====rules: backtick-op-member (2)
+module M
+type T =
+    static member ``|||`` (f: int, g: int) = f + g
+====rules: module-attr-after (2)
+module [<AutoOpen>] E1 =
+    let x = 1
+====rules: for-wildcard (2)
+module M
+let f n =
+    for _ = 1 to n do
+        ()
+====rules: directive-in-union (2)
+module M
+type A =
+    | One of bool
+#nowarn 44 // Obsolete attributes
+    | [<Rest; ParseCSV>] Rest_Arg of int
+#warnon 44
+    | Last of int
+====rules: nowarn-number (2)
+module M
+#nowarn 44
+let x = 1
+====rules: warnon (2)
+module M
+#warnon 44
+let x = 1
+====rules: and-op-then-let (2)
+module M
+let close s1 s2 =
+    let m = (s1 + s2) * 0.5
+    abs (s1 - s2) < m
+    &&
+      let d = sqrt (s1 / s2)
+      d * 2.0 < m
+====rules: comment-then-deeper (2)
+module M =
+  let private hide = "x"
+  let pause f =
+    f ()
+
+  (* The above corresponds to:
+
+      let pause f =
+        lock isRunning <| fun () -> f ()
+
+  *)
+
+  let other f =
+    lock isRunning (fun () ->
+      if true then false
+      else true)
+====rules: paren-seq-lines (2)
+module M
+let f c (stream: S) =
+    let mutable c1 = '\u0000'
+    if    c <> '0'
+       || (c1 <- stream.SkipAndPeek();
+              c1 <= '9'
+           || c1 = 'e')
+    then 1
+    else 2
+====rules: union-same-line (2)
+module M
+type Json = JString of string
+          | JNumber of float
+          | JNull
+====rules: union-same-line-private (2)
+module M
+type private IntType = U2
+                     | U4
+                     | U8
+====rules: union-comment-after-eq (2)
+module M
+type B<'T> = //{ Root: 'T }
+    | Nil
+    | Node of 'T * B<'T>
+====rules: line-directive (2)
+module M
+let token lexbuf =
+  match lexbuf with
+  | 0 -> ( 
+# 54 "lex.fsl"
+                              token lexbuf 
+# 139 "lex.fs"
+          )
+  | _ -> 1
+====rules: line-directive-array (2)
+module M
+let reductions ()  =    [| 
+# 184 "pars.fs"
+        (fun (s : int) ->
+            s + 1);
+# 190 "pars.fs"
+        (fun (s : int) ->
+            s + 2);
+|]
+====rules: module-then-nowarn (2)
+
+module AsyncSeqTests
+
+#nowarn "44" // suppress
+
+open System
+let x = 1
+====rules: extern-private (2)
+module M
+open System.Runtime.InteropServices
+module private W =
+    [<DllImport("Kernel32")>]
+    extern void* private GetStdHandle(int _nStdHandle)
+
+    [<DllImport("Kernel32")>]
+    extern bool private GetConsoleMode(void* _hConsoleHandle, int* _lpMode)
+====rules: extern-plain (2)
+module M
+[<DllImport("Kernel32")>]
+extern bool GetConsoleMode(nativeint h, int m)
+====rules: function-undented (2)
+module M
+let f tasks =
+    tasks
+    |> Seq.iteri (fun i t ->
+        let continuation = function
+        | A    -> 1
+        | B e  -> 2
+        continuation t)
+====rules: index-nodot-match (2)
+module M
+let g (format: string) =
+    let mutable i = 0
+    while i < String.length format do
+        match format[i] with
+        | '%' ->
+            i <- i + 1
+            while
+                match format[i] with
+                | '-' -> true
+                | _ -> false
+                do i <- i + 1
+        | _ -> i <- i + 1
+====rules: seq-pipe-member (2)
+module M
+type T() =
+    member this.Base() =
+        if this.threads = 1 then
+            failwith "x"
+        seq {
+            for _ = 1 to this.times do
+                yield 1
+                yield 2 }
+        |> sequence0
+        |> Async.RunSynchronously
+====rules: doc-after-pipe (2)
+module M
+let a =
+    [
+        1
+    ]
+    |> Map.ofList
+
+/// The source line ranges of each `let functionTests =` block in a file.
+let private companionBlocks =
+    let cache = 1
+
+    fun (document: string) ->
+        cache
+====rules: literate (2)
+(*** hide ***)
+module M
+(**
+# Title
+
+Some `code` and *text*
+*)
+let x = 1
+(**
+more
+*)
+====offside: union-same-line
+module M
+type Json = JString of string
+          | JNumber of float
+          | JNull
+====offside: union-same-line-private
+module M
+type private IntType = U2
+                     | U4
+                     | U8
+====offside: type-nobar-undent
+module M
+type T =
+      A of string
+    | B of int
+====offside: type-bar-grace
+module M
+type W =
+    | WA of string
+  | WB of int
+====offside: match-nobar-undent
+module M
+let f x =
+    match x with
+      A -> 1
+    | B -> 2
+====offside: nested-nobar
+module M
+let k x =
+    match x with
+    | A ->
+        match x with
+          A -> 1
+        | B -> 2
+    | B -> 3
+====offside: match-with-first-rule
+module M
+let f x =
+    let r = match x with A -> 1
+                       | B -> 2
+    r
+====offside: union-comment-after-eq
+module M
+type B<'T> = //{ Root: 'T }
+    | Nil
+    | Node of 'T * B<'T>
+====offside: class-comment-after-eq
+module M
+type A() = // comment
+    member x.M = 1
+====offside: record-comment-after-eq
+module M
+type R = // comment
+    { A: int }
+====offside: abbrev-comment-list
+module M
+type R = // c
+    int list
+====offside: abbrev-fn-comment
+module M
+type F = // c
+    int -> string
+====offside: enum-comment
+module M
+type E = // c
+    | A = 1
+    | B = 2
+====offside: delegate-comment
+module M
+type D = // c
+    delegate of int -> int
+====offside: interface-comment
+module M
+type I = // c
+    interface
+        abstract M: int
+    end
+====offside: struct-comment
+module M
+type S = // c
+    struct
+        val X: int
+    end
+====offside: class-comment-comment
+module M
+type A() = // one
+    // two
+    member x.M = 1
+====offside: union-col0-comment
+module M
+type U = // c
+| A
+| B
+let x = 1
+====offside: function-undented
+module M
+let f tasks =
+    tasks
+    |> Seq.iteri (fun i t ->
+        let continuation = function
+        | A    -> 1
+        | B e  -> 2
+        continuation t)
+====offside: mod-function-undented
+module M =
+    let f = function
+    | A -> 1
+    | B -> 2
+    let g = 1
+====offside: index-nodot-match
+module M
+let g (format: string) =
+    let mutable i = 0
+    while i < String.length format do
+        match format[i] with
+        | '%' ->
+            i <- i + 1
+            while
+                match format[i] with
+                | '-' -> true
+                | _ -> false
+                do i <- i + 1
+        | _ -> i <- i + 1
+====offside: while-match-do
+module M
+let g (s: string) =
+    let mutable i = 0
+    while
+        match s.[i] with
+        | '-' -> true
+        | _ -> false
+        do i <- i + 1
+====offside: and-op-then-let
+module M
+let close s1 s2 =
+    let m = (s1 + s2) * 0.5
+    abs (s1 - s2) < m
+    &&
+      let d = sqrt (s1 / s2)
+      d * 2.0 < m
+====offside: try-with-deeper-rules
+module M
+let f g =
+    try g ()
+    with
+       | Failure "a" -> ()
+       | Failure e -> failwith e
+    1
+====offside: same-line-rule-then-bar
+module M
+let f x g =
+    x
+    |> function | None -> "a" + g
+                | Some s -> s
+====offside: member-after-ce
+module M
+let mk () =
+    { new I with
+        member x.A () = builder {
+            return 1 }
+          member x.B () =
+            2 }
+====offside: lambda-body-under-rule
+module M
+let f x =
+  match x with
+  | A -> fun y ->
+    y + 1
+  | B -> fun y -> y
+====offside: rules-then-infix
+module M
+let f x =
+    let r =
+        match x with
+          | A -> 1
+          | B -> 2
+    r
+====offside: paren-seq-lines
+module M
+let f c (stream: S) =
+    let mutable c1 = '\u0000'
+    if    c <> '0'
+       || (c1 <- stream.SkipAndPeek();
+              c1 <= '9'
+           || c1 = 'e')
+    then 1
+    else 2
+====offside: assign-continued
+module M
+let f (x: R) first second =
+    x.Total <- add first
+        second
+    x
+====offside: assign-then-bar
+module M
+let f (r: R) x =
+    match x with
+    | A -> r.V <- g 1
+    | B -> r.V <- g 2
+====offside: assign-semi-deeper
+module M
+let f (r: R) a b =
+    r.V <- a;
+      b
+====offside: assign-next-line
+module M
+let f (r: R) a =
+    r.V <-
+        a + 1
+    r
+====offside: seq-pipe-member-i
+module M
+type T() =
+    member this.Base() =
+        if this.threads = 1 then
+            failwith "x"
+        seq {
+            for i = 1 to this.times do
+                yield 1
+                yield 2 }
+        |> sequence0
+        |> Async.RunSynchronously
+====offside: bars-one-column-off
+module M
+let rec resolve = function
+                  | T s -> result s
+                  | V t -> monad {
+                              let! v = resolve t
+                              return v }
+                   | Q t -> monad {
+                              return t }
+====offside: for-to-in-ce-i
+module M
+let t () =
+    task {
+        let! actual =
+            taskOption {
+                for i = 1 to 10 do
+                    ()
+
+                return 42
+            }
+        return actual
+    }
+====offside: comment-left-of-block
+module M
+module Inner =
+  let f () = ()
+  let start () =
+    f ()
+
+  (* The above corresponds to:
+
+      let pause f =
+        lock isRunning <| fun () -> f ()
+
+  *)
+
+    f ()
+    1
+
+  let stop () = 2
+====offside: comment-left-of-module-body
+module M
+module Outer =
+    let a = 1
+
+(* a note at the margin *)
+
+    module Nested =
+        let b = 2
+    let c = 3
+====offside: comment-before-first-line
+module M
+module Sub =
+
+  (*
+     about x
+  *)
+    let x = 1
+    let y = 2
+  let z = 3
+====offside: comment-left-before-closer
+module M
+let xs =
+    seq { for a in [1; 2] do
+            for b in [3; 4] do
+                yield a + b
+
+          (* more:
+                yield a - b  *)
+        }
+====offside: comment-between-rules
+module M
+let f x =
+    match x with
+    | 1 -> 1
+  (* c *)
+    | _ -> 2
+====offside: indent-at-comment
+module M
+let f x =
+  (* c *)
+    let y = 1
+    y
+====offside: seq-pipe-member
+module M
+type T() =
+    member this.Base() =
+        if this.threads = 1 then
+            failwith "x"
+        seq {
+            for _ = 1 to this.times do
+                yield 1
+                yield 2 }
+        |> sequence0
+        |> Async.RunSynchronously
+====offside: for-wildcard
+module M
+let f n =
+    for _ = 1 to n do
+        ()
+====offside: for-to-in-ce
+module M
+let t () =
+    task {
+        let! actual =
+            taskOption {
+                for _ = 1 to 10 do
+                    ()
+
+                return 42
+            }
+        return actual
+    }
+====types: null-return
+module M
+type I =
+    abstract GetValue : key : string -> string | null
+====types: null-let
+module M
+let f () =
+    let mutable failure: ExceptionDispatchInfo | null = null
+    failure
+====types: null-alias
+module M
+type S<'T> =
+    seq<'T> | null
+====types: null-param
+module M
+let g (x: string | null) = x
+====types: tvar-static
+module M
+let inline p<'T when 'T :> System.IParsable<'T>> (value: string) =
+    let mutable r = Unchecked.defaultof<'T>
+    if ('T.TryParse(value, null, &r)) then Some r else None
+====types: num-typearg
+module M
+let col2 = Matrix.Col<2>.AsVector m
+====types: generic-app
+module M
+let isNoCommandLine = hasAttribute2<NoCommandLineAttribute> attrs declaringTypeAttrs
+====types: typed-paren-fn
+module M
+let h = (result: list<'a> -> 'M) (x::xs)
+====types: typed-paren-fn2
+module M
+let r = { Map = (id: 'T option -> 'T option) }
+====types: and-abbrev
+module M
+type A<'T> = { V: 'T }
+and F<'T> = A<'T> list
+====types: null-generic-arg
+module M
+let g = Unchecked.defaultof<string | null>
+let h (x: System.Collections.Generic.List<string | null>) (y: (string | null) list) = 1
+====types: null-fn-result
+module M
+let k2: string | null -> int = fun _ -> 1
+let k3: int * string | null = 1, null
+let k4: int -> string | null = fun _ -> null
+====types: null-record-union
+module M
+type U = A of (string | null) | B
+type R = { F: string | null; G: int }
+====types: null-sig
+module M
+type I =
+    abstract M: x: string | null -> y: int -> string | null
+    abstract P: string | null with get
+====types: null-typetest-or
+module M
+let m (o: obj) = match o with | :? string | null -> 1 | _ -> 2
+====types: null-typetest-or-lines
+module M
+let m (o: obj) =
+    match o with
+    | :? string | null -> 1
+    | :? (string | null) -> 3
+    | _ -> 2
+====types: null-rule-next-line
+module M
+let m (o: obj) (y: string) =
+    match o with
+    | :? string -> y :> obj
+    | null -> null
+    | _ -> o
+====types: null-rule-same-line
+module M
+let m (o: string) = match o with "a" -> 1 | null -> 2 | _ -> 3
+====types: null-flex
+module M
+type B() =
+    member inline _.Source(s: #seq<'value> | null) = ValueOption.ofObj s
+====types: null-union-stays
+module M
+type U = A of string | B of int | C
+type V =
+    | D of string | E
+====types: null-ctor
+module M
+type ArguException internal (message : string, exn : System.Exception | null) =
+    inherit System.Exception(message, exn)
+====types: null-typar
+module M
+let defaultValue value (source: 'T | null) : 'T = match source with null -> value | v -> v
+let inline either ([<InlineIfLambda>]fValue: 'T -> 'U) ([<InlineIfLambda>]fNull: unit -> 'U) (source: 'T | null) : 'U = fNull ()
+====types: null-abbrev-one-line
+module M
+type AbNull = AB | null
+====types: null-lambda-cast
+module M
+let f = fun (x: string | null) -> x
+let c (o: obj) = (o :?> string | null)
+let private genericArguments (t: System.Type | null) : System.Type array | null = null
+====types: tvar-static-forms
+module M
+let inline z<'T when 'T :> System.Numerics.INumber<'T>> () = 'T.Zero + 'T.One
+let inline z2<'T when 'T :> System.Numerics.INumber<'T>> (x: 'T) = x + 'T.One, 'a', 'b'.ToString(), [ 'T.Zero ]
+let inline z3<'T when 'T :> System.Numerics.INumber<'T>> () = id 'T.Zero
+let chars = [ 'a'; 'b'; '\n'; '\''; ' ' ], 'x'.ToString(), ('y')
+====types: static-typeargs
+module M
+let x = Provider<"conn", 5>.GetSample()
+let z = Matrix.Slice<1, 1, 1, 1>.Invoke m
+let w = P<true, 2.5, "a b", 10L>.V
+let v = P<"""x "q" y""", 2>.V
+let row1 = Matrix.Row<1>.AsMatrix m
+====types: string-compare-stays
+module M
+let a = "b"
+let t = if a<"x" then 1 else 2
+let u = a<"x" && a>"c"
+let f (s: string) (g: string) = s<"m" || g>"a"
+let h (s: int) (g: int) = s<3 || g>4
+====types: cast-generic
+module M
+let h (x: int list) = (x : list<int>), x :> seq<int>, (box x :?> System.Collections.Generic.IEnumerable<int>)
+====types: cast-postfix
+module M
+let h (x: int list) (o: obj) = (x : int list), (o :?> int option list), [ o :?> int list ]
+====types: cast-fn-unparenthesised
+module M
+type Fanin =
+    static member Run (f: 'T -> 'V, g: 'U -> 'V) = Choice.either g f : Choice<'U,'T> -> 'V
+====types: cast-tuple
+module M
+let unzip x = List.unzip x : list<int> * list<string>
+====types: cast-constraints
+module M
+type Max =
+    static member inline Max (x: seq<'T>) = x |> Seq.max : 'T when 'T : comparison
+    static member        Min (x: list<'T>) = List.min x : 'T when 'T : comparison
+let inline maximum (source: seq<'T>) = Seq.max source : 'T when 'T : comparison and 'T : equality
+====types: abbrev-generic-head
+module M
+type A<'T> = { V: 'T }
+type F<'T> = A<'T> list
+type G<'T> = A<'T>[]
+type H<'T> = A<'T> option list
+type K<'T> = A<'T> -> A<'T> list
+type L<'T> = A<'T> * int
+type N<'T> =
+    A<'T> list
+====types: abbrev-multiline-args
+module M
+type D = System.Collections.Generic.Dictionary<
+            string,
+            int>
+type E =
+    System.Collections.Generic.Dictionary<
+        string,
+        int
+    >
+type P = System.Collections.Generic.Dictionary<
+            string,
+            int> -> int
+====types: warn-directive-in-body
+module M
+let f x =
+    let a = x
+#nowarn "44"
+    let b = a
+#warnon 44
+    b
+====types: warn-directive-number-comment
+module M
+let private g (attrs: obj list) =
+    let isNoCommandLine = List.isEmpty<obj> attrs
+
+    let isMandatory = isNoCommandLine
+#nowarn 44 // ParseCSV attribute is [<Obsolete>]; we still parse it for backwards compatibility
+    let isAppSettingsCSV = not isMandatory
+#warnon 44
+    let isExactlyOnce = isAppSettingsCSV
+    isExactlyOnce
+====types: warn-directive-ends-block
+module M
+let f x =
+    let a = x
+    a
+#nowarn "44"
+let g = 1
+====types: inline-il
+module M
+let inline retype (x: 'T) : 'U = (# "" x: 'U #)
+====types: srtp-backtick
+module M
+let inline f (x: '``Monad<'T>``) = x
+====types: srtp-call
+module M
+let inline bind (source: '``Monad<'T>``) (binder: 'T -> '``Monad<'U>``) : '``Monad<'U>`` =
+    ((^``Monad<'T>`` or ^``Monad<'U>``) : (static member (>>=) : _*_ -> _) source, binder)
+====types: srtp-new
+module M
+let inline make x = (^R : (new : seq<'t> -> ^R) x)
+====types: srtp-decl
+module M
+let inline zero< ^Monoid when (Zero or ^Monoid) : (static member Zero : ^Monoid * Zero -> ^Monoid) > : ^Monoid = Zero.Invoke ()
+====types: srtp-call-three
+module M
+type Apply =
+    static member inline InvokeOnInstance (f: '``Applicative<'T->'U>``) (x: '``Applicative<'T>``) : '``Applicative<'U>`` =
+        ((^``Applicative<'T->'U>`` or ^``Applicative<'T>`` or ^``Applicative<'U>``) : (static member (<*>) : _*_ -> _) (f, x))
+====types: srtp-call-parens-in-name
+module M
+type ArrFirst =
+    static member inline InvokeOnInstance (f: '``Arrow<'T,'U>``) : '``Arrow<('T * 'V),('U * 'V)>`` = ((^``Arrow<'T,'U>`` or ^``Arrow<('T * 'V),('U * 'V)>``) : (static member First : _ -> _) f)
+====types: srtp-call-single-backtick
+module M
+type Comp =
+    static member inline InvokeOnInstance  (f: '``Category<'U,'V>``) (g: '``Category<'T,'U>``) : '``Category<'T,'V>`` = ( ^``Category<'T,'V>`` : (static member (<<<) : _*_ -> _) f, g)
+    static member inline InvokeOnInstance' (f: '``Category<'U,'V>``) (g: '``Category<'T,'U>``) : '``Category<'T,'V>`` = ((^``Category<'U,'V>`` or ^``Category<'T,'U>``) : (static member (<<<) : _*_ -> _) f, g) : '``Category<'T,'V>``
+====types: srtp-call-typed-after
+module M
+type Join =
+    static member inline Join (x: '``Monad<'Monad<'T>>``, _output: '``Monad<'T>``, _mthd: Default1) = ((^``Monad<'Monad<'T>>`` or  ^``Monad<'T>``) : (static member Join : _ -> _) x) : '``Monad<'T>``
+====types: tyapp-backtick-parens
+module M
+type App =
+    static member inline Invoke () : '``ArrowApply<('ArrowApply<'T,'U> * 'T)>,'U)>`` =
+        let inline call (mthd: ^M, output: ^R) = ((^M or ^R) : (static member App : _*_ -> _) output, mthd)
+        call (Unchecked.defaultof<App>, Unchecked.defaultof<'``ArrowApply<('ArrowApply<'T,'U> * 'T)>,'U)>``>)
+    static member inline InvokeOnInstance () : '``ArrowApply<('ArrowApply<'T,'U> * 'T)>,'U)>`` = (^``ArrowApply<('ArrowApply<'T,'U> * 'T)>,'U)>`` : (static member App : _) ())
+====types: tyapp-backtick-measure
+module M
+let risk = 0.95m<``Risk %``>
+let other = f<``a-b``, ``c (d``> 1
+====types: srtp-call-concrete-alternative
+module M
+type Zero = Zero with
+    static member inline Invoke () : ^a = ((^a or Zero) : (static member Zero : ^a * Zero -> ^a) (Unchecked.defaultof< ^a>, Zero))
+    static member inline Invoke2 () : ^a = ((^a or Zero or Other<int, ^a> or M.N.P) : (static member Zero : ^a * Zero -> ^a) (Unchecked.defaultof< ^a>, Zero))
+====types: inline-il-forms
+module M
+let inline retype2 (x: 'T) : 'U = ( # "" x : 'U # )
+let inline add (x: int) (y: int) : int = (# "add" x y : int #)
+let inline nop () = (# "nop" #)
+let inline ret0 () = (# "nop" : () #)
+let inline add3 (x: int) (y: int) : int = (# "add" (x + 1) (id y) : int #)
+let inline multi (x: int) (y: int) : int =
+    (# "add"
+       x y : int #)
+let inline v (x: int) (y: int) : int = (# @"add" x y : int #)
+let inline t (x: int) (y: int) : int = (# """add""" x y : int #)
+let inline fld (x: string) : int = (# "ldlen" x.Length : int #)
+====types: inline-il-in-branch
+module M
+let inline retype (x: 'T) : 'U =
+#if !FABLE_COMPILER
+    (# "" x: 'U #)
+#else
+    unbox<'U> x
+#endif
+let after = 1
+====types: flexible-type-in-parens
+module M
+let f (x: (#seq<int>)) = x
+let g (xs: ( #System.IDisposable) list) = xs
+let h = fun (x: (#seq<int>)) -> x
+====types: inline-il-type-argument
+module M
+let inline unboxPrim<'T>(x:obj) =
+    (# "unbox.any !0" type ('T) x : 'T #)
+let inline sz<'T> = (# "sizeof !0" type('T) : int #)
+====types: srtp-decl-and
+module M
+let inline zero<'a, ^m, ^n
+                 when ^m: (static member RuntimeValue: ^m -> int)
+                  and ^m: (static member Singleton: ^m -> ^m)
+                  and (Zero or ^a): (static member Zero: ^a * Zero -> ^a)
+                > : Vector<'a, ^m> =
+  replicate Singleton (Zero.Invoke ())
+
+let empty<'a> : Vector<'a, Z> = { Items = [||] }
+====types: srtp-decl-forms
+module M
+let inline z2 () : ^a when (Zero or ^a) : (static member Zero : ^a * Zero -> ^a) = Zero.Invoke ()
+type T< ^a when ^a : (static member Zero : ^a) and (Zero or ^a) : (static member Zero: ^a * Zero -> ^a)> () = class end
+let inline z3< ^a when (Other<int> or M.Zero or ^a) : (static member Zero : ^a * Zero -> ^a) > () : ^a = Zero.Invoke ()
+let inline z4< ^a, ^b when (^a or ^b) : (static member Zero : ^a * ^b -> ^a) > () : ^a = Zero.Invoke ()
+type Holder<'R when 'R : (new : unit -> 'R)> () =
+    member _.Make () = new 'R()
+====types: srtp-member-forms
+module M
+let inline len (x: ^a) = (^a : (member Length : int with get) x)
+let inline len2 (x: ^a) = (^a : (member Length : int) x)
+let inline setv (x: ^a) (v: int) = (^a : (member Value : int with set) x, v)
+let inline both< ^a when ^a : (member Value : int with get)> (x: ^a) = x
+let inline g (x: ^a) = (^a : (static member get_Zero : unit -> ^a) ())
+let inline mk0 () : ^R = (^R : (new : unit -> ^R) ())
+====types: srtp-call-single-in-group
+module M
+let inline f (x: '``Applicative<'T>``) = ((^``Applicative<'T>``) : (static member IsLeftZero : _ -> _) x)
+let inline g (x: ^a) = ((^a) : (static member IsLeftZero : _ -> _) x)
+====types: paren-char-not-a-group
+module M
+let a = (('a') : (char))
+let b (x: bool) (y: bool) = ((x or y) : (bool))
+====types: typars-and-more-inferred
+module M
+let inline f<'T, .. > (x: 'T) = x
+let inline g<'T, 'U, .. when 'T : equality > (x: 'T) (y: 'U) = x
+type C () =
+    member inline _.M<'T, .. > (x: 'T) = x
+    static member inline S<'T, .. > (x: 'T) = x
+let inline h<'T,.. > (x: 'T) = x
+let inline empty<'T, .. > : list<'T> = []
+let inline innerMonad2<'mt, .. > () = new MonadFxStrictBuilderMod2<'mt, _> ()
+let inline internal runThen<'T, .. > (f: ResizeArray<'T> -> 'R) (source: SeqT<'``Monad<bool>``, 'T>) : '``Monad<'R>`` =
+    f source
+====types: srtp-decl-quote-typars
+module M
+let inline q< 'a, 'b when ('a or 'b) : (static member Q : 'a * 'b -> int) > (x: 'a) (y: 'b) = 0
+let inline r (x: 'a) (y: 'b) : int when ('a or 'b or System.String) : (static member Q : 'a * 'b -> int) = 0
+====types: srtp-call-spacing
+module M
+let inline f (x: ^a) (y: ^b) = ((^a or ^b): (static member M: ^a * ^b -> int) x, y)
+let inline g (x: ^a) (y: ^b) = (( ^a  or  ^b ) : (static member M: ^a * ^b -> int) (x, y))
+====declarations: module-attr-after
+module [<AutoOpen>] E1 =
+    let x = 1
+====declarations: for-wildcard
+module M
+let f n =
+    for _ = 1 to n do
+        ()
+====declarations: extern-private
+module M
+open System.Runtime.InteropServices
+module private W =
+    [<DllImport("Kernel32")>]
+    extern void* private GetStdHandle(int _nStdHandle)
+
+    [<DllImport("Kernel32")>]
+    extern bool private GetConsoleMode(void* _hConsoleHandle, int* _lpMode)
+====declarations: extern-plain
+module M
+[<DllImport("Kernel32")>]
+extern bool GetConsoleMode(nativeint h, int m)
+====declarations: for-wildcard-downto
+module M
+let f n =
+    for _ = n downto 1 do
+        printfn "x"
+    for i = 1 to n do ()
+    for _ in 1 .. n do ()
+====declarations: extern-pointers
+module M
+open System.Runtime.InteropServices
+[<DllImport("k")>]
+extern int* private F1(void* q, int[]* r, System.IntPtr s, int *t, int * u, int& v, int*[] w)
+[<DllImport("k")>]
+extern void F2(void * a, void* * b, int * * c, int[][] d)
+let after = 1
+====declarations: extern-attrs
+module M
+open System.Runtime.InteropServices
+[<DllImport("k")>]
+extern void internal F1([<MarshalAs(UnmanagedType.LPStr)>] string s, [<Out>] int& x)
+[<DllImport("k")>]
+extern [<MarshalAs(UnmanagedType.Bool)>] bool public F2()
+[<DllImport("k")>]
+extern global.System.Int32 F3(int a,
+                 int b)
+let after = 1
+====declarations: module-attr-after-access
+module [<AutoOpen>] private E1 =
+    let x = 1
+module [<AutoOpen>] rec E2 =
+    let x = 1
+module [<AutoOpen>] internal rec E3 =
+    let x = 1
+[<AutoOpen>]
+module [<RequireQualifiedAccess>] E4 =
+    let x = 1
+====declarations: module-attr-after-in-namespace
+namespace N
+module [<AutoOpen>] E1 =
+    let x = 1
+module E2 =
+    module [<AutoOpen>] Inner =
+        let y = 2
+====declarations: type-attr-after
+type [<Struct>] T = { A: int }
+type [<Struct>] U = | UA | UB
+type [<AbstractClass>] C() = class end
+type [<Measure>] kg
+type [<Struct>] private P = { A: int }
+type A = { X: int }
+and [<Struct>] B = { Y: int }
+and [<Struct>] private B2 = { Y: int }
+[<NoEquality>]
+type [<Struct>] [<NoComparison>] D<'a> = { Z: 'a }
+====declarations: let-attr-after
+let [<Literal>] X = 1
+let [<Literal>] private Y = "a"
+let [<System.Obsolete("x")>] inline g x = x
+let [<System.Obsolete("x")>] mutable h = 1
+let [<System.Obsolete("x")>] inline private k x = x
+let [<System.Obsolete("x")>] mutable private m = 1
+let [<System.Obsolete("x")>] (c, d) = 1, 2
+let [<System.Obsolete("x")>] f<'a> (c: 'a) = c
+let [<System.Obsolete("x")>] (+.) a b = a + b
+[<Literal>]
+let [<CompiledName("QQ")>] A = 1
+====declarations: let-rec-attr-after
+let rec [<System.Obsolete("x")>] inline private f x = x
+and [<System.Obsolete("y")>] g x = x
+and [<System.Obsolete("y")>] inline h x = x
+and [<System.Obsolete("y")>] [<CompiledName("K")>] k = 1
+====declarations: let-attr-after-in-class
+type C() =
+    static let [<Literal>] K = 2
+    let [<System.Obsolete("x")>] f x = x
+    let rec [<System.Obsolete("x")>] g x = x
+    and [<System.Obsolete("x")>] h x = x
+    member _.P = K
+====declarations: exception-attr-after
+exception [<System.Obsolete("x")>] MyErr of string
+exception [<System.Obsolete("x")>] private MyErr2 of string
+====declarations: literate-comment-in-module
+module [<AutoOpen>] E1 =
+
+(**
+Text before the first member
+*)
+
+  open System
+
+  let a = id 1
+  // val a : int
+
+(**
+Text between members
+*)
+
+  type Tree<'t> =
+      | Tree of 't * Tree<'t> * Tree<'t>
+      | Leaf of 't
+
+  id ((*) 10) |> ignore
+(**
+more text
+*)
+  let b = id 2
+  let c = id 3
+
+(** last *)
+====declarations: comment-left-of-block
+let f x =
+    let y = x + 1
+(* note *)
+    y + 1
+
+let g x =
+  (* about the body *)
+    x + 1
+
+let h x =
+    match x with
+    | 1 ->
+(* one
+   two *)
+// and a line comment
+
+(* three *)
+        "a"
+    | _ -> "b"
+
+module N =
+    let p = 1
+(* closes N: the code after it is at column 0 *)
+let q = N.p
+====declarations: let-attr-generic
+let [<System.Obsolete("x")>] f<'a> (c: 'a) = c
+let [<System.Obsolete("x")>] inline private g<'a> (c: 'a) = c
+let [<System.Obsolete("x")>] inline internal w<'a> = Unchecked.defaultof<'a>
+let [<GeneralizableValue>] inline private zero<'a> : 'a list = []
+let [<System.Obsolete("x")>] mutable private m = 1
+====declarations: named-module-attr-after
+module [<AutoOpen>] internal rec Top.M
+
+let x = 1
+
+module [<RequireQualifiedAccess>] Inner =
+    let y = x
+====declarations: comment-with-star-operator
+let a = 1 (* x (*) y *)
+let b = 2
+let c = 1 (* x (* n (*) m *) y *)
+let d = (*) 2 3 (* (*) *)
+let e = id (*) (* c *)
+module M =
+    let f = 1
+(* the operator (*) multiplies *)
+    let g = 2
+let h = M.g
+====directives: directive-in-union
+module M
+type A =
+    | One of bool
+#nowarn 44 // Obsolete attributes
+    | [<Rest; ParseCSV>] Rest_Arg of int
+#warnon 44
+    | Last of int
+====directives: nowarn-number
+module M
+#nowarn 44
+let x = 1
+====directives: warnon
+module M
+#warnon 44
+let x = 1
+====directives: line-directive
+module M
+let token lexbuf =
+  match lexbuf with
+  | 0 -> ( 
+# 54 "lex.fsl"
+                              token lexbuf 
+# 139 "lex.fs"
+          )
+  | _ -> 1
+====directives: line-directive-array
+module M
+let reductions ()  =    [| 
+# 184 "pars.fs"
+        (fun (s : int) ->
+            s + 1);
+# 190 "pars.fs"
+        (fun (s : int) ->
+            s + 2);
+|]
+====directives: module-then-nowarn
+
+module AsyncSeqTests
+
+#nowarn "44" // suppress
+
+open System
+let x = 1
+====directives: literate
+(*** hide ***)
+module M
+(**
+# Title
+
+Some `code` and *text*
+*)
+let x = 1
+(**
+more
+*)
+====directives: nowarn-in-nested-module
+module M
+module N =
+    let x = 1
+#nowarn "44"
+    let y = 2
+let z = 3
+====directives: nowarn-before-else
+module M
+let g a =
+    if a then
+        1
+#nowarn 44
+    else
+        2
+====directives: line-before-pipe
+module M
+let f a =
+    a
+# 12 "f.fs"
+    |> id
+====directives: line-keyword-form
+module M
+let f a =
+    let b = a
+#line 12 "f.fs"
+    b
+====directives: nowarn-then-dedent
+module M
+let f a =
+    let b = a
+    b
+#nowarn "44"
+let g = 2
+====directives: nowarn-indented
+module M
+type A =
+    | One of bool
+    #nowarn 44
+    | Two of int
+    #warnon 44
+let x = 1
+====directives: nowarn-in-match
+module M
+let f a =
+    match a with
+    | 1 -> "one"
+#nowarn 44
+    | 2 ->
+#warnon 44
+        "two"
+    | _ -> "many"
+====directives: nowarn-in-record-type
+module M
+type R =
+    { A: int
+#nowarn 44
+      B: string }
+====directives: nowarn-in-class
+module M
+type C() =
+    member _.A = 1
+#nowarn 44
+    member _.B = 2
+#warnon 44
+    static member D = 3
+let after = 1
+====directives: nowarn-after-equals
+module M
+let f a =
+#nowarn 44
+    a + 1
+====directives: nowarn-in-list
+module M
+let xs =
+    [ 1
+#nowarn 44
+      2
+# 5 "a.fs"
+      3 ]
+====directives: line-in-list-semicolons
+module M
+let xs = [
+    1;
+# 5 "a.fs"
+    2;
+# 6 "a.fs"
+]
+====directives: nowarn-in-record-expr
+module M
+let r =
+    { A = 1
+#nowarn 44
+      B = 2 }
+====directives: nowarn-in-tuple
+module M
+let t =
+    1,
+#nowarn 44
+    2
+====directives: nowarn-in-ce
+module M
+let s =
+    seq {
+        yield 1
+#nowarn 44
+        yield 2
+    }
+====directives: nowarn-nested-blocks
+module M
+module A =
+    module B =
+        let f x =
+            x
+#nowarn 44
+    let y = 2
+====directives: nowarn-two-in-a-row
+module M
+let f a =
+    let b = a
+#nowarn 44
+#nowarn 45 // and a comment
+
+// a comment line
+    b
+====directives: nowarn-at-end
+module M
+let f a =
+    a
+#nowarn 44
+====directives: stranded-plain
+module M
+module A =
+    module B =
+        let x = 1
+      let y = 2
+====directives: stranded-nowarn
+module M
+module A =
+    module B =
+        let x = 1
+#nowarn 44
+      let y = 2
+====directives: if-then-module
+#if INTERACTIVE
+#r "nuget: NUnit, 3.9.0"
+#endif
+module AsyncSeqTests
+
+open System
+let x = 1
+====directives: if-else-then-module
+#if INTERACTIVE
+#r "nuget: NUnit, 3.9.0"
+#else
+#endif
+module AsyncSeqTests
+
+open System
+let x = 1
+====directives: if-then-namespace
+#if INTERACTIVE
+#r "nuget: NUnit, 3.9.0"
+#endif
+namespace AsyncSeqTests
+
+open System
+====directives: if-then-module-attr
+#if INTERACTIVE
+#r "nuget: NUnit, 3.9.0"
+#endif
+[<AutoOpen>]
+module AsyncSeqTests
+
+open System
+let x = 1
+====directives: if-let-then-module-defn
+#if INTERACTIVE
+#r "nuget: NUnit, 3.9.0"
+#endif
+module AsyncSeqTests =
+    let x = 1
+====directives: if-nowarn-then-module
+#if INTERACTIVE
+#nowarn "44"
+#endif
+module AsyncSeqTests
+
+let x = 1
+====directives: comment-if-then-module
+// comment
+#if INTERACTIVE
+#r "nuget: NUnit, 3.9.0"
+#endif
+
+module AsyncSeqTests
+
+let x = 1
+====directives: if-interactive-then-module
+#if INTERACTIVE
+#r "nuget: NUnit, 3.9.0"
+#time "on"
+#else
+
+#endif
+module AsyncSeqTests
+
+#nowarn "44" // suppress
+
+open System
+let x = 1
+====directives: d-nowarn-ident
+#nowarn FS0044
+let x = 1
+====directives: d-nowarn-mixed
+#nowarn "44" 45 FS0046
+let x = 1
+====directives: d-warnon-ident
+#nowarn 44
+#warnon FS0044
+let x = 1
+====directives: d-warnon-two
+#nowarn 44 45
+#warnon 44 45
+let x = 1
+====directives: d-warnon-string
+#nowarn "44"
+#warnon "44"
+let x = 1
+====directives: d-time-ident
+#time on
+let x = 1
+====directives: d-time-bare
+#time
+let x = 1
+====directives: d-help-long
+#help List.map
+let x = 1
+====directives: pragma-toplevel
+let f () =
+  let xs = [1..7]
+  xs
+#pragma warning restore 0044
+
+// ===== next =====
+
+let y = 2
+====directives: unknown-directive-args
+let x = 1
+#foo "a" 12 bar
+let y = 2
+====directives: load-two
+#load "a.fsx" "b.fsx"
+let x = 1
+====blocks: lazy block starting with let
+module M
+let v =
+    lazy
+        let a = 1
+        a + 1
+====blocks: assert block starting with let
+module M
+let f x =
+    assert
+        let a = x
+        a > 0
+    x
+====blocks: lazy block with plain expression
+module M
+let v =
+    lazy
+        compute 1
+let w = 2
+====blocks: lazy on one line
+module M
+let v = lazy (compute 1)
+let w = lazy compute 1
+====blocks: lazy block then member access
+module M
+let v =
+    lazy
+        let a = 1
+        a + 1
+let w = v.Value
+====blocks: lazy in parens with block
+module M
+let v =
+    f (lazy
+        let a = 1
+        a + 1)
+====blocks: lazy as argument
+module M
+let v =
+    Thing.create (fun () ->
+        lazy
+            let a = 1
+            a) 2
+====blocks: upcast block
+module M
+let v : obj =
+    upcast
+        let a = 1
+        a
+====blocks: yield block in list
+module M
+let v =
+    [ yield
+        let a = 1
+        a ]
+====blocks: return block in ce
+module M
+let v =
+    async {
+        return
+            let a = 1
+            a
+    }
+====blocks: string in comment holds terminator
+module M
+(* "*)" *)
+let x = 1
+====blocks: string in comment holds opener
+module M
+(* "(*" *)
+let x = 1
+====blocks: char-like quote in comment
+module M
+(* ' *)
+let x = 1
+(* don't *)
+let y = 2
+====blocks: verbatim string in comment
+module M
+(* @"\" *)
+let x = 1
+====blocks: triple string in comment
+module M
+(* """ "*)" """ *)
+let x = 1
+====blocks: line directive with space
+module M
+# 1 "file.fs"
+let x = 1
+# 12 "other.fs"
+let y = 2
+====blocks: line directive with space in block
+module M
+let f x =
+    let a = 1
+# 30 "gen.fsy"
+    a + x
+let g = 2
+====blocks: directive with space after hash
+# time "on"
+let x = 1
+#  foo "a" 12 bar
+let y = x
+====blocks: directive with tab after hash
+module M
+#	foo 1
+let g = 2
+====blocks: directive with space after a block
+module M
+let f x =
+    let a = 1
+    a + x
+# foo 1
+let g = 2
+====blocks: lazy block of statements
+module M
+let v =
+    lazy
+        printfn "x"
+        compute ()
+let z = 1
+====blocks: lazy block then a value line
+module M
+let f x =
+    lazy
+        let a = x
+        a + 1
+    , 2
+====blocks: assert block then next statement
+module M
+let f x =
+    assert
+        printfn "x"
+        x > 0
+    x
+====blocks: lazy with keyword operand on its line
+module M
+let v = lazy let a = 1
+             printfn "x"
+             a + 1
+let w = lazy if c then 1 else 2
+let f x = assert match x with 1 -> true | _ -> false
+          x
+====blocks: lazy with plain operands on its line
+module M
+let a = lazy 1, lazy 2
+let b = lazy g 1
+              2
+let c = lazy true
+let d = lazy foo
+====blocks: nested comment after string in comment
+module M
+(* a "(*" b (* c "*)" *) d *)
+let x = 1
+====blocks: char literals in comment
+module M
+(* '"' and '\"' are chars, don't is not: "*)" *)
+let x = 1
+(* 'a' '\n' '\'' "*)" *)
+let y = 2
+====blocks: operator name in comment
+module M
+(* the (*) operator, and (* nested *)q* text *)
+let x = 1
+====blocks: directive in a nested module body
+module M
+module N =
+    #foo 1
+    let a = 1
+    # time "on"
+    let b = 2
+    #bar "x"
+let g = 2
+====blocks: prefix operator line after let
+module M
+let a v =
+    let mutable value = f v
+    &&value |> g
+let b v =
+    let y = if v then 1 else 2
+    -y
+let c = 1
+====blocks: operator line after match applies to the match
+module M
+let f a =
+    let c =
+      match a with
+      | None -> x
+      | Some _ -> y
+      |> orFun 1
+    match c with
+    | 1 ->
+        a
+    | _ -> c
+    |> ignore
+let g = 1
+====blocks: operator line after if and try
+module M
+let f p a =
+    if p = 100 then one
+    elif p < 10 then two
+    else three
+    |> String
+let g body =
+    try Ok (body ()) with e -> Error e
+    |> function
+    | Ok t -> t
+    | Error e -> raise e
+let h = 1
+====blocks: operator line after lambda and function
+module M
+let f xs state =
+    state
+    |> fun state -> traverse state xs
+    |> eitherMap ofArray ofArray
+let g xs =
+    xs
+    |> function
+        | Some i, l -> i :: l
+        | None, l -> l
+    |> fold merge E
+let h = 1
+====blocks: operator line within the margin continues the block
+module M
+let f a =
+    let y =
+          a
+       |> id
+    let z =
+        a
+      + 1
+    y + z
+let rec g a b c d =
+    if a then 1
+    elif b
+       && c then 2
+    else 3
+====blocks: lazy block then operator line
+module M
+let v =
+    lazy
+        compute 1
+    |> force
+let w = 1
+====blocks: bar at the column of a rule body
+module M
+let g a =
+    match a with
+    | 1 ->
+      let y = 1
+      y
+      | 2 -> 2
+      | _ -> 3
+let h a b =
+    match a with
+    | 1 ->
+        if b then
+            1
+        else
+            2
+        | _ -> 2
+let k state res =
+    async {
+          match state with
+          | 1 ->
+              return 1
+          | 2 ->
+              let! r = async { return 2 }
+              if res then
+                  return r
+              else
+                  return 4
+              | _ -> return 0 }
+====blocks: rules written in a rule body keep their bars
+module M
+let f a q =
+    match a with
+    | 1 ->
+        match q with
+        | "A" -> 1
+        | _ -> 2
+    | 2 ->
+        try
+            int q
+        with
+        | :? System.FormatException -> 1
+        | :? System.OverflowException -> 2
+    | 3 ->
+        q |> function
+        | "A" -> 1
+        | _ -> 2
+    | _ -> 3
+let g a q =
+    match a with
+    | 1 ->
+        match q with "A" -> 1
+        | _ -> 2
+    | _ -> 3
+====blocks: match that is the body of a try at its column
+module M
+let f x =
+    try
+    match x with
+    | 1 -> 1.0
+    | _ -> 2.0
+    with
+    | :? System.Exception -> 3.0
+let g = 1
+====blocks: string left open in a comment ends with the comment
+module M
+(* 5" tall *)
+let x = 1
+====blocks: string left open in a nested comment
+module M
+(* a (* "b *) c *)
+let y = 2
+====index: index after a name
+let a (s: string[]) = s[1].Length
+====index: index then member call
+let b (xs: ResizeArray<string>) = xs[0].Trim().Length
+====index: index of a member
+type T() =
+    member this.Rows : int[] = [||]
+    member this.First = this.Rows[0]
+====index: index of a call
+let c () = (id [| 1 |])[0]
+====index: slice without a dot
+let d (s: string) = s[1..2]
+====index: application to a list keeps its space
+let e () = List.sum [ 1; 2 ]
+====index: list as an argument after a paren
+let f () = List.append [ 1 ] [ 2 ]
+====index: nested index
+let g (m: int[][]) = m[0][1] + m.[0].[1]
+====index: index assignment
+let h (m: int[]) = m[0] <- 1
+====index: cons with a list
+let i x = x :: [ 1 ]
+====index: attribute after a name
+type U = { [<System.Obsolete>] A: int }
+====index: yield a list
+let j () = seq { yield! [ 1 ]; yield 2 }
+====index: index in a pipe
+let k (xs: int[]) = xs[0] |> string
+====index: generic application then index
+let l () = Array.zeroCreate<int> 3 |> fun a -> a[0]
+====index: list pattern
+let m v = match v with [ a ] -> a | _ -> 0
+====index: index with a tuple
+let n (grid: int[,]) = grid[0, 1]
+====and: a primary constructor on the lines below the name
+type R(parent: A, x: int) =
+    member _.X = x
+and A
+    (
+        x: int,
+        [<Optional>] ?b,
+        [<Optional>] ?c
+    ) =
+    member _.X = x
+====and: an access modifier on the line below the name
+type R(x: int) =
+    member _.X = x
+and A
+    private (x: int) =
+    member _.X = x
+====and: a constructor that opens on the line of the name
+type R(x: int) =
+    member _.X = x
+and A(
+        x: int
+    ) =
+    member _.X = x
+====append: on a line of its own after a match
+let f formatName =
+    let contentTypes =
+        match formatName with
+        | "CSV" -> [ 1 ]
+        | _ -> []
+        @ [ 2 ]
+    contentTypes
+====append: on lines of its own
+let g xs ys =
+    xs
+    @ ys
+    @ [ 1 ]
+====append: after an if
+let k a =
+    if a then
+        [ 1 ]
+    else
+        []
+    @ [ 3 ]
+====append: beside quotations
+let q = <@ 1 + 1 @>
+let q2 =
+    <@
+        fun x -> x
+    @>
+let q3 = <@@ fun x -> x @@>
+let h a b = a @ b
+====dynamic: a member read by name
+let a (doc: Doc) = doc?title.AsText()
+let b (doc: Doc) = doc?head?title.AsText()
+let c (doc: Doc) = doc?title.AsText().Trim([| '"' |]).Trim()
+let d (doc: Doc) = [ doc?code.AsText(), doc?name.AsText() ]
+let e (doc: Doc) = doc?title
+====dynamic: a computed name, and a member set
+let f (doc: Doc) key = doc?(key)
+let g (doc: Doc) = doc?title <- 1
+let k (docs: Doc[]) = docs.[0].[0]?pages.AsInteger()
+====dynamic: the operators declared
+let (?) (doc: Doc) (name: string) = doc.Get name
+let (?<-) (doc: Doc) (name: string) value = doc.Set(name, value)
+let l = id (?)
+====question mark: an optional argument and the nullable operators
+let h (x: Nullable<int>) = x ?>= 1
+let i = M(?size = given)
+let j a b = a ?+ b
+let k a b = if a ?= b then 1 else 0
+let l = !cell
+let m = f !cell ?x
+====active pattern: spaces inside the parentheses
+let (|Even|Odd|) n = if n % 2 = 0 then Even else Odd
+let ( |Positive|_| ) n = if n > 0 then Some n else None
+let (| Neg | _ |) n = if n < 0 then Some n else None
+let ( | A | B | ) n = if n then A else B
+let useIt = (|Even|Odd|) 3
+let useSpaced = ( |Positive|_| ) 3
+let f x = match x with | (Positive p | Neg p) -> p | _ -> 0
+let g = ( || )
+let h a = (a |> ignore)
+====operator: an abstract member named by one
+type IJoin =
+    abstract ( ++ ): string -> string
+    abstract (+.): int -> int
+    abstract member ( -- ): string -> string
+    abstract Plain: int
+let after = 1
+====operator: members and a local named by one
+type Money =
+    { Amount: int }
+    static member ( + ) (a: Money, b: Money) = a
+    member x.( ++ ) (b: Money) = b
+let localOp (a: Money) =
+    let ( +. ) (x: Money) (y: int) = x
+    (a +. 1).Amount
+====expressions: operator-tight-against-argument
+module M
+let a f x y = f -x y
+let b diff d = min diff -d
+let c x = Ok -x
+let d f x y = <@ f %x %y @>
+let e f v = f &&v
+let g f x z = f -x.Length z
+let h f k = f -(k 1) 2
+let i x y = x - y + -x
+let j x y = x-y
+====expressions: unit-after-arguments
+module M
+let a f x = f x ()
+let b f x = f x()
+let c parser text = run parser () "" text
+let d x y = x.GetHashCode () <> y.GetHashCode ()
+let e f = f ()
+====expressions: operator-tight-against-argument-on-the-next-line
+module M
+let a f x y =
+    f x
+      -y
+let b f x y =
+    f x
+    -y
+let c x y =
+    x
+    - y
+let d f x y =
+    <@ f
+         %x
+         %y @>
+let e f x =
+    f x
+      -1
+====index: an item before a range
+module M
+let a (m: int[,]) = m.[0, *]
+let b (m: int[,]) = m.[1, 2..]
+let c (m: int[,]) = m.[*, 0]
+let d (m: int[,,]) = m.[0, 1, ..2]
+let e (m: int[,]) = m[0, *]
+====index: counted from the end
+module M
+let a (xs: int[]) = xs.[^1]
+let b (xs: int[]) = xs.[..^1]
+let c (xs: int[]) = xs.[^2..]
+let d (xs: int[]) = xs.[1..^1]
+let e (xs: int[]) = xs[^1]
+let f (xs: int[]) = xs[^2..^1]
+let g (m: int[,]) = m.[^0, 0]
+let h (m: int[,]) = m.[^0, *]
+let i (xs: int[]) n = xs.[^(n + 1)]
+====measures: a unit that only divides
+module M
+[<Measure>] type sec
+let a (x: float</sec>) = x
+let b = 2.0</sec>
+let c = 2.0< / sec>
+let d (x: float< / sec>) = x
+let e = 1.0<sec> * 2.0</sec^2>
+====numbers: an exponent without a sign
+module M
+let a = 1e3
+let b = 1.0e3
+let c = 1E3
+let d = 2.5E10
+let e = 1e3f
+let f = 1e3m
+let g = 1.0e3M
+let h = -1e3
+let i = 1_0e1_0
+let j = 1.e3
+let k = [1e3; 2e3]
+let l = 1e3 + 2e3
+====strings: a hole of as many braces as dollars
+module M
+let a id = $$"""{ "id": {{id}} }"""
+let b id = $$$"""{{ id }} is {{{id}}}."""
+let c id = $$"""{{{id}}}"""
+let d = $$"""{ "a": "" }"""
+let e id = $$"""{{ id }}{{id}}"""
+let f id =
+    $$"""
+    {{
+        id
+        |> string
+    }} and "{{if id > 0 then "a" else "b"}}"
+    """
+    |> String.length
+let g id = $"""{{ "id": {id} }}"""

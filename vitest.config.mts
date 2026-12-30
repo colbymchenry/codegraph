@@ -4,8 +4,29 @@ import { defineConfig } from 'vitest/config';
 import { WASM_RUNTIME_FLAGS } from './src/extraction/wasm-runtime-flags';
 
 /**
- * One process, two Vitest projects. The engine stays in Node; the UI package
- * test alone gets Svelte compilation, jsdom and browser resolution conditions.
+ * The F# suites, by file name. They index generated solutions on every core,
+ * so they run once the engine's suites are done: none of those is timed
+ * beside them.
+ */
+const FSHARP_SUITES = 'fsharp-*|large-file-fsharp';
+
+// A lazy `require` of a `.ts` file can't run under vitest's module
+// transform: see src/lazy-engine.ts.
+const EAGER_ENGINE = [
+  {
+    find: /^\.\/lazy-engine$/,
+    replacement: fileURLToPath(new URL('./__tests__/lazy-engine-eager.ts', import.meta.url)),
+  },
+  {
+    find: /^\.\/lazy-frameworks$/,
+    replacement: fileURLToPath(new URL('./__tests__/lazy-frameworks-eager.ts', import.meta.url)),
+  },
+];
+
+/**
+ * One process, three Vitest projects. The engine stays in Node; the UI package
+ * test alone gets Svelte compilation, jsdom and browser resolution conditions;
+ * the F# suites are the engine's, run after the other two.
  */
 export default defineConfig({
   test: {
@@ -75,19 +96,19 @@ export default defineConfig({
         test: {
           name: 'engine',
           include: ['__tests__/**/*.test.ts'],
-          // A lazy `require` of a `.ts` file can't run under vitest's module
-          // transform: see src/lazy-engine.ts.
-          alias: [
-            {
-              find: /^\.\/lazy-engine$/,
-              replacement: fileURLToPath(new URL('./__tests__/lazy-engine-eager.ts', import.meta.url)),
-            },
-            {
-              find: /^\.\/lazy-frameworks$/,
-              replacement: fileURLToPath(new URL('./__tests__/lazy-frameworks-eager.ts', import.meta.url)),
-            },
-          ],
-          exclude: ['**/node_modules/**', '**/dist/**', '__tests__/ui-package.test.ts'],
+          alias: EAGER_ENGINE,
+          exclude: ['**/node_modules/**', '**/dist/**', '__tests__/ui-package.test.ts', `__tests__/@(${FSHARP_SUITES}).test.ts`],
+        },
+      },
+      {
+        // `extends` adds the base's `include` to a project's own, so this one
+        // says what it leaves out: every suite that is not an F# one.
+        extends: true,
+        test: {
+          name: 'fsharp',
+          alias: EAGER_ENGINE,
+          exclude: ['**/node_modules/**', '**/dist/**', '__tests__/*/**', `__tests__/!(${FSHARP_SUITES}).test.ts`],
+          sequence: { groupOrder: 1 },
         },
       },
       {
