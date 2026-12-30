@@ -1140,10 +1140,14 @@ export class FileWatcher {
           retryCount: this.lockRetryCount,
         });
         if (this.lockRetryCount > MAX_LOCK_RETRIES) {
+          // A cause says why, when it is not another writer at work.
+          const cause = err instanceof LockUnavailableError ? err.cause : undefined;
           this.degrade(
-            'CodeGraph file lock held by another process past the retry budget; ' +
-              'auto-sync disabled. Run `codegraph sync` once the other writer finishes ' +
-              '(or install git sync hooks) to refresh the graph.',
+            cause instanceof Error
+              ? `CodeGraph auto-sync could not run past the retry budget; auto-sync disabled. ${cause.message}`
+              : 'CodeGraph file lock held by another process past the retry budget; ' +
+                  'auto-sync disabled. Run `codegraph sync` once the other writer finishes ' +
+                  '(or install git sync hooks) to refresh the graph.',
             { pendingFiles: this.pendingFiles.size, retryCount: this.lockRetryCount },
             true
           );

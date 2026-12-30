@@ -4,7 +4,7 @@ import * as path from 'path';
 import type { Socket } from 'net';
 import type CodeGraph from '../index';
 import { canonicalProjectRoot, getCodeGraphDir, isInitialized } from '../directory';
-import { LockUnavailableError } from '../errors';
+import { IndexBusyError, IndexConversionError, LockUnavailableError } from '../errors';
 import { watchDisabledReason } from '../sync/watch-policy';
 import { getDaemonSocketCandidates } from './daemon-paths';
 import { addWatchdogProgressPaths } from './liveness-watchdog';
@@ -32,6 +32,8 @@ interface Project {
   key: string;
   cg: CodeGraph;
   refs: number;
+  /** The holders of {@link refs} that have not stopped. */
+  running: number;
   owner: boolean;
   caughtUp: boolean;
   /** Whether `writer.pid` says `ready: true` since the catch-up; Windows can refuse the first try. */
@@ -47,6 +49,10 @@ interface Project {
   retryAt: number;
   /** The wait {@link retryAt} was set with; 0 when the last catch-up wasn't stopped. */
   retryDelayMs: number;
+  /** Aborted by a holder that stops, which ends the upgrade waits of the project's syncs. */
+  stop: AbortController;
+  /** The failed index upgrade last written to stderr. */
+  saidFailure?: string;
 }
 
 export interface ProjectLease {
@@ -62,30 +68,56 @@ export function acquireProject(
   root: string,
   open: () => CodeGraph,
   options: Parameters<CodeGraph['watch']>[0],
+  stopping?: AbortSignal,
 ): ProjectLease {
   root = realpathSync(root);
   const key = canonicalProjectRoot(root);
   let project = projects.get(key);
   if (!project) {
     const cg = open();
-    project = { key, cg, refs: 0, owner: false, caughtUp: false, readyPublished: false, retirement: null, gate: null, socket: null, options,
-      dropProgress: null, retryAt: 0, retryDelayMs: 0, timer: setInterval(() => { void ready(root, project!); }, 1000) };
+    project = { key, cg, refs: 0, running: 0, owner: false, caughtUp: false, readyPublished: false, retirement: null, gate: null, socket: null, options,
+      dropProgress: null, retryAt: 0, retryDelayMs: 0, stop: new AbortController(),
+      timer: setInterval(() => { void ready(root, project!); }, 1000) };
+    cg.abandonUpgradesOn?.(project.stop.signal);
     project.timer.unref();
     projects.set(key, project);
+  } else if (project.stop.signal.aborted) {
+    renewStop(project);
   }
   const entry = project;
   entry.refs++;
+  entry.running++;
   let released = false;
+  let running = true;
+  const leave = (): void => {
+    if (running) entry.running--;
+    running = false;
+  };
+  const abandon = (): void => {
+    leave();
+    entry.stop.abort();
+    // The later syncs of a holder still running wait as before.
+    if (entry.running > 0) renewStop(entry);
+  };
+  if (stopping?.aborted) abandon();
+  else stopping?.addEventListener('abort', abandon, { once: true });
   return {
     cg: entry.cg,
     ready: () => ready(root, entry),
     release: () => {
       if (released) return Promise.resolve();
       released = true;
+      stopping?.removeEventListener('abort', abandon);
+      leave();
       if (--entry.refs === 0) return retire(root, entry);
       return Promise.resolve();
     },
   };
+}
+
+function renewStop(project: Project): void {
+  project.stop = new AbortController();
+  project.cg.abandonUpgradesOn?.(project.stop.signal);
 }
 
 function retire(root: string, project: Project): Promise<void> {
@@ -146,7 +178,15 @@ function ready(root: string, project: Project): Promise<void> {
   }, (err) => {
     // A CLI/indexer can hold codegraph.lock even while we own writer.pid.
     // Leave caughtUp false so the next access or timer retries quietly (#1361).
-    if (err instanceof LockUnavailableError) return;
+    if (err instanceof LockUnavailableError) {
+      // An upgrade that failed is the user's to act on: said once, not per retry.
+      const { cause } = err;
+      if (cause instanceof IndexConversionError && !(cause instanceof IndexBusyError) && project.saidFailure !== cause.message) {
+        project.saidFailure = cause.message;
+        process.stderr.write(`[CodeGraph MCP] ${root}: ${cause.message}\n`);
+      }
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     if (isWalValveAbort(err)) {
       project.retryDelayMs = Math.min(project.retryDelayMs > 0 ? project.retryDelayMs * 2 : VALVE_RETRY_BASE_MS, VALVE_RETRY_MAX_MS);

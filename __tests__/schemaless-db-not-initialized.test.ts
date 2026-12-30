@@ -17,6 +17,7 @@ import * as path from 'path';
 import { DatabaseSync } from 'node:sqlite';
 import { CodeGraph } from '../src';
 import { removeDatabaseFiles } from '../src/db';
+import { WRITER_GUARD } from '../src/db/sqlite-adapter';
 import { isInitialized, findNearestCodeGraphRoot, resolveServerRoot, planFrontload, hasSchemalessDb, hasForeignDbFile, getCodeGraphDir } from '../src/directory';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { ToolHandler } from '../src/mcp/tools';
@@ -397,6 +398,7 @@ describe('codegraph index with an explicit project path', () => {
     await prepareGraph();
     expect(readRows(graphNames)).toEqual(originalGraph);
     const db = new DatabaseSync(dbPath);
+    db.function(WRITER_GUARD, () => null); // lets a test connection write nodes
     let result: ReturnType<typeof run>;
     const identity = databaseIdentity();
     let committedName = 'alpha';
@@ -470,6 +472,7 @@ describe('codegraph index with an explicit project path', () => {
     if (change === 'replaced') {
       fs.copyFileSync(dbPath, replacementDb);
       const db = new DatabaseSync(replacementDb);
+      db.function(WRITER_GUARD, () => null); // lets a test connection write nodes
       try {
         db.exec("UPDATE nodes SET name = 'differentGraph' WHERE name = 'alpha'");
       } finally {
@@ -539,6 +542,7 @@ describe('codegraph index with an explicit project path', () => {
     await prepareGraph();
     const identity = databaseIdentity();
     const db = new DatabaseSync(dbPath);
+    db.function(WRITER_GUARD, () => null); // lets a test connection write nodes
     try {
       db.exec("PRAGMA wal_autocheckpoint = 0; UPDATE nodes SET name = 'committedWal' WHERE name = 'alpha'");
       const walSize = fs.statSync(dbPath + '-wal').size;

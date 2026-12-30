@@ -7,7 +7,7 @@
  *
  * CodeGraph ships with a bundled Node runtime, so `node:sqlite` (real SQLite,
  * with WAL + FTS5) is always available — there is no native build step and no
- * wasm fallback. When run from source instead, it requires Node >= 22.5.
+ * wasm fallback. When run from source instead, it requires Node >= 22.13.
  */
 
 import { loadNodeSqlite } from './node-sqlite';
@@ -63,6 +63,28 @@ export interface SqliteDatabase {
 export type SqliteBackend = 'node-sqlite';
 
 /**
+ * The SQL function the index's writer-guard triggers call. A connection
+ * without it cannot prepare a write to a guarded table, so a version that does
+ * not know the index's layout changes nothing, and SQLite's "no such function:
+ * <name>" is all its user sees: the name is the message. The triggers never run
+ * it (`WHEN 0`), so it costs a write nothing. Every connection that writes
+ * those tables has to register it.
+ */
+export const WRITER_GUARD = 'this_index_needs_a_newer_codegraph_update_or_run_codegraph_index';
+
+/**
+ * `ROLLBACK` after a failure, which stays the error to report: SQLite ends the
+ * transaction itself on some failures (a full disk, an I/O error, `RAISE`
+ * with `ROLLBACK`), and the statement then fails with "no transaction is
+ * active".
+ */
+export function rollback(db: Pick<SqliteDatabase, 'exec'>): void {
+  try {
+    db.exec('ROLLBACK');
+  } catch { /* nothing left to roll back */ }
+}
+
+/**
  * Wraps Node's built-in `node:sqlite` (`DatabaseSync`) to match the
  * better-sqlite3 interface the rest of the code expects.
  *
@@ -80,6 +102,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
     const { DatabaseSync } = loadNodeSqlite();
     this._dbPath = dbPath;
     this._db = opts?.readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+    this._db.function(WRITER_GUARD, () => null);
   }
 
   /**
@@ -199,7 +222,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
         this._txDepth = 0;
         return result;
       } catch (error) {
-        this._db.exec('ROLLBACK');
+        rollback(this);
         this._txDepth = 0;
         throw error;
       }

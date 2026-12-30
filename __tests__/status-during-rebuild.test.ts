@@ -21,6 +21,9 @@ import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { tryAcquireWriterLock } from '../src/mcp/writer-lock';
 import { terminateOnceStarted, workerStarted } from '../src/worker-teardown';
+import { CURRENT_SCHEMA_VERSION } from '../src/db/migrations';
+import { createDatabase } from '../src/db/sqlite-adapter';
+import { toPreviousReleaseLayout } from './previous-release-index';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 const FRESHNESS_WORKER = path.resolve(__dirname, '../dist/mcp/index-freshness-worker.js');
@@ -120,7 +123,7 @@ function statusJson(cwd: string): Record<string, unknown> {
 /** The secondary indexes on `edges`, the ones a bulk edge load drops. */
 function edgeIndexes(conn: DatabaseConnection): string[] {
   return (conn.getDb().prepare(
-    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edges' AND sql IS NOT NULL"
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edge_rows' AND sql NOT LIKE '%WHERE 0'"
   ).all() as Array<{ name: string }>).map((r) => r.name).sort();
 }
 
@@ -246,9 +249,9 @@ describe('codegraph status during an index rebuild (#2913)', () => {
     try {
       const db = conn.getDb();
       const from = (db.prepare("SELECT id FROM nodes WHERE kind = 'function' LIMIT 1").get() as { id: string }).id;
-      db.prepare(
-        "INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language) VALUES (?, 'later', 'calls', 1, 0, 'a.ts', 'typescript')"
-      ).run(from);
+      new QueryBuilder(db).insertUnresolvedRef(
+        { fromNodeId: from, referenceName: 'later', referenceKind: 'calls', line: 1, column: 0, filePath: 'a.ts', language: 'typescript' },
+      );
       db.exec("DELETE FROM project_metadata WHERE key IN ('indexed_with_version', 'indexed_with_extraction_version')");
     } finally {
       conn.close();
@@ -284,7 +287,7 @@ describe('codegraph status during an index rebuild (#2913)', () => {
         try {
           const complete = schema(writer);
           const during = startRebuild(writer, [lock]);
-          expect(during.length).toBeLessThan(complete.length);
+          expect(during).not.toEqual(complete);
           const lockPath = path.join(dir, '.codegraph', lock);
           const marker = fs.readFileSync(lockPath, 'utf8');
           const ignore = path.join(dir, '.codegraph', '.gitignore');
@@ -322,7 +325,7 @@ describe('codegraph status during an index rebuild (#2913)', () => {
               during = startRebuild(writer, ['rebuild.pid', 'writer.pid']);
             },
           });
-          expect(during?.length).toBeLessThan(complete.length);
+          expect(during).not.toEqual(complete);
           expect(schema(writer)).toEqual(during);
           expect(fs.existsSync(ignore)).toBe(false);
           expect(counts).toBeNull();
@@ -468,26 +471,17 @@ describe('codegraph status on an index an older release built (#2913)', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('reads one from before schema v8 as it is, without upgrading it', () => {
+  it('upgrades one from before schema v8, then reads it', () => {
     // Up to 1.4.0 a reference carried no status: the v8 migration marks every
-    // row pending. Status opens read-only, so it reads the index unmigrated.
-    const conn = DatabaseConnection.open(dbPath);
+    // row pending, and status runs it before it reads.
+    toPreviousReleaseLayout(dbPath, 7);
+    const { db } = createDatabase(dbPath);
     try {
-      const db = conn.getDb();
-      const from = (db.prepare("SELECT id FROM nodes WHERE kind = 'function' LIMIT 1").get() as { id: string }).id;
-      const onStatus = db.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'unresolved_refs' AND (sql LIKE '%status%' OR sql LIKE '%name_tail%')"
-      ).all() as Array<{ name: string }>;
-      for (const { name } of onStatus) db.exec(`DROP INDEX ${name}`);
-      db.exec('ALTER TABLE unresolved_refs DROP COLUMN status');
-      db.exec('ALTER TABLE unresolved_refs DROP COLUMN name_tail');
       // A reference an interrupted run left behind.
-      db.prepare(
-        "INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language) VALUES (?, 'missing', 'calls', 1, 0, 'a.ts', 'typescript')"
-      ).run(from);
-      db.exec("DELETE FROM schema_versions; INSERT INTO schema_versions (version, applied_at, description) VALUES (7, 0, 'legacy')");
+      db.exec(`INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language)
+        SELECT id, 'missing', 'calls', 1, 0, 'a.ts', 'typescript' FROM nodes WHERE kind = 'function' LIMIT 1`);
     } finally {
-      conn.close();
+      db.close();
     }
 
     const status = statusJson(dir);
@@ -497,7 +491,7 @@ describe('codegraph status on an index an older release built (#2913)', () => {
 
     const after = DatabaseConnection.open(dbPath, { readOnly: true });
     try {
-      expect(after.getSchemaVersion()?.version).toBe(7);
+      expect(after.getSchemaVersion()?.version).toBe(CURRENT_SCHEMA_VERSION);
     } finally {
       after.close();
     }

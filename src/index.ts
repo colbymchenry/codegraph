@@ -33,6 +33,18 @@ import {
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { leaveWalForFastInit } from './db/fast-init';
+import {
+  activeConverter,
+  needsConversion,
+  readOldLayout,
+  upgradeIndex,
+  upgradeUnlessFailed,
+  waitForConverter,
+  lockAfterConverter,
+  type ConversionFollowUp,
+  type UpgradeProgress,
+} from './db/conversion';
+import { CONVERSION_VERSION, getCurrentVersion } from './db/migrations';
 import { logWarn } from './errors';
 import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
 import { importPathKeys, moduleReferenceKeys } from './db/reference-tail';
@@ -52,13 +64,14 @@ import { findNamedCopybooks, type NamedCopybook } from './graph/cobol-copybooks'
 import { ContextBuilder, createContextBuilder } from './context';
 import { Mutex, FileLock, escapesRoot } from './utils';
 import type { FileWatcher, WatchOptions, PendingFile } from './sync';
-import { LockUnavailableError } from './errors';
+import { IndexBusyError, IndexNotUpgradedError, LockUnavailableError } from './errors';
 import { EXTRACTION_VERSION } from './extraction/extraction-version';
 import { getCodeGraphDir } from './directory';
 import { deriveProjectNameTokens } from './search/query-utils';
 import ignore from 'ignore';
 import { loadDeprioritizePatterns } from './project-config';
 import { CodeGraphPackageVersion } from './mcp/version';
+import { isAnotherProcessWriting, isRebuildInProgress } from './mcp/writer-lock';
 import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegments } from './search/identifier-segments';
 import { createYielder } from './resolution/cooperative-yield';
 import { withoutObjectDataMembers } from './resolution/object-members';
@@ -70,6 +83,7 @@ export * from './types';
 // facade. Exposed from the package entry so they no longer require deep imports
 // into dist/ (issue #354).
 export { getDatabasePath, DatabaseConnection } from './db';
+export type { UpgradeProgress } from './db/conversion';
 export { QueryBuilder } from './db/queries';
 export {
   getCodeGraphDir,
@@ -94,6 +108,10 @@ export {
   silentLogger,
   defaultLogger,
   LockUnavailableError,
+  IndexUpgradingError,
+  IndexConversionError,
+  IndexBusyError,
+  IndexNotUpgradedError,
 } from './errors';
 export { Mutex, FileLock, processInBatches, debounce, throttle, MemoryMonitor } from './utils';
 export type { WatchOptions, PendingFile } from './sync';
@@ -117,8 +135,47 @@ export interface OpenOptions {
   /** Whether to run sync if files have changed */
   sync?: boolean;
 
-  /** Whether to run in read-only mode */
+  /**
+   * Whether to run in read-only mode. An index of an earlier release cannot be
+   * converted then, and the open throws {@link IndexNotUpgradedError}.
+   */
   readOnly?: boolean;
+
+  /**
+   * With `readOnly`: read an index of an earlier release as it is, for a caller
+   * that must not or could not convert it. A rebuild in progress does the same.
+   */
+  readOldLayout?: boolean;
+
+  /** Hears how the conversion of an index of an earlier release goes, while the open waits for it. */
+  onUpgrade?: (progress: UpgradeProgress) => void;
+
+  /**
+   * For a command that runs once: after it has converted the index, or waited
+   * for another process that did, {@link CodeGraph.sync} also waits, for a
+   * bounded time, for the lock that the conversion's follow-up work takes (a
+   * server's catch-up sync, say). Servers leave it unset.
+   *
+   * @internal
+   */
+  outwaitConversion?: boolean;
+}
+
+/** Refuse a read-only connection to an index no query of this version can read. */
+function assertConverted(db: DatabaseConnection, root: string, asItIs = false): void {
+  // 0: no schema to read at all, which the first query reports.
+  let version: number;
+  try {
+    version = getCurrentVersion(db.getDb());
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  if (version === 0 || version >= CONVERSION_VERSION) return;
+  // While `codegraph index` rebuilds it, it is read, not converted.
+  if (asItIs || isRebuildInProgress(root)) return readOldLayout(db.getDb());
+  db.close();
+  throw new IndexNotUpgradedError(db.getPath(), activeConverter(db.getPath()) !== null);
 }
 
 /**
@@ -207,6 +264,12 @@ export class CodeGraph {
 
   // File lock for preventing concurrent writes across processes (CLI, MCP, git hooks)
   private fileLock: FileLock;
+  /** Hears how a conversion this instance runs or waits for goes. */
+  private onUpgrade?: OpenOptions['onUpgrade'];
+  /** Set by {@link abandonUpgradesOn}. */
+  private stopUpgrades?: AbortSignal;
+  /** Only with {@link OpenOptions.outwaitConversion}. */
+  private followUp?: ConversionFollowUp;
   // Only recreate() hands us an acquired lock, for the first indexAll() call.
   private hasRebuildLock: boolean;
 
@@ -386,10 +449,39 @@ export class CodeGraph {
     return this.reopenReplacedDatabase();
   }
 
+  /**
+   * The database path when the file this instance holds was replaced by an
+   * index of the last release, which {@link reopenIfReplaced} leaves alone
+   * until it is converted; otherwise null.
+   */
+  replacedByUnconvertedIndex(): string | null {
+    return this.db.isReplacedOnDisk() && needsConversion(this.db.getPath()) ? this.db.getPath() : null;
+  }
+
+  /**
+   * For a server that holds this instance: once `signal` aborts, a sync gives
+   * up the index upgrade it started and waits for no other process's.
+   */
+  abandonUpgradesOn(signal: AbortSignal): void {
+    this.stopUpgrades = signal;
+  }
+
+  /**
+   * Convert an index of the last release that replaced the file held here,
+   * before anything is written to it. Takes the file lock itself.
+   */
+  private async convertReplacement(): Promise<void> {
+    const unconverted = this.replacedByUnconvertedIndex();
+    if (unconverted) await upgradeUnlessFailed(unconverted, this.onUpgrade, this.stopUpgrades);
+  }
+
   /** The body of {@link reopenIfReplaced}, without the in-flight-sync guard. */
   private reopenReplacedDatabase(): boolean {
     if (!this.db.isReplacedOnDisk()) return false;
     const dbPath = this.db.getPath();
+    // An index of the last release is not converted in passing; see
+    // replacedByUnconvertedIndex.
+    if (needsConversion(dbPath)) return false;
     // Open the live file FIRST — if that throws (e.g. mid-recreate), the old
     // handle stays in place and the caller retries on the next query, rather
     // than leaving this instance with no connection at all.
@@ -497,7 +589,17 @@ export class CodeGraph {
     // than the liveness watchdog allows, and every restart was killed the same
     // way.
     const dbPath = getDatabasePath(resolvedRoot);
+    // An index of the last release is converted off this thread first.
+    const followUp: ConversionFollowUp | undefined = options.outwaitConversion ? { due: false } : undefined;
+    if (!options.readOnly && needsConversion(dbPath)) {
+      await upgradeIndex(dbPath, followUp ? (progress) => {
+        // Every other stage is a conversion, this process's own or another's.
+        if (progress.stage !== 'blocked') followUp.due = true;
+        options.onUpgrade?.(progress);
+      } : options.onUpgrade);
+    }
     const db = DatabaseConnection.open(dbPath, { readOnly: options.readOnly, deferIndexRecovery: true });
+    if (options.readOnly) assertConverted(db, resolvedRoot, options.readOldLayout);
     try {
       await db.recoverIndexesOffThread();
     } catch (err) {
@@ -507,6 +609,8 @@ export class CodeGraph {
     const queries = new QueryBuilder(db.getDb());
 
     const instance = new CodeGraph(db, queries, resolvedRoot);
+    instance.onUpgrade = options.onUpgrade;
+    instance.followUp = followUp;
 
     // Sync if requested
     if (options.sync && !options.readOnly) {
@@ -541,7 +645,7 @@ export class CodeGraph {
    * any files. The returned instance holds the lock until its first indexAll()
    * finishes or it is closed.
    */
-  static async recreate(projectRoot: string): Promise<CodeGraph> {
+  static async recreate(projectRoot: string, options: Pick<OpenOptions, 'onUpgrade'> = {}): Promise<CodeGraph> {
     await initGrammars();
     const resolvedRoot = path.resolve(projectRoot);
 
@@ -552,6 +656,8 @@ export class CodeGraph {
     }
 
     const dbPath = getDatabasePath(resolvedRoot);
+    // A server converting the index is waited for, not reported as an indexer.
+    await waitForConverter(dbPath, options.onUpgrade);
     const lock = new FileLock(path.join(path.dirname(dbPath), 'codegraph.lock'));
     try {
       lock.acquire();
@@ -595,7 +701,7 @@ export class CodeGraph {
    */
   static openSync(
     projectRoot: string,
-    options: Pick<OpenOptions, 'readOnly'> & { deferIndexRecovery?: boolean; repairGitignore?: boolean } = {},
+    options: Pick<OpenOptions, 'readOnly' | 'readOldLayout'> & { deferIndexRecovery?: boolean; repairGitignore?: boolean } = {},
   ): CodeGraph {
     const resolvedRoot = path.resolve(projectRoot);
 
@@ -613,6 +719,7 @@ export class CodeGraph {
     // Open database
     const dbPath = getDatabasePath(resolvedRoot);
     const db = DatabaseConnection.open(dbPath, { readOnly: options.readOnly, deferIndexRecovery: options.deferIndexRecovery });
+    if (options.readOnly) assertConverted(db, resolvedRoot, options.readOldLayout);
     const queries = new QueryBuilder(db.getDb());
 
     return new CodeGraph(db, queries, resolvedRoot);
@@ -729,6 +836,7 @@ export class CodeGraph {
         );
         walValve.start();
       }
+      let succeeded = false;
       try {
         const gitState = this.orchestrator.beginGitIndexState(true);
         const before = this.queries.getNodeAndEdgeCount();
@@ -910,6 +1018,7 @@ export class CodeGraph {
         // of IO, and inline it starved the #850 watchdog AFTER a fully
         // successful index. Never load-bearing for correctness.
         if (result.success && result.filesIndexed > 0) {
+          try { this.queries.pruneReferenceStrings(); } catch { /* unused strings only take room — never fail an index over it */ }
           const tMaint = Date.now();
           // Quiesce the valve first so its in-flight checkpoint and the
           // maintenance checkpoint don't contend for the checkpointer lock
@@ -988,6 +1097,7 @@ export class CodeGraph {
         // The time covers the whole run, like the totals above. The
         // orchestrator's covers extraction alone, and the summary printed it
         // as the run's, leaving out resolution and linking (#2334).
+        succeeded = result.success;
         result.durationMs = Date.now() - startedAt;
         return result;
       } finally {
@@ -1009,9 +1119,20 @@ export class CodeGraph {
             this.db.getDb().pragma('journal_mode = WAL');
           } catch { /* connection may be closing */ }
         }
+        // Last: a fast-init run is back in WAL only here.
+        if (succeeded) await this.compactIfSparse();
         this.fileLock.release();
       }
     });
+  }
+
+  /**
+   * Compact the database when much of it is free, unless another process is
+   * writing or rebuilding it; a later write here does it then. Readers do not
+   * stop it. The caller holds the index mutex and the file lock.
+   */
+  private async compactIfSparse(): Promise<void> {
+    if (!isAnotherProcessWriting(this.projectRoot)) await this.db.compactIfSparse();
   }
 
   /**
@@ -1206,68 +1327,85 @@ export class CodeGraph {
     return this.indexMutex.withLock(async () => {
       const startedAt = Date.now();
       try {
-        this.fileLock.acquire();
+        await this.convertReplacement();
       } catch (err) {
+        // Lock contention to a watcher, which keeps its pending files.
         throw new LockUnavailableError(
-          `Sync could not acquire the file lock; retry when the index is available. ${err instanceof Error ? err.message : String(err)}`
+          `Sync could not upgrade the index. ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err }
         );
       }
-      // A full rebuild in another process (`codegraph index` → recreate)
-      // unlinks the database and creates a new file at the same path. A
-      // long-lived instance — the MCP daemon's watcher — would otherwise keep
-      // "syncing" into the dead inode, and nothing it wrote there is visible
-      // to anyone (#1902). Follow the path before writing (one stat), and
-      // widen a scoped sync to a full one: whatever the old handle absorbed
-      // since the rebuild is gone, so the new file has to be reconciled whole.
-      // If the reopen fails (the rebuild is mid-way), report lock contention
-      // so the watcher keeps its pending files and retries.
       try {
-        this.reopenReplacedDatabase();
+        await lockAfterConverter(this.fileLock, getDatabasePath(this.projectRoot), {
+          followUp: this.followUp,
+          onProgress: this.onUpgrade,
+          stop: this.stopUpgrades,
+          signal: options.signal,
+        });
       } catch (err) {
-        this.fileLock.release();
         throw new LockUnavailableError(
-          `Sync could not open the rebuilt index yet; retry when the rebuild finishes. ${err instanceof Error ? err.message : String(err)}`
+          `Sync could not acquire the file lock; retry when the index is available. ${err instanceof Error ? err.message : String(err)}`,
+          // Only a stopped upgrade is the user's to act on.
+          err instanceof IndexBusyError ? { cause: err } : undefined
         );
       }
-      if (this.pendingFullReconcile) {
-        // The lock above keeps sync out of a live rebuild. If the rebuild
-        // stopped before indexAll set index_state, give the fresh empty file
-        // a bounded grace period before reconciling it.
-        if (this.getIndexState() === null && this.isFreshlyRecreated()) {
-          this.fileLock.release();
-          throw new LockUnavailableError('A rebuild of this index is in progress; retry when it finishes.');
-        }
-        // Cleared only once this run completes (below): a sync that throws
-        // must leave the full catch-up for the next one.
-        options = { ...options, paths: undefined };
-      }
-      // Defer WAL auto-checkpointing for the whole incremental run, exactly
-      // as indexAll does for the bulk path (#1231): sync's store loop and its
-      // resolution passes churn the same FTS + secondary-index hot pages, and
-      // at the default 1000-page cadence the inline checkpoints re-write them
-      // over and over — on HDD-class storage a 7-file sync took 2 minutes at
-      // 0-2% CPU (#1248). The cost scales with the EXISTING database size,
-      // not the change size, so small syncs on big indexes hurt most. The
-      // valve bounds WAL growth off-thread; runMaintenance at the end does
-      // the final fold-up before the interval is restored in the finally.
-      // Same kill switch as indexAll: CODEGRAPH_NO_WAL_DEFER=1. Idle valve
-      // cost is one timer, so watcher-frequency syncs stay cheap.
-      const deferWal = process.env.CODEGRAPH_NO_WAL_DEFER !== '1' && this.db.getJournalMode() === 'wal';
+      // Declared before the `try`, so nothing between the lock and its release
+      // is outside it.
+      let deferWal = false;
       let walValve: WalCheckpointValve | null = null;
       let priorAutocheckpoint = 1000;
-      if (deferWal) {
-        priorAutocheckpoint = this.db.getWalAutocheckpoint();
-        this.db.setWalAutocheckpoint(0);
-        walValve = new WalCheckpointValve(
-          this.db,
-          resolveWalValveMb(process.env.CODEGRAPH_WAL_VALVE_MB, this.db.getDbFileSizeBytes()),
-          undefined,
-          options.verbose ? (m) => console.log(`[wal-valve] ${m}`) : undefined
-        );
-        walValve.start();
-      }
       let syncComplete = false;
       try {
+        // A full rebuild in another process (`codegraph index` → recreate)
+        // unlinks the database and creates a new file at the same path. A
+        // long-lived instance — the MCP daemon's watcher — would otherwise keep
+        // "syncing" into the dead inode, and nothing it wrote there is visible
+        // to anyone (#1902). Follow the path before writing (one stat), and
+        // widen a scoped sync to a full one: whatever the old handle absorbed
+        // since the rebuild is gone, so the new file has to be reconciled whole.
+        // If the reopen fails (the rebuild is mid-way), report lock contention
+        // so the watcher keeps its pending files and retries.
+        try {
+          this.reopenReplacedDatabase();
+        } catch (err) {
+          throw new LockUnavailableError(
+            `Sync could not open the rebuilt index yet; retry when the rebuild finishes. ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+        if (this.pendingFullReconcile) {
+          // The lock above keeps sync out of a live rebuild. If the rebuild
+          // stopped before indexAll set index_state, give the fresh empty file
+          // a bounded grace period before reconciling it.
+          if (this.getIndexState() === null && this.isFreshlyRecreated()) {
+            throw new LockUnavailableError('A rebuild of this index is in progress; retry when it finishes.');
+          }
+          // Cleared only once this run completes (below): a sync that throws
+          // must leave the full catch-up for the next one.
+          options = { ...options, paths: undefined };
+        }
+        // Defer WAL auto-checkpointing for the whole incremental run, exactly
+        // as indexAll does for the bulk path (#1231): sync's store loop and its
+        // resolution passes churn the same FTS + secondary-index hot pages, and
+        // at the default 1000-page cadence the inline checkpoints re-write them
+        // over and over — on HDD-class storage a 7-file sync took 2 minutes at
+        // 0-2% CPU (#1248). The cost scales with the EXISTING database size,
+        // not the change size, so small syncs on big indexes hurt most. The
+        // valve bounds WAL growth off-thread; runMaintenance at the end does
+        // the final fold-up before the interval is restored in the finally.
+        // Same kill switch as indexAll: CODEGRAPH_NO_WAL_DEFER=1. Idle valve
+        // cost is one timer, so watcher-frequency syncs stay cheap.
+        if (process.env.CODEGRAPH_NO_WAL_DEFER !== '1' && this.db.getJournalMode() === 'wal') {
+          priorAutocheckpoint = this.db.getWalAutocheckpoint();
+          deferWal = true;
+          this.db.setWalAutocheckpoint(0);
+          walValve = new WalCheckpointValve(
+            this.db,
+            resolveWalValveMb(process.env.CODEGRAPH_WAL_VALVE_MB, this.db.getDbFileSizeBytes()),
+            undefined,
+            options.verbose ? (m) => console.log(`[wal-valve] ${m}`) : undefined
+          );
+          walValve.start();
+        }
         this.resolver.trackSyncCallerReadDenials(
           (filePath) => this.orchestrator.deferProbedCallerRebind(filePath),
           (files) => this.orchestrator.persistCallerRecovery(files)
@@ -1998,6 +2136,12 @@ export class CodeGraph {
 
         // Refresh planner stats + checkpoint the WAL after bulk writes.
         // Off-thread — see indexAll's call site.
+        // Reference rows go with a changed or removed file's nodes, and when a
+        // waiting reference resolves; with neither, no name or path fell out of
+        // use and checking every one is wasted.
+        if (filesChanged || result.filesRemoved > 0 || orphanCount > 0) {
+          try { this.queries.pruneReferenceStrings(); } catch { /* unused strings only take room — never fail a sync over it */ }
+        }
         if (filesChanged || result.filesRemoved > 0 || orphanCount > 0 || synthesized) {
           await this.db.runMaintenance();
         }
@@ -2033,6 +2177,10 @@ export class CodeGraph {
         // The config files this sync's resolution read join the snapshot, and
         // a changed one is recorded as it is now (#2977).
         this.stampModuleConfigSnapshotIfMoved();
+        // Also after a sync that wrote nothing: it does what an earlier one
+        // had to skip. The valve would contend for the checkpointer lock.
+        if (walValve) { walValve.stop(); await walValve.drain(); }
+        await this.compactIfSparse();
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         syncComplete = true;
@@ -2105,6 +2253,7 @@ export class CodeGraph {
     try {
       await this.indexMutex.withLock(async () => {
         if (this.queries.getMetadata('synthesis_pending') !== '1') return;
+        await this.convertReplacement();
         try {
           this.fileLock.acquire();
         } catch {
@@ -2154,6 +2303,8 @@ export class CodeGraph {
       this.queries.setMetadata('synthesis_pending', '0');
       this.lastSynthesisAt = Date.now();
       await this.db.runMaintenance();
+      if (walValve) { walValve.stop(); await walValve.drain(); }
+      await this.compactIfSparse();
     } finally {
       if (walValve) { walValve.stop(); await walValve.drain(); }
       if (deferWal) {
@@ -2486,6 +2637,14 @@ export class CodeGraph {
   // ===========================================================================
   // Graph Statistics
   // ===========================================================================
+
+  /**
+   * How many nodes and files the index holds, without the edge counts
+   * {@link getStats} adds: an explore answer is sized by these alone.
+   */
+  getNodeAndFileCount(): { nodes: number; files: number } {
+    return this.queries.getNodeAndFileCount();
+  }
 
   /**
    * Get statistics about the knowledge graph

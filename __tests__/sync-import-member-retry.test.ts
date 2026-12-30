@@ -32,7 +32,7 @@ import CodeGraph from '../src/index';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
 import { CURRENT_SCHEMA_VERSION, getCurrentVersion, runMigrations } from '../src/db/migrations';
 import { QueryBuilder } from '../src/db/queries';
-import { MEMBER_TAIL_SQL, MODULE_PARKED_SQL, moduleReferenceKeys, moduleTail, referenceNameTail } from '../src/db/reference-tail';
+import { MEMBER_TAIL_SQL, moduleReferenceKeys, moduleTail, referenceNameTail } from '../src/db/reference-tail';
 
 type Files = Record<string, string>;
 
@@ -397,7 +397,7 @@ describe('schema v16', () => {
       ['extApi.get', 'calls', 'get', 6],
     ] as const) {
       queries.insertUnresolvedRef({ fromNodeId: 'f', referenceName, referenceKind, line, column: 0, filePath: 'src/save.ts', language: 'typescript' });
-      db.getDb().prepare("UPDATE unresolved_refs SET status = 'failed', name_tail = ? WHERE line = ?").run(tail, line);
+      db.getDb().prepare("UPDATE unresolved_ref_rows SET status = 'failed', name_tail = ? WHERE line = ?").run(tail, line);
     }
     return queries;
   }
@@ -456,7 +456,7 @@ describe('schema v16', () => {
     for (const sql of memberSelects) expect(plan(sql)).toMatch(/USING (COVERING )?INDEX idx_unresolved_failed_module_member/);
     const receiverSelects = sqls.filter((sql) => sql.includes('reference_name >= ?'));
     expect(receiverSelects).toHaveLength(1);
-    expect(plan(receiverSelects[0]!)).toMatch(/USING (COVERING )?INDEX idx_unresolved_failed_module_name \(status=\? AND reference_name>\? AND reference_name<\?\)/);
+    expect(plan(receiverSelects[0]!)).toMatch(/SEARCH rn USING (COVERING )?INDEX sqlite_autoindex_ref_names_1 \(reference_name>\? AND reference_name<\?\).*USING (COVERING )?INDEX idx_unresolved_failed_module_name \(status=\? AND name_id=\?\)/);
   });
 
   it('adds the member index to an older index, and replays cleanly', () => {
@@ -477,6 +477,6 @@ describe('schema v16', () => {
   it('defines the member index in schema.sql with the expression the queries spell', () => {
     const schema = fs.readFileSync(path.join(__dirname, '..', 'src', 'db', 'schema.sql'), 'utf8');
     const definition = /CREATE INDEX IF NOT EXISTS idx_unresolved_failed_module_member[^;]*;/.exec(schema)?.[0];
-    expect(definition).toBe(`CREATE INDEX IF NOT EXISTS idx_unresolved_failed_module_member ON unresolved_refs(status, ${MEMBER_TAIL_SQL}) WHERE ${MODULE_PARKED_SQL};`);
+    expect(definition).toBe(`CREATE INDEX IF NOT EXISTS idx_unresolved_failed_module_member ON ref_names(${MEMBER_TAIL_SQL});`);
   });
 });

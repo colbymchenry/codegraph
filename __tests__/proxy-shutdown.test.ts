@@ -122,6 +122,53 @@ describe('local proxy shutdown (#2311)', () => {
     }
   }, 20_000);
 
+  it('repeats no note the daemon gave once the call is served in-process', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-proxy-note-'));
+    const sock = process.platform === 'win32'
+      ? `\\\\.\\pipe\\cg-proxy-note-${process.pid}-${Date.now()}`
+      : path.join(dir, 'd.sock');
+    const NOTES = path.resolve(__dirname, '../dist/mcp/index-version-warning.js');
+    // The daemon answers one call with both notes, then drops.
+    const proxy = startProxy(`
+      const notes = require(${JSON.stringify(NOTES)});
+      const text = notes.formatIndexVersionWarning({ version: '1.0.0', extractionVersion: 1 }, process.cwd())
+        + '\\n\\n' + notes.INDEX_NOT_UPGRADED_PREFIX + ' why.\\n\\nTHE ANSWER';
+      const server = net.createServer((c) => c.on('data', (d) => {
+        if (!String(d).includes('"id":2')) return;
+        c.end(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text }] } }) + '\\n');
+      }));
+      let gets = 0;
+      server.listen(${JSON.stringify(sock)}, () => runLocalHandshakeProxy({
+        root: process.cwd(),
+        getDaemonSocket: async () => {
+          if (++gets !== 1) return null;
+          const s = net.createConnection(${JSON.stringify(sock)});
+          await new Promise((resolve, reject) => { s.once('connect', resolve); s.once('error', reject); });
+          return s;
+        },
+        makeEngine: () => ({
+          ensureInitialized: async () => {},
+          isReadOnly: () => false,
+          getToolHandler: () => ({ execute: async (name, args, explore, said) => ({ content: [{ type: 'text',
+            text: 'unsaid: ' + said.claim(process.cwd()) + ' ' + said.claim(process.cwd(), 'not-upgraded') }] }) }),
+          stop: async () => {},
+        }),
+      }));
+    `);
+    try {
+      proxy.write(INITIALIZE);
+      proxy.write(toolCall(2));
+      await until(() => proxy.out().includes('THE ANSWER') || proxy.exited(), 'the daemon to answer');
+      await until(() => proxy.err().includes('Shared daemon connection lost') || proxy.exited(), 'the daemon to drop');
+      proxy.write(toolCall(3));
+      await until(() => proxy.out().includes('unsaid:') || proxy.exited(), 'the in-process answer');
+      expect(proxy.out(), proxy.err()).toContain('unsaid: false false');
+    } finally {
+      await proxy.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it('starts no engine for client input that arrives once shutdown has begun', async () => {
     // A read-only engine is retired after the daemon comes back; the daemon
     // then drops again, so calls are served in-process with no live engine.

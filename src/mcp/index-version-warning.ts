@@ -7,6 +7,9 @@ export interface IndexBuildInfo {
   extractionVersion: number | null;
 }
 
+/** How the note on an index answered from as it is starts; the proxy looks for it too. */
+export const INDEX_NOT_UPGRADED_PREFIX = "⚠️ CodeGraph is answering from this project's index as it is:";
+
 /** How the note opens, whatever the versions and root: the proxy recognises a daemon's note by it. */
 export const INDEX_VERSION_WARNING_PREFIX =
   "⚠️ This project's CodeGraph index is out of date:";
@@ -16,11 +19,11 @@ export class IndexVersionWarningState {
   private readonly warnedProjects = new Set<string>();
 
   /**
-   * Claim the warning for a project root, however it is spelled: the proxy and
+   * Claim a warning about a project root, however it is spelled: the proxy and
    * the handler reach one project by different paths. True only on the first claim.
    */
-  claim(projectRoot: string): boolean {
-    const key = canonicalProjectRoot(projectRoot);
+  claim(projectRoot: string, about: 'out-of-date' | 'not-upgraded' = 'out-of-date'): boolean {
+    const key = `${about}\0${canonicalProjectRoot(projectRoot)}`;
     if (this.warnedProjects.has(key)) return false;
     this.warnedProjects.add(key);
     return true;

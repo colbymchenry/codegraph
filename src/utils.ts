@@ -486,6 +486,9 @@ type LockHolder =
   | { state: 'held'; pid?: number }
   | { state: 'stale' };
 
+/** What a converter's lock says after its PID. */
+export const CONVERTING_MARK = 'converting';
+
 /** Best-effort release, retrying one transient unlink refusal after checking ownership again. */
 export function releaseOwnedFileSync(filePath: string, isOwned: () => boolean): void {
   try {
@@ -569,6 +572,12 @@ export class FileLock {
         `If this is stale, run 'codegraph unlock' or delete ${this.lockPath}`
       );
     }
+  }
+
+  /** Mark a held lock as that of a process converting the index, which may be waited for. */
+  markConverting(): void {
+    // In place, after the PID every version reads: the file is never empty.
+    fs.writeFileSync(this.lockPath, `${process.pid}\n${CONVERTING_MARK}`, { flag: 'r+' });
   }
 
   /** Null once the lock is ours; otherwise what kept us out. */

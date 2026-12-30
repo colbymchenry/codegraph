@@ -6,8 +6,8 @@
  * bulk load they recreated the secondary edge indexes the writer had dropped,
  * and the writer's next edge write failed with SQLITE_BUSY_SNAPSHOT
  * ("database is locked"). Every command that only reads now opens the index
- * read-only. A read-only open migrates nothing, so the same commands must also
- * answer from an index an older release built.
+ * read-only. The same commands must also answer from an index an older release
+ * built, which they convert first.
  *
  * The CLI runs against the built binary, as the issue's reproduction did.
  */
@@ -19,6 +19,7 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
+import { toPreviousReleaseLayout } from './previous-release-index';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
@@ -98,7 +99,7 @@ const dbOf = (dir: string): string => path.join(dir, '.codegraph', 'codegraph.db
 /** The secondary indexes on `edges`, the ones a bulk load drops. */
 function edgeIndexes(conn: DatabaseConnection): string[] {
   return (conn.getDb().prepare(
-    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edges' AND sql IS NOT NULL"
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edge_rows' AND sql NOT LIKE '%WHERE 0'"
   ).all() as Array<{ name: string }>).map((r) => r.name).sort();
 }
 
@@ -106,40 +107,6 @@ function schemaVersion(dir: string): number | undefined {
   const conn = DatabaseConnection.open(dbOf(dir), { readOnly: true });
   try {
     return conn.getSchemaVersion()?.version;
-  } finally {
-    conn.close();
-  }
-}
-
-/**
- * Take a current index back to the schema an older release wrote, undoing
- * what the later migrations added (src/db/migrations.ts). Schema 7 is 1.3.0 to
- * 1.4.x; schema 4 is 0.7.6 to 0.9.9, the oldest any release tag wrote.
- */
-function downgradeTo(dir: string, version: 4 | 7): void {
-  const conn = DatabaseConnection.open(dbOf(dir));
-  try {
-    const db = conn.getDb();
-    const dropIndexesOn = (table: string, columns: RegExp): void => {
-      const indexes = db.prepare(
-        "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL"
-      ).all(table) as Array<{ name: string; sql: string }>;
-      for (const { name, sql } of indexes) if (columns.test(sql)) db.exec(`DROP INDEX ${name}`);
-    };
-    db.exec('DROP TABLE synthesis_inputs; DROP INDEX idx_edges_synthesis_site'); // v10
-    dropIndexesOn('files', /generated/);
-    db.exec('ALTER TABLE files DROP COLUMN generated'); // v9
-    dropIndexesOn('unresolved_refs', /status|name_tail/);
-    // Before v8 a finished resolution pass deleted what it could not resolve.
-    db.exec("DELETE FROM unresolved_refs WHERE status = 'failed'");
-    db.exec('ALTER TABLE unresolved_refs DROP COLUMN status');
-    db.exec('ALTER TABLE unresolved_refs DROP COLUMN name_tail'); // v8
-    if (version < 7) {
-      db.exec('DROP TABLE name_segment_vocab'); // v7
-      db.exec('DROP INDEX idx_edges_identity'); // v6
-      db.exec('ALTER TABLE nodes DROP COLUMN return_type'); // v5
-    }
-    db.exec(`DELETE FROM schema_versions; INSERT INTO schema_versions (version, applied_at, description) VALUES (${version}, 0, 'older release')`);
   } finally {
     conn.close();
   }
@@ -266,71 +233,35 @@ describe('read commands on an index an older release built (#2913)', () => {
     for (const copy of [base, ...copies]) fs.rmSync(copy, { recursive: true, force: true });
   });
 
-  function legacyCopy(version: 4 | 7, prepare?: (db: DatabaseConnection) => void): string {
+  function legacyCopy(version: 15 | 7 | 4): string {
     const copy = fs.mkdtempSync(path.join(os.tmpdir(), `codegraph-read-v${version}-`));
     copies.push(copy);
     fs.cpSync(base, copy, { recursive: true });
-    if (prepare) {
-      const conn = DatabaseConnection.open(dbOf(copy));
-      try {
-        prepare(conn);
-      } finally {
-        conn.close();
-      }
-    }
-    downgradeTo(copy, version);
+    toPreviousReleaseLayout(dbOf(copy), version);
     return copy;
   }
 
-  // Schema 7 has no reference status (v8), generated-file flag (v9) or
-  // synthesis inputs (v10); schema 4 has no segment vocabulary (v7) and no
-  // return types (v5) either. The commands read each index as it is.
-  it.each(READ_COMMANDS.flatMap((command) => ([7, 4] as const).map((version) => [command.name, version, command] as const)))(
-    '%s answers from a schema-%i index',
+  // Schema 4, the oldest a release wrote, has no name segments (v6) or return
+  // types (v5) either; 7 has no reference status (v8), generated-file flag (v9)
+  // or synthesis inputs (v10); 15 has no object members (v17). No query
+  // reads either index as it is, so a command converts it first; the prompt
+  // hook leaves it alone.
+  it.each(READ_COMMANDS.flatMap((command) => ([15, 7, 4] as const).map((version) => [command.name, version, command] as const)))(
+    '%s meets a schema-%i index',
     (_name, version, command) => {
       const copy = legacyCopy(version);
       const result = run(copy, command);
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toMatch(command.answer);
-      // The hook's segment tier needs the vocabulary that schema 4 predates.
-      // It fills it under the index lock through a writer of its own, whose
-      // open upgrades the index, as every read-write open used to.
-      const upgraded = version === 4 && command.name === 'prompt-hook, segment tier';
-      expect(schemaVersion(copy)).toBe(upgraded ? schemaVersion(base) : version);
+      if (command.prompt === undefined) {
+        expect(result.stdout).toMatch(command.answer);
+        expect(schemaVersion(copy)).toBe(schemaVersion(base));
+      } else {
+        expect(result.stdout).toBe('');
+        expect(schemaVersion(copy)).toBe(version);
+      }
     },
     60_000,
   );
-
-  it.each([7, 4] as const)('every read of a later table or column answers from a schema-%i index read-only', (version) => {
-    const copy = legacyCopy(version, (writer) => {
-      // A reference an interrupted run left behind, pending as the v8 migration marks it.
-      const from = (writer.getDb().prepare("SELECT id FROM nodes WHERE name = 'getUserProfile'").get() as { id: string }).id;
-      writer.getDb().prepare(
-        "INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language) VALUES (?, 'missingSink', 'calls', 2, 0, 'src/user.ts', 'typescript')"
-      ).run(from);
-    });
-    const conn = DatabaseConnection.open(dbOf(copy), { readOnly: true });
-    try {
-      const queries = new QueryBuilder(conn.getDb());
-      expect(queries.getGeneratedPathsAmong(['src/order.ts', 'src/user.ts']).size).toBe(0);
-      expect(queries.countGeneratedFiles()).toBe(0);
-      const unreferenced = queries.getUnreferencedNodes(['function'], 50);
-      expect(unreferenced.map((r) => r.node.name)).toContain('profileTest');
-      expect(unreferenced.every((r) => !r.generated)).toBe(true);
-      expect([...queries.getUnresolvedNamesAmong(['missingSink', 'other'])]).toEqual(['missingSink']);
-      expect(queries.getUnresolvedReferencesCount()).toBe(1);
-      const vocab = version >= 7;
-      expect(queries.isNameSegmentVocabEmpty()).toBe(!vocab);
-      expect(queries.getSegmentCoOccurrence([{ segment: 'order', word: 'order' }, { segment: 'state', word: 'state' }], 2, 5).map((r) => r.name))
-        .toEqual(vocab ? expect.arrayContaining(['OrderStateMachine']) : []);
-      expect((queries.getSegmentNameCounts(['order']).get('order') ?? 0) > 0).toBe(vocab);
-      expect(queries.getNamesForSegment('machine', 5)).toEqual(vocab ? expect.arrayContaining(['OrderStateMachine']) : []);
-      expect(queries.getExploreMissDiagnostics('order nothinglikethis').matched).toEqual(['order']);
-    } finally {
-      conn.close();
-    }
-    expect(schemaVersion(copy)).toBe(version);
-  }, 60_000);
 });
 
 describe('the prompt hook fills an empty segment vocabulary under the index lock (#1142, #2913)', () => {

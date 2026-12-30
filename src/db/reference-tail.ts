@@ -85,12 +85,12 @@ export function isModuleKey(key: string): boolean {
  * its member (see
  * `importBindingTail`), so the retry, the navigation retry and the dead-code
  * check look it up by that. idx_unresolved_failed_module_member indexes the
- * expression, and SQLite uses an expression index only for a query that
- * spells the expression exactly so: schema.sql and the v16 migration do.
+ * expression over ref_names, and SQLite uses an expression index only for a
+ * query that spells the expression exactly so: schema.sql and the migrations do.
  */
 export const MEMBER_TAIL_SQL = "substr(reference_name, length(rtrim(reference_name, replace(reference_name, '.', ''))) + 1)";
 
-/** The rows parked under a module: the partial WHERE of the indexes that find them. */
+/** The rows parked under a module: the partial WHERE of the index that finds them. */
 export const MODULE_PARKED_SQL = "status = 'failed' AND name_tail GLOB 'module:*'";
 
 /**

@@ -226,7 +226,7 @@ were found). Confirm it's dynamic by reading the break symbol's body.
 | `scripts/agent-eval/probe-context.mjs <repo> "<task>"` | context output incl. call-paths |
 | `scripts/agent-eval/probe-explore.mjs <repo> "<query>"` | explore output |
 | `scripts/agent-eval/{audit,run-agent,itrun}.sh` | agent A/B (headless + interactive); also the `/agent-eval` skill |
-| `sqlite3 <repo>/.codegraph/codegraph.db` | direct edge/node inspection (provenance, metadata, counts) |
+| `sqlite3 <repo>/.codegraph/codegraph.db` | direct edge/node inspection (provenance, metadata, counts). `edges` and `unresolved_refs` are views kept for reading; writes go through CodeGraph |
 
 Probe scripts use the built `dist/` — run `npm run build` first. Reindex after any
 extraction or resolution change (`rm -rf <repo>/.codegraph && codegraph init`) — the

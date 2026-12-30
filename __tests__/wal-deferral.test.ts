@@ -9,6 +9,7 @@
  * the valve's trigger/dedupe/backpressure logic, and the end-to-end indexAll
  * behavior (identical graph with and without deferral; interval restored).
  */
+import { QueryBuilder } from '../src/db/queries';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -200,11 +201,9 @@ async function seedPendingRefs(cg: CodeGraph): Promise<void> {
     | { id: string; file_path: string }
     | undefined;
   expect(node).toBeDefined();
-  const ins = raw.prepare(
-    "INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language, status) VALUES (?, ?, 'calls', 1, 0, ?, 'typescript', 'pending')"
-  );
-  ins.run(node!.id, 'helper0', node!.file_path);
-  ins.run(node!.id, 'helper1', node!.file_path);
+  new QueryBuilder(raw).insertUnresolvedRefsBatch(['helper0', 'helper1'].map((referenceName) => ({
+    fromNodeId: node!.id, referenceName, referenceKind: 'calls', line: 1, column: 0, filePath: node!.file_path, language: 'typescript',
+  })));
 }
 
 describe('indexAll WAL deferral end-to-end', () => {

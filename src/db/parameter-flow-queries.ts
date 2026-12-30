@@ -8,7 +8,6 @@
 
 import type { Edge, Language, Node, UnresolvedReference } from '../types';
 import type { QueryBuilder } from './queries';
-import { referenceNameTail } from './reference-tail';
 import type { SqliteDatabase, SqliteStatement } from './sqlite-adapter';
 
 /** One call a language's code makes, as the pass reads it. */
@@ -61,33 +60,45 @@ const NODE_OUTLINE = `id, kind, name, qualified_name AS qualifiedName, file_path
 /** What the pass reads as a method. */
 const METHOD_KINDS = `kind IN ('method', 'function')`;
 
-const REACHED_METHODS = `SELECT ${NODE_OUTLINE} FROM (SELECT DISTINCT target FROM edges WHERE kind = 'calls') CROSS JOIN nodes ON id = target
+// The edges-by-kind index gives the targets in the order their edges were written.
+const REACHED_METHODS = `SELECT ${NODE_OUTLINE} FROM (SELECT DISTINCT target FROM edge_rows INDEXED BY idx_edges_kind WHERE kind = 'calls')
+  CROSS JOIN nodes ON num = target
   WHERE ${METHOD_KINDS} AND language = ?`;
 const SCOPES_IN_FILE = `SELECT ${NODE_OUTLINE} FROM nodes WHERE file_path = ? AND kind IN ('class', 'module')`;
 const OUTLINE = `SELECT ${NODE_OUTLINE}, language FROM nodes WHERE id = ?`;
 const METHOD_NAMED = `SELECT 1 FROM nodes INDEXED BY idx_nodes_name WHERE name = ? AND ${METHOD_KINDS} AND language = ? LIMIT 1`;
-const CALL_INTO = `SELECT 1 FROM edges WHERE target = ? AND kind = 'calls' LIMIT 1`;
+const CALL_INTO = `SELECT 1 FROM edge_rows WHERE target = (SELECT num FROM nodes WHERE id = ?) AND kind = 'calls' LIMIT 1`;
 
-const EDGE_COLUMNS = 'id, source, target, line, col, metadata';
-const CALLS_INTO = `SELECT ${EDGE_COLUMNS} FROM edges WHERE target = ? AND kind = 'calls'`;
-const CALLS_OUT_OF = `SELECT ${EDGE_COLUMNS} FROM edges WHERE source = ? AND kind = 'calls'`;
-const CALLS_OF_NAME = `SELECT e.id, e.source, e.target, e.line, e.col, e.metadata FROM nodes n CROSS JOIN edges e ON e.target = n.id
-  WHERE n.name = ? AND e.kind = 'calls'`;
+const EDGE_COLUMNS = 'e.id AS id, s.id AS source, t.id AS target, e.line AS line, e.col AS col, e.metadata AS metadata';
+const CALLS_INTO = `SELECT ${EDGE_COLUMNS}
+  FROM nodes t CROSS JOIN edge_rows e ON e.target = t.num CROSS JOIN nodes s ON s.num = e.source
+  WHERE t.id = ? AND e.kind = 'calls' ORDER BY e.id`;
+const CALLS_OUT_OF = `SELECT ${EDGE_COLUMNS}
+  FROM nodes s CROSS JOIN edge_rows e ON e.source = s.num CROSS JOIN nodes t ON t.num = e.target
+  WHERE s.id = ? AND e.kind = 'calls' ORDER BY e.id`;
+const CALLS_OF_NAME = `SELECT ${EDGE_COLUMNS}
+  FROM nodes t CROSS JOIN edge_rows e ON e.target = t.num CROSS JOIN nodes s ON s.num = e.source
+  WHERE t.name = ? AND e.kind = 'calls' ORDER BY t.num, e.id`;
 
-const FAILED_CALL_COLUMNS = 'SELECT id, from_node_id, line, col, reference_name, file_path, candidates FROM unresolved_refs';
-const FAILED_CALL_SITE = `${FAILED_CALL_COLUMNS} WHERE status = 'failed' AND reference_kind = 'calls' AND language = ?`;
-const FAILED_CALLS_OF_NAME = `${FAILED_CALL_SITE} AND name_tail = ?`;
-const FAILED_CALLS_BY = `${FAILED_CALL_COLUMNS} INDEXED BY idx_unresolved_from_node
-  WHERE from_node_id = ? AND status = 'failed' AND reference_kind = 'calls' AND language = ?`;
+const FAILED_CALL_COLUMNS = 'SELECT r.id AS id, n.id AS from_node_id, r.line, r.col, rn.reference_name AS reference_name, rp.path AS file_path, r.candidates';
+const REF_STRINGS = 'CROSS JOIN ref_names rn ON rn.id = r.name_id CROSS JOIN ref_paths rp ON rp.id = r.file_id';
+const FAILED_CALL = "r.status = 'failed' AND r.reference_kind = 'calls' AND r.language = ?";
+const FAILED_CALL_SITE = `${FAILED_CALL_COLUMNS} FROM unresolved_ref_rows r CROSS JOIN nodes n ON n.num = r.from_node ${REF_STRINGS}
+  WHERE ${FAILED_CALL}`;
+const FAILED_CALLS_OF_NAME = `${FAILED_CALL_SITE} AND r.name_tail = ? ORDER BY r.id`;
+const FAILED_CALLS_BY = `${FAILED_CALL_COLUMNS}
+  FROM nodes n CROSS JOIN unresolved_ref_rows r INDEXED BY idx_unresolved_from_node ON r.from_node = n.num ${REF_STRINGS}
+  WHERE n.id = ? AND ${FAILED_CALL} ORDER BY r.id`;
 
 const FACT_NODES = `SELECT kind, name, qualified_name AS owner, start_line AS line, start_column AS col FROM nodes
   WHERE file_path = ? AND kind IN ('class', 'module', 'variable', 'constant', 'method', 'function')`;
 const FACT_EDGES = `SELECT e.kind, json_extract(e.metadata, '$.refName') AS ref, e.line, e.col, n.qualified_name AS owner
-  FROM nodes n CROSS JOIN edges e ON e.source = n.id
+  FROM nodes n CROSS JOIN edge_rows e ON e.source = n.num
   WHERE n.file_path = ? AND e.kind IN ('calls', 'extends', 'implements') ORDER BY e.id`;
-const FACT_REFS = `SELECT r.reference_kind AS kind, r.reference_name AS ref, r.line, r.col, n.qualified_name AS owner
-  FROM unresolved_refs r LEFT JOIN nodes n ON n.id = r.from_node_id
-  WHERE r.file_path = ? AND r.reference_kind IN ('calls', 'extends', 'implements') ORDER BY r.id`;
+const FACT_REFS = `SELECT r.reference_kind AS kind, rn.reference_name AS ref, r.line, r.col, n.qualified_name AS owner
+  FROM ref_paths rp CROSS JOIN unresolved_ref_rows r ON r.file_id = rp.id CROSS JOIN ref_names rn ON rn.id = r.name_id
+  LEFT JOIN nodes n ON n.num = r.from_node
+  WHERE rp.path = ? AND r.reference_kind IN ('calls', 'extends', 'implements') ORDER BY r.id`;
 
 const NAMES_PER_READ = 500;
 
@@ -213,9 +224,11 @@ export class ParameterFlowQueries {
   getFlowCallSites(language: Language, callers: CallerFiles): CallSiteRow[] {
     if (this.queries.getMetadata(FLOW_MARK_KEY) === null) return [];
     const edges = this.db.prepare(
-      `SELECT ${EDGE_COLUMNS} FROM edges WHERE kind = 'calls' AND metadata LIKE '%"parameterFlow"%'`
+      `SELECT ${EDGE_COLUMNS}
+        FROM edge_rows e CROSS JOIN nodes s ON s.num = e.source CROSS JOIN nodes t ON t.num = e.target
+        WHERE e.kind = 'calls' AND e.metadata LIKE '%"parameterFlow"%' ORDER BY e.id`
     ).all() as CallEdgeRow[];
-    const rows = this.db.prepare(`${FAILED_CALL_SITE} AND candidates = ?`).all(language, FLOW_MARK) as FailedCallRow[];
+    const rows = this.db.prepare(`${FAILED_CALL_SITE} AND r.candidates = ? ORDER BY r.id`).all(language, FLOW_MARK) as FailedCallRow[];
     return [...this.toCallSites(edges, callers), ...rows.map(toFailedCallSite)];
   }
 
@@ -250,17 +263,10 @@ export class ParameterFlowQueries {
    * reference back through resolution.
    */
   replaceEdgesWithFlowMarkedRefs(edgeIds: number[], refs: UnresolvedReference[]): void {
-    const insert = this.db.prepare(
-      `INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, status, name_tail)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?)`
-    );
     if (refs.length === 0) return;
     this.db.transaction(() => {
       this.queries.deleteEdgesByIds(edgeIds);
-      for (const ref of refs) {
-        insert.run(ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column, FLOW_MARK, ref.filePath ?? '', ref.language ?? 'unknown',
-          referenceNameTail(ref.referenceName, ref.referenceKind));
-      }
+      this.queries.insertParkedReferences(refs, FLOW_MARK);
     })();
   }
 

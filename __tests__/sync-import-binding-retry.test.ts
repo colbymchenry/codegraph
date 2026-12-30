@@ -404,7 +404,7 @@ describe('schema v15', () => {
       ['helper', 'calls', 'helper', 4],
     ] as const) {
       queries.insertUnresolvedRef({ fromNodeId: 'f', referenceName, referenceKind, line, column: 0, filePath: 'src/form.ts', language: 'typescript' });
-      db.getDb().prepare("UPDATE unresolved_refs SET status = 'failed', name_tail = ? WHERE line = ?").run(tail, line);
+      db.getDb().prepare("UPDATE unresolved_ref_rows SET status = 'failed', name_tail = ? WHERE line = ?").run(tail, line);
     }
     return queries;
   }

@@ -30,7 +30,8 @@ describe('synthesis metadata JSON boundaries and migration', () => {
   });
 
   const insertRaw = (metadata: string | null, line = 1) => connection.getDb().prepare(
-    "INSERT INTO edges(source, target, kind, metadata, line) VALUES ('a', 'b', 'calls', ?, ?)"
+    `INSERT INTO edge_rows(source, target, kind, metadata, line)
+     SELECT a.num, b.num, 'calls', ?, ? FROM nodes a, nodes b WHERE a.id = 'a' AND b.id = 'b'`
   ).run(metadata, line);
 
   it.each([null, 'broken json {{{', 'null', '[]', '{}', '{"registeredAt":"wiring.ts:1"}'])
@@ -50,7 +51,7 @@ describe('synthesis metadata JSON boundaries and migration', () => {
     expect(queries.hasSynthesizedEdgesTouchingFile('b.ts')).toBe(true);
     const prepare = vi.spyOn(connection.getDb(), 'prepare');
     expect(queries.hasSynthesizedEdgesTouchingFile('wiring.ts')).toBe(true);
-    const sql = prepare.mock.calls.map(([sql]) => sql).find(sql => sql.includes('FROM edges e WHERE'))!;
+    const sql = prepare.mock.calls.map(([sql]) => sql).find(sql => sql.includes('FROM edge_rows e WHERE'))!;
     expect(sql).toBeDefined();
     prepare.mockRestore();
     const plan = connection.getDb().prepare(`EXPLAIN QUERY PLAN ${sql}`).all('wiring.ts:', 'wiring.ts;');
@@ -86,7 +87,8 @@ describe('synthesis metadata JSON boundaries and migration', () => {
       DELETE FROM schema_versions WHERE version >= 10;
       UPDATE nodes SET language = 'go', kind = CASE id WHEN 'a' THEN 'struct' ELSE 'method' END;`);
     insertRaw('broken json {{{');
-    raw.prepare("INSERT INTO edges(source, target, kind, metadata) VALUES ('a', 'b', 'contains', ?)")
+    raw.prepare(`INSERT INTO edge_rows(source, target, kind, metadata)
+      SELECT a.num, b.num, 'contains', ? FROM nodes a, nodes b WHERE a.id = 'a' AND b.id = 'b'`)
       .run('broken containment {{{');
     runMigrations(raw, 9);
     expect(getCurrentVersion(raw)).toBe(CURRENT_SCHEMA_VERSION);
@@ -99,7 +101,7 @@ describe('synthesis metadata JSON boundaries and migration', () => {
   it('replaces the v10 index on open and safely replays the replacement', () => {
     const raw = connection.getDb();
     raw.exec(`DROP INDEX idx_edges_synthesis_site;
-      CREATE INDEX idx_edges_synthesis_site ON edges(json_extract(metadata, '$.registeredAt'))
+      CREATE INDEX idx_edges_synthesis_site ON edge_rows(json_extract(metadata, '$.registeredAt'))
         WHERE json_extract(metadata, '$.synthesizedBy') IS NOT NULL;
       DELETE FROM schema_versions WHERE version >= 11;
       INSERT OR IGNORE INTO schema_versions(version, applied_at, description) VALUES (10, 0, 'legacy fixture');`);

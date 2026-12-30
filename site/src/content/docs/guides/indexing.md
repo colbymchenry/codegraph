@@ -34,6 +34,12 @@ they can run `codegraph index` in the project to rebuild it.
 
 Run `codegraph index` to rebuild. Only a full index picks up the new engine's improvements: `sync` leaves files that didn't change as the older engine read them, and says so when it finishes.
 
+A change to how the index is stored needs no rebuild. An index in an earlier format is converted in place when a command or an agent's CodeGraph server first needs it: the command line shows progress, and an agent is told to ask again shortly. `codegraph index` does not convert: it rebuilds the index from your code. Stopping a command or server while it converts abandons the conversion after the database step in progress; the index stays as it was and is converted the next time it is used. A stop can also wait for the compaction that follows a finished conversion. `codegraph init` on an existing project, the prompt hook, `codegraph ui --read-only` and a read-only server convert nothing.
+
+An index can be impossible to convert for the moment: the disk is too full, the conversion fails, or another CodeGraph process is using the index. Commands that only read it, such as `query`, `callers`, `explore`, `status` and `ui`, still answer from it and print one line saying why it was not upgraded. An agent's server answers from it too, without watching or syncing, says why once in each session, and returns to normal by itself once the index is converted; during the first conversion it answers that the index is being upgraded; while a failed one is tried again it goes on answering. `sync` stops with the reason, also with `--quiet`. A failed or interrupted conversion leaves an index made by the previous release exactly as it was; an older index may be left partly upgraded, and `codegraph index` rebuilds it.
+
+An older CodeGraph can still read a converted index but cannot update it; its error names a `no such function` that tells you to update or run `codegraph index`.
+
 ## Stay fresh automatically
 
 **You don't need to run `codegraph sync` by hand during an agent session.** When your agent (Claude Code, Cursor, Codex, opencode, Hermes, Gemini, Antigravity, Kiro, GitHub Copilot, IBM Bob, Factory Droid, Windsurf, Qwen Code, DeepSeek Harness, Grok Build, Kimi Code, Qoder CLI, Pi) launches `codegraph serve --mcp`, three layers cooperate to keep the index in step with your code — and to never give the agent a quiet wrong answer in the small window between an edit and the next sync.

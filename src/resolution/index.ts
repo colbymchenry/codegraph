@@ -73,7 +73,7 @@ import { createHash } from 'crypto';
 import { aliasConfigFields, loadProjectAliases, type AliasMap } from './path-aliases';
 import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
-import { logDebug } from '../errors';
+import { logDebug, logWarn } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
 import { lexicalPathWithinRoot, safeJsonParse } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
@@ -3440,7 +3440,7 @@ export class ReferenceResolver {
       } catch { /* keep the indexes; inserts just pay the per-row maintenance */ }
     }
     // Same gate for the ref-index window: the loop's deletes stop maintaining
-    // the five sync-path unresolved_refs indexes, and the end-of-loop rebuild
+    // the four sync-path reference indexes, and the end-of-loop rebuild
     // is near-free (only failed refs survive the loop).
     let bulkRefsActive = false;
     if (parallel?.refIndexLoad && startBeforeFirstBatch) {
@@ -3723,11 +3723,14 @@ export class ReferenceResolver {
     let deferredBuilt = !bulkEdgesActive || !parallel?.bulkEdgeLoad?.deferred;
     const buildDeferredIndexes = (): void => {
       if (deferredBuilt) return;
-      deferredBuilt = true;
       const tDeferred = Date.now();
       try {
         parallel!.bulkEdgeLoad!.deferred!();
-      } catch { /* healed by schema.sql on the next open, like a crash in the window */ }
+        deferredBuilt = true;
+      } catch (error) {
+        // Tried again after synthesis; failing that, the next open builds it.
+        logWarn('Could not build a deferred index', { error: String(error) });
+      }
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] deferred-edge-index: ${Date.now() - tDeferred}ms`);
     };
 

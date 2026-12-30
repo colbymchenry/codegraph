@@ -320,7 +320,7 @@ describe('sync links a route to the module it lazily loads', () => {
     expect(refs).toHaveLength(8);
     for (const ref of refs) {
       const legacy = ref.name.slice(Math.max(ref.name.lastIndexOf('.'), ref.name.lastIndexOf(':')) + 1);
-      db.getDb().prepare('UPDATE unresolved_refs SET name_tail = ? WHERE id = ?').run(legacy, ref.id);
+      db.getDb().prepare('UPDATE unresolved_ref_rows SET name_tail = ? WHERE id = ?').run(legacy, ref.id);
     }
     db.getDb().exec(`DELETE FROM schema_versions WHERE version >= 14;
       INSERT OR IGNORE INTO schema_versions(version, applied_at, description) VALUES (13, 0, 'legacy fixture');`);
@@ -398,7 +398,7 @@ describe('schema v14', () => {
       ['Team', 'calls', 'failed', 'Team'],
     ] as const) {
       queries.insertUnresolvedRef({ fromNodeId: 'r', referenceName, referenceKind, line: 1, column: 0, filePath: 'src/router.tsx', language: 'tsx' });
-      db.getDb().prepare('UPDATE unresolved_refs SET status = ?, name_tail = ? WHERE reference_name = ?').run(status, tail, referenceName);
+      db.getDb().prepare('UPDATE unresolved_ref_rows SET status = ?, name_tail = ? WHERE name_id = (SELECT id FROM ref_names WHERE reference_name = ?)').run(status, tail, referenceName);
     }
     return queries;
   }

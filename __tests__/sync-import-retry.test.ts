@@ -410,7 +410,7 @@ describe('schema v12', () => {
       ['lists::map/2', 'calls', 'map'],
     ] as const) {
       queries.insertUnresolvedRef({ fromNodeId: 'a', referenceName, referenceKind, line: 1, column: 0, filePath: 'lib/a.dart', language: 'dart' });
-      db.getDb().prepare("UPDATE unresolved_refs SET status = 'failed', name_tail = ? WHERE reference_name = ?").run(tail, referenceName);
+      db.getDb().prepare("UPDATE unresolved_ref_rows SET status = 'failed', name_tail = ? WHERE name_id = (SELECT id FROM ref_names WHERE reference_name = ?)").run(tail, referenceName);
     }
     return queries;
   }

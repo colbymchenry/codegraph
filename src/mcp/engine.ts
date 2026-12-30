@@ -14,11 +14,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type CodeGraph from '../index';
-import { resolveServerRoot } from '../directory';
-import { ToolHandler } from './tools';
+import { getCodeGraphDir, resolveServerRoot } from '../directory';
+import { ToolHandler, type OpenFailure } from './tools';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
-import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
-import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
+import { isDatabaseOpenFailure } from '../db/open-error';
 import {
   RebuildInProgressError,
   assertNoRebuild,
@@ -32,6 +31,8 @@ import {
 } from './writer-lock';
 import { QueryPool, resolvePoolSize } from './query-pool';
 import { endFreshnessMeasurement, endFreshnessMeasurements, isMeasuringFreshness } from './index-freshness';
+import { conversionWorkersStarted, isUpgrading, notUpgradedBecause, upgradeInBackground } from '../db/conversion';
+import { IndexConversionError, IndexUpgradingError } from '../errors';
 import { acquireProject, ProjectLease } from './project-lifecycle';
 
 // Lazy-load the heavy CodeGraph chain (sqlite + query/graph/context layers) OFF
@@ -52,8 +53,9 @@ const RETRY_SUBSCAN_TTL_MS = 5_000;
  * index that exists but SQLite could not open, or no node:sqlite at all, or
  * one another process is building right now.
  */
-function reportableOpenFailure(err: unknown): WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null {
-  return err instanceof WslSharedIndexError || err instanceof RebuildInProgressError || isDatabaseOpenFailure(err) ? err : null;
+function reportableOpenFailure(err: unknown): OpenFailure | null {
+  return err instanceof WslSharedIndexError || err instanceof RebuildInProgressError ||
+    err instanceof IndexUpgradingError || err instanceof IndexConversionError || isDatabaseOpenFailure(err) ? err : null;
 }
 
 export interface MCPEngineOptions {
@@ -156,6 +158,8 @@ export class MCPEngine {
   private catchingUp: Promise<void> | null = null;
   private opts: Required<Omit<MCPEngineOptions, 'writerLockRoot' | 'queryPoolDefaultMax' | 'onWorkBegins' | 'rebuildHandover'>> & Pick<MCPEngineOptions, 'queryPoolDefaultMax' | 'rebuildHandover'>;
   private closed = false;
+  /** Aborted by {@link stop}: gives up the conversions this engine started. */
+  private readonly stopped = new AbortController();
   /** Looks for a `codegraph index` rebuild of the project; see {@link MCPEngineOptions.rebuildHandover}. */
   private rebuildMonitor: NodeJS.Timeout | null = null;
   /** Set from the moment this engine steps aside for a rebuild until it is back. */
@@ -211,13 +215,15 @@ export class MCPEngine {
   private makeToolHandler(): ToolHandler {
     const handler = new ToolHandler(null);
     handler.setProjectLifecycle({
+      readOnly: this.opts.readOnly,
+      signal: this.stopped.signal,
       open: (root, open) => {
         // Explicit projects and read-only fallbacks also hold SQLite handles.
         // Fence them before opening, just like the default daemon project.
         assertNoRebuild(root);
         if (this.opts.readOnly) return loadCodeGraph().openSync(root, { readOnly: true });
         if (!this.opts.watch) return open();
-        const lease = acquireProject(root, open, this.watchOptions());
+        const lease = acquireProject(root, open, this.watchOptions(), this.stopped.signal);
         this.explicitProjects.set(lease.cg, lease);
         return lease.cg;
       },
@@ -284,7 +290,7 @@ export class MCPEngine {
 
   /** Whether a catch-up or a sync is running, which {@link stop} would wait for. */
   isSyncing(): boolean {
-    if (this.catchingUp || this.cg?.isIndexing()) return true;
+    if (this.catchingUp || this.cg?.isIndexing() || isUpgrading()) return true;
     return [...this.explicitProjects.keys()].some((cg) => cg.isIndexing());
   }
 
@@ -300,6 +306,7 @@ export class MCPEngine {
    */
   getToolHandler(): ToolHandler {
     this.checkForRebuild();
+    this.checkNotUpgraded();
     return this.toolHandler;
   }
 
@@ -393,9 +400,12 @@ export class MCPEngine {
       }
       this.openAfterRebuild = null;
       assertNoRebuild(resolvedRoot);
+      const notUpgraded = this.notUpgradedBecause(resolvedRoot, searchFrom);
+      if (notUpgraded !== null) return this.openAsItIs(resolvedRoot, notUpgraded);
       // Indexes an interrupted bulk load dropped are rebuilt off this thread
       // (#1887); the catch-up and tool calls wait for them.
       this.cg = loadCodeGraph().openSync(resolvedRoot, { readOnly: this.opts.readOnly, deferIndexRecovery: true });
+      this.cg.abandonUpgradesOn(this.stopped.signal);
       this.projectPath = resolvedRoot;
       this.toolHandler.setDefaultCodeGraph(this.cg);
       this.startWatching();
@@ -446,8 +456,11 @@ export class MCPEngine {
     const poolDown = this.queryPool ? this.queryPool.destroy() : Promise.resolve();
     this.queryPool = null;
     const measurementsDown = endFreshnessMeasurements();
+    // Before closeAll: a project still catching up may be waiting for another process's converter.
+    this.stopped.abort();
     const drained = this.toolHandler.closeAll();
-    this.stopPromise = Promise.all([drained, poolDown, measurementsDown, steppedAside]).then(async () => {
+    const conversionUp = conversionWorkersStarted();
+    this.stopPromise = Promise.all([drained, poolDown, measurementsDown, steppedAside, conversionUp]).then(async () => {
       if (this.initPromise) await this.initPromise;
       if (this.defaultLease) {
         await this.defaultLease.release();
@@ -801,6 +814,63 @@ export class MCPEngine {
     };
   }
 
+  /**
+   * An index of the last release is converted off this thread before the
+   * project opens. Until then this throws what tool calls are to answer, and
+   * the project is opened as soon as the conversion is over. Returns why it
+   * cannot be converted now, for it to be opened as it is; null when it is
+   * converted. A read-only engine converts nothing.
+   */
+  private notUpgradedBecause(root: string, searchFrom: string): string | null {
+    const dbPath = path.join(getCodeGraphDir(root), 'codegraph.db');
+    try {
+      return notUpgradedBecause(dbPath, { readOnly: this.opts.readOnly, signal: this.stopped.signal });
+    } catch (err) {
+      if (err instanceof IndexUpgradingError && !this.opts.readOnly) {
+        // A stopped engine opens nothing, so one it gave up is not retried.
+        void upgradeInBackground(dbPath, this.stopped.signal)
+          .then(() => this.retryInitializeSync(searchFrom))
+          // Nothing above catches it: a folder can go under the search.
+          .catch((failed) => {
+            process.stderr.write(`[CodeGraph MCP] Failed to open ${root} after upgrading its index: ${failed instanceof Error ? failed.message : String(failed)}\n`);
+          });
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Answer from an index that cannot be converted now: read-only and as it is,
+   * with no watcher, no sync and no query pool. {@link checkNotUpgraded} looks
+   * again on each call.
+   */
+  private openAsItIs(root: string, why: string): void {
+    const opened = loadCodeGraph().openSync(root, { readOnly: true, readOldLayout: true });
+    if (this.closed || (this.handover && this.handover.phase !== 'returning')) { opened.close(); return; }
+    process.stderr.write(`[CodeGraph MCP] Answering from the index as it is. ${why}\n`);
+    this.cg = opened;
+    this.projectPath = root;
+    this.toolHandler.setDefaultCodeGraph(opened, why);
+  }
+
+  /**
+   * A default project served as it is is opened the usual way once its index is
+   * converted; until then it goes on answering, a later attempt included.
+   */
+  private checkNotUpgraded(): void {
+    const cg = this.cg;
+    const handler = this.toolHandler;
+    if (!cg || this.closed || this.handover) return;
+    if (handler.notUpgradedReason(cg) === undefined || handler.isReading(cg)) return;
+    const root = cg.getProjectRoot();
+    if (handler.stillAsItIs(cg, root)) return;
+    handler.dropDefaultCodeGraph();
+    cg.close();
+    this.cg = null;
+    this.lastRetrySubScanAt = 0;
+    this.retryInitializeSync(this.searchedFrom ?? root);
+  }
+
   private noteSearchedFrom(searchFrom: string): void {
     this.searchedFrom = searchFrom;
     this.toolHandler.setDefaultProjectHint(searchFrom);
@@ -846,11 +916,14 @@ export class MCPEngine {
     try {
       this.openAfterRebuild = null;
       assertNoRebuild(resolvedRoot);
+      const notUpgraded = this.notUpgradedBecause(resolvedRoot, searchFrom);
+      if (notUpgraded !== null) return this.openAsItIs(resolvedRoot, notUpgraded);
       const opened = await loadCodeGraph().open(resolvedRoot, { readOnly: this.opts.readOnly });
       // Stepping aside for a rebuild that started while this opened: close it
       // here, since the step aside closes only what it finds open.
       if (this.closed || (this.handover && this.handover.phase !== 'returning')) { opened.close(); return; }
       this.cg = opened;
+      opened.abandonUpgradesOn(this.stopped.signal);
       this.toolHandler.setDefaultCodeGraph(this.cg);
       this.startWatching();
       this.catchUpSync();
@@ -902,7 +975,7 @@ export class MCPEngine {
     if (this.opts.readOnly || !this.cg || this.watcherStarted || !this.opts.watch) return;
 
     const opened = this.cg;
-    this.defaultLease = acquireProject(opened.getProjectRoot(), () => opened, this.watchOptions());
+    this.defaultLease = acquireProject(opened.getProjectRoot(), () => opened, this.watchOptions(), this.stopped.signal);
     this.cg = this.defaultLease.cg;
     if (this.cg !== opened) opened.close();
     this.toolHandler.setDefaultCodeGraph(this.cg);

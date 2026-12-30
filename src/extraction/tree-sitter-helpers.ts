@@ -14,13 +14,6 @@ import { NodeKind } from '../types';
  *
  * Uses a 32-character (128-bit) hash to avoid collisions when indexing
  * large codebases with many files containing similar symbols.
- *
- * The id begins with the node's kind, and the kind of a node is never
- * changed after its id is made. A walk leaves unread the edges to the kinds
- * it does not keep by that (QueryBuilder.getOutgoingEdgesToKinds), and
- * `__tests__/node-id-kind.test.ts` holds every extractor to it. A bridge
- * that makes an id of its own (`expo-module:…`) must not begin it with a
- * kind's name unless the node is of that kind: the same test holds it to that.
  */
 export function generateNodeId(
   filePath: string,

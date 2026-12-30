@@ -17,11 +17,11 @@ import { DOMINANT_FILE_SQL } from '../src/db/queries';
 
 /** sqlite_stat1 after a sampled ANALYZE of this repo's own index. */
 const SAMPLED_STATS: Array<[string, string, string]> = [
-  ['edges', 'idx_edges_identity', '103526 9 2 2 1 1'],
-  ['edges', 'idx_edges_kind', '103526 12941'],
-  ['edges', 'idx_edges_provenance', '103526 51763'],
-  ['edges', 'idx_edges_source_kind', '103526 9 6'],
-  ['edges', 'idx_edges_target_kind', '103526 4 3'],
+  ['edge_rows', 'idx_edges_identity', '103526 9 2 2 1 1'],
+  ['edge_rows', 'idx_edges_kind', '103526 12941'],
+  ['edge_rows', 'idx_edges_provenance', '103526 51763'],
+  ['edge_rows', 'idx_edges_source_kind', '103526 9 6'],
+  ['edge_rows', 'idx_edges_target_kind', '103526 4 3'],
   ['nodes', 'idx_nodes_file_line', '30684 26 1'],
   ['nodes', 'idx_nodes_file_path', '30684 6'],
   ['nodes', 'idx_nodes_kind', '30684 1535 6 1 1'],
@@ -51,7 +51,7 @@ describe('dominant file query plan (#2571)', () => {
 
     const db = (cg as any).db.db;
     db.exec('ANALYZE');
-    db.exec("DELETE FROM sqlite_stat1 WHERE tbl IN ('nodes', 'edges')");
+    db.exec("DELETE FROM sqlite_stat1 WHERE tbl IN ('nodes', 'edge_rows')");
     const insert = db.prepare('INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?, ?, ?)');
     for (const row of SAMPLED_STATS) insert.run(...row);
     db.exec('ANALYZE sqlite_schema'); // reload the planted statistics

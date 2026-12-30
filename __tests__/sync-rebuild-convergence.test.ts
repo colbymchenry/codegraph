@@ -207,8 +207,8 @@ describe('Incremental sync converges to a full rebuild (CG-33)', INDEXING_TIMEOU
         .get() as { source: string; target: string; kind: string };
       db.exec(
         `CREATE TRIGGER interrupt_pct_requeue
-         BEFORE INSERT ON unresolved_refs
-         WHEN NEW.reference_name = 'pct'
+         BEFORE INSERT ON unresolved_ref_rows
+         WHEN NEW.name_id = (SELECT id FROM ref_names WHERE reference_name = 'pct')
          BEGIN
            SELECT RAISE(ABORT, 'forced rebind interruption');
          END;`
@@ -368,15 +368,15 @@ describe('Incremental sync converges to a full rebuild (CG-33)', INDEXING_TIMEOU
       // 1. Strip the stamp off the real edge, leaving the rest of its metadata
       //    intact — the shape an index built before the stamp existed has.
       db.prepare(
-        `UPDATE edges SET metadata = json_remove(metadata, '$.refName')
-         WHERE target = ? AND kind = 'calls'`
+        `UPDATE edge_rows SET metadata = json_remove(metadata, '$.refName')
+         WHERE target = (SELECT num FROM nodes WHERE id = ?) AND kind = 'calls'`
       ).run(pct.id);
 
       // 2. A synthesized edge that DOES carry a stamp, so only the provenance
       //    rule can save it.
       db.prepare(
-        `INSERT INTO edges (source, target, kind, metadata, line, col, provenance)
-         VALUES (?, ?, 'calls', ?, 1, 0, 'heuristic')`
+        `INSERT INTO edge_rows (source, target, kind, metadata, line, col, provenance)
+         VALUES ((SELECT num FROM nodes WHERE id = ?), (SELECT num FROM nodes WHERE id = ?), 'calls', ?, 1, 0, 'heuristic')`
       ).run(other.id, pct.id, JSON.stringify({ refName: 'pct', synthesizedBy: 'cg35-test' }));
 
       return {
@@ -712,7 +712,7 @@ export function onPing(): void {}
     const ordinary = readEdges(false).filter(e => e.provenance !== 'heuristic');
     const { db } = createDatabase(path.join(dir, '.codegraph', 'codegraph.db'));
     try {
-      db.exec(`CREATE TRIGGER fail_synthesis BEFORE INSERT ON edges
+      db.exec(`CREATE TRIGGER fail_synthesis BEFORE INSERT ON edge_rows
         WHEN NEW.provenance = 'heuristic' BEGIN SELECT RAISE(FAIL, 'publish failed'); END`);
       write('wiring.ts', wiring + '// changed registration file\n');
       await expect(cg.sync({ paths: ['wiring.ts'] })).rejects.toThrow('publish failed');
@@ -803,7 +803,7 @@ export function onPing(): void {}
         INSERT OR IGNORE INTO schema_versions(version, applied_at, description) VALUES (9, 0, 'legacy fixture');
         DROP TABLE synthesis_inputs;
         DROP INDEX idx_edges_synthesis_site;
-        UPDATE edges SET provenance = NULL, metadata = NULL
+        UPDATE edge_rows SET provenance = NULL, metadata = NULL
           WHERE json_extract(metadata, '$.synthesizedBy') = 'go-method-contains'`);
     } finally { db.close(); }
     cg = CodeGraph.openSync(dir);

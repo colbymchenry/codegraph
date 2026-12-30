@@ -102,12 +102,15 @@ describe('opening an index with a pending migration from several processes (#298
         INSERT OR IGNORE INTO schema_versions (version, applied_at, description) VALUES (15, 0, 'fixture');`);
       if (refs > 0) {
         // Enough rows that building the index takes a while, so openers overlap.
-        db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${refs})
-          INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language, status, name_tail)
-          SELECT 'n' || (i % 500), 'store.get' || i, 'calls', i % 900, 1, 'src/f' || (i % 300) || '.ts', 'typescript',
+        const rows = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${refs}),
+          r AS (SELECT i, 'store.get' || i AS name, 'src/f' || (i % 300) || '.ts' AS path FROM n)`;
+        db.exec(`${rows} INSERT OR IGNORE INTO ref_names (reference_name) SELECT name FROM r`);
+        db.exec(`${rows} INSERT OR IGNORE INTO ref_paths (path) SELECT path FROM r`);
+        db.exec(`${rows} INSERT INTO unresolved_ref_rows (from_node, name_id, reference_kind, line, col, file_id, language, status, name_tail)
+          SELECT i % 500, ref_names.id, 'calls', i % 900, 1, ref_paths.id, 'typescript',
             CASE WHEN i % 3 = 0 THEN 'failed' ELSE 'pending' END,
             CASE WHEN i % 3 = 0 THEN 'module:./m' || (i % 50) ELSE 'get' || i END
-          FROM n`);
+          FROM r CROSS JOIN ref_names ON ref_names.reference_name = r.name CROSS JOIN ref_paths ON ref_paths.path = r.path`);
       }
     } finally {
       db.close();
@@ -168,8 +171,9 @@ describe('opening an index with a pending migration from several processes (#298
     }
     await says(migrating, 'COMMITTED');
     expect(waited).toBeGreaterThanOrEqual(500);
-    // Recorded once, by the other process, and not run again here: its index was never built.
-    expect(state()).toEqual({ version: CURRENT_SCHEMA_VERSION, v16Records: 1, index: false });
+    // Recorded once, by the other process: applying it again here would have failed
+    // the open on the recorded version. Version 18 creates the index that was never built.
+    expect(state()).toEqual({ version: CURRENT_SCHEMA_VERSION, v16Records: 1, index: true });
   }, 60_000);
 
   it('opens in every one of three processes that start at the same moment', async () => {
