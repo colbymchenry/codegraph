@@ -9330,7 +9330,7 @@ describe('Nested non-submodule git repos', () => {
   });
 
   it.each(['filesystem', 'untracked', 'tracked'])(
-    'keeps Java packages named build while excluding build output (%s, #1642)',
+    'keeps JVM packages named like output while excluding build output (%s, #1642)',
     async (mode) => {
       const sources = ['', 'module/'].flatMap((prefix) => ['main', 'test'].flatMap((sourceSet) => [
         `${prefix}src/${sourceSet}/java/com/acme/build/RealtimePlusService.java`,
@@ -9339,6 +9339,12 @@ describe('Nested non-submodule git repos', () => {
         `${prefix}src/androidTest/java/com/acme/build/DeviceProbe.java`,
         `${prefix}src/main/kotlin/com/acme/build/KotlinProbe.kt`,
         `${prefix}src/test/scala/com/acme/build/ScalaProbe.scala`,
+        ...['coverage', 'dist', 'obj', 'out', 'target', 'vendor'].flatMap((name) => [
+          `${prefix}src/main/java/com/acme/${name}/JavaPackage.java`,
+          `${prefix}src/main/java/com/acme/build/${name}/nested/NestedPackage.java`,
+          `${prefix}src/main/kotlin/com/acme/${name}/KotlinPackage.kt`,
+          `${prefix}src/test/scala/com/acme/${name}/ScalaPackage.scala`,
+        ]),
       ]));
       const ignored = [
         'build/generated/Generated.java',
@@ -9348,12 +9354,11 @@ describe('Nested non-submodule git repos', () => {
         'src/main/resources/build/Generated.java',
         'node_modules/pkg/src/main/java/com/build/Generated.java',
         'target/src/test/java/com/build/Generated.java',
+        'vendor/lib/src/main/java/com/vendor/Dependency.java',
+        'src/main/resources/vendor/Dependency.java',
+        'src/main/webapp/dist/Generated.java',
         ...['src/main/java/com/build/', 'module/src/test/java/build/'].flatMap((prefix) => [
           `${prefix}node_modules/pkg/a.js`,
-          `${prefix}target/A.java`,
-          `${prefix}target/build/A.java`,
-          `${prefix}dist/A.java`,
-          `${prefix}vendor/A.java`,
           `${prefix}cmake-build-debug/A.java`,
           `${prefix}res/layout/A.xml`,
         ]),
@@ -9410,7 +9415,7 @@ describe('Nested non-submodule git repos', () => {
   it('retrieves and syncs indexed Java packages named build (#1642)', async () => {
     const { ToolHandler } = await import('../src/mcp/tools');
     const sourceFile = 'src/main/java/com/ctrip/panda/es/build/RealtimePlusService.java';
-    const ignoredFile = 'src/main/java/com/ctrip/panda/es/build/target/Generated.java';
+    const ignoredFile = 'target/generated-sources/Generated.java';
     for (const rel of [sourceFile, ignoredFile]) {
       fs.mkdirSync(path.dirname(path.join(tempDir, rel)), { recursive: true });
     }

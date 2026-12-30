@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Java, Kotlin and Scala packages named `coverage`, `dist`, `obj`, `out`, `target` or `vendor` are now indexed, as packages named `build` already were; before, Spring's `org.springframework.aop.target`, for example, was left out as build output.
 - ColdFusion caller searches now find functions used inside a query nested in another query’s SQL string.
 - ColdFusion callers now include calls inside SQL string interpolations and dynamic tag names.
 - CodeGraph now finds calls in Ruby heredocs when a literal `#` separates two interpolations.
