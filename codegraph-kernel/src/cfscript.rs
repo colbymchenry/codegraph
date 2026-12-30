@@ -385,9 +385,11 @@ struct Extra {
     is_static: Option<bool>,
 }
 
-/// The expression ranges inside an opaque CFML query or tag-name token.
-pub(crate) fn interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(text: &[T]) -> impl Iterator<Item = Range<usize>> + '_ {
-    scan_interpolation_ranges(text, None, None, false, None).into_iter().map(|(range, _)| range)
+/// Recovered tag names need the same balanced groups as queries, so
+/// #wrap(#inner()#)# stays one expression. Opaque names keep the flat scan.
+pub(crate) fn interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(text: &[T], tag_starts: Option<&[usize]>) -> impl Iterator<Item = Range<usize>> {
+    let mut comments = Vec::new();
+    scan_interpolation_ranges(text, tag_starts.is_some().then_some(&mut comments), None, false, None, tag_starts).into_iter().map(|(range, _)| range)
 }
 
 /// The grammar pairs hashes and quotes even in comments. Shield these
@@ -401,7 +403,7 @@ fn mask_query_comment_hashes(source: &str) -> Cow<'_, str> {
     {
         return Cow::Borrowed(source);
     }
-    let delimiters = scan_interpolation_ranges(source.as_bytes(), None, Some(source), false, None);
+    let delimiters = scan_interpolation_ranges(source.as_bytes(), None, Some(source), false, None, None);
     if delimiters.is_empty() {
         return Cow::Borrowed(source);
     }
@@ -425,6 +427,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     script_source: Option<&str>,
     split_first: bool,
     split_at: Option<&HashSet<usize>>,
+    tag_starts: Option<&[usize]>,
 ) -> Vec<(Range<usize>, bool)> {
     static QUERY_START: OnceLock<Regex> = OnceLock::new();
     let mut query_quote = None;
@@ -455,10 +458,32 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     let mut incomplete = false;
     let mut comment_depth = 0;
     let mut comment_start = 0;
+    let mut tag = 0;
     while let Some(&ch) = text.get(cursor) {
         let at = cursor;
         cursor += 1;
         let context = contexts.last().copied();
+        if let Some(starts) = tag_starts.filter(|_| comment_depth == 0) {
+            if context.is_none() && (ch != hash || text.get(cursor) == Some(&hash)) {
+                break;
+            }
+            // Arbitrary text can precede the next CF tag. Stop only if
+            // the scanner sees its opening angle outside strings/comments.
+            if context == Some(hash) && ch == T::from(b'<') {
+                while starts.get(tag).is_some_and(|&pos| pos < at) {
+                    tag += 1;
+                }
+                if starts.get(tag) == Some(&at) {
+                    break;
+                }
+            }
+            if context == Some(hash) && ch == T::from(b'>') {
+                let next = text[cursor..].iter().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                if next == Some(T::from(b'<')) {
+                    break;
+                }
+            }
+        }
         let script = script_source.is_some() && query_quote.is_none() && context.is_none();
         let member = after_dot;
         if script && comment_depth == 0 && !text[at..].starts_with(&b"<!---".map(T::from))
@@ -622,7 +647,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
         // unmatched outer opener in one rescan, never once per broken group.
         if let Some(comments) = query_comments {
             comments.clear();
-            return scan_interpolation_ranges(text, Some(comments), None, split_first, Some(&unjoined));
+            return scan_interpolation_ranges(text, Some(comments), None, split_first, Some(&unjoined), tag_starts);
         }
     }
     // An unterminated comment can run into the next method. Commit
@@ -1815,7 +1840,7 @@ impl<'t> Walker<'t> {
         let offset = input.start;
         let text = &self.src[input];
         let mut comments = Vec::new();
-        let ranges = scan_interpolation_ranges(text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None);
+        let ranges = scan_interpolation_ranges(text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None, None);
         let mut comments = comments.into_iter().peekable();
         for (range, joined) in ranges {
             // CFML comments are statements in the grammar. Blank them inside
