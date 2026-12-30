@@ -44,7 +44,7 @@ import { adoptProjectScans, readProjectScans, type ProjectScans } from './projec
 import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
-import { pythonSelfCallReaches } from './name-matcher';
+import { matchRubySuper, pythonSelfCallReaches } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -2263,6 +2263,10 @@ export class ReferenceResolver {
     // strategy ran, and PHP gives each one exactly one meaning; resolve it first.
     const phpQualified = resolvePhpQualifiedClassRef(ref, this.context);
     if (phpQualified !== undefined) return this.gateLanguage(phpQualified, ref);
+
+    if (ref.language === 'ruby' && ref.referenceKind === 'calls' && ref.referenceName === 'super') {
+      return this.gateLanguage(matchRubySuper(ref, this.context), ref);
+    }
 
     // A Ruby constant written with its namespace (`Billing::ChargeCard`,
     // `::Foo`) and a call on one (`Billing::ChargeCard.call`) are what Ruby's
