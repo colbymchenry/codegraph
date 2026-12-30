@@ -28,9 +28,9 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
    Its continuation state restores the innermost count when the parser returns
    to that string.
 
-6. Stop a single-line extended regex whose body begins with a slash at the first unescaped /#.
-   Otherwise the two opening slashes also begin a line comment that can take everything
-   after the closing delimiter, even a carriage return. CodeGraph's own change.
+6. Stop a single-line extended regex at the first unescaped /#. A longer
+   match can hide a later declaration on the line. When the pattern starts
+   with a slash, a line comment also competes for the token. CodeGraph's own change.
 
 7. Scan single-line regex literals with two or more opening hashes as one token.
    A shorter run after a slash stays in the pattern. The external scanner can emit
@@ -271,7 +271,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
          {
            "type": "PATTERN",
 -          "value": "\\/((\\/[^#])|[^\\n])+\\/#"
-+          "value": "\\/([^/\\n]((\\/[^#])|[^\\n])*\\/|\\/+(([^/#\\\\\\n]|\\\\[^\\n])([^/\\\\\\n]|\\\\[^\\n])*\\/+)+|\\/\\/+)#"
++          "value": "\\/(([^/\\\\\\n]|\\\\[^\\n]|\\/+([^/#\\\\\\n]|\\\\[^\\n]))+\\/+|\\/\\/+)#"
          }
        ]
      },

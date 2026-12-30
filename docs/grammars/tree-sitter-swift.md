@@ -15,8 +15,8 @@ existing token as external. Both the kernel and wasm use the resulting
 
 | file | upstream sha256 | patched sha256 |
 |---|---|---|
-| `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | `7dfb4641179302c2f1781d476460fce8c6226730cfb22e430944a8c7c693e3dd` |
-| `src/grammar.json` (not vendored) | `d53a541b8aab32c84138a1be8360a9ad2f6e6a6823a79e69c7cc8b957ebbcdb1` | `436aba12abc5a92c5377615c5b1a7b45973fddf80342101a65f44a7878b8a08b` |
+| `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | `9d1330ef718c7c6d1ca6fbf0699a25c0bd4612c9642e15d644fd2a539f1bbc07` |
+| `src/grammar.json` (not vendored) | `d53a541b8aab32c84138a1be8360a9ad2f6e6a6823a79e69c7cc8b957ebbcdb1` | `f84f3f3912978b64ba11190ca598e9a4a4cbda6dbf788428e36f3c97d91fdeb0` |
 | `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `e2c5280807dd54a019c01fddef3c575344a4c15befa5e629abd96ee758294c83` |
 
 (sha256 of the files as the tarball ships them, LF line endings. The
@@ -114,25 +114,23 @@ line end and `/#`, which is taken with CRLF and refused with LF). The other
 pattern renumbers nearly every lexer state: its `parser.c` and wasm add 116,462
 bytes to the repository as a push sends them, against 34,688.
 
-**An extended regex whose pattern starts with a slash** (CodeGraph's).
-After the `#` of `#// a/#`, both the regex and a line comment start with
-`//`. The lexer accepted the regex at `/#` but could still accept a longer
-comment. A carriage return alone was enough, as was a space or a semicolon
-before more code. The comment took the rest of the line and the next method
-could disappear. Giving the entire regex token higher priority generated
-the same lexer because the pattern could itself keep reading past `/#`.
+**Single-line regex literals with one hash** (CodeGraph's). The lexer
+could read `#/v/#; let visible = #/abc/#` as one literal. Both closing
+delimiters matched, so the longer token won and the second field disappeared
+from an error-free tree. A later `/#` inside a string or comment could
+also extend the token. When a pattern starts with a slash, as in `#// a/#`,
+the opening `//` after the hash also starts a possible line comment. That
+comment used to win if anything followed the literal, even a carriage return.
 
-The first alternative in `_extended_regex_literal` keeps the previous rule
-when the pattern starts with anything other than a slash. The second takes
-a run of slashes followed by groups of text and more slashes. Each group
-consumes a backslash together with the next character. An odd number of
-backslashes before `/#` therefore escapes the slash, and an even number
-leaves it to close the literal. A group cannot start with `#`, so the
-first unescaped `/#` ends the token. In `#//x\/#; let ghost = 18/#` the
-apparent declaration is part of the pattern. The third alternative accepts
-a pattern made entirely of slashes, such as `#///#`. Each pattern still
-needs at least one character. A real `//` after the literal still starts
-a comment.
+The body in `_extended_regex_literal` now consumes ordinary characters,
+a backslash paired with the next character, or a run of slashes followed
+by an ordinary character other than `#` or by an escaped character. This
+leaves the first unescaped `/#` for the closing delimiter. In `#/a//#`,
+the last slash closes the literal and the preceding slash belongs to
+the pattern. In `#/a\/#; let ghost = 18/#`, the first slash before a hash
+is escaped, so the apparent declaration stays inside the pattern. A pair
+of backslashes leaves the next slash free to close the literal. A separate
+alternative keeps all-slash patterns such as `#///#` nonempty.
 
 **Single-line regex literals with multiple hashes** (CodeGraph's).
 In `##//x/#; let ghost = 0/##`, the first `/#` is pattern text. Recovering
@@ -145,8 +143,8 @@ of the input if no delimiter matches. No count survives the token.
 
 The scanner returns the existing `_oneline_regex_literal` token, now also
 listed in `externals`. All 18 external scanner states that allow it also
-allow the raw string start. Bare regexes and literals with a single hash
-keep their existing lexer rules.
+allow the raw string start. The generated lexer handles bare regexes and
+literals with a single hash.
 
 **Raw strings with long delimiters** (upstream's commit `40735af9`).
 The scanner saves the open string's count of `#` as four bytes between
@@ -204,7 +202,15 @@ Then rebuild the kernel (`npm run build:kernel`) and run
 parse the same.
 
 Two builds with tree-sitter-cli 0.25.10 and emsdk 4.0.4 on macOS (Apple
-silicon) produced identical C and wasm files. The wasm is 4,150,118 bytes,
+silicon) produced identical C and wasm files. The wasm is 4,150,171 bytes,
+sha256 `f32224a47195118dd3acf6152a4ab16a20f75430f4067d3167710fd4557aebfa`.
+Stopping at the first unescaped delimiter leaves the lexer at 2,126 states.
+The generated lexer gains a state for an escape and shares the terminal
+state already used by slash-leading patterns. Comparing transitions from
+every lexer mode after accounting for renumbering showed no change outside
+the extended regex rule. The parse and external scanner tables are unchanged.
+
+The previous wasm with multi-hash support was 4,150,118 bytes,
 sha256 `58a07fe954a0876fae6437b0330b31c37d028438da8923c9def84faf65fd5346`.
 Adding the multi-hash scanner changed only the external token registration
 in `parser.c`. The earlier single-hash fix produced 4,149,738 bytes, sha256
@@ -212,8 +218,8 @@ in `parser.c`. The earlier single-hash fix produced 4,149,738 bytes, sha256
 The same tools reproduced the parser and wasm from before either change
 (4,149,623 bytes, sha256
 `af8a1f4224ac17e944658c0a71a89c5b9705e6b8b7550cf1f140b2ac07cdfac5`).
-The single-hash regex change affects only the generated lexer, which goes
-from 2,125 to 2,126 states.
+The slash-leading regex change affected only the generated lexer, which
+went from 2,125 to 2,126 states.
 
 The preceding unsigned-byte fix without nested interpolation support produced
 4,149,392 bytes, sha256
@@ -257,6 +263,13 @@ node kinds and flags, fields, supertypes, and next-state entries.
   lines as a field, a local and an argument, and literals on one line, LF
   against CRLF, with the kernel and without it, and no error in any of their
   trees. With the grammar before the regex rule seven of its twelve tests fail.
+- `__tests__/swift-adjacent-regex.test.ts` checks exact regex ranges and
+  declarations on a line with two fields, including a second regex, a string
+  or a comment containing `/#`, and escaped delimiters. For a separate
+  comparison, 31 patterns were each followed by six different field values
+  with both LF and CRLF. Swift accepted all 372 examples in Swift 6 mode.
+  The previous lexer missed the expected ranges, fields or clean tree in
+  280 examples. The updated lexer matched all 372.
 - `__tests__/swift-regex-leading-slash.test.ts` checks the literal's exact
   span, a clean tree and every declaration's line range with both readers.
   It covers LF and CRLF, a following declaration or line comment and slashes
