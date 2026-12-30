@@ -585,7 +585,7 @@ Fresh init of the Linux kernel in the cg1212 container (2 CPUs / 6GB), current b
 Kernel-routed files now ship their flat buffers from the parse worker all the way
 to the STORE WORKER, which decodes + finalizes them there (`tryKernelExtractRaw` →
 `ExtractionResult.kernelBuffers` → `KernelStoreBundle` → `decodeKernelBundle`;
-filter semantics shared via `finalizeStoreBundle`). The main thread's per-file work
+filter semantics shared via `finalizeFileFacts`). The main thread's per-file work
 drops to O(1) + the content hash — it never materializes per-node objects, and both
 postMessage hops move flat bytes instead of object graphs. Files whose applicable
 frameworks carry an `extract()` hook keep the decoded path (hooks merge into decoded

@@ -786,34 +786,7 @@ export class CodeGraph {
         // so the event loop keeps turning.
         if (walValve) await walValve.foldNow();
 
-        // Re-detect frameworks now that the index is populated. The resolver
-        // is constructed with createResolver() before any files exist, so
-        // framework resolvers whose detect() consults the indexed file list
-        // (e.g. UIKit/SwiftUI scanning for imports, swift-objc-bridge looking
-        // for both Swift and ObjC files) all return false on that initial pass
-        // and silently drop themselves. Re-initializing here gives them a
-        // chance to see the actual project before resolution runs.
         if (result.success && result.filesIndexed > 0) {
-          const tReinit = Date.now();
-          this.resolver.initialize();
-          // Cross-file finalization (e.g. NestJS RouterModule prefixes). Runs
-          // before resolution so updated names show up in subsequent reads.
-          this.resolver.runPostExtract();
-          if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
-        }
-
-        // Resolve references to create call/import/extends edges
-        if (result.success && result.filesIndexed > 0) {
-          // A marker can disappear after parsing and still have an indexed
-          // file row. Record the confirmed owners before resolution so both
-          // the main resolver and its workers use the same owners as sync.
-          // If resolution stops, pending references remain for sync to retry.
-          const shopifyOwners = freshDb ? this.orchestrator.snapshotShopifyOwners() : undefined;
-          if (shopifyOwners?.size) this.orchestrator.saveShopifyOwners(shopifyOwners);
-          this.resolver.useIndexedShopifyJsonOwners(!freshDb || Boolean(shopifyOwners?.size));
-          // Get count without loading all refs into memory
-          const unresolvedCount = this.queries.getUnresolvedReferencesCount();
-
           // Fast-init leaves the DB in memory-journal (rollback) mode, where
           // the parallel resolver pool's read connections would contend with
           // the main writer's exclusive commits. The resolver calls this right
@@ -822,7 +795,7 @@ export class CodeGraph {
           // block the writer; a run that never starts one stays in the fast
           // mode until the finally — sequential resolution has no readers.
           let walForPool = false;
-          const beforePool = fastInit ? (): void => {
+          const enableWalBeforeResolverPool = fastInit ? (): void => {
             if (walForPool) return;
             walForPool = true;
             try {
@@ -849,50 +822,34 @@ export class CodeGraph {
             } catch { /* keep current mode; the workers' reads just contend with the commits */ }
           } : undefined;
 
-          options.onProgress?.({
-            phase: 'resolving',
-            current: 0,
-            total: unresolvedCount,
-          });
-
-          const tResolve = Date.now();
-          await this.resolveReferencesBatched(
-            (current, total) => {
-              options.onProgress?.({
-                phase: 'resolving',
-                current,
-                total,
-              });
+          await this.resolver.resolveFullIndex(
+            (progress) => options.onProgress?.(progress),
+            (onResolution, onLinking) => {
+              // Looked up on each call: fast-init can set the valve just before
+              // the resolver pool starts.
+              const waitForActiveWalCheckpoint = walValve || enableWalBeforeResolverPool
+                ? () => walValve?.backpressure() ?? null
+                : undefined;
+              return this.resolveReferencesBatched(
+                onResolution,
+                onLinking,
+                waitForActiveWalCheckpoint,
+                true,
+                true,
+                enableWalBeforeResolverPool
+              );
             },
-            (done, totalPasses) => {
-              options.onProgress?.({
-                phase: 'linking',
-                current: done,
-                total: totalPasses,
-              });
-            },
-            // Looked up on each call: on a fresh index the valve only comes up with the pool.
-            walValve || beforePool ? () => walValve?.backpressure() ?? null : undefined,
-            true,
-            true,
-            beforePool
+            () => { this.lastSynthesisAt = Date.now(); },
+            () => {
+              // A marker can disappear after parsing and still have an indexed
+              // file row. Record the confirmed owners before resolution so both
+              // the main resolver and its workers use the same owners as sync.
+              // If resolution stops, pending references remain for sync to retry.
+              const shopifyOwners = freshDb ? this.orchestrator.snapshotShopifyOwners() : undefined;
+              if (shopifyOwners?.size) this.orchestrator.saveShopifyOwners(shopifyOwners);
+              this.resolver.useIndexedShopifyJsonOwners(!freshDb || Boolean(shopifyOwners?.size));
+            }
           );
-          if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
-          this.lastSynthesisAt = Date.now();
-
-          // Second pass: chained calls whose method lives on a supertype the
-          // receiver conforms to (protocol-extension / inherited / default-
-          // interface). Needs the implements/extends edges the main pass just
-          // built, so it runs after resolution (#750).
-          const tChained = Date.now();
-          await this.resolver.resolveChainedCallsViaConformance();
-          if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
-          // Same lifecycle for `this.<member>` callback registrations whose
-          // member is inherited from a supertype (#808).
-          const tDeferred = Date.now();
-          await this.resolver.resolveDeferredThisMemberRefs();
-          if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
-          await this.resolver.resolveParameterFlows();
         }
 
         // Over an existing graph the vocabulary was kept (see the top of the
