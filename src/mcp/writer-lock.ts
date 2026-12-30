@@ -86,11 +86,35 @@ export function tryAcquireWriterLock(
   mode: string,
   lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid',
 ): WriterAcquireResult {
+  return claimWriterLock(projectRoot, mode, lockName);
+}
+
+// Only direct startup and rebuilds can wait. Keep the synchronous claim and
+// its callers independent of the retry window.
+interface StaleWriterRetry {
+  record?: { entry: fs.BigIntStats; raw: string };
+  database?: fs.BigIntStats | null;
+  busy: boolean;
+}
+
+function claimWriterLock(
+  projectRoot: string,
+  mode: string,
+  lockName: 'writer.pid' | 'rebuild.pid',
+  retry?: StaleWriterRetry,
+): WriterAcquireResult {
   const pidPath = getWriterPidPath(projectRoot, lockName);
   const directory = path.dirname(pidPath);
   const rebuildPath = path.join(directory, 'rebuild.pid');
   const databasePath = path.join(directory, 'codegraph.db');
   const database = lockName === 'writer.pid' ? readDatabaseStat(databasePath) : undefined;
+  // An uninit can finish during a sharing delay, even leaving the directory
+  // in place. The retry still belongs to the database we first saw.
+  if (retry?.record && retry.database !== undefined &&
+      (!retry.database || !database || !isSameWriterEntry(database, retry.database))) {
+    return { kind: 'taken', existing: null, pidPath };
+  }
+  if (retry) retry.database = database;
   const blockedByRemoval = (requireReadable = false): WriterAcquireResult | undefined => {
     try {
       const removal = readLockAt(rebuildPath, requireReadable);
@@ -106,8 +130,9 @@ export function tryAcquireWriterLock(
     const blocked = blockedByRemoval();
     if (blocked) return blocked;
   }
-  fs.mkdirSync(directory, { recursive: true });
-  const result = acquireSlot(pidPath, mode, lockName === 'writer.pid');
+  // A removal may have completed while the stale cleanup was asleep.
+  if (!retry?.record) fs.mkdirSync(directory, { recursive: true });
+  const result = acquireSlot(pidPath, mode, lockName === 'writer.pid', retry);
   // A retry of an existing writer leaves its lease for the remover to see.
   if (result.kind === 'reentered') {
     if (lockName === 'writer.pid' && !cancelReenteredWriterRelease(pidPath, result.info)) {
@@ -161,7 +186,7 @@ function matchesLease(current: WriterLockInfo | null, expected: WriterLockInfo):
   return current?.pid === expected.pid && current.mode === expected.mode && current.startedAt === expected.startedAt;
 }
 
-function acquireSlot(pidPath: string, mode: string, writerSlot = false): SlotAcquireResult {
+function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: StaleWriterRetry): SlotAcquireResult {
   const info: WriterLockInfo = {
     pid: process.pid,
     mode,
@@ -202,6 +227,7 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false): SlotAcq
   const result = attempt();
   if (result.kind === 'acquired') return result;
   const { existing } = result;
+  if (retry?.record && (!existing || existing.pid === process.pid)) return result;
   if (existing?.pid === process.pid) {
     // Same process already holds it (daemon acquired before engine watch).
     return { kind: 'reentered', pidPath, info: existing };
@@ -212,10 +238,33 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false): SlotAcq
   // so a late reader cannot delete the winner's live record (#2979).
   try {
     withSlotGuard(() => {
+      const entry = retry && existing ? statWriterEntry(pidPath) : undefined;
       const raw = readRegularFileSync(pidPath, 'utf8', 4096);
       const current = decodeWriterLockInfo(raw);
-      if (current && (current.pid !== existing?.pid || (current.pid > 0 && isProcessAlive(current.pid)))) return;
-      fs.unlinkSync(pidPath);
+      if (retry && existing) {
+        // A replacement can have the same PID or even identical bytes. Never
+        // carry permission to remove a record across a wait on that basis.
+        if (!entry?.isFile() || !matchesLease(current, existing) ||
+            (retry.record && (retry.record.raw !== raw || !isSameWriterEntry(entry, retry.record.entry)))) return;
+        try {
+          process.kill(existing.pid, 0);
+          return;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return;
+        }
+        if (!isSameWriterEntry(statWriterEntry(pidPath), entry)) return;
+        try {
+          fs.unlinkSync(pidPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EBUSY') {
+            retry.record = { entry, raw };
+            retry.busy = true;
+          }
+        }
+      } else {
+        if (current && (current.pid !== existing?.pid || (current.pid > 0 && isProcessAlive(current.pid)))) return;
+        fs.unlinkSync(pidPath);
+      }
     });
   } catch { /* another contender is clearing it, or it is already gone */ }
   return attempt();
@@ -735,13 +784,46 @@ export async function acquireWriterLockForRebuild(
   onWait?: (holder: WriterLockInfo) => void,
   opts: { pollMs?: number; sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<WriterAcquireResult> {
+  return acquireWriterWithWait(root, 'rebuild', timeoutMs, onWait, opts);
+}
+
+/** A direct server refuses a live holder immediately. */
+export function acquireWriterLockForDirect(root: string): Promise<WriterAcquireResult> {
+  return acquireWriterWithWait(root, 'direct', Infinity);
+}
+
+// A Windows reader can still deny deletion after the writer has exited.
+// Allow brief sharing delays without spending the entire rebuild timeout.
+const STALE_WRITER_RETRY_MS = [15, 30, 60, 120, 240, 300];
+
+async function acquireWriterWithWait(
+  root: string,
+  mode: 'direct' | 'rebuild',
+  timeoutMs: number,
+  onWait?: (holder: WriterLockInfo) => void,
+  opts: { pollMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<WriterAcquireResult> {
   const pollMs = opts.pollMs ?? 100;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
   const deadline = Date.now() + timeoutMs;
   let told = false;
+  const retry: StaleWriterRetry = { busy: false };
+  let attempt = 0;
   for (;;) {
-    const result = tryAcquireWriterLock(root, 'rebuild');
+    retry.busy = false;
+    const result = claimWriterLock(root, mode, 'writer.pid', retry);
     if (result.kind === 'acquired') return result;
+    if (retry.busy) {
+      const delay = STALE_WRITER_RETRY_MS[attempt++];
+      const remaining = deadline - Date.now();
+      if (delay === undefined || remaining <= 0) return result;
+      await sleep(Math.min(delay, remaining));
+      if (mode === 'direct' && isRebuildRunning(root)) return result;
+      continue;
+    }
+    // A changed or unreadable record ends this takeover. Never treat it
+    // as a fresh stale lock on a later rebuild poll.
+    if (retry.record || mode === 'direct') return result;
     const holder = writerBlockingRebuild(root);
     // Taken, yet no record can be read: released between the two reads, or a
     // file being written or deleted (on Windows a deleted file another handle
