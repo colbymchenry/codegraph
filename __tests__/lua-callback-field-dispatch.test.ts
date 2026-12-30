@@ -133,4 +133,133 @@ describe('Lua callback field dispatch (#3943)', () => {
       expect(targetNames(cg, edges)).toEqual(['activate_map_target']);
     });
   });
+
+  describe('review regressions (fiendish)', () => {
+    function calleesFor(cg: CodeGraph, callerName: string, fileSuffix: string): string[] {
+      const n = cg
+        .getNodesByName(callerName)
+        .find((node) => node.filePath.replace(/\\/g, '/').endsWith(fileSuffix));
+      if (!n) return [];
+      return cg
+        .getOutgoingEdgesFrom([n.id])
+        .filter((e) => e.kind === 'calls' && e.metadata?.synthesizedBy === 'lua-func-field')
+        .map((e) => cg.getNode(e.target)?.name)
+        .filter((name): name is string => !!name)
+        .sort();
+    }
+
+    async function graphForMain(body: string): Promise<{ cg: CodeGraph; root: string }> {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lua-cb-review-'));
+      writeFiles(root, { 'main.lua': body });
+      const cg = await CodeGraph.init(root, { index: true });
+      return { cg, root };
+    }
+
+    it('wires each callback parameter to its argument position only', async () => {
+      const { cg, root } = await graphForMain(`local function save() end
+local function cancel() end
+local t = {}
+
+local function bind(a, b)
+    t.ok = a
+    t.back = b
+end
+
+local function accept() t.ok() end
+local function reject() t.back() end
+
+bind(save, cancel)
+accept()
+reject()
+`);
+      try {
+        expect(calleesFor(cg, 'accept', 'main.lua')).toEqual(['save']);
+        expect(calleesFor(cg, 'reject', 'main.lua')).toEqual(['cancel']);
+      } finally {
+        cg.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('wires table-literal fields to matching call-site arguments only', async () => {
+      const { cg, root } = await graphForMain(`local function save() end
+local function cancel() end
+local t = {}
+
+local function bind(opts)
+    t.run = opts.ok
+end
+
+local function click() t.run() end
+
+bind({ok = save, back = cancel})
+click()
+`);
+      try {
+        expect(calleesFor(cg, 'click', 'main.lua')).toEqual(['save']);
+      } finally {
+        cg.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('does not merge callbacks across same-named locals in different functions', async () => {
+      const { cg, root } = await graphForMain(`local function save() end
+local function cancel() end
+
+local function first()
+    local t = {}
+    t.run = save
+    t.run()
+end
+
+local function second()
+    local t = {}
+    t.run = cancel
+    t.run()
+end
+
+first()
+second()
+`);
+      try {
+        const first = cg.getNodesByName('first').find((n) => n.filePath.endsWith('main.lua'))!;
+        const second = cg.getNodesByName('second').find((n) => n.filePath.endsWith('main.lua'))!;
+        const firstCallee = cg
+          .getOutgoingEdgesFrom([first.id])
+          .filter((e) => e.metadata?.synthesizedBy === 'lua-func-field')
+          .map((e) => cg.getNode(e.target)?.name);
+        const secondCallee = cg
+          .getOutgoingEdgesFrom([second.id])
+          .filter((e) => e.metadata?.synthesizedBy === 'lua-func-field')
+          .map((e) => cg.getNode(e.target)?.name);
+        expect(firstCallee).toEqual(['save']);
+        expect(secondCallee).toEqual(['cancel']);
+      } finally {
+        cg.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps only the last assignment to a callback field', async () => {
+      const { cg, root } = await graphForMain(`local function save() end
+local function cancel() end
+
+local function click()
+    local t = {}
+    t.run = save
+    t.run = cancel
+    t.run()
+end
+
+click()
+`);
+      try {
+        expect(calleesFor(cg, 'click', 'main.lua')).toEqual(['cancel']);
+      } finally {
+        cg.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+  });
 });

@@ -12,6 +12,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixes
+
+- Lua callback dispatch through table fields now respects argument position, table-literal keys, per-function local tables, and the latest assignment when a field is reassigned, so `codegraph_explore` call paths no longer fan out to every callback on the line.
+
 ### New Features
 
 - Svelte components are now read by the native engine, with the same results as before.
