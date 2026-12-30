@@ -642,6 +642,8 @@ struct QueryExpression<'t> {
 }
 
 struct QueryLine {
+    nested: bool,
+    joined: bool,
     range: Range<usize>,
     first: usize,
     expression: usize,
@@ -1798,8 +1800,13 @@ impl<'t> Walker<'t> {
     // --- extractCall ---------------------------------------------------------------------
 
     fn collect_query_expressions(&mut self, node: Node<'t>) {
-        if self.query_lines.is_some() {
-            return;
+        if let Some(lines) = self.query_lines {
+            // Only the outer batch may collect nested query text. A rejected
+            // join gets a retry, so skip its speculative children here.
+            let Some(line) = lines.get(node.start_position().row) else { return };
+            if line.nested || (line.joined && lines[line.first].rejected) || !self.within_query_expression(node) {
+                return;
+            }
         }
         self.add_query_expressions(node.byte_range(), self.top_row(), None);
     }
@@ -1870,12 +1877,13 @@ impl<'t> Walker<'t> {
             synth.push_str(");\n");
             let mut line = self.line_starts.partition_point(|&start| start <= expr.range.start) as u32;
             let column = util::col16(self.src, &self.line_starts, line as usize - 1, expr.range.start);
-            positions.push(QueryLine { first, expression, rejected: false, range: range.clone(), line, column: i64::from(column) - 1, owner: expr.owner });
-            for byte in text.bytes() {
-                if byte == b'\n' {
-                    line += 1;
-                    positions.push(QueryLine { first, expression, rejected: false, range: range.clone(), line, column: 0, owner: expr.owner });
-                }
+            for (row, _) in text.split('\n').enumerate() {
+                positions.push(QueryLine {
+                    first, expression, rejected: false, range: range.clone(), line,
+                    column: if row == 0 { i64::from(column) - 1 } else { 0 },
+                    owner: expr.owner, joined: expr.joined, nested: self.query_lines.is_some(),
+                });
+                line += 1;
             }
         }
 

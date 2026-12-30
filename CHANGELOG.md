@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- ColdFusion caller searches now find functions used inside a query nested in another query’s SQL string.
 - ColdFusion callers now include calls inside SQL string interpolations and dynamic tag names.
 - CodeGraph now finds calls in Ruby heredocs when a literal `#` separates two interpolations.
 - CodeGraph now leaves the index locked when it can't tell whether another process is still writing to it.
