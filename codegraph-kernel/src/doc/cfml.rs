@@ -303,6 +303,43 @@ struct TagErrors {
     checks: Vec<(usize, std::ops::Range<usize>)>,
 }
 
+#[derive(Clone, Copy)]
+struct Opening {
+    start: usize,
+    end: usize,
+    tag_end: usize,
+}
+
+enum ElementKind {
+    Dynamic(Opening),
+    Void,
+    Other,
+}
+
+/// Only a name beginning with # can start a dynamic pair. Leave unusual
+/// openings to the parsed tag, as `startsWithStaticName` does.
+fn starts_with_static_name(element: ts::Node, text: &[u16]) -> bool {
+    let start = si(element);
+    text.get(start) == Some(&(b'<' as u16))
+        && text.get(start + 1).is_some_and(|&u| u < 128 && (u as u8).is_ascii_alphabetic())
+}
+
+/// The grammar can attach </#...#> to a void element instead of the
+/// enclosing dynamic tag. Only a real container blocks that outer pairing.
+fn element_kind(element: ts::Node, text: &[u16]) -> ElementKind {
+    let Some(tag) = element.named_child(0).filter(|n| n.kind() == "start_tag") else { return ElementKind::Other };
+    let Some(name) = tag.named_child(0).filter(|n| n.kind() == "tag_name") else { return ElementKind::Other };
+    let units = &text[si(name)..ei(name)];
+    if name.named_child_count() > 0 && units.first() == Some(&(b'#' as u16)) {
+        return ElementKind::Dynamic(Opening { start: si(name), end: ei(name), tag_end: ei(tag) });
+    }
+    const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
+    if units.len() <= 6 && VOID.iter().any(|name| eq_ascii_ci(units, name)) {
+        return ElementKind::Void;
+    }
+    ElementKind::Other
+}
+
 /// `tagErrors`: only enter subtrees with errors.
 fn tag_errors(root: ts::Node, text: &[u16]) -> TagErrors {
     let mut found = TagErrors::default();
@@ -370,9 +407,14 @@ fn tag_errors(root: ts::Node, text: &[u16]) -> TagErrors {
             }
         }
         if node.has_error() && cursor.goto_first_child() {
-            // A nested element cannot use a dynamic opener from outside.
             if node.kind() == "element" {
-                outer_opens.push(std::mem::take(&mut dynamic_opens));
+                // A void element can take the close of a dynamic parent,
+                // shifting any further dynamic closes outward by one level.
+                let barrier = matches!(element_kind(node, text), ElementKind::Other);
+                outer_opens.push((dynamic_opens, barrier));
+                if barrier {
+                    dynamic_opens = 0;
+                }
             }
             parents.push(node.kind());
             continue;
@@ -383,7 +425,8 @@ fn tag_errors(root: ts::Node, text: &[u16]) -> TagErrors {
                 return found;
             }
             if parents.pop() == Some("element") {
-                dynamic_opens = outer_opens.pop().expect("saved on entry to element");
+                let (count, barrier) = outer_opens.pop().expect("saved on entry to element");
+                dynamic_opens = if barrier { count } else { count.min(dynamic_opens) };
             }
         }
     }
@@ -449,6 +492,8 @@ struct Walk<'a> {
     first_row: HashMap<String, u32>,
     exprs: Vec<TagExpr>,
     tag_name_exprs: Vec<TagExpr>,
+    /// Unpaired dynamic starts. A real HTML container is a barrier.
+    dynamic_starts: Vec<Option<Opening>>,
     /// Blanked `<cfscript>` bodies by where they end: their start and row.
     blanked: HashMap<usize, (usize, usize)>,
     /// The text the tag grammar parses next.
@@ -475,6 +520,7 @@ impl<'a> Walk<'a> {
             first_row: HashMap::new(),
             exprs: Vec::new(),
             tag_name_exprs: Vec::new(),
+            dynamic_starts: Vec::new(),
             blanked: HashMap::new(),
             tag_text,
             reparses: 0,
@@ -596,6 +642,7 @@ impl<'a> Walk<'a> {
         self.first_row.clear();
         self.exprs.clear();
         self.tag_name_exprs.clear();
+        self.dynamic_starts.clear();
         self.overrun.clear();
     }
 
@@ -883,6 +930,14 @@ impl<'a> Walk<'a> {
     /// `delegateNestedTags`.
     fn delegate_nested_tags(&mut self, node: ts::Node, container: u32, class_name: Option<Rc<str>>, decl_scope: bool, depth: usize, hash_context: bool) -> Result<(), String> {
         let parent_type = node.kind();
+        let saved_depth = self.dynamic_starts.len();
+        if parent_type == "element" && (saved_depth > 0 || !starts_with_static_name(node, &self.tag_text)) {
+            match element_kind(node, &self.tag_text) {
+                ElementKind::Dynamic(open) => self.dynamic_starts.push(Some(open)),
+                ElementKind::Other => self.dynamic_starts.push(None),
+                ElementKind::Void => {}
+            }
+        }
         for child in named(node) {
             if child.kind() == "end_tag" {
                 if parent_type != "element" {
@@ -895,25 +950,36 @@ impl<'a> Walk<'a> {
                 if opaque && (!hash_context || !text.contains(&(b'#' as u16))) {
                     continue;
                 }
-                let Some(start_tag) = node.named_child(0) else { continue };
-                let Some(open) = start_tag.named_child(0) else { continue };
+                // Use each opener once even when the grammar left its
+                // element implicitly closed and put this end on a void child.
+                let dynamic = self.dynamic_starts.last().copied().flatten()
+                    .filter(|_| !opaque && text.first() == Some(&(b'#' as u16)));
+                let open = if let Some(open) = dynamic {
+                    self.dynamic_starts.pop();
+                    open
+                } else {
+                    let Some(start_tag) = node.named_child(0) else { continue };
+                    let Some(name) = start_tag.named_child(0) else { continue };
+                    Opening { start: si(name), end: ei(name), tag_end: ei(start_tag) }
+                };
                 if !opaque && self.text.units().get(ei(close)) == Some(&(b'#' as u16)) && self.tag_text.get(ei(close)) == Some(&(b' ' as u16)) {
                     // Opening hashes after the first are parsed as attributes.
                     // Stop at the first gap so a real attribute never matches.
-                    let end = adjacent_hashes(self.text.units(), ei(open), ei(start_tag), &[]);
-                    self.add_tag_name_expressions(close, container, Some(si(open)..end), ei(child) - 1);
+                    let end = adjacent_hashes(self.text.units(), open.end, open.tag_end, &[]);
+                    self.add_tag_name_expressions(close, container, Some(open.start..end), ei(child) - 1);
                     continue;
                 }
-                if &self.text.units()[si(open)..ei(open)] == text {
+                if &self.text.units()[open.start..open.end] == text {
                     continue;
                 }
                 if opaque {
-                    self.add_tag_name_expressions(close, container, Some(si(open)..ei(open)), ei(close));
+                    self.add_tag_name_expressions(close, container, Some(open.start..open.end), ei(close));
                     continue;
                 }
             }
             self.visit_tag(child, parent_type, container, class_name.clone(), decl_scope, depth + 1, hash_context)?;
         }
+        self.dynamic_starts.truncate(saved_depth);
         Ok(())
     }
 
