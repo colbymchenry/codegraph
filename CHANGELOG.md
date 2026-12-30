@@ -63,6 +63,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- **Tcl is indexed** (`.tcl`, `.tm`): `proc` definitions, procs inside `namespace eval` qualified by their full namespace path (nested levels composed), `source`/`package require` imports, call edges between procs across files — including calls written with an absolute name (`::utils::log`) — and `set` assignments as variables. Tcl has no classes: a namespace's members are reported as methods, and TclOO class bodies are not read yet. Core commands (`puts`, `return`, `lsort`, …) are not reported as calls to a symbol that does not exist. Run `codegraph index` on a Tcl project to build its graph.
 
 ### Fixes
 
