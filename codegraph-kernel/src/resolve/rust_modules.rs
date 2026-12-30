@@ -2023,16 +2023,18 @@ mod growth_impl_line {
 
     #[test]
     fn rust_impl_line_at_costs_the_same_on_a_longer_file() {
+        let block_lines = 16;
         let mut times: Vec<f64> = Vec::new();
         for lines in [500usize, 2_000, 8_000, 32_000] {
             let mut text = String::new();
             for i in 0..lines {
-                text.push_str(if i % 16 == 0 { "impl X {\\n" } else { "fn f() {}\\n" });
+                text.push_str(if i % block_lines == 0 { "impl X {\\n" } else { "fn f() {}\\n" });
             }
             let json_text = format!("{{\"nodes\":[],\"files\":{{\"src/f.rs\":\"{text}\"}}}}");
             let ctx = DataContext::from_json(&json::parse(&json_text).expect("json")).expect("context");
-            let asked = lines as i64;
-            let want = ((lines - 1) / 16 * 16 + 1) as i64;
+            // The end of the last complete block takes the same 16 line checks at each size.
+            let asked = (lines / block_lines * block_lines) as i64;
+            let want = asked - block_lines as i64 + 1;
             let mut best = f64::MAX;
             for _ in 0..3 {
                 let t0 = std::time::Instant::now();
@@ -2041,6 +2043,8 @@ mod growth_impl_line {
                 }
                 best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
             }
+            let last_header = ((lines - 1) / block_lines * block_lines + 1) as i64;
+            assert_eq!(rust_impl_line_at("src/f.rs", lines as i64, &ctx), last_header);
             println!("IMPL-LINE-GROWTH lines={lines} ms_per_2000_calls={best:.3}");
             times.push(best);
         }
