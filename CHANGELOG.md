@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- When you run CodeGraph’s tests in a debug build, the Rust lookup check no longer reports a slowdown just because it had more lines to search.
 - ColdFusion components now keep their methods and calls when literal tag names contain hashes outside `<cfoutput>`.
 - ColdFusion components keep their methods and count matching calls only once when a dynamic tag wraps a void HTML element such as `<br>` or `<img>`.
 - ColdFusion tag names with adjacent expressions now show changed calls in the closing tag without repeating matching calls.
