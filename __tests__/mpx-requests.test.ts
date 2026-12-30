@@ -235,6 +235,8 @@ Page({load(){mpx.request({url:'/list?id=1',method:'GET'})},
     write('app.mpx', app(''));
     await cg.sync();
     expect(trace(cg, 'GET /list?id=1', 'in').filter(e => e.kind === 'calls')).toMatchObject([{ src: 'page.mpx#load' }]);
+    const load = cg.getNodesInFile('page.mpx').find(n => n.name === 'load')!;
+    expect(cg.getCallees(load.id).map(c => c.node.name)).toContain('GET /list');
     expect(trace(cg, 'page.mpx#load').some(e => e.kind === 'mocks')).toBe(false);
     await compare();
   });
@@ -251,6 +253,8 @@ it('accepts a native page only while its verified template group exists', async 
     expect(trace(cg, 'home.mpx#go').find(e => e.kind === 'initializes')).toMatchObject({
       dst: 'native.js#onLoad', queryReads: { id: { path: 'native.js' } },
     });
+    const go = cg.getNodesInFile('home.mpx').find(n => n.name === 'go')!;
+    expect(cg.getCallees(go.id).map(c => c.node.name)).toContain('onLoad');
     write('native.wxml');
     await cg.sync();
     expect(trace(cg, 'home.mpx#go').some(e => ['initializes', 'navigates'].includes(e.kind))).toBe(false);

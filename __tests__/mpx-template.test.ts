@@ -52,6 +52,9 @@ it('preserves scoped template evidence and follows each instance back to its own
     expect(event.edges!.find(e => e.kind === 'binds')?.column).toBe(Buffer.byteLength(markup.slice(0, markup.indexOf('submit'))));
     const kinds = ['calls', 'binds', 'emits', 'listens'];
     for (const [caller, listener] of [['openA', 'first'], ['openB', 'second']] as const) {
+      const entry = cg.getNodesInFile('page.mpx').find(n => n.name === caller)!;
+      const reached = cg.getCallees(entry.id, 2).map(c => c.node.name);
+      expect(reached.filter(name => ['first', 'second', 'wrong'].includes(name))).toEqual([listener]);
       const forward = trace('page.mpx#' + caller, kinds);
       expect(forward.map(e => e.kind)).toEqual(['calls', 'emits', 'listens', 'binds']);
       expect(forward.at(-1)?.dst).toBe('page.mpx#' + listener);

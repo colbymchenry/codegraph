@@ -1,4 +1,4 @@
-import { beforeAll, expect, it, vi } from 'vitest';
+import { beforeAll, expect, it } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -26,6 +26,21 @@ createPage({ methods: { save(x: number) { outside() }, duplicate() {}, duplicate
   expect(r.unresolvedReferences.find(ref => ref.referenceName === 'outside')).toMatchObject({ fromNodeId: save.id });
   expect(r.nodes.filter(n => n.kind === 'property')).toEqual([]);
   expect(r.edges.filter(e => e.metadata?.binding)).toMatchObject([{ target: save.id, line: 2, column: 13 }]);
+});
+
+it('recognizes native instance methods only on an unambiguous global constructor', () => {
+  const extract = (script: string) => extractFromSource('home.mpx',
+    `<template><button bindtap="save"/></template>\n<script>${script}</script>`);
+  const component = 'Component({ methods: { save() {} } })';
+  const result = extract(component);
+  const methods = result.nodes.filter(n => n.kind === 'method');
+  expect(methods).toMatchObject([{ name: 'save', startLine: 2, startColumn: 31 }]);
+  expect(result.edges.filter(e => e.metadata?.binding)).toMatchObject([{ target: methods[0]!.id }]);
+  for (const prefix of ['import { other as Component } from "./other";', 'const { Component } = api;', 'Page({});']) {
+    const other = extract(prefix + component);
+    expect(other.nodes.filter(n => n.kind === 'method')).toEqual([]);
+    expect(other.edges.filter(e => e.metadata?.binding)).toEqual([]);
+  }
 });
 
 it('joins routes, registrations and actual uses in both directions and converges after edits and deletes', async () => {
@@ -146,10 +161,9 @@ it('keeps both routes when a single physical package has two logical mounts', as
   const cg = await CodeGraph.init(dir);
   try {
     await cg.indexAll();
-    const { ToolHandler } = await import('../src/mcp/tools');
-    const answer = await new ToolHandler(cg).execute('codegraph_explore', { query: 'pkg/page.mpx go' });
     for (const name of ['a', 'b']) {
-      expect(answer.content[0]!.text).toContain('mount ' + name);
+      const route = cg.getNodesInFile('pkg/app.mpx').find(n => n.name === '/' + name + '/page')!;
+      expect(cg.getCallees(route.id).map(c => c.node.filePath)).toContain('pkg/page.mpx');
       const trace = cg.mpx({ symbol: '/' + name + '/page', kinds: ['routes_to'] });
       expect(trace.edges).toHaveLength(1);
       expect(trace.nodes?.map(n => n.mount)).toEqual([name, name]);
@@ -223,38 +237,61 @@ Page({${method}(){shared();local()}})</script>`;
   });
 });
 
-it('surfaces scoped evidence only for exact Mpx inputs and excludes changed dependencies', async () => {
+it('uses the existing CLI and MCP tools for Mpx projects', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { tools } = await import('../src/mcp/tools');
+  const cli = path.resolve(__dirname, '../dist/bin/codegraph.js');
+  const help = execFileSync(process.execPath, [cli, '--help'], { encoding: 'utf8' });
+  expect(help).toMatch(/^ +explore /m);
+  expect(help).not.toMatch(/^ +mpx /m);
+  expect(tools.map(tool => tool.name)).not.toContain('codegraph_mpx');
+});
+
+it('traces a component event through the ordinary graph and tools across syncs', async () => {
   const { ToolHandler } = await import('../src/mcp/tools');
   const file = 'src/tray.mpx';
+  const page = (handler: string) => `<template><tray bind:choose="${handler}"/></template>
+<script>Page({plant(){}, sow(){}})</script><json>{usingComponents:{tray:"./tray",plant:"./tray"}}</json>`;
   await indexed({
     'src/tray.wxml': '<button bindtap="pick"/>',
     [file]: '<template src="./tray.wxml"/>\n<script>Component({methods:{pick(){this.triggerEvent("choose")}}})</script>',
-    'src/garden.mpx': '<template><tray bind:choose="plant"/></template>\n<script>Page({plant(){}})</script>\n<json>{usingComponents:{tray:"./tray"}}</json>',
-  }, async (cg, write) => {
-    const handler = new ToolHandler(cg);
+    'src/garden.mpx': page('plant'),
+  }, async (cg, write, compare) => {
+    const pick = cg.getNodesInFile(file).find(n => n.name === 'pick')!;
+    const plant = cg.getNodesInFile('src/garden.mpx').find(n => n.name === 'plant' && n.kind === 'method')!;
+    const targets = () => cg.getCallees(pick.id).map(c => c.node.name);
+    expect(targets()).toEqual(['plant']);
+    expect(cg.getCallers(plant.id).some(c => c.node.id === pick.id)).toBe(true);
+    expect(cg.getImpactRadius(plant.id).nodes.has(pick.id)).toBe(true);
     const read = async (tool: string, args: Record<string, unknown>) =>
-      (await handler.execute('codegraph_' + tool, args)).content[0]!.text;
-    const symbol = 'pick';
-    const query = file + ' ' + symbol;
-    const explore = await read('explore', { query });
-    expect(explore).toContain('Mpx — indexed relations');
-    expect(explore).toContain('src/garden.mpx#plant');
-    expect(explore).toContain('binds, src/tray.wxml:1');
-    expect(await read('node', { file, symbol })).toContain('src/garden.mpx#plant');
-    expect(await read('node', { file: 'missing.mpx', symbol })).not.toContain('Mpx — indexed relations');
-    const impact = await read('impact', { file, symbol });
-    expect(impact).toContain('src/tray.mpx#@tap:0');
-    expect(impact.split('Mpx — indexed relations')[1]).not.toContain('#plant');
+      (await new ToolHandler(cg).execute('codegraph_' + tool, args)).content[0]!.text;
+    expect(await read('explore', { query: 'pick plant' })).toContain('pick → plant');
+    expect(await read('node', { file, symbol: 'pick' })).toContain('plant (src/garden.mpx:2)');
+    expect(await read('impact', { symbol: 'plant' })).toContain('pick');
+    expect(cg.getCallers(pick.id).some(c => c.edge.metadata?.registeredAt === 'src/tray.wxml:1')).toBe(true);
+    write('src/unrelated.vue', '<template><div/></template>');
+    await cg.sync();
+    expect(targets()).toEqual(['plant']);
     write('src/tray.wxml', '<button bindtap="skip"/>');
-    expect(await read('node', { file, symbol })).not.toContain('Mpx — indexed relations');
-    write('src/tray.wxml', '<button bindtap="pick"/>');
-    write('src/garden.mpx', '<template/>');
-    expect(await read('node', { file, symbol })).not.toContain('Mpx — indexed relations');
+    await cg.sync();
+    expect(cg.getCallers(pick.id)).toEqual([]);
+    write('src/garden.mpx', page('sow'));
+    await cg.sync();
+    expect(targets()).toEqual(['sow']);
+    write('src/garden.mpx', page('{{dynamic}}'));
+    await cg.sync();
+    expect(targets()).toEqual([]);
+    write('src/garden.mpx', page('plant'));
+    await cg.sync();
+    expect(targets()).toEqual(['plant']);
+    write('src/garden.mpx');
+    await cg.sync();
+    expect(targets()).toEqual([]);
+    await compare();
   });
 });
 
-it('traces a pinned component through its external script only while both files match', async () => {
-  const { ToolHandler } = await import('../src/mcp/tools');
+it('uses the source locations of external scripts and removes disconnected calls', async () => {
   const component = '<script lang="ts" src="./tray.ts"></script>';
   const script = 'Component({ methods: { pick() { this.triggerEvent("choose") } } })';
   await indexed({
@@ -265,19 +302,23 @@ it('traces a pinned component through its external script only while both files 
     'garden.wxml': '<tray bindchoose="plant"/>',
     'garden.js': 'Page({ plant() {} })',
   }, async (cg, write) => {
-    const explore = async () => (await new ToolHandler(cg).execute('codegraph_explore', {
-      query: 'tray.mpx pick',
-    })).content[0]!.text;
-    expect(await explore()).toContain('garden.mpx#plant');
+    const targets = () => cg.getNodesInFile('tray.ts').filter(n => n.name === 'pick')
+      .flatMap(n => cg.getCallees(n.id).map(c => c.node.filePath));
+    expect(targets()).toEqual(['garden.js']);
     expect(cg.mpx({ file: 'tray.mpx', symbol: 'pick' }).candidates).toEqual([]);
     write('tray.ts', script.replace('choose', 'skip'));
-    expect(await explore()).not.toContain('Mpx — indexed relations');
+    await cg.sync();
+    expect(targets()).toEqual([]);
     write('tray.ts', script);
     write('tray.mpx', '<script/>');
-    expect(await explore()).not.toContain('Mpx — indexed relations');
+    await cg.sync();
+    expect(targets()).toEqual([]);
     write('tray.mpx', component);
+    await cg.sync();
+    expect(targets()).toEqual(['garden.js']);
     write('garden.mpx', '<template/>');
-    expect(await explore()).not.toContain('Mpx — indexed relations');
+    await cg.sync();
+    expect(targets()).toEqual([]);
   });
 });
 
@@ -292,26 +333,5 @@ it('watches external templates and build profiles that are absent from the sourc
       for (const file of ['panel.wxml', '.codegraph-mpx.json']) __emitWatchEventForTests(cg.getProjectRoot(), file);
       expect(cg.getPendingFiles().map(p => p.path).sort()).toEqual(['.codegraph-mpx.json', 'panel.wxml']);
     } finally { cg.unwatch(); }
-  });
-});
-
-it('exposes the Mpx tool only when requested and treats an unknown revision as recoverable', async () => {
-  const { ToolHandler } = await import('../src/mcp/tools');
-  await indexed({ 'page.mpx': '<script>Page({save(){}})</script>' }, async cg => {
-    try {
-      vi.stubEnv('CODEGRAPH_MCP_TOOLS', undefined);
-      expect(new ToolHandler(cg).getTools().map(t => t.name)).not.toContain('codegraph_mpx');
-      vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'explore,mpx');
-      const handler = new ToolHandler(cg);
-      expect(handler.getTools().map(t => t.name)).toContain('codegraph_mpx');
-      const ok = await handler.execute('codegraph_mpx', { symbol: 'page.mpx#save' });
-      expect(JSON.parse(ok.content[0]!.text!).candidates[0].name).toBe('save');
-      const empty = await handler.execute('codegraph_mpx', { revision: '' });
-      expect(empty.isError).not.toBe(true);
-      expect(empty.content[0]!.text).toContain('Invalid Mpx revision');
-      const missing = await handler.execute('codegraph_mpx', { revision: 'absent-branch' });
-      expect(missing.isError).not.toBe(true);
-      expect(missing.content[0]!.text).toContain('Unknown Mpx revision');
-    } finally { vi.unstubAllEnvs(); }
   });
 });

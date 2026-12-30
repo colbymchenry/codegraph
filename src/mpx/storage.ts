@@ -1,3 +1,4 @@
+import { publishMpxGraph } from './graph';
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
@@ -104,7 +105,7 @@ function localEdit(name: string, inputs: Map<string, string>) {
     !(/\.[jt]s$/.test(name) && inputs.has(name.replace(/\.[jt]s$/, '.json')));
 }
 
-export async function refreshMpx(root: string, db: SqliteDatabase, q: QueryBuilder, visible?: Set<string>) {
+export async function refreshMpx(root: string, db: SqliteDatabase, q: QueryBuilder, visible?: Set<string>, reindexed = false) {
   const hasSfc = q.hasFilesOfLanguage('mpx');
   const active = hasSfc || q.getImportNodesByNames(['@mpxjs/core']).length > 0;
   const previous = q.getMetadata('mpx_snapshot');
@@ -182,6 +183,7 @@ export async function refreshMpx(root: string, db: SqliteDatabase, q: QueryBuild
     const digest = sha(JSON.stringify([root, revision, [...inputs].sort()]));
     if (healthy && previous && JSON.parse(previous).digest === digest &&
         hasPublicationTables(db)) {
+      if (reindexed) db.transaction(() => publishMpxGraph(db, q))();
       return { profilesBuilt: 0, inputs: inputs.size, scriptReads: 0 };
     }
     q.setMetadata('mpx_state', 'indexing');
@@ -286,6 +288,7 @@ export async function refreshMpx(root: string, db: SqliteDatabase, q: QueryBuild
         dependencies.push(profile.entry ? [...files].filter(file => inputs.has(file)).sort() : []);
         if (hasSfc || [...project.units.values()].some(u => u.members.has('$component'))) snapshot(project, db, scope);
       }
+      publishMpxGraph(db, q);
       verify();
       const put = db.prepare('INSERT INTO mpx_inputs VALUES(?,?)');
       for (const [file, hash] of inputs) put.run(file, hash);

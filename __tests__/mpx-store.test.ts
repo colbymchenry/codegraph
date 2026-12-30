@@ -52,6 +52,8 @@ export default createActionsWithThis({load(){const {commit}=this;commit('apply',
       ['refs.mpx#@field:visible', 'reads', 'one.ts#@state:rows', 3],
     ]);
     expect(trace(cg, 'page.mpx#run')).toEqual([['page.mpx#run', 'calls', 'two.ts#load', 6]]);
+    const run = cg.getNodesInFile('page.mpx').find(n => n.name === 'run')!;
+    expect(cg.getCallees(run.id).filter(c => c.node.name === 'load').map(c => c.node.filePath)).toEqual(['two.ts']);
     expect(trace(cg, 'page.mpx#unknown')).toEqual([]);
     expect(trace(cg, 'page.mpx#masked')).toEqual([]);
     expect(trace(cg, 'api.ts#load', 'in')).toEqual([['page.mpx#plain', 'calls', 'api.ts#load', 9]]);

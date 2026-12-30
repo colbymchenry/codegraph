@@ -35,6 +35,8 @@ it('reads isolated commit graphs, compares renamed and deleted uses and leaves t
     page('tile', 'changedMpx');
     cg = await CodeGraph.init(root);
     await cg.indexAll();
+    await expect(cg.mpxRevision({ revision: '' })).rejects.toThrow('Invalid Mpx revision');
+    await expect(cg.mpxRevision({ revision: 'absent-branch' })).rejects.toThrow('Unknown Mpx revision');
     const published = cg.mpx({ symbol: 'changedMpx' });
     expect(candidates(published)).toHaveLength(1);
     expect(candidates(cg.mpx({ symbol: 'submitMpx' }))).toEqual([]);

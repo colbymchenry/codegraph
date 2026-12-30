@@ -944,7 +944,7 @@ export class CodeGraph {
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
         if (result.success) this.stampIndexedFrameworks();
-        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles());
+        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles(), true);
 
         if (result.success && result.filesIndexed > 0) {
           try {
@@ -1043,7 +1043,7 @@ export class CodeGraph {
         // soon as indexing started, so another process could write meanwhile.
         const result = await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
           .finally(() => this.resolver.clearCaches());
-        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles());
+        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles(), true);
         else this.invalidateMpx();
         return result;
       } catch (e) {
@@ -3153,7 +3153,12 @@ export class CodeGraph {
   }
 
   private invalidateMpx() {
-    if (this.queries.getMetadata('mpx_snapshot')) this.queries.setMetadata('mpx_state', 'failed');
+    if (!this.queries.getMetadata('mpx_snapshot')) return;
+    const db = this.db.getDb();
+    db.transaction(() => {
+      engine().clearMpxGraph(db, this.queries);
+      this.queries.setMetadata('mpx_state', 'failed');
+    })();
   }
 
   async mpxRevision(options: MpxQuery) {

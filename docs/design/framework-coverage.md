@@ -225,9 +225,10 @@ route to its page and a registration to its definition. A tag that uses the
 registration adds a component call. A literal event binding can call a unique
 local handler. See [the route and binding tests](../../__tests__/mpx.test.ts).
 
-**Missing:** the general graph has no Mpx `navigates` edges. To follow a
-static navigation target or a child event in a particular build, use the
-[scoped Mpx query](mpx-coverage.md). Its results do not populate Screens.
+The [Mpx graph writer](../../src/mpx/graph.ts) links resolved child events
+to their listeners, as well as static navigation, lifecycle, store and request
+relationships. Use [the ordinary query commands](mpx-coverage.md) in either
+direction. Dynamic targets and conflicting instance bindings can leave gaps.
 
 ---
 

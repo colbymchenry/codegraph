@@ -15,12 +15,28 @@ function instanceMethods(code: string, language: Language, owner: Node, result: 
   const tree = getParser(language)?.parse(code);
   if (!tree) return handlers;
   try {
-    const factories = tree.rootNode.namedChildren
+    const statements = tree.rootNode.namedChildren;
+    const factories = statements
       .filter(s => s.type === 'expression_statement')
       .map(s => s.firstNamedChild)
-      .filter(s => s?.type === 'call_expression' && /^create(App|Page|Component)$/.test(s.childForFieldName('function')?.text ?? ''));
+      .filter(s => s?.type === 'call_expression' && /^(?:create)?(App|Page|Component)$/.test(s.childForFieldName('function')?.text ?? ''));
     const options = factories[0]?.childForFieldName('arguments')?.namedChildren.find(n => n.type !== 'comment');
     if (factories.length !== 1 || options?.type !== 'object' || options.hasError) return handlers;
+    // Native constructors are globals. An import or local declaration with
+    // the same spelling belongs to the script, not to the template.
+    const factoryName = factories[0]!.childForFieldName('function')!.text;
+    if (!factoryName.startsWith('create') && result.unresolvedReferences.some(r =>
+      r.referenceKind === 'imports' && r.referenceName === factoryName)) return handlers;
+    for (const statement of statements) {
+      const decl = statement.childForFieldName('declaration') ?? statement;
+      if (decl.childForFieldName('name')?.text === factoryName) return handlers;
+      if (decl.type !== 'lexical_declaration' && decl.type !== 'variable_declaration') continue;
+      for (const item of decl.namedChildren) {
+        const id = item.childForFieldName('name');
+        if (id?.text === factoryName || id?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])
+          .some(part => part.text === factoryName)) return handlers;
+      }
+    }
     let uncertain = /#(?:if|elif|else|endif)\b/.test(code);
     const seen = new Set<string>();
     const members = new Map<number, Node[]>();

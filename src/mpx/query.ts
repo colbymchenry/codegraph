@@ -4,17 +4,11 @@ import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import type { Binding, Relation, MpxProfile } from './types';
 
 // Data format and analysis version. Old rows need a sync before being read.
-export const revision = 12;
+export const revision = 13;
 export function hasPublicationTables(db: SqliteDatabase) {
   return db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('mpx_profiles','mpx_bindings','mpx_edges','mpx_inputs')").get().n === 4;
 }
 
-// The first mount keeps the plain file key. Later mounts carry a root suffix.
-export function mpxOwner(key: string): string | undefined {
-  return /^([^#]+\.mpx)(?:\?mpx-root=[^#]*)?#/.exec(key)?.[1];
-}
-
-export const indexedEvidence = Symbol('indexed Mpx evidence');
 // Revision comparisons use effective settings without returning their values or digest.
 export const comparisonBuild = Symbol('Mpx build comparison');
 
@@ -83,7 +77,6 @@ function relationFilter(kinds?: string[]) {
 // Read the publication, candidates, traversal and source evidence through
 // one SQLite snapshot. A previously selected key must never rebind by name.
 export function queryMpx(db: SqliteDatabase, root: string, options: MpxQuery & {
-  [indexedEvidence]?: Map<string, string>;
   [comparisonBuild]?: { definesDigest: string };
 } = {}) {
   if (options.revision !== undefined || options.compare !== undefined) throw new Error('Use mpxRevision for historical Mpx queries.');
@@ -157,21 +150,15 @@ export function queryMpx(db: SqliteDatabase, root: string, options: MpxQuery & {
       }
       budget -= Math.min(chars.length, budget);
     }
-    const checkInstance = options[indexedEvidence] && !options.search && !symbol.includes('#');
-    const selector = options.search ? 'instr(lower(name),lower(?)) > 0' : symbol.includes('#') ? 'key=?' :
-      checkInstance ? 'name IN (?, ?)' : 'name=?';
+    const selector = options.search ? 'instr(lower(name),lower(?)) > 0' : symbol.includes('#') ? 'key=?' : 'name=?';
     const includeTests = options.kinds?.some(k => /^(test|e2e)_/.test(k));
     const production = includeTests ? '' : " AND json_extract(payload,'$.kind') NOT IN ('test_case','test_suite','e2e_case')";
     const candidates: Candidate[] = [];
     const rows = db.prepare('SELECT scope,payload FROM mpx_bindings WHERE ' + selector + production +
-      ' AND (? IS NULL OR scope=?) ORDER BY scope,key').iterate(
-        symbol, ...(checkInstance ? ['@instance:' + symbol] : []), scope ?? null, scope ?? null);
+      ' AND (? IS NULL OR scope=?) ORDER BY scope,key').iterate(symbol, scope ?? null, scope ?? null);
     for (const row of rows) {
       const b = unpack(row);
-      // A script src method belongs to the SFC but its source is a separate
-      // file. Keep public --file filtering tied to the physical source.
-      const owned = checkInstance && options.file && mpxOwner(b.key) === options.file;
-      if (!owned && !filter(b.path)) continue;
+      if (!filter(b.path)) continue;
       candidates.push(b);
       if (candidates.length > limit) { reasons.add('limit'); break; }
     }
@@ -267,22 +254,6 @@ export function queryMpx(db: SqliteDatabase, root: string, options: MpxQuery & {
           queue.push({ key, depth: item.depth + 1, stack, previous: i });
         }
       }
-    }
-    // Return the digests from the same read snapshot as the edges. Side
-    // files such as external templates need not exist in the files table.
-    const evidence = options[indexedEvidence];
-    if (evidence) {
-      const digest = db.prepare('SELECT digest FROM mpx_inputs WHERE path=?');
-      const record = (path: string) => {
-        if (!evidence.has(path)) evidence.set(path, digest.get(path)?.digest ?? '');
-      };
-      record('.codegraph-mpx.json');
-      for (const node of nodes.values()) {
-        record(node.path);
-        const owner = mpxOwner(node.key);
-        if (owner) record(owner);
-      }
-      for (const edge of edges.values()) record(edge.path);
     }
     // Spend the excerpt budget on definitions in BFS order before
     // repeating their call-site lines. Positions survive truncation.

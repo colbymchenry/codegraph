@@ -38,12 +38,16 @@ export interface SynthesizedHop {
  */
 export function describeSynthesizedHop(edge: Edge | null | undefined): SynthesizedHop | null {
   const m = edge?.provenance === 'heuristic' ? (edge.metadata as Record<string, unknown> | undefined) : undefined;
-  const by = m?.synthesizedBy;
+  // Build-specific links are published with their profile, independently
+  // of the whole-graph synthesis stage that owns synthesizedBy edges.
+  const by = m?.framework === 'mpx' ? 'mpx' : m?.synthesizedBy;
   if (!m || typeof by !== 'string') return null;
   const registeredAt = typeof m.registeredAt === 'string' ? m.registeredAt : undefined;
   const hop = (summary: string, detail = ''): SynthesizedHop => ({ summary, detail, registeredAt });
   const quoted = (value: unknown, otherwise: string): string => (value ? `\`${String(value)}\`` : otherwise);
   switch (by) {
+    case 'mpx':
+      return hop(m.via === 'emits' ? 'Mpx event' : 'Mpx ' + m.via);
     case 'callback':
       return hop(`callback via ${quoted(m.via, 'a registrar')}`);
     case 'http-client': {
