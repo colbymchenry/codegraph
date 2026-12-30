@@ -3,22 +3,10 @@
  * same way on every platform (docs/design/kernel-error-trees.md, "Signed
  * characters").
  *
- * The Swift scanner saves the number of `#` of an open raw string between
- * tokens as four bytes and reads it back through `const char *`: where `char`
- * is signed (the WebAssembly build the reference runs, macOS, Windows, x86-64
- * Linux) a byte of 0x80 or more is sign-extended before it is shifted, so a
- * count whose low byte is 0x80 or more (128 to 255, 384 to 511, 1000, …) comes
- * back wrong and the raw string's end is not found: the tree has an error.
- * Where `char` is unsigned (Linux ARM64) the count comes back right. A raw
- * string that is one token never saves the count; one with an interpolation,
- * or one over several lines, does. There, before every C file of the kernel
- * was compiled with `-fsigned-char`, the native tree was clean where the
- * reference's had an error, and the kernel read the file into a different
- * graph, on an all-ASCII text. The tests of those counts failed on Linux ARM64
- * on that build and passed on every other platform; they pass everywhere now.
- * Upstream fixed the count in alex-pinkus/tree-sitter-swift commit 40735af9
- * (in no release yet); when the grammar is updated to it, the test of the
- * reference's own reading (128 `#` loses the string) is the one to change.
+ * The Swift scanner saves the number of delimiters between tokens as four bytes.
+ * Raw strings with interpolation or multiple lines exercise that saved state,
+ * including counts whose bytes have the high bit set. A one-token raw string
+ * is the control because it never saves the count.
  *
  * For each text, built from strings, LF and CRLF:
  * 1. the kernel's extraction runs in a child process, which must exit 0;
@@ -93,10 +81,31 @@ function severalLines(n: number): string {
   );
 }
 
+function nestedRaw(counts: readonly number[], multiline: boolean): string {
+  let expression = '1';
+  for (const count of [...counts].reverse()) {
+    const h = '#'.repeat(count);
+    const interpolated = `before \\${h}(${expression}) after`;
+    expression = multiline
+      ? `${h}"""\n      ${interpolated}\n      """${h}`
+      : `${h}"${interpolated}"${h}`;
+  }
+  return `struct Nested {\n  func render() -> String {\n    return ${expression}\n  }\n  func after() -> Int { return 1 }\n}\nfunc tail() {}\n`;
+}
+
+const NESTED = [
+  ['equal 128/128', [128, 128], false, 5],
+  ['increasing 128/129', [128, 129], false, 5],
+  ['decreasing 256/255', [256, 255], false, 5],
+  ['multiline 255/255', [255, 255], true, 9],
+  ['three levels 128/129/127', [128, 129, 127], false, 5],
+] as const;
+
+const COUNTS = [1, 127, 128, 129, 200, 255, 256, 257, 511, 512, 1000];
 const TEXTS: Record<string, string> = {};
 // Across both bounds of the low byte (127/128, 255/256), and counts whose low byte is 0x80 or more
 // again above them (511: 0x1FF, 1000: 0x3E8) or under 0x80 (512: 0x200).
-for (const n of [1, 127, 128, 129, 200, 255, 256, 257, 511, 512, 1000]) {
+for (const n of COUNTS) {
   TEXTS[`one line, ${n} #`] = oneLine(n);
   TEXTS[`with an interpolation, ${n} #`] = interpolation(n);
   TEXTS[`over several lines, ${n} #`] = severalLines(n);
@@ -268,24 +277,48 @@ describe('a Swift raw string with 128 or more # and more than one token', () => 
     expect(TEXTS['over several lines, 1000 #']).toContain(`    """${'#'.repeat(1000)}\n`);
     expect(Object.keys(TEXTS)).toHaveLength(33);
     for (const text of Object.values(TEXTS)) expect(isAscii(text)).toBe(true);
-    // The low byte of each count the scanner saves: 0x80 or more is what a signed char extends.
+    // The low byte of each count the scanner saves: 0x80 or more catches a signed read.
     expect([128, 255, 511, 1000].map((n) => (n & 0xff) >= 0x80)).toEqual([true, true, true, true]);
     expect([127, 256, 512].map((n) => (n & 0xff) >= 0x80)).toEqual([false, false, false]);
   });
 
-  it('the reference loses a raw string of 128 # with more than one token (the scanner\'s own reading)', () => {
-    const all = ['file:Raw.swift', 'struct:B', 'method:f', 'method:after', 'function:tail'];
-    expect(names(viaReference(TEXTS['with an interpolation, 127 #']!))).toEqual(all);
-    expect(names(viaReference(TEXTS['with an interpolation, 128 #']!))).toEqual(['file:Raw.swift']);
-    expect(names(viaReference(TEXTS['with an interpolation, 256 #']!))).toEqual(all);
-    // One token: nothing is saved, so 128 reads as 127 does.
-    expect(names(viaReference(TEXTS['one line, 128 #']!))).toEqual([
-      'file:Raw.swift',
-      'struct:A',
-      'field:s',
-      'method:after',
-      'function:tail',
-    ]);
+  describe.each([
+    ['one line', ['struct:A', 'field:s'], 3, 5],
+    ['with an interpolation', ['struct:B', 'method:f'], 5, 7],
+    ['over several lines', ['struct:C', 'field:s'], 6, 8],
+  ] as const)('the reference reads a raw string %s', (shape, declared, afterLine, tailLine) => {
+    describe.each(['LF', 'CRLF'] as const)('with %s line endings', (ending) => {
+      it.each(COUNTS)('preserves later declarations with %i #', (count) => {
+        const text = TEXTS[`${shape}, ${count} #`]!;
+        const source = ending === 'CRLF' ? crlf(text) : text;
+        const result = viaReference(source);
+
+        expect(names(result)).toEqual(['file:Raw.swift', ...declared, 'method:after', 'function:tail']);
+        expect(result.errors).toEqual([]);
+        expect(result.nodes.slice(-2)).toMatchObject([
+          { name: 'after', startLine: afterLine, startColumn: 2, endLine: afterLine, endColumn: 34 },
+          { name: 'tail', startLine: tailLine, startColumn: 0, endLine: tailLine, endColumn: 14 },
+        ]);
+        expect(wasmDump(source)).toMatch(/^C\n/);
+      });
+    });
+  });
+
+  describe.each(['LF', 'CRLF'] as const)('nested raw strings with %s line endings', (ending) => {
+    it.each(NESTED)('%s preserves later declarations', (name, counts, multiline, afterLine) => {
+      const text = nestedRaw(counts, multiline);
+      const source = ending === 'CRLF' ? crlf(text) : text;
+      const result = viaReference(source);
+
+      expect(names(result)).toEqual(['file:Raw.swift', 'struct:Nested', 'method:render', 'method:after', 'function:tail']);
+      expect(result.errors).toEqual([]);
+      expect(result.nodes.slice(-2)).toMatchObject([
+        { name: 'after', startLine: afterLine, startColumn: 2, endLine: afterLine, endColumn: 34 },
+        { name: 'tail', startLine: afterLine + 2, startColumn: 0, endLine: afterLine + 2, endColumn: 14 },
+      ]);
+      expect(wasmDump(source)).toMatch(/^C\n/);
+      if (kernelBuilt) expect(assertKernelHolds(name, source)).toBe('read');
+    });
   });
 
   describe.skipIf(!kernelBuilt)('the kernel reads the text as the reference does', () => {
