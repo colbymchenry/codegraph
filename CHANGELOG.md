@@ -12,6 +12,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- JavaScript and TypeScript: calls to a private method through another instance of its class are linked to the declaring method. (#3615)
+
 ### New Features
 
 - Svelte components are now read by the native engine, with the same results as before.
