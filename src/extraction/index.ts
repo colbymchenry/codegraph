@@ -140,7 +140,6 @@ const TYPE_FROM_FILE = /\.(?:pyi?|[mc]?[jt]sx?)$/;
  * Result of a sync operation
  */
 export interface SyncResult {
-  mpx?: { profilesBuilt: number; inputs: number; scriptReads: number };
   /** References attempted by the pending-reference recovery sweep, if run. */
   pendingRefsProcessed?: number;
   /** Pending references successfully resolved by the recovery sweep. */
@@ -2625,11 +2624,6 @@ export class ExtractionOrchestrator {
   private detectionInputs: { sourceFiles: Set<string>; diskPaths: Map<string, string> } | null = null;
   /** Files were added or removed since the last detection: the file list it read is out of date. */
   private detectionFileListChanged = false;
-  /**
-   * What the last full scan's git listings said about the package manifests
-   * (see ManifestEvidence): null when it listed no git repository, or before
-   * a full index or full sync has scanned. Taken once by the caller.
-   */
   // Reuse the full scan for Mpx templates and companion files that the
   // normal language filter does not index. Never reuse it on a later sync.
   private visibleFiles?: Set<string>;
@@ -2639,6 +2633,11 @@ export class ExtractionOrchestrator {
     return files;
   }
 
+  /**
+   * What the last full scan's git listings said about the package manifests
+   * (see ManifestEvidence): null when it listed no git repository, or before
+   * a full index or full sync has scanned. Taken once by the caller.
+   */
   private manifestEvidence: ManifestEvidence | null = null;
   /**
    * What detection read, by project-relative path, kept between detections: a
@@ -3079,7 +3078,7 @@ export class ExtractionOrchestrator {
       // parse is worker-side CPU, and 1 worker measured 34% slower than the
       // old oversubscribed pool on the kernel-scale 2-cpuset envelope
       // (493s vs 369s) — main + store-worker don't fill the second core.
-      const poolSize = resolveParsePoolSize(process.env.CODEGRAPH_PARSE_WORKERS, Math.max(3, os.availableParallelism()), neededLanguages);
+      const poolSize = resolveParsePoolSize(process.env.CODEGRAPH_PARSE_WORKERS, Math.max(3, os.availableParallelism()));
       // Read each needed grammar's WASM ONCE here and hand the bytes to every
       // worker, so spawns/respawns load grammars from memory instead of
       // re-reading them from disk (#1231: on an HDD, respawn re-reads amplify

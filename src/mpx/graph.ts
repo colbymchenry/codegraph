@@ -1,62 +1,126 @@
 import type { QueryBuilder } from '../db/queries';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { generateNodeId } from '../extraction/tree-sitter-helpers';
+import { localHttpRouteMatcher, TIER_CLIENT_TO_SERVER } from '../resolution/tier-synthesizer';
 import type { Edge, Node } from '../types';
+import type { Project } from './project';
 import type { Binding, Relation } from './types';
 
-// A template or profile edit can change a call between two untouched scripts.
-// Replace only the rows this pass owns, including on a failed publication.
+// A template or build change can invalidate a call between untouched scripts.
+// Only declarations added here have an Mpx-owned containment edge.
 export function clearMpxGraph(db: SqliteDatabase, q: QueryBuilder) {
-  db.exec(`DELETE FROM edges WHERE provenance='heuristic' AND metadata LIKE '{"framework":"mpx"%';
-    DELETE FROM nodes WHERE id GLOB 'mpx:*';`);
+  db.exec(`DELETE FROM nodes WHERE id IN (
+      SELECT target FROM edges WHERE kind='contains' AND provenance='heuristic' AND metadata LIKE '{"framework":"mpx"%'
+    );
+    DELETE FROM edges WHERE provenance='heuristic' AND metadata LIKE '{"framework":"mpx"%';`);
   q.clearCache();
 }
 
-export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder) {
+function nodeKind(kind: string): Node['kind'] | undefined {
+  switch (kind) {
+    case 'component':
+    case 'function':
+    case 'route':
+    case 'field': return kind;
+    case 'data': return 'field';
+    case 'state':
+    case 'registration':
+    case 'properties':
+    case 'computed': return 'property';
+    case 'method':
+    case 'lifecycle':
+    case 'action':
+    case 'mutation':
+    case 'getter':
+    case 'handler': return 'method';
+    default: return undefined;
+  }
+}
+
+function componentOf(key: string): string {
+  return key.slice(0, key.indexOf('#')) + '#$component';
+}
+
+export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder, projects: Project[]) {
   clearMpxGraph(db, q);
   const files = new Map<string, Node[]>();
   const instances = new Map<string, number>();
   const candidates = new Map<string, { edge: Edge; owners: Set<string> }>();
-  const created = new Map<string, Node>();
-  function resolve(b: Binding): Node | undefined {
-    if (!/^(component|method|function|lifecycle|action|mutation|getter|request|route|handler|state)$/.test(b.kind)) return;
-    let nodes = files.get(b.path);
-    if (!nodes) files.set(b.path, nodes = q.getNodesByFile(b.path));
-    if (b.kind === 'component') return nodes.find(n => n.kind === 'component' && n.startLine === 1);
-    const name = b.kind === 'request' ? b.name.replace(/[?#].*$/, '').replace(/https?:\/\/[^/]+/i, '') : b.name;
-    const matches = nodes.filter(n => n.name === name && n.startLine === b.line &&
-      !n.qualifiedName.startsWith(b.path + '::usingComponents::') &&
-      (b.kind === 'route' ? n.kind === 'route' : b.kind !== 'request' && /^(function|method|variable|constant|property)$/.test(n.kind)));
-    if (matches.length) return matches.length === 1 ? matches[0] : undefined;
+  const created = new Map<string, { node: Node; parent: string }>();
+  let matchRequest: ReturnType<typeof localHttpRouteMatcher> | undefined;
 
-    // Script blocks with src=, store members and framework callbacks may have
-    // no standalone declaration in the JS/TS extractor. Keep their real site.
-    if (b.kind === 'function' || (b.kind === 'method' && b.path.endsWith('.mpx'))) return;
+  function nodesFor(path: string): Node[] {
+    let nodes = files.get(path);
+    if (!nodes) files.set(path, nodes = q.getNodesByFile(path));
+    return nodes;
+  }
+
+  function resolve(project: Project, b: Binding): Node | undefined {
+    if (b.kind === 'request') {
+      const request = /^([A-Z]+) (\/[^?#]*)/.exec(b.name);
+      if (!request) return;
+      matchRequest ??= localHttpRouteMatcher(q);
+      return matchRequest(request[1]!, request[2]!);
+    }
+    const kind = nodeKind(b.kind);
+    if (!kind) return;
+    let nodes = nodesFor(b.path);
+    // JSON side inputs have no file node. Anchor their declarations at
+    // the selected src attribute and keep the actual JSON site on the edge.
+    // An indexed config module (e.g. pages.js) owns its declarations.
+    let external = false;
+    if ((b.kind === 'registration' || kind === 'route') && !nodes.some(n => n.kind === 'file')) {
+      const unit = project.units.get(b.key.split('#')[0]!);
+      if (unit?.configSite && unit.configPath === b.path) {
+        b = { ...b, ...unit.configSite, endLine: unit.configSite.line };
+        nodes = nodesFor(b.path);
+        external = true;
+      }
+    }
     const file = nodes.find(n => n.kind === 'file');
     if (!file) return;
-    const kind = b.kind === 'request' || b.kind === 'route' ? 'route' : b.kind === 'state' ? 'property' : 'method';
-    const id = 'mpx:' + generateNodeId(b.path, kind, name + '@' + b.column, b.line);
-    const node: Node = { id, kind, name, qualifiedName: b.path + '::' + name,
+    const component = nodes.find(n => n.kind === 'component' && n.startLine === 1);
+    if (kind === 'component' && component) return component;
+    const registration = b.kind === 'registration';
+    const name = kind === 'component' ? file.name.replace(/\.[^.]+$/, '')
+      : b.name.replace(/^(?:usingComponents\.|@(?:instance|field|hook):)/, '');
+    const prefix = b.path + '::usingComponents::';
+    const matches = nodes.filter(n => n.name === name && n.startLine === b.line &&
+      n.qualifiedName.startsWith(prefix) === registration &&
+      (n.kind === kind || ((kind === 'method' || kind === 'function') &&
+        /^(function|method|variable|constant|property)$/.test(n.kind))));
+    const exact = matches.filter(n => n.startColumn === b.column);
+    if (exact.length === 1) return exact[0];
+    const sameKind = matches.filter(n => n.kind === kind);
+    if (sameKind.length === 1) return sameKind[0];
+    if (matches.length > 1) return;
+    if (matches.length && (kind === 'function' || b.kind === 'action' || b.kind === 'mutation')) return matches[0];
+
+    // External scripts, mapped store members and framework callbacks may
+    // have no standalone declaration in the language extractor.
+    if (kind === 'function' || name.startsWith('@')) return;
+    const qualifiedName = (registration ? prefix : b.path + (kind === 'route' ? '::pages::' : '::')) + name;
+    const id = generateNodeId(b.path, kind, qualifiedName + '@' + b.column, b.line);
+    const node: Node = { id, kind, name, qualifiedName,
       language: file.language, filePath: b.path, startLine: b.line, endLine: b.endLine ?? b.line,
-      startColumn: b.column, endColumn: b.column + name.length, updatedAt: file.updatedAt };
-    created.set(id, node);
+      startColumn: b.column, endColumn: b.column + (external ? 'src'.length : name.length), updatedAt: file.updatedAt };
+    created.set(id, { node, parent: component?.id ?? file.id });
     return node;
   }
 
   // Resolve within one build and mount first. A shared physical declaration
   // may only expose a hop that every instance of that declaration supports.
-  for (const { scope } of db.prepare('SELECT scope FROM mpx_profiles').all()) {
-    const ids = new Map<string, string>();
-    const hooks = new Set<string>();
+  for (const [scope, project] of projects.entries()) {
+    const ids = new Map<string, Node>();
     const owners = new Map<string, Set<string>>();
-    for (const row of db.prepare('SELECT payload FROM mpx_bindings WHERE scope=?').iterate(scope)) {
-      const b: Binding = JSON.parse(row.payload);
-      const node = resolve(b);
+    for (const b of project.bindings.values()) {
+      // A standalone JS file can be parsed again as a component's script.
+      // Only the inclusion supplies a template instance.
+      if (/^(method|lifecycle|data|properties|computed)$/.test(b.kind) &&
+          !project.bindings.has(componentOf(b.key))) continue;
+      const node = resolve(project, b);
       if (!node) continue;
-      ids.set(b.key, node.id);
-      if (b.kind === 'lifecycle') hooks.add(b.key);
-      // An external script is parsed both on its own and for each SFC
-      // that includes it. Only the latter represent component instances.
+      ids.set(b.key, node);
       if (!owners.has(node.id)) owners.set(node.id, new Set());
       if (/\.mpx(?:\?mpx-root=[^#]*)?#/.test(b.key)) owners.get(node.id)!.add(b.key);
     }
@@ -66,34 +130,50 @@ export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder) {
     const listeners = new Map<string, Relation>();
     const handlers = new Map<string, Relation>();
     const emits: Relation[] = [];
-    const uses = new Map<string, number>();
     const selections = new Map<string, Relation[]>();
     function connect(from: string, to: string, site: Relation, registration = site, kind: Edge['kind'] = 'calls') {
+      if (project.bindings.get(from)?.kind === 'event') from = componentOf(from);
       const source = ids.get(from);
       const target = ids.get(to);
-      if (!source || !target || source === target) return;
-      const edge: Edge = { source, target, kind, line: site.line, column: site.column, provenance: 'heuristic',
-        metadata: { framework: 'mpx', via: site.kind, registeredAt: registration.path + ':' + registration.line } };
+      if (!source || !target || source.id === target.id) return;
+      const metadata: Record<string, unknown> = {
+        framework: 'mpx', via: site.kind, registeredAt: registration.path + ':' + registration.line,
+      };
+      if (site.path !== source.filePath) metadata.sourceFile = site.path;
+      if (site.tag) metadata.tag = site.tag;
+      if (registration.kind === 'binds') {
+        const binding = project.bindings.get(registration.src)!;
+        metadata.event = binding.name.slice(1).split(':')[0];
+        metadata.binding = binding.binding;
+      }
+      const destination = project.bindings.get(to);
+      if (destination?.kind === 'request') {
+        const [method, href] = destination.name.replace(/[?#].*$/, '').split(' ');
+        Object.assign(metadata, { channel: 'http', tier: TIER_CLIENT_TO_SERVER, method, href,
+          registeredAt: target.filePath + ':' + target.startLine });
+      }
+      const edge: Edge = { source: source.id, target: target.id, kind, line: site.line, column: site.column,
+        provenance: 'heuristic', metadata };
       const key = JSON.stringify(edge);
       if (!candidates.has(key)) candidates.set(key, { edge, owners: new Set() });
-      const local = owners.get(source)!;
-      if (!local.size || local.has(from)) candidates.get(key)!.owners.add(scope + ':' + (local.size ? from : source));
+      const local = owners.get(source.id)!;
+      if (!local.size || local.has(from)) candidates.get(key)!.owners.add(scope + ':' + (local.size ? from : source.id));
     }
-    for (const row of db.prepare('SELECT payload FROM mpx_edges WHERE scope=?').iterate(scope)) {
-      const e: Relation = JSON.parse(row.payload);
-      if (e.candidate || e.reason) continue;
+    for (const e of project.edges) {
+      if (e.candidate || e.reason || e.proxyUnknown) continue;
       switch (e.kind) {
         case 'emits': emits.push(e); break;
         case 'listens': listeners.set(e.src, e); break;
         case 'binds':
           handlers.set(e.src, e);
-          connect(e.src.split('#')[0] + '#$component', e.dst, e);
+          connect(e.src, e.dst, e);
           break;
         case 'registers':
-          if (hooks.has(e.dst)) connect(e.src, e.dst, e);
+          if (project.bindings.get(e.dst)?.kind === 'lifecycle') connect(e.src, e.dst, e);
           break;
         case 'uses':
-          uses.set(e.dst, (uses.get(e.dst) ?? 0) + 1);
+          connect(e.src, e.dst, e);
+          if (e.tag) connect(e.src, e.src.split('#')[0] + '#usingComponents.' + e.tag, e, e, 'references');
           break;
         case 'calls':
           if (e.usage) {
@@ -106,38 +186,46 @@ export function publishMpxGraph(db: SqliteDatabase, q: QueryBuilder) {
         case 'initializes':
         case 'routes_to': connect(e.src, e.dst, e); break;
         case 'navigates': connect(e.src, e.dst, e, e, 'navigates'); break;
+        case 'component':
+        case 'async_component':
+        case 'passes':
+        case 'model':
         case 'reads':
         case 'writes': connect(e.src, e.dst, e, e, 'references'); break;
       }
     }
+    // Other occurrences of a tag with no listener do not invalidate a
+    // unique handler. Distinct listeners on selected instances must not
+    // turn into a fan-out from their shared method.
+    const events = new Map<string, { emit: Relation; handler: Relation }[]>();
     for (const emit of emits) {
       const listener = listeners.get(emit.dst);
       const handler = listener && handlers.get(listener.dst);
       if (!handler || listener.usage !== emit.usage) continue;
-      const component = emit.src.split('#')[0] + '#$component';
-      if ((uses.get(component) ?? 0) <= 1) {
-        connect(emit.src, handler.dst, emit, handler);
-        continue;
-      }
-      // A shared method cannot carry the selected instance through another
-      // graph hop. Join the selection directly to its own listener instead.
-      for (const call of selections.get(emit.src) ?? []) {
-        if (call.usage === emit.usage) connect(call.src, handler.dst, { ...call, kind: 'emits' }, handler);
+      const key = JSON.stringify([emit.src, emit.path, emit.line, emit.column]);
+      const group = events.get(key) ?? [];
+      group.push({ emit, handler });
+      events.set(key, group);
+    }
+    for (const group of events.values()) {
+      const calls = selections.get(group[0]!.emit.src) ?? [];
+      const shared = new Set(group.map(g => g.handler.dst)).size === 1 &&
+        calls.every(call => group.some(g => g.emit.usage === call.usage));
+      for (const { emit, handler } of group) {
+        if (shared) connect(emit.src, handler.dst, emit, handler);
+        else for (const call of calls) {
+          if (call.usage === emit.usage) connect(call.src, handler.dst, { ...call, kind: 'emits' }, handler);
+        }
       }
     }
   }
-  for (const node of created.values()) {
+  for (const { node, parent } of created.values()) {
     q.insertNode(node);
-    q.insertEdge({ source: 'file:' + node.filePath, target: node.id, kind: 'contains' });
+    q.insertEdge({ source: parent, target: node.id, kind: 'contains', provenance: 'heuristic', metadata: { framework: 'mpx' } });
   }
-  const existing = new Map<string, Set<string>>();
+  // The native unique index includes line and column. Two calls to the
+  // same handler at different sites are independently navigable.
   for (const { edge, owners } of candidates.values()) {
-    if (owners.size !== instances.get(edge.source)) continue;
-    let seen = existing.get(edge.source);
-    if (!seen) existing.set(edge.source, seen = new Set(q.getOutgoingEdges(edge.source).map(e => e.kind + ':' + e.target)));
-    const key = edge.kind + ':' + edge.target;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    q.insertEdge(edge);
+    if (owners.size === instances.get(edge.source)) q.insertEdge(edge);
   }
 }

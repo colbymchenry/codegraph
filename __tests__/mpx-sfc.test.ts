@@ -1,46 +1,26 @@
 import { expect, it } from 'vitest';
-import type { CodeGraph } from '../src';
-import { indexed } from './helpers/mpx-indexed';
+import { analyze } from './helpers/mpx-analysis';
 
-// Check the edge identity, including its physical site, from independent endpoints.
-function direct(cg: CodeGraph, src: string, kind: string, dst: string, path: string, line: number, column: number) {
-  const query = { scope: 0, depth: 1, kinds: [kind] };
-  const out = cg.mpx({ ...query, symbol: src });
-  const incoming = cg.mpx({ ...query, symbol: dst, direction: 'in' });
-  const expected = expect.objectContaining({ src, kind, dst, path, line, column });
-  expect(out.edges).toContainEqual(expected);
-  expect(incoming.edges).toContainEqual(expected);
-  return out;
-}
-
-it('switches the selected blocks and preserves UTF-8 byte columns in both directions', async () => {
-  const profile = (mode: string) => JSON.stringify([{ entry: 'p.mpx', mode, env: 'test' }]);
-  await indexed({
+it('switches the selected blocks and preserves source offsets after non-ASCII text', () => {
+  const files = {
     'p.mpx': `<template mode="wx"><button bindtap="inline"/></template>
 <template mode="ali"><button bindtap="external"/></template>
 <script mode="wx">/*中🙂 */Page({inline(){}})</script>
 <script mode="ali" src="./ali.ts"/>`,
     'ali.ts': ` /*中🙂*/Page({external(){}})`,
-    '.codegraph-mpx.json': profile('wx'),
-  }, async (cg, write, compare) => {
-    function selected(active: string, absent: string, line: number, column: number, path: string, row: number, byte: number) {
-      const key = 'p.mpx#' + active;
-      const out = direct(cg, 'p.mpx#@tap:0', 'binds', key, 'p.mpx', line, column);
-      expect(out.edges).toHaveLength(1);
-      const target = expect.objectContaining({ key, path, line: row, column: byte, scope: 0 });
-      expect(out.nodes).toContainEqual(target);
-      expect(cg.mpx({ symbol: key, direction: 'in' }).candidates).toEqual([target]);
-      expect(cg.mpx({ symbol: absent }).candidates).toEqual([]);
-    }
-    selected('inline', 'external', 1, 37, 'p.mpx', 3, 36);
-    write('.codegraph-mpx.json', profile('ali'));
-    await cg.sync();
-    selected('external', 'inline', 2, 38, 'ali.ts', 1, 18);
-    await compare();
-  });
+  };
+  function selected(mode: string, active: string, absent: string, line: number, column: number, path: string, row: number, offset: number) {
+    const { edges, bindings } = analyze(files, { mode, entry: 'p.mpx', env: 'test' });
+    const key = 'p.mpx#' + active;
+    expect(edges.filter(e => e.kind === 'binds')).toMatchObject([{ src: 'p.mpx#@tap:0', dst: key, path: 'p.mpx', line, column }]);
+    expect(bindings.get(key)).toMatchObject({ path, line: row, column: offset });
+    expect(bindings.has('p.mpx#' + absent)).toBe(false);
+  }
+  selected('wx', 'inline', 'external', 1, 37, 'p.mpx', 3, 32);
+  selected('ali', 'external', 'inline', 2, 38, 'ali.ts', 1, 14);
 });
 
-it('keeps shared script sites separate when external templates and scripts move', async () => {
+it('keeps shared script sites separate when external templates and scripts move', () => {
   const files = {
     'a.mpx': `<template src="./a.wxml"/><script src="./logic.ts"/>`,
     'b.mpx': `<template src="./b.wxml"/><script src="./logic.ts"/>`,
@@ -49,43 +29,35 @@ it('keeps shared script sites separate when external templates and scripts move'
     'logic.ts': `import {createPage} from '@mpxjs/core'
 createPage({methods:{buy(){},sell(){}}})`,
   };
-  await indexed(files, async (cg, write, compare) => {
-    function check(page: string, method: string, template: string, script: string, column: number) {
-      const src = page + '.mpx#@tap:0';
-      const dst = page + '.mpx#' + method;
-      const result = direct(cg, src, 'binds', dst, template, 1, 17);
-      expect(result.edges).toHaveLength(1);
-      expect(cg.mpx({ symbol: dst, direction: 'in' }).edges).toEqual(result.edges);
-      expect(result.nodes).toContainEqual(expect.objectContaining({ key: dst, path: script, line: 2, column }));
-    }
-    check('a', 'buy', 'a.wxml', 'logic.ts', 21);
-    check('b', 'sell', 'b.wxml', 'logic.ts', 29);
-    expect(cg.mpx({ symbol: 'b.mpx#buy', direction: 'in' }).edges).toEqual([]);
-    write('a.wxml');
-    write('renamed.wxml', files['a.wxml']);
-    await cg.sync();
-    expect(cg.mpx({ symbol: 'a.mpx#buy', direction: 'in' }).edges).toEqual([]);
-    check('b', 'sell', 'b.wxml', 'logic.ts', 29);
-    const changed = files['a.mpx'].replace('a.wxml', 'renamed.wxml');
-    write('a.mpx', changed);
-    await cg.sync();
-    check('a', 'buy', 'renamed.wxml', 'logic.ts', 21);
-    write('logic.ts');
-    write('moved.ts', files['logic.ts']);
-    await cg.sync();
-    for (const symbol of ['a.mpx#buy', 'b.mpx#sell']) expect(cg.mpx({ symbol }).candidates).toEqual([]);
-    write('a.mpx', changed.replace('logic.ts', 'moved.ts'));
-    write('b.mpx', files['b.mpx'].replace('logic.ts', 'moved.ts'));
-    await cg.sync();
-    check('a', 'buy', 'renamed.wxml', 'moved.ts', 21);
-    check('b', 'sell', 'b.wxml', 'moved.ts', 29);
-    await compare();
-  });
+  function check(project: ReturnType<typeof analyze>, page: string, method: string, template: string, script: string, column: number) {
+    const src = page + '.mpx#@tap:0';
+    const dst = page + '.mpx#' + method;
+    expect(project.edges.filter(e => e.src === src && e.kind === 'binds')).toMatchObject([{ dst, path: template, line: 1, column: 17 }]);
+    expect(project.bindings.get(dst)).toMatchObject({ path: script, line: 2, column });
+  }
+  const first = analyze(files);
+  check(first, 'a', 'buy', 'a.wxml', 'logic.ts', 21);
+  check(first, 'b', 'sell', 'b.wxml', 'logic.ts', 29);
+  expect(first.edges.some(e => e.dst === 'b.mpx#buy')).toBe(false);
+
+  const moved: Record<string, string> = { ...files, 'renamed.wxml': files['a.wxml'], 'moved.ts': files['logic.ts'] };
+  delete moved['a.wxml'];
+  const missing = analyze(moved);
+  expect(missing.edges.some(e => e.dst === 'a.mpx#buy')).toBe(false);
+  check(missing, 'b', 'sell', 'b.wxml', 'logic.ts', 29);
+  delete moved['logic.ts'];
+  const detached = analyze(moved);
+  for (const symbol of ['a.mpx#buy', 'b.mpx#sell']) expect(detached.bindings.has(symbol)).toBe(false);
+  moved['a.mpx'] = files['a.mpx'].replace('a.wxml', 'renamed.wxml').replace('logic.ts', 'moved.ts');
+  moved['b.mpx'] = files['b.mpx'].replace('logic.ts', 'moved.ts');
+  const restored = analyze(moved);
+  check(restored, 'a', 'buy', 'renamed.wxml', 'moved.ts', 21);
+  check(restored, 'b', 'sell', 'b.wxml', 'moved.ts', 29);
 });
 
-it('follows JS to the TS implementation through declaration-only additions and removals', async () => {
+it('follows JS to the TS implementation in the presence of declaration files', () => {
   const declarations = ['api.d.ts', 'api.d.mts', 'api.d.cts', 'global.d.ts'];
-  await indexed({
+  const files = {
     'p.mpx': `<template><button bindtap="submit"/></template><script lang="ts">
 import {invoke} from './helper'
 import type {ghost} from './api'
@@ -94,47 +66,39 @@ Page({ submit(){invoke();ghost()} })
     'api.ts': `export function send(){};export function ghost(){}`,
     'helper.js': `import {send} from './api'
 export function invoke(){send()}`,
-  }, async (cg, write, compare) => {
-    function verify() {
-      const result = direct(cg, 'p.mpx#submit', 'calls', 'helper.js#invoke', 'p.mpx', 4, 16);
-      expect(result.edges).toHaveLength(1);
-      direct(cg, 'helper.js#invoke', 'calls', 'api.ts#send', 'helper.js', 2, 25);
-      expect(cg.mpx({ symbol: 'send' }).candidates).toMatchObject([{ key: 'api.ts#send', line: 1, column: 16 }]);
-      expect(cg.mpx({ symbol: 'api.ts#ghost', direction: 'in' }).edges).toEqual([]);
-      expect(cg.mpx({ symbol: 'api.ts#send', direction: 'in' }).edges?.map(e => e.src))
-        .toEqual(['helper.js#invoke', 'p.mpx#submit', 'p.mpx#@tap:0']);
-    }
-    verify();
-    for (const file of declarations) write(file, file === 'global.d.ts'
-      ? 'declare global { function send(): void }' : 'export declare function send(): void');
-    await cg.sync();
-    verify();
-    await compare();
-    for (const file of declarations) write(file);
-    await cg.sync();
-    verify();
-    await compare();
-  });
+  };
+  function verify(sources: Record<string, string>) {
+    const { edges, bindings } = analyze(sources);
+    expect(edges.filter(e => e.src === 'p.mpx#submit' && e.kind === 'calls')).toMatchObject([
+      { dst: 'helper.js#invoke', path: 'p.mpx', line: 4, column: 16 },
+    ]);
+    expect(edges.filter(e => e.dst === 'api.ts#send' && e.kind === 'calls')).toMatchObject([
+      { src: 'helper.js#invoke', path: 'helper.js', line: 2, column: 25 },
+    ]);
+    expect([...bindings.values()].filter(b => b.name === 'send')).toMatchObject([{ key: 'api.ts#send', line: 1, column: 16 }]);
+    expect(edges.some(e => e.dst === 'api.ts#ghost')).toBe(false);
+  }
+  verify(files);
+  verify({ ...files, ...Object.fromEntries(declarations.map(file =>
+    [file, file === 'global.d.ts' ? 'declare global { function send(): void }' : 'export declare function send(): void'])) });
 });
 
-it('recognizes type-only imports across comments without dropping adjacent values', async () => {
-  await indexed({
+it('recognizes type-only imports across comments without dropping adjacent values', () => {
+  const files = {
     'api.ts': 'export function load(){}; export function save(){}; export function submit(){}',
     'p.mpx': `<script lang="ts">
 import /* first */ type {save} from './api'
 import {type/* second */submit, load} from './api'
 Page({run(){save();submit();load()}})
 </script>`,
-  }, async cg => {
-    expect(cg.mpx({ symbol: 'p.mpx#run' }).edges).toMatchObject([{ dst: 'api.ts#load' }]);
-    for (const symbol of ['api.ts#save', 'api.ts#submit']) {
-      expect(cg.mpx({ symbol, direction: 'in' }).edges).toEqual([]);
-    }
-  });
+  };
+  const { edges } = analyze(files);
+  expect(edges.filter(e => e.src === 'p.mpx#run')).toMatchObject([{ dst: 'api.ts#load' }]);
+  expect(edges.some(e => ['api.ts#save', 'api.ts#submit'].includes(e.dst))).toBe(false);
 });
 
-it('requires real aliased constructors and first-argument wrapper provenance', async () => {
-  await indexed({
+it('requires real aliased constructors and first-argument wrapper provenance', () => {
+  const files = {
     'app.mpx': `<script>import {createApp as app} from '@mpxjs/core'; app({onLaunch(){}})</script>`,
     'p.mpx': `<template><button bindtap="buy"/></template><script>import {make} from './make'; make({onLoad(){},methods:{buy(){}}})</script>`,
     'make.ts': `import {createPage as page} from '@mpxjs/core'
@@ -142,29 +106,29 @@ export const make = (options: Options) => page(options)`,
     'card.mpx': `<template><button bindtap="save"/></template><script>import {createComponent as component} from '@mpxjs/core'; component({lifetimes:{attached(){}},methods:{save(){}}})</script>`,
     'fake.mpx': `<template><button bindtap="save"/></template><script>function createPage(){}; createPage({methods:{save(){}}})</script>`,
     'dynamic.mpx': `<template><button bindtap="save"/></template><script>import {createPage} from '@mpxjs/core';const make=pick(createPage);make({methods:{save(){}}})</script>`,
-  }, async (cg, write, compare) => {
-    function lifecycle(file: string, owner: string, hook: string, column: number) {
-      const dst = file + '#' + hook;
-      const out = direct(cg, file + '#$component', 'registers', dst, file, 1, column);
-      expect(out.nodes).toContainEqual(expect.objectContaining({ key: dst, lifecycle: expect.objectContaining({ owner }) }));
-    }
-    lifecycle('app.mpx', 'app', 'onLaunch', 59);
-    lifecycle('p.mpx', 'page', 'onLoad', 87);
-    lifecycle('card.mpx', 'component', 'attached', 133);
-    direct(cg, 'p.mpx#@tap:0', 'binds', 'p.mpx#buy', 'p.mpx', 1, 27);
-    direct(cg, 'card.mpx#@tap:0', 'binds', 'card.mpx#save', 'card.mpx', 1, 27);
-    for (const symbol of ['fake.mpx#@tap:0', 'dynamic.mpx#@tap:0']) expect(cg.mpx({ symbol }).edges).toEqual([]);
-    write('make.ts', 'function createPage(){}; export const make = (options: Options) => createPage(options)');
-    await cg.sync();
-    expect(cg.mpx({ symbol: 'p.mpx#@tap:0' }).edges).toEqual([]);
-    expect(cg.mpx({ symbol: 'p.mpx#buy' }).candidates).toEqual([]);
-    expect(cg.mpx({ symbol: 'p.mpx#onLoad' }).candidates).toEqual([]);
-    lifecycle('card.mpx', 'component', 'attached', 133);
-    await compare();
-  });
+  };
+  const first = analyze(files);
+  function lifecycle(project: ReturnType<typeof analyze>, file: string, owner: string, hook: string, column: number) {
+    const dst = file + '#' + hook;
+    expect(project.edges).toContainEqual(expect.objectContaining({ src: file + '#$component', kind: 'registers', dst, path: file, line: 1, column }));
+    expect(project.bindings.get(dst)?.lifecycle?.owner).toBe(owner);
+  }
+  lifecycle(first, 'app.mpx', 'app', 'onLaunch', 59);
+  lifecycle(first, 'p.mpx', 'page', 'onLoad', 87);
+  lifecycle(first, 'card.mpx', 'component', 'attached', 133);
+  expect(first.edges.filter(e => e.kind === 'binds').map(e => [e.src, e.dst, e.line, e.column]).sort()).toEqual([
+    ['card.mpx#@tap:0', 'card.mpx#save', 1, 27],
+    ['p.mpx#@tap:0', 'p.mpx#buy', 1, 27],
+  ]);
+  files['make.ts'] = 'function createPage(){}; export const make = (options: Options) => createPage(options)';
+  const changed = analyze(files);
+  expect(changed.edges.some(e => e.src === 'p.mpx#@tap:0')).toBe(false);
+  expect(changed.bindings.has('p.mpx#buy')).toBe(false);
+  expect(changed.bindings.has('p.mpx#onLoad')).toBe(false);
+  lifecycle(changed, 'card.mpx', 'component', 'attached', 133);
 });
 
-it('keeps lexical calls, instance methods, observers and property reads distinct', async () => {
+it('keeps lexical calls, instance methods, observers and property reads distinct', () => {
   const files = {
     'card.mpx': `<template><button bindtap="save">{{label}}{{busy}}</button></template>
 <script>import {createComponent} from '@mpxjs/core'
@@ -173,27 +137,28 @@ createComponent({data:{busy:false},properties:{title:String},
 computed:{label(){return this.title}},observers:{title(){this.save()}},
 methods:{save(){save()}}})</script>`,
   };
-  await indexed(files, async (cg, write, compare) => {
-    const instance = 'card.mpx#@instance:save';
-    direct(cg, 'card.mpx#@tap:0', 'binds', instance, 'card.mpx', 1, 27);
-    direct(cg, instance, 'calls', 'card.mpx#save', 'card.mpx', 6, 16);
-    direct(cg, 'card.mpx#@observers:title', 'calls', instance, 'card.mpx', 5, 57);
-    direct(cg, 'card.mpx#label', 'reads', 'card.mpx#title', 'card.mpx', 5, 25);
-    const fields = cg.mpx({ symbol: 'card.mpx#$component', kinds: ['reads'] });
-    expect(fields.nodes).toEqual(expect.arrayContaining(['data', 'computed', 'properties'].map(kind => expect.objectContaining({ kind }))));
-    expect(cg.mpx({ symbol: 'card.mpx#save', direction: 'in', depth: 1 }).edges).toMatchObject([{ src: instance }]);
-    write('card.mpx', files['card.mpx'].replaceAll('title', 'caption'));
-    await cg.sync();
-    expect(cg.mpx({ symbol: 'card.mpx#title' }).candidates).toEqual([]);
-    expect(cg.mpx({ symbol: 'card.mpx#@observers:title' }).candidates).toEqual([]);
-    direct(cg, 'card.mpx#label', 'reads', 'card.mpx#caption', 'card.mpx', 5, 25);
-    direct(cg, 'card.mpx#@observers:caption', 'calls', instance, 'card.mpx', 5, 61);
-    await compare();
-  });
+  const instance = 'card.mpx#@instance:save';
+  const { bindings, edges } = analyze(files);
+  expect(edges.map(e => [e.src, e.kind, e.dst, e.line, e.column])).toEqual(expect.arrayContaining([
+    ['card.mpx#@tap:0', 'binds', instance, 1, 27],
+    [instance, 'calls', 'card.mpx#save', 6, 16],
+    ['card.mpx#@observers:title', 'calls', instance, 5, 57],
+    ['card.mpx#label', 'reads', 'card.mpx#title', 5, 25],
+  ]));
+  const fields = edges.filter(e => e.kind === 'reads').map(e => bindings.get(e.dst)?.kind);
+  expect(fields).toEqual(expect.arrayContaining(['data', 'computed', 'properties']));
+  expect(edges.filter(e => e.dst === 'card.mpx#save')).toMatchObject([{ src: instance }]);
+  const changed = analyze({ 'card.mpx': files['card.mpx'].replaceAll('title', 'caption') });
+  expect(changed.bindings.has('card.mpx#title')).toBe(false);
+  expect(changed.bindings.has('card.mpx#@observers:title')).toBe(false);
+  expect(changed.edges.map(e => [e.src, e.kind, e.dst, e.line, e.column])).toEqual(expect.arrayContaining([
+    ['card.mpx#label', 'reads', 'card.mpx#caption', 5, 25],
+    ['card.mpx#@observers:caption', 'calls', instance, 5, 61],
+  ]));
 });
 
-it('reads local props inside withDefaults and defineOptions without exposing setup locals', async () => {
-  await indexed({
+it('reads local props inside withDefaults and defineOptions without exposing setup locals', () => {
+  const files = {
     'p.mpx': `<template><view>{{title}} {{label}} {{privateLocal}}</view></template>
 <script setup lang="ts">import {computed} from '@mpxjs/core'
 interface Props{title:string}
@@ -203,17 +168,19 @@ const label=computed(()=>p.title)
 defineExpose({label})</script>`,
     'options.mpx': `<template><view>{{title}}</view></template>
 <script setup lang="ts">defineOptions({properties:{title:String}})</script>`,
-  }, async cg => {
-    const fields = cg.mpx({ symbol: 'p.mpx#$component', kinds: ['reads'] });
-    expect(fields.nodes).toContainEqual(expect.objectContaining({ key: 'p.mpx#title', line: 3, column: 16 }));
-    expect(fields.edges).toHaveLength(3);
-    expect(cg.mpx({ symbol: 'p.mpx#title', direction: 'in', kinds: ['reads'], depth: 1 })
-      .edges?.map(e => e.src).sort()).toEqual(['p.mpx#$component', 'p.mpx#label']);
-    direct(cg, 'options.mpx#$component', 'reads', 'options.mpx#title', 'options.mpx', 1, 18);
+  };
+  const { bindings, edges } = analyze(files);
+  expect(bindings.get('p.mpx#title')).toMatchObject({ line: 3, column: 16 });
+  expect(edges.filter(e => e.kind === 'reads' && e.path === 'p.mpx')).toHaveLength(3);
+  expect(edges.filter(e => e.kind === 'reads' && e.dst === 'p.mpx#title').map(e => e.src).sort()).toEqual([
+    'p.mpx#$component', 'p.mpx#label',
+  ]);
+  expect(edges.find(e => e.src === 'options.mpx#$component' && e.kind === 'reads')).toMatchObject({
+    dst: 'options.mpx#title', path: 'options.mpx', line: 1, column: 18,
   });
 });
 
-it('exposes only public setup aliases and restores a renamed composable return at its consumer', async () => {
+it('exposes only public setup aliases and restores a renamed composable return at its consumer', () => {
   const files = {
     's.mpx': `<template><view bindtap="run" bindlongpress="local">{{title}} {{heading}} {{label}}</view></template>
 <script setup lang="ts">
@@ -234,34 +201,29 @@ defineExpose({submit:send})
     'opaque.mpx': `<template>{{price}}</template><script setup lang="ts">import type {Props} from './types'; defineProps<Props>()</script>`,
     'types.ts': `export type Props={price:number}`,
   };
-  await indexed(files, async (cg, write, compare) => {
-    function check() {
-      const target = 'actions.ts#useActions.send';
-      direct(cg, 's.mpx#@tap:0', 'binds', 's.mpx#run', 's.mpx', 1, 25);
-      direct(cg, 's.mpx#run', 'calls', target, 's.mpx', 6, 14);
-      expect(cg.mpx({ symbol: target, direction: 'in' }).edges?.map(e => e.src)).toEqual(['s.mpx#run', 's.mpx#@tap:0']);
-      expect(cg.mpx({ symbol: 's.mpx#@longpress:1' }).edges).toEqual([]);
-    }
-    check();
-    for (const [file, columns] of [['s.mpx', [54, 64]], ['opt.mpx', [57, 67]]] as const) {
-      const symbol = file + '#title';
-      const reads = cg.mpx({ symbol, kinds: ['reads'], direction: 'in' });
-      expect(reads.edges?.map(e => e.column)).toEqual(columns);
-      expect(reads.edges?.every(e => e.src === file + '#$component')).toBe(true);
-    }
-    direct(cg, 'opt.mpx#@tap:0', 'binds', 'opt.mpx#local', 'opt.mpx', 1, 25);
-    expect(cg.mpx({ symbol: 'opt.mpx#@longpress:1' }).edges).toEqual([]);
-    expect(cg.mpx({ symbol: 'opaque.mpx#price' }).candidates).toEqual([]);
-    const context = cg.mpx({ symbol: 'card.mpx#@tap:0' }).edges!;
-    expect(context.map(e => e.kind)).toEqual(['binds', 'emits', 'listens', 'binds']);
-    expect(cg.mpx({ symbol: 'parent.mpx#ok', direction: 'in' }).edges).toEqual([...context].reverse());
-    write('actions.ts', files['actions.ts'].replace('save:send', 'post:send'));
-    await cg.sync();
-    expect(cg.mpx({ symbol: 's.mpx#@tap:0' }).edges).toEqual([]);
-    expect(cg.mpx({ symbol: 'actions.ts#useActions.send', direction: 'in' }).edges).toEqual([]);
-    write('s.mpx', files['s.mpx'].replace('save: local', 'post: local'));
-    await cg.sync();
-    check();
-    await compare();
-  });
+  function check() {
+    const { edges } = analyze(files);
+    expect(edges.filter(e => e.src === 's.mpx#@tap:0')).toMatchObject([{ kind: 'binds', dst: 's.mpx#run', line: 1, column: 25 }]);
+    expect(edges.filter(e => e.dst === 'actions.ts#useActions.send')).toMatchObject([{ kind: 'calls', src: 's.mpx#run', line: 6, column: 14 }]);
+    expect(edges.some(e => e.src === 's.mpx#@longpress:1')).toBe(false);
+  }
+  check();
+  const { edges, bindings } = analyze(files);
+  for (const [file, columns] of [['s.mpx', [54, 64]], ['opt.mpx', [57, 67]]] as const) {
+    const reads = edges.filter(e => e.kind === 'reads' && e.dst === file + '#title');
+    expect(reads.map(e => e.column)).toEqual(columns);
+    expect(reads.every(e => e.src === file + '#$component')).toBe(true);
+  }
+  expect(edges.find(e => e.src === 'opt.mpx#@tap:0')).toMatchObject({ dst: 'opt.mpx#local', line: 1, column: 25 });
+  expect(edges.some(e => e.src === 'opt.mpx#@longpress:1')).toBe(false);
+  expect(bindings.has('opaque.mpx#price')).toBe(false);
+  const tap = edges.find(e => e.src === 'card.mpx#@tap:0' && e.kind === 'binds');
+  const emit = edges.find(e => e.src === tap?.dst && e.kind === 'emits');
+  const listener = edges.find(e => e.src === emit?.dst && e.kind === 'listens');
+  expect(edges.find(e => e.src === listener?.dst && e.kind === 'binds')?.dst).toBe('parent.mpx#ok');
+  files['actions.ts'] = files['actions.ts'].replace('save:send', 'post:send');
+  const changed = analyze(files);
+  expect(changed.edges.some(e => e.src === 's.mpx#@tap:0' || e.dst === 'actions.ts#useActions.send')).toBe(false);
+  files['s.mpx'] = files['s.mpx'].replace('save: local', 'post: local');
+  check();
 });

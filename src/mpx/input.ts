@@ -3,7 +3,6 @@ import * as path from 'path';
 import { readSourceText } from '../file-limits';
 import { isMissingPathError } from '../utils';
 
-export const assetExtension = /\.(?:png|jpe?g|webp|svg|gif|avif|bmp|ico|woff2?|ttf|otf|eot)$/i;
 
 // Read only regular project inputs. A config or external block cannot opt a
 // project into reading an arbitrary local path through a symlink.

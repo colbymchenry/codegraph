@@ -3,39 +3,18 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../../src';
-import { createDatabase } from '../../src/db/sqlite-adapter';
 
-function publication(root: string) {
-  const { db } = createDatabase(path.join(root, '.codegraph/codegraph.db'), { readOnly: true });
-  try {
-    return ['mpx_bindings', 'mpx_edges', 'mpx_inputs', 'mpx_profiles'].map(table =>
-      db.prepare('SELECT * FROM ' + table).all().map(row => JSON.stringify(row)).sort());
-  } finally {
-    db.close();
-  }
+function snapshot(cg: CodeGraph) {
+  const files = cg.getFiles().map(f => f.path).sort();
+  const nodes = cg.getNodesInFiles(files).map(({ updatedAt, ...node }) => node)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const ids = nodes.map(node => node.id);
+  const edges = cg.getOutgoingEdgesFrom(ids).map(edge => JSON.stringify(edge)).sort();
+  expect(cg.getIncomingEdgesTo(ids).map(edge => JSON.stringify(edge)).sort()).toEqual(edges);
+  return { files, nodes, edges };
 }
 
-// Each generated relation kind must be reachable in either direction,
-// including candidate/test evidence excluded from the default traversal.
-function checkRelations(cg: CodeGraph) {
-  const results = new Map<string, Set<string>>();
-  const relations = cg.getMpxRelations();
-  for (const { scope, edge } of relations) {
-    for (const direction of ['out', 'in'] as const) {
-      const symbol = direction === 'out' ? edge.src : edge.dst;
-      const query = { scope, direction, symbol, kinds: [edge.kind], depth: 1, limit: relations.length };
-      const key = JSON.stringify(query);
-      let returned = results.get(key);
-      if (!returned) {
-        returned = new Set(cg.mpx(query).edges?.map(item => JSON.stringify(item)));
-        results.set(key, returned);
-      }
-      expect(returned.has(JSON.stringify(edge)), key).toBe(true);
-    }
-  }
-}
-
-/** Compare persisted rows independently of random publication IDs. */
+/** Compare a synchronized graph to a clean index of the same sources. */
 export async function indexed(
   files: Record<string, string>,
   check: (cg: CodeGraph, write: (name: string, text?: string) => void, compare: () => Promise<void>) => Promise<void>,
@@ -54,8 +33,7 @@ export async function indexed(
       fs.cpSync(root, fresh, { recursive: true, filter: file => path.basename(file) !== '.codegraph' });
       rebuilt = await CodeGraph.init(fresh);
       expect((await rebuilt.indexAll()).success).toBe(true);
-      checkRelations(rebuilt);
-      expect(publication(root)).toEqual(publication(fresh));
+      expect(snapshot(cg!)).toEqual(snapshot(rebuilt));
     } finally {
       rebuilt?.close();
       fs.rmSync(fresh, { recursive: true, force: true });
@@ -66,7 +44,6 @@ export async function indexed(
     for (const [name, text] of Object.entries(files)) write(name, text);
     cg = await CodeGraph.init(root);
     expect((await cg.indexAll()).success).toBe(true);
-    checkRelations(cg);
     await check(cg, write, compare);
   } finally {
     cg?.close();

@@ -1152,7 +1152,9 @@ export class TreeSitterExtractor {
   /**
    * Parse and extract from the source code
    */
-  extract(parseBudgetMs?: number): ExtractionResult {
+  extract(parseBudgetMs?: number,
+    visitScript?: (root: SyntaxNode, result: Pick<ExtractionResult, 'nodes' | 'edges' | 'unresolvedReferences'>) => void
+  ): ExtractionResult {
     const startTime = Date.now();
 
     if (!isLanguageSupported(this.language)) {
@@ -1300,6 +1302,11 @@ export class TreeSitterExtractor {
       // A CommonJS `require('./x')` is a file import, like ESM's `import`. The
       // kernel reads the same (kernel/index.ts and the parse worker's transport).
       pushAll(this.unresolvedReferences, commonJsRequireRefs(this.filePath, this.source, this.language));
+
+      // Let an SFC collect instance members before the script tree is freed.
+      if (visitScript && this.tree) visitScript(this.tree.rootNode, {
+        nodes: this.nodes, edges: this.edges, unresolvedReferences: this.unresolvedReferences,
+      });
 
       // hasError is routine for several grammars; warn only when no symbols survived.
       // (A re-export's import of its module is none: a barrel whose other lines

@@ -2,41 +2,42 @@ import { posix as path } from 'path';
 import type { Tree } from 'web-tree-sitter';
 import { getParser } from '../extraction/grammars';
 import { sfcMarkupElements } from '../extraction/sfc-script';
+import { makeLineAt } from '../resolution/synth-utils';
 import { PackageResolver } from './packages';
 import type { AliasMap } from '../resolution/path-aliases';
 import type { Analysis, Binding, MpxProfile, Relation, Site, Unit } from './types';
-import { connectWeb } from './build';
-import { prepareAssets, connectAssets } from './assets';
-import { annotateUses, applyRegistrations, prepareRegistrations, registrationDependencies, readConfig } from './config';
+import { isTestPath } from '../search/query-utils';
+import { configuration, text, annotateUses, applyRegistrations, prepareRegistrations, registrationDependencies, readConfig } from './config';
 import { readScript, connectScripts } from './script';
 import { connectStores } from './store';
 import { connectGlobalHooks } from './extensions';
-import { connectScenarios, isTestPath } from './scenarios';
 import { connectNativeComponents, nativeSource } from './native-component';
-import { connectModules } from './modules';
-import { connectStyles } from './styles';
 import { registerScriptTree, scopeDependencies } from './template';
 import { connectEvents } from './events';
 import { connectNavigation } from './navigation';
 import { connectRequests } from './requests';
 
 export type Sources = Map<string, string>;
-type Block = { attrs: string; content: string; offset: number };
+type Block = { attrs: string; attrsOffset: number; content: string; offset: number };
 const spaces = (s: string) => s.replace(/[^\n]/g, ' ');
 const attr = (s: string, name: string) => new RegExp('(?:^|\\s)' + name + '\\s*=\\s*["\']([^"\']+)["\']').exec(s)?.[1];
 
 function selected(blocks: Block[], profile: MpxProfile): Block | undefined {
-  let best = -1;
+  let best = -1, uncertain = -1;
   let result: Block | undefined;
   for (const block of blocks) {
     const mode = attr(block.attrs, 'mode');
     const env = attr(block.attrs, 'env');
-    if ((mode && mode !== profile.mode) || (env && env !== profile.env)) continue;
+    if ((mode && profile.mode && mode !== profile.mode) || (env && profile.env && env !== profile.env)) continue;
     const score = (mode ? 1 : 0) + (env ? 2 : 0);
+    if ((mode && !profile.mode) || (env && !profile.env)) {
+      uncertain = Math.max(uncertain, score);
+      continue;
+    }
     if (score === best) result = undefined;
     if (score > best) { best = score; result = block; }
   }
-  return result;
+  return best > uncertain ? result : undefined;
 }
 
 function blocks(source: string) {
@@ -46,7 +47,7 @@ function blocks(source: string) {
     rest += source.slice(cursor, b.index) + spaces(source.slice(b.index, b.end));
     cursor = b.end;
     if (b.tag !== 'script') continue;
-    const block = { attrs: b.attrs, content: b.content ?? '', offset: b.contentIndex ?? b.index };
+    const block = { attrs: b.attrs, attrsOffset: b.index + 1 + b.tag.length, content: b.content ?? '', offset: b.contentIndex ?? b.index };
     if (attr(b.attrs, 'name') === 'json' || /application\/json5?/.test(attr(b.attrs, 'type') ?? '')) configs.push(block);
     else if (!attr(b.attrs, 'name')) scripts.push(block);
   }
@@ -54,22 +55,25 @@ function blocks(source: string) {
   let depth = 0;
   let opening: Block | undefined;
   for (const m of rest.matchAll(/<(\/?)(template|json)(\s(?:[^<>"']|"[^"]*"|'[^']*')*)?\s*\/?>/g)) {
+    const attrsOffset = m.index + 1 + m[2]!.length;
     if (m[1]) {
       if (depth && --depth === 0 && opening) {
         opening.content = rest.slice(opening.offset, m.index);
         (m[2] === 'json' ? configs : templates).push(opening);
       }
     } else if (m[0].endsWith('/>')) {
-      if (!depth) (m[2] === 'json' ? configs : templates).push({ attrs: m[3] ?? '', content: '', offset: m.index });
+      if (!depth) (m[2] === 'json' ? configs : templates).push({ attrs: m[3] ?? '', attrsOffset, content: '', offset: m.index });
     } else if (depth++ === 0) {
-      opening = { attrs: m[3] ?? '', content: '', offset: m.index + m[0].length };
+      opening = { attrs: m[3] ?? '', attrsOffset, content: '', offset: m.index + m[0].length };
     }
   }
   return { scripts, configs, templates };
 }
 
 const scripts = /\.(?:[cm]?[jt]sx?|mpx)$/;
-const platform = /\.(wx|ali|tt|swan|qq|web|dd|rn|ios|android|harmony)(?=\.[^.\/]+$)/;
+const platform = /\.(wx|ali|tt|swan|qq|web|dd|rn|ios|android|harmony)(?:\.([\w-]+))?(\.[^./]+)$/;
+const environment = /\.(dev|development|prod|production|test|staging)(\.[^./]+)$/;
+const nativeTemplates: Record<string, string> = { wx: 'wxml', tt: 'ttml', ali: 'axml', qq: 'qml', swan: 'swan' };
 const suffixes = { script: ['.ts', '.js', '.tsx', '.jsx', '.mjs', '.cjs', '.mpx'], component: ['.mpx'], page: ['.mpx'], asset: [''] };
 export class Project implements Analysis {
   readonly units = new Map<string, Unit>();
@@ -79,13 +83,31 @@ export class Project implements Analysis {
   private packages: PackageResolver;
   private aliases: AliasMap | null;
   private parsing = 0;
+  private readonly ambiguous = new Set<string>();
+  private readonly inactive = new Set<string>();
   private trees = new Map<Unit, Tree>();
   private owners = new Map<Unit, string>();
   private mounts = new Map<string, Map<string, Unit>>();
   constructor(readonly sources: Sources, readonly profile: MpxProfile, readonly root: string, aliases: AliasMap | null,
-    private readonly loadScript?: (file: string) => string | undefined) {
+    private readonly loadScript?: (file: string) => string | undefined, private readonly scriptRoots?: ReadonlySet<string>) {
     this.aliases = aliases;
     this.packages = new PackageResolver(this);
+    // A missing build value is unknown. A matching override could displace
+    // the ordinary file, so do not claim a unique target in that case.
+    const { mode, env } = profile;
+    for (const file of sources.keys()) {
+      if (!file.endsWith('.mpx') && scripts.test(file) && isTestPath(file)) continue;
+      const match = platform.exec(file);
+      const target = match?.[1];
+      const stage = match ? match[2] : environment.exec(file)?.[1];
+      if (!target && !stage) continue;
+      const rn = target === 'rn' && /^(ios|android|harmony)$/.test(mode ?? '');
+      if ((target && target !== mode && !rn) || (stage && stage !== env)) this.inactive.add(file);
+      if ((target && mode && target !== mode && !rn) || (stage && env && stage !== env)) continue;
+      if ((target && !mode) || (stage && !env)) {
+        this.ambiguous.add(file.replace(platform, '$3').replace(environment, '$2'));
+      }
+    }
   }
 
   resolve(from: string, spec: string, role: keyof typeof suffixes = 'script'): string | undefined {
@@ -105,12 +127,14 @@ export class Project implements Analysis {
         const ext = path.extname(candidate);
         const stem = ext ? candidate.slice(0, -ext.length) : candidate;
         const { mode, env } = this.profile;
+        const component = role === 'page' || role === 'component';
+        const extensions = ext ? [ext] : component ? ['.mpx', '.js', '.ts'] : suffixes[role];
+        if (extensions.some(suffix => this.ambiguous.has(stem + suffix))) return;
         const variants = [mode && env && '.' + mode + '.' + env, env && '.' + env, mode && '.' + mode,
           /^(ios|android|harmony)$/.test(mode ?? '') ? '.rn' : undefined, ''];
         for (const variant of variants) {
           if (variant === undefined) continue;
-          const component = role === 'page' || role === 'component';
-          for (const suffix of ext ? [ext] : component ? ['.mpx', '.js', '.ts'] : suffixes[role]) {
+          for (const suffix of extensions) {
             const file = stem + variant + suffix;
             if (component && suffix !== '.mpx' && !this.units.get(file)?.templatePath) continue;
             if (this.sources.has(file)) return file;
@@ -131,7 +155,7 @@ export class Project implements Analysis {
       this.issue('duplicate_binding', site);
       return this.bind(unit, name + '@' + site.line + '.' + site.column, kind, site, endLine);
     }
-    if (!prior) this.bindings.set(key, { ...site, key, name, kind, mount: unit.mount, packageRoot: this.packages.owner(unit.path), endLine });
+    if (!prior) this.bindings.set(key, { ...site, key, name, kind, mount: unit.mount, endLine });
     return key;
   }
 
@@ -191,6 +215,11 @@ export class Project implements Analysis {
         const target = this.resolve(file, external, role === 'script' ? 'script' : 'asset');
         if (target) {
           unit[role] = this.sources.get(target)!;
+          if (role === 'config') {
+            const offset = block.attrsOffset + block.attrs.search(/(?<!\S)src\s*=/);
+            unit.configSite = { path: file, line: makeLineAt(source, 1)(offset),
+              column: offset - source.lastIndexOf('\n', offset - 1) - 1 };
+          }
           unit[(role + 'Path') as 'scriptPath' | 'templatePath' | 'configPath'] = target;
         } else this.issue('missing_external_' + role, { path: file, line: 1, column: 0 });
       } else unit[role] = spaces(source.slice(0, block.offset)) + block.content;
@@ -201,27 +230,27 @@ export class Project implements Analysis {
   // Limit an explicit entry to its own configuration, template instances
   // and static runtime imports. Never include a different application just
   // because it happens to use a component with the same name.
-  private selectEntry(entry: string) {
-    const app = this.units.get(entry);
-    if (!app || !scripts.test(entry)) throw new Error('Unknown Mpx entry: ' + entry);
-    const independent = new Set(this.edges.filter(e => e.kind === 'independent').map(e => e.dst));
-    const dependencies = new Map<string, Map<string, boolean>>();
+  private selectEntry(entry?: string) {
+    if (!entry && !this.scriptRoots) return;
+    const dependencies = new Map<string, Set<string>>();
     for (const edge of this.edges) {
-      if (!['routes_to', 'mounts', 'plugin_dependency', 'custom_tab', 'placeholder_dependency'].includes(edge.kind)) continue;
+      if (!['routes_to', 'mounts', 'custom_tab', 'placeholder_dependency'].includes(edge.kind)) continue;
       const src = edge.src.split('#')[0]!;
-      if (!dependencies.has(src)) dependencies.set(src, new Map());
-      dependencies.get(src)!.set(edge.dst.split('#')[0]!, edge.kind === 'plugin_dependency' || independent.has(edge.src));
+      if (!dependencies.has(src)) dependencies.set(src, new Set());
+      dependencies.get(src)!.add(edge.dst.split('#')[0]!);
     }
-    const reachable = new Map<string, boolean>([[entry, false]]);
-    for (const [file, isolated] of reachable) {
+    // Without an explicit entry, start at SFCs, native groups and modules
+    // importing Mpx. Unrelated scripts stay lazy and never need a second AST.
+    const reachable = new Set(entry ? [entry] : this.scriptRoots);
+    if (!entry) {
+      for (const unit of this.units.values()) if (unit.members.has('$component')) reachable.add(unit.path);
+    }
+    for (const file of reachable) {
       const unit = this.units.get(file);
       if (!unit) continue;
-      for (const [child, local] of dependencies.get(file) ?? []) {
-        if (!reachable.has(child)) reachable.set(child, isolated || local);
-      }
-      for (const child of scopeDependencies(this, unit)) {
-        if (!reachable.has(child)) reachable.set(child, isolated);
-      }
+      for (const child of dependencies.get(file) ?? []) reachable.add(child);
+      for (const child of unit.configInputs ?? []) reachable.add(child);
+      if (entry) for (const child of scopeDependencies(this, unit)) reachable.add(child);
       this.parse(unit, root => {
         for (const stmt of root.namedChildren) {
           if (!stmt || !['import_statement', 'export_statement'].includes(stmt.type) || /^(import|export)\s+type\b/.test(stmt.text)) continue;
@@ -229,7 +258,7 @@ export class Project implements Analysis {
           const issuer = unit.scriptPath ?? file;
           let target = spec && this.resolve(issuer, spec);
           if (spec && (!target || /\.[jt]sx$/.test(target))) target = nativeSource(this, issuer, spec) ?? target;
-          if (target && !reachable.has(target)) reachable.set(target, isolated);
+          if (target) reachable.add(target);
         }
       });
     }
@@ -241,7 +270,40 @@ export class Project implements Analysis {
     for (const file of this.units.keys()) {
       if (!reachable.has(file)) {
         this.units.delete(file);
-        this.issue('outside_static_entry', { path: file, line: 1, column: 0 });
+        if (entry) this.issue('outside_static_entry', { path: file, line: 1, column: 0 });
+      }
+    }
+  }
+
+  private prepareGroups() {
+    const mode = this.profile.srcMode ?? this.profile.mode;
+    const extensions = mode ? [nativeTemplates[mode]] : Object.values(nativeTemplates);
+    for (const unit of this.units.values()) {
+      if (!/\.[jt]s$/.test(unit.path)) continue;
+      const base = unit.path.slice(0, -3);
+      const json = base + '.json';
+      if (!this.sources.has(json)) continue;
+      const templates = extensions.filter(Boolean).map(ext => base + '.' + ext).filter(file => this.sources.has(file));
+      if (templates.length !== 1 || !/\b(?:Page|Component|App)\s*\(/.test(unit.script)) continue;
+      unit.configPath = json;
+      unit.config = this.sources.get(json)!;
+      unit.templatePath = templates[0]!;
+      unit.template = this.sources.get(unit.templatePath)!;
+      unit.members.set('$component', this.bind(unit, '$component', 'component', { path: unit.path, line: 1, column: 0 }));
+    }
+    // Only declared JSON subpackages participate in registration.
+    for (const unit of this.units.values()) {
+      if (!unit.config.includes('packages')) continue;
+      for (const entry of configuration(this, unit)?.fields?.get('packages')?.items ?? []) {
+        const request = text(entry);
+        if (!request || !/\.json(?:\?|$)/.test(request)) continue;
+        const file = this.resolve(unit.configPath ?? unit.path, request, 'asset');
+        if (!file || this.units.has(file)) continue;
+        const source = this.sources.get(file)!;
+        const group: Unit = { path: file, source, script: '', template: '', config: source, configJS: false, mount: '',
+          members: new Map(), imports: new Map(), components: new Map() };
+        group.members.set('$component', this.bind(group, '$component', 'component', { path: file, line: 1, column: 0 }));
+        this.units.set(file, group);
       }
     }
   }
@@ -256,7 +318,7 @@ export class Project implements Analysis {
       readConfig(this, unit);
     }
     prepareRegistrations(this);
-    if (this.profile.entry) this.selectEntry(this.profile.entry);
+    this.selectEntry(this.profile.entry);
     for (const unit of this.units.values()) {
       for (const [mount, file] of unit.packages ?? []) {
         const dir = path.dirname(file) + '/';
@@ -322,22 +384,20 @@ export class Project implements Analysis {
     }
     this.edges.length = 0;
     this.bindings.clear();
-
   }
 
   run() {
     try {
-      for (const [file, source] of this.sources) {
-        if (!scripts.test(file) || isTestPath(file) || /\.d\.ts$/.test(file)) continue;
-        const suffix = platform.exec(file)?.[1];
-        if (suffix && suffix !== this.profile.mode && !(suffix === 'rn' && /^(ios|android|harmony)$/.test(this.profile.mode ?? ''))) continue;
-        const unit = this.unit(file, source);
+      for (const file of this.sources.keys()) {
+        if (!scripts.test(file) || this.inactive.has(file) || /\.d\.ts$/.test(file)) continue;
+        const sfc = file.endsWith('.mpx');
+        if (!sfc && isTestPath(file)) continue;
+        const unit = this.unit(file, sfc || !this.loadScript ? this.sources.get(file)! : '');
         this.units.set(file, unit);
         if (file.endsWith('.mpx')) unit.members.set('$component', this.bind(unit, '$component', 'component', { path: file, line: 1, column: 0 }));
       }
-      prepareAssets(this);
+      this.prepareGroups();
       this.assignMounts();
-      this.packages.describe();
       for (const unit of this.units.values()) {
         const component = unit.members.has('$component');
         unit.members.clear();
@@ -346,19 +406,14 @@ export class Project implements Analysis {
       }
       for (const unit of this.units.values()) if (unit.config) readConfig(this, unit);
       applyRegistrations(this);
-      connectAssets(this);
-      connectStyles(this);
       connectStores(this);
       connectScripts(this);
       connectEvents(this);
       annotateUses(this);
       connectNativeComponents(this);
-      connectModules(this);
       connectGlobalHooks(this);
       connectNavigation(this);
-      connectWeb(this);
       connectRequests(this);
-      connectScenarios(this);
     } finally {
       for (const tree of this.trees.values()) tree.delete();
       this.trees.clear();

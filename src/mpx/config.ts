@@ -63,7 +63,7 @@ export function configuration(ctx: Analysis, unit: Unit): Value | undefined {
 function evaluateConfig(ctx: Analysis, unit: Unit): Value | undefined {
   const modules = new Map<string, Value>();
   const macros = new Map(Object.entries({
-    ...ctx.profile.defines, __mpx_mode__: ctx.profile.mode ?? 'wx', __mpx_env__: ctx.profile.env ?? 'test',
+    ...ctx.profile.defines, __mpx_mode__: ctx.profile.mode, __mpx_env__: ctx.profile.env,
   }));
   let budget = 30000;
   let depth = 0;
@@ -403,7 +403,6 @@ export function readConfig(ctx: Analysis, unit: Unit): void {
   for (const [tag, value] of components?.fields ?? []) {
     const spec = text(value);
     if (registerExtension(ctx, unit, tag, spec, value.site)) continue;
-    if (spec?.startsWith('plugin://') && unit.components.has(tag)) continue;
     const path = spec && resolve(spec, 'component');
     if (!path) {
       ctx.issue(spec ? 'unresolved_component' : 'partial_config', value.site);
@@ -453,7 +452,7 @@ export function readConfig(ctx: Analysis, unit: Unit): void {
   unit.packages = packages;
 
   const tabBar = config.fields.get('tabBar');
-  if (owner && /(?:^|\/)app\.(?:mpx|js|ts)$/.test(unit.path) && (ctx.profile.mode ?? 'wx') === 'wx') {
+  if (owner && /(?:^|\/)app\.(?:mpx|js|ts)$/.test(unit.path) && ctx.profile.mode === 'wx') {
     const custom = tabBar?.fields?.get('custom');
     if (custom?.scalar === true) {
       const target = resolve('./custom-tab-bar/index', 'component');
@@ -517,7 +516,7 @@ export function readConfig(ctx: Analysis, unit: Unit): void {
   }
 }
 
-const allowsPlaceholders = (ctx: Analysis) => ['wx', 'ali', 'web', 'ios', 'android'].includes(ctx.profile.mode ?? 'wx');
+const allowsPlaceholders = (ctx: Analysis) => ['wx', 'ali', 'web', 'ios', 'android'].includes(ctx.profile.mode ?? '');
 interface Registration {
   host?: Unit;
   inherited: Set<string>;
@@ -559,7 +558,6 @@ export function prepareRegistrations(ctx: Analysis): void {
   const isolated = new Set(ctx.edges.filter(e => e.kind === 'independent').map(e => e.dst));
   const deps = new Map<string, { file: string; root?: string; isolated: boolean }[]>();
   const packages = new Set<string>();
-  const plugins = new Set(ctx.edges.filter(e => e.kind === 'plugin_dependency').map(e => e.dst.split('#')[0]!));
   for (const edge of ctx.edges) {
     if (edge.kind !== 'routes_to' && edge.kind !== 'mounts' && edge.kind !== 'custom_tab') continue;
     const src = edge.src.split('#')[0]!;
@@ -590,7 +588,7 @@ export function prepareRegistrations(ctx: Analysis): void {
         queue.push({ file: dep.file, root: dep.root ?? root, isolated: dep.isolated || (dep.root === undefined && isolated) });
       }
       for (const child of scopeDependencies(ctx, unit)) {
-        queue.push({ file: child, root, isolated: isolated || plugins.has(child) });
+        queue.push({ file: child, root, isolated });
       }
     }
   }

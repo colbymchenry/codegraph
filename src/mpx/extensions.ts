@@ -360,7 +360,7 @@ function moduleEffects(ctx: Analysis, host: Host, unit: Unit, scripts: WeakMap<U
       if (state === 'uncertain') { ctx.issue('unresolved_global_extension', at); continue; }
       if (role === 'use' || role === 'implement') {
         const modes = prop(opts ?? null, 'modes');
-        if (modes && !children(value(modes)).some(item => literal(item) === (ctx.profile.mode ?? 'wx'))) continue;
+        if (modes && !children(value(modes)).some(item => literal(item) === ctx.profile.mode)) continue;
         const target = ctx.bind(unit, '@' + role + ':' + n.startIndex, 'extension', at);
         ctx.link(component(host.app), target, 'extension', at);
         ctx.edges.at(-1)!.api = role;

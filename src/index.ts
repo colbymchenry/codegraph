@@ -46,8 +46,6 @@ import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } f
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
 import type { ReferenceResolver, ResolutionResult } from './resolution';
 import { engine } from './lazy-engine';
-import { queryMpx, type MpxQuery } from './mpx/query';
-export type { MpxQuery } from './mpx/query';
 import { GraphTraverser, GraphQueryManager } from './graph';
 import type { CallSiteRow } from './graph';
 import { findNamedCopybooks, type NamedCopybook } from './graph/cobol-copybooks';
@@ -907,6 +905,9 @@ export class CodeGraph {
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] vocab-prune: ${Date.now() - tPrune}ms`);
         }
 
+        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles(), true);
+        else this.invalidateMpx();
+
         // Refresh planner stats + checkpoint the WAL after bulk writes.
         // Off-thread (worker connection): on a multi-GB index this is minutes
         // of IO, and inline it starved the #850 watchdog AFTER a fully
@@ -937,14 +938,12 @@ export class CodeGraph {
         // engine produces richer extraction than the one on disk. Only on a
         // real full index — a sync touches a subset, so it must NOT advance the
         // extraction stamp (the bulk would still be stale). See extraction-version.ts.
-        if (!result.success) this.invalidateMpx();
         if (result.success) this.stampPythonRootFingerprint();
         if (result.success) this.stampPhpWebRoots();
         if (result.success) this.stampWorkspaceFingerprint();
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
         if (result.success) this.stampIndexedFrameworks();
-        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles(), true);
 
         if (result.success && result.filesIndexed > 0) {
           try {
@@ -1043,8 +1042,15 @@ export class CodeGraph {
         // soon as indexing started, so another process could write meanwhile.
         const result = await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
           .finally(() => this.resolver.clearCaches());
-        if (result.success) await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles(), true);
-        else this.invalidateMpx();
+        if (result.success) {
+          // A synthesized call must not occupy the slot of a script call
+          // that the ordinary resolver can prove (as on a full index).
+          const components = filePaths.filter(file => file.endsWith('.mpx'));
+          if (components.length) {
+            await this.resolver.resolveAndPersistListYielding(this.queries.getUnresolvedReferencesByFiles(components));
+          }
+          await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles(), true);
+        } else this.invalidateMpx();
         return result;
       } catch (e) {
         this.invalidateMpx();
@@ -2046,8 +2052,7 @@ export class CodeGraph {
         // The config files this sync's resolution read join the snapshot, and
         // a changed one is recorded as it is now (#2977).
         this.stampModuleConfigSnapshotIfMoved();
-        const mpx = await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles());
-        if (mpx) result.mpx = mpx;
+        await engine().refreshMpx(this.projectRoot, this.db.getDb(), this.queries, this.orchestrator.takeVisibleFiles());
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         syncComplete = true;
@@ -2232,7 +2237,7 @@ export class CodeGraph {
       process.platform === 'win32'
         ? (filePath) => this.isIndexedFileStateCurrent(filePath)
         : undefined,
-      filePath => engine().isMpxSideInput(filePath) && !!this.queries.getMetadata('mpx_state'),
+      filePath => engine().isMpxSideInput(filePath) && !!this.queries.getMetadata('mpx_inputs'),
     );
 
     // A watching graph detects frameworks again as files change: keep what
@@ -3153,41 +3158,12 @@ export class CodeGraph {
   }
 
   private invalidateMpx() {
-    if (!this.queries.getMetadata('mpx_snapshot')) return;
+    if (!this.queries.getMetadata('mpx_inputs')) return;
     const db = this.db.getDb();
     db.transaction(() => {
       engine().clearMpxGraph(db, this.queries);
-      this.queries.setMetadata('mpx_state', 'failed');
+      this.queries.setMetadata('mpx_inputs', '');
     })();
-  }
-
-  async mpxRevision(options: MpxQuery) {
-    return (await import('./mpx/revision')).queryRevision(this, options);
-  }
-
-  /** Indexed inputs used to guard source edits against stale publication. */
-  getMpxInputs() {
-    const db = this.db.getDb();
-    return db.transaction(() => {
-      this.mpx();
-      return db.prepare('SELECT path,digest FROM mpx_inputs').all()
-        .map(row => ({ path: row.path as string, digest: row.digest as string }));
-    })();
-  }
-
-  /** Compare publications without resolving names from another revision. */
-  getMpxRelations() {
-    const db = this.db.getDb();
-    return db.transaction(() => {
-      this.mpx();
-      return db.prepare('SELECT scope,payload FROM mpx_edges ORDER BY scope,rowid').all()
-        .map(row => ({ scope: row.scope as number, edge: JSON.parse(row.payload) as import('./mpx/types').Relation }));
-    })();
-  }
-
-  /** Trace an Mpx binding within one indexed build profile. */
-  mpx(options: MpxQuery = {}) {
-    return queryMpx(this.db.getDb(), this.projectRoot, options);
   }
 
   /**

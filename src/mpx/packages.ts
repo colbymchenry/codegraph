@@ -3,12 +3,10 @@ import { parse, type ParseError } from 'jsonc-parser';
 import type { Node as Ast } from 'web-tree-sitter';
 import { getParser } from '../extraction/grammars';
 import { exportedObject } from './build';
-import type { Analysis, Unit } from './types';
+import type { Analysis } from './types';
 
 type ObjectMap = Record<string, unknown>;
-const groups = ['dependencies', 'devDependencies', 'optionalDependencies'];
-const locks = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock'];
-const libraries = ['@mpxjs/core', '@mpxjs/webpack-plugin', '@mpxjs/store', '@mpxjs/pinia', '@mpxjs/size-report'];
+const groups = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
 const configs = ['tsconfig.json', 'jsconfig.json'];
 const buildFiles = ['webpack.config.js', 'webpack.config.cjs', 'build/webpack.base.conf.js', 'vue.config.js', 'mpx.config.js'];
 const manifest = 'package.json';
@@ -18,33 +16,6 @@ const folders = (dir: string) => {
   while (dir !== '.' && path.dirname(dir) !== dir) result.push(dir = path.dirname(dir));
   return result;
 };
-
-// The storage layer reads only these fixed metadata paths, never a directory
-// named by a dependency or an import. Changes to a lock alone invalidate sync.
-export function packageInputs(files: string[]): Set<string> {
-  const dirs = new Set<string>();
-  for (const file of files) {
-    if (!inside(file)) continue;
-    for (const dir of folders(path.dirname(file))) {
-      if (dirs.has(dir)) break;
-      dirs.add(dir);
-    }
-  }
-  const inputs = new Set<string>();
-  for (const dir of dirs) {
-    for (const file of [manifest, ...configs, ...locks, 'pnpm-workspace.yaml']) inputs.add(path.join(dir, file));
-  }
-  return inputs;
-}
-
-export interface VersionEvidence {
-  manifest: string;
-  locks: string[];
-  packages: Record<string, { declared?: string; version?: string; status: 'locked' | 'declared' | 'unknown' | 'conflict' }>;
-  features29: 'legacy' | 'eligible' | 'unknown';
-  issue?: string;
-  aliases?: Record<string, string | null>;
-}
 
 function record(data: unknown): ObjectMap {
   return data && typeof data === 'object' && !Array.isArray(data) ? data as ObjectMap : {};
@@ -59,24 +30,9 @@ function string(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-function dependency(pkg: ObjectMap, name: string, peer = false): string | undefined {
-  const fields = peer ? [...groups, 'peerDependencies'] : groups;
-  const versions = new Set(fields.map(group => string(record(pkg[group])[name])).filter(Boolean));
+function dependency(pkg: ObjectMap, name: string): string | undefined {
+  const versions = new Set(groups.map(group => string(record(pkg[group])[name])).filter(Boolean));
   return versions.size > 1 ? '' : [...versions][0];
-}
-
-// Only a global pnpm override can be applied without interpreting a
-// dependency chain. Selectors may refer to another version of the package.
-function overridden(root: ObjectMap, name: string, spec: string): string {
-  if (!string(root.packageManager)?.startsWith('pnpm@')) return spec;
-  const raw = record(root.pnpm).overrides;
-  if (raw === undefined) return spec;
-  const overrides = record(raw);
-  if (raw !== overrides || Object.keys(overrides).some(k =>
-    k.endsWith('>' + name) || k.split('>').at(-1)?.startsWith(name + '@'))) return '';
-  if (!Object.hasOwn(overrides, name)) return spec;
-  const value = overrides[name];
-  return string(value === '$' + name ? record(root.dependencies)[name] : value) ?? '';
 }
 
 // Only the exact, caret and tilde triples for which we can prove membership.
@@ -107,101 +63,6 @@ function workspacePatterns(pkg: ObjectMap, workspace?: string): string[] {
 function included(patterns: string[], dir: string): boolean {
   if (!patterns.every(pattern => /^(?:[\w.-]+\/)*(?:[\w.-]+|\*)$/.test(pattern))) return false;
   return patterns.some(pattern => pattern === dir || (path.basename(pattern) === '*' && path.dirname(pattern) === path.dirname(dir)));
-}
-
-// Restrict YAML interpretation to pnpm importer dependency rows. Never scan
-// the transitive packages/snapshots sections for a matching package name.
-function pnpm(text: string, importer: string): Map<string, string> {
-  const result = new Map<string, string>();
-  const header = text.split(/^(?:packages|snapshots):/m, 1)[0]!;
-  const grouped = /^importers:\s*$/m.test(header);
-  let active = !grouped && importer === '.';
-  let inGroup = false, name = '', inImporters = false;
-  const offset = grouped ? 4 : 0;
-  for (const line of header.split(/\r?\n/)) {
-    if (!line.trim() || line.trimStart().startsWith('#')) continue;
-    const indent = line.length - line.trimStart().length;
-    const match = /^ *['"]?([^'":]+)['"]?:\s*(.*)$/.exec(line);
-    const key = match?.[1];
-    let value = match?.[2] ?? '';
-    if (grouped && !indent) {
-      inImporters = key === 'importers';
-      active = false;
-    }
-    if (grouped && indent === 2) {
-      active = inImporters && key === importer;
-      inGroup = false;
-    }
-    if (!active) continue;
-    if (indent === offset) inGroup = !!key && groups.includes(key);
-    if (!inGroup) continue;
-    if (indent === offset + 2) {
-      name = key ?? '';
-      if (value.startsWith('{')) value = /(?:\{|,)\s*version:\s*([^,}]+)/.exec(value)?.[1] ?? '';
-    } else if (indent !== offset + 4 || key !== 'version') continue;
-    if (!libraries.includes(name) || !value) continue;
-    const version = value.trim().replace(/^['"]|['"]$/g, '').split(/[(_]/)[0]!;
-    result.set(name, result.has(name) ? '' : version);
-  }
-  return result;
-}
-
-function locked(text: string, lock: string, importer: string, pkg: ObjectMap): Map<string, string> {
-  if (lock.endsWith('pnpm-lock.yaml')) return pnpm(text, importer);
-  const result = new Map<string, string>();
-  if (lock.endsWith('yarn.lock')) {
-    let selectors: string[] = [];
-    for (const line of text.split(/\r?\n/)) {
-      if (/^\S/.test(line)) selectors = line.replace(/:$/, '').split(',').map(s => s.trim().replace(/^"|"$/g, ''));
-      const version = /^  version:? "?([^" ]+)"?$/.exec(line)?.[1];
-      if (!version) continue;
-      for (const name of libraries) {
-        const spec = dependency(pkg, name);
-        if (spec && (selectors.includes(name + '@' + spec) || selectors.includes(name + '@npm:' + spec))) {
-          result.set(name, result.has(name) ? '' : version);
-        }
-      }
-    }
-    return result;
-  }
-  const data = json(text), entries = record(data.packages);
-  if (importer !== '.' && !Object.hasOwn(entries, importer)) return result;
-  for (const name of libraries) {
-    const entry = data.packages ? folders(importer).map(dir => entries[path.join(dir, 'node_modules', name)]).find(Boolean)
-      : record(data.dependencies)[name];
-    const version = string(record(entry).version);
-    if (version) result.set(name, version);
-  }
-  return result;
-}
-
-function versions(ctx: Analysis, dir: string, pkg: ObjectMap): VersionEvidence {
-  const files = ctx.sources;
-  const nearest = folders(dir).map(folder => locks.map(n => path.join(folder, n)).filter(n => files.has(n)))
-    .find(matches => matches.length) ?? [];
-  const result: VersionEvidence = { manifest: path.join(dir, manifest), locks: nearest, packages: {}, features29: 'unknown' };
-  let values = new Map<string, string>();
-  if (nearest.length === 1) {
-    const lock = nearest[0]!, base = path.dirname(lock), importer = path.relative(base, dir) || '.';
-    if (importer !== '.' && lock.endsWith('yarn.lock') &&
-      !included(workspacePatterns(json(files.get(path.join(base, manifest)))), importer)) {
-      result.issue = 'unverified_workspace';
-    } else values = locked(files.get(lock)!, lock, importer, pkg);
-  } else if (nearest.length > 1) result.issue = 'ambiguous_lock';
-  for (const name of libraries) {
-    const declared = dependency(pkg, name);
-    if (declared === undefined && !['@mpxjs/core', '@mpxjs/webpack-plugin'].includes(name)) continue;
-    const version = values.get(name) || (!nearest.length && declared && compatible(declared, declared) ? declared : undefined);
-    const status = declared === '' ? 'conflict' : !declared || !version ? 'unknown' : !compatible(declared, version)
-      ? 'conflict' : nearest.length ? 'locked' : 'declared';
-    result.packages[name] = { declared, version, status };
-  }
-  const pair = Object.values(result.packages).slice(0, 2);
-  if (pair.every(v => (v.status === 'locked' || v.status === 'declared') && v.version?.startsWith('2.'))) {
-    if (pair.every(v => Number(v.version!.split('.')[1]) < 9)) result.features29 = 'legacy';
-    if (pair.every(v => Number(v.version!.split('.')[1]) >= 9 && !v.version!.startsWith('2.9.0-'))) result.features29 = 'eligible';
-  }
-  return result;
 }
 
 type Role = 'script' | 'page' | 'component' | 'asset';
@@ -378,46 +239,20 @@ export class PackageResolver {
   private readonly packages = new Map<string, ObjectMap>();
   private readonly builds = new Map<string, Rules>();
   private readonly options = new Map<string, ObjectMap>();
-  private readonly snapshots: Record<string, string>;
-
   constructor(private readonly ctx: Analysis) {
-    for (const [file, contents] of ctx.sources) {
+    for (const file of ctx.sources.keys()) {
       if (!inside(file)) continue;
-      if (path.basename(file) === manifest) this.packages.set(path.dirname(file), json(contents));
+      if (path.basename(file) === manifest) this.packages.set(path.dirname(file), json(ctx.sources.get(file)));
       if (configs.includes(path.basename(file))) {
         const errors: ParseError[] = [];
-        const parsed = parse(contents, errors, { allowTrailingComma: true });
+        const parsed = parse(ctx.sources.get(file)!, errors, { allowTrailingComma: true });
         if (!errors.length) this.options.set(file, record(record(parsed).compilerOptions));
       }
     }
-    this.snapshots = ctx.profile.dependencySnapshots ?? {};
-    for (const [name, dir] of Object.entries(this.snapshots)) {
-      if (!/^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) || typeof dir !== 'string' || !inside(dir) || path.normalize(dir) !== dir ||
-          dir === '.' || this.packages.get(dir)?.name !== name) throw new Error('Invalid Mpx dependency snapshot: ' + name);
-    }
   }
 
-  owner(from: string): string {
+  private owner(from: string): string {
     return folders(path.dirname(from)).find(dir => this.packages.has(dir)) ?? '.';
-  }
-
-  describe(): void {
-    const owners = this.ctx.profile.entry && new Set([...this.ctx.units.values()].map(unit => this.owner(unit.path)));
-    for (const [dir, pkg] of this.packages) {
-      if (owners && !owners.has(dir)) continue;
-      const file = path.join(dir, manifest);
-      const site = { path: file, line: 1, column: 0 };
-      const unit: Unit = { path: file, source: this.ctx.sources.get(file)!, script: '', template: '', config: '', configJS: false,
-        mount: '', members: new Map(), imports: new Map(), components: new Map() };
-      const evidence = versions(this.ctx, dir, pkg);
-      const id = this.ctx.bind(unit, '@mpx:versions', 'package', site);
-      const binding = this.ctx.bindings.get(id)!;
-      const aliases = this.rules(dir).aliases;
-      if (aliases.size) evidence.aliases = Object.fromEntries(aliases);
-      binding.versions = evidence;
-      if (evidence.issue) this.ctx.issue(evidence.issue, site);
-      if (Object.values(evidence.packages).some(p => p.status === 'conflict')) this.ctx.issue('version_conflict', site);
-    }
   }
 
   private rules(dir: string): Rules {
@@ -497,27 +332,18 @@ export class PackageResolver {
     const name = pieces.splice(0, request.startsWith('@') ? 2 : 1).join('/');
     const subpath = pieces.join('/');
     const pkg = this.packages.get(dir) ?? {};
-    let spec = dependency(pkg, name, true);
-    const snapshot = Object.hasOwn(this.snapshots, name) ? this.snapshots[name] : undefined;
+    const spec = dependency(pkg, name);
     if (spec === undefined) {
-      if (snapshot || (role !== 'script' && name && this.workspace(dir, name))) return reject('undeclared_dependency');
+      if (role !== 'script' && name && this.workspace(dir, name)) return reject('undeclared_dependency');
       return key ? reject('external_alias') : undefined;
     }
-    const root = this.packages.get('.') ?? {};
-    if (snapshot) spec = overridden(root, name, spec);
     if (!spec) return reject('conflicting_dependency', spec);
     if (pieces.some(p => !p || p === '.' || p.includes('*'))) return reject('unsupported_subpath', spec);
     const workspace = spec.startsWith('workspace:');
-    const target = workspace ? this.workspace(dir, name) : snapshot;
-    if (!target) return role === 'script' ? [] : reject(workspace ? 'unknown_workspace_target' : 'missing_snapshot', spec);
+    const target = this.workspace(dir, name);
+    if (!target) return role === 'script' ? [] : reject('unknown_workspace_target', spec);
     const meta = this.packages.get(target)!;
     const version = string(meta.version) ?? '';
-    if (snapshot && !workspace && Object.values(this.snapshots).includes(dir) &&
-      Object.hasOwn(record(pkg.devDependencies), name) && !['dependencies', 'optionalDependencies', 'peerDependencies']
-        .some(group => Object.hasOwn(record(pkg[group]), name))) {
-      const host = string(record(root.dependencies)[name]);
-      if (!host || !compatible(host, version)) return reject('development_only', spec);
-    }
     const range = spec.replace(/^workspace:/, '');
     if (!(workspace && ['*', '^', '~'].includes(range)) && !compatible(range, version)) return reject('version_mismatch', spec);
     let entry: string | undefined;

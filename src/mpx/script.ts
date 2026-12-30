@@ -402,8 +402,11 @@ function constructorCalls(ctx: Analysis, unit: Unit, statements: SyntaxNode[], d
     if (arg?.type !== 'object') continue;
     const fn = field(call, 'function')?.text ?? '';
     const imp = unit.imports.get(fn);
-    const native = !imp && !script.locals.has(fn) && /^(?:App|Page|Component)$/.test(fn);
-    const ctor = constructors.exec(native ? fn : frameworkName(unit, fn) ?? '')?.[1];
+    // SFCs can use an implicit factory. A lexical binding (including
+    // destructuring) or a write to that name rules out a global constructor.
+    const global = !imp && constructors.test(fn) && (unit.path.endsWith('.mpx') || !fn.startsWith('create'))
+      && !script.writes.has(fn) && !declaration(call, fn);
+    const ctor = constructors.exec(global ? fn : frameworkName(unit, fn) ?? '')?.[1];
     let source = unit;
     let factory = script.wrappers.get(fn);
     if (!ctor && !factory && imp && imp.path !== '@mpxjs/core') {

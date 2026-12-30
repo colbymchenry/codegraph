@@ -74,7 +74,7 @@ import { getTelemetry, TELEMETRY_DOCS, recordIndexEvent } from '../telemetry';
 import { BROWSER_ENV, DEFAULT_UI_PORT } from '../ui-server/constants';
 import type { UiServerHandle } from '../ui-server';
 import { lookupSymbolNodes, describeSymbolNode, groupDefinitions } from '../graph/symbol-lookup';
-import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
+import { callSiteFiles, callSiteLines, formatCallerLocation, nonTestFirst } from '../graph/call-sites';
 import { goPackageReaderFor } from '../graph/go-package';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
 import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_DEPTH } from '../graph/type-hierarchy';
@@ -3019,17 +3019,17 @@ for (const direction of ['callers', 'callees'] as const) {
           const relationships = (node: Node, edges: Edge[]) => [...new Set(ownEdges(node, edges).map((edge) => edge.kind))];
           // A caller is listed at the lines its calls sit on, the lines to edit; a
           // callee at its own declaration, where a call leads.
-          const location = (node: Node, edges: Edge[]) => {
-            const lines = direction === 'callers' ? callSiteLines(ownEdges(node, edges)) : [];
-            if (lines.length > 0) return `:${formatCallSiteLines(lines, CLI_CALL_SITES_SHOWN)}`;
-            return node.startLine ? `:${node.startLine}` : '';
+          const location = (node: Node, edges: Edge[]) => direction === 'callers'
+            ? formatCallerLocation(node, ownEdges(node, edges), CLI_CALL_SITES_SHOWN)
+            : node.filePath + (node.startLine ? `:${node.startLine}` : '');
+          const row = (node: Node, edges: Edge[], recursive: boolean) => {
+            const sites = ownEdges(node, edges);
+            // Keep the definition and flat list of lines. When a call sits in
+            // a separate file, also give the exact path for each set of lines.
+            const callSites = callSiteFiles(sites, edge =>
+              direction === 'callers' ? node.filePath : targets.find(n => n.id === edge.source)!.filePath);
+            return { ...cliNode(node), relationships: relationships(node, edges), lines: callSiteLines(sites), callSites, recursive };
           };
-          const row = (node: Node, edges: Edge[], recursive: boolean) => ({
-            ...cliNode(node),
-            relationships: relationships(node, edges),
-            lines: callSiteLines(ownEdges(node, edges)),
-            recursive,
-          });
           // The files whose lines this answer prints: each definition's and each
           // neighbour's shown.
           const { filesChangedSinceIndexed } = await import('../graph/file-drift');
@@ -3098,7 +3098,7 @@ for (const direction of ['callers', 'callees'] as const) {
                 const relation = kinds.length ? ` [${kinds.join(', ')}]` : '';
                 const itself = recursive.has(node.id) ? ' (calls itself)' : '';
                 console.log(chalk.cyan(node.kind.padEnd(12)) + chalk.white(node.name) + chalk.dim(itself + relation));
-                console.log(chalk.dim(`  ${node.filePath}${location(node, edges)}`));
+                console.log(chalk.dim(`  ${location(node, edges)}`));
                 console.log();
               }
               if (truncated) console.log(chalk.dim(`Showing ${limited.length} of ${total}; pass --limit to widen.`));

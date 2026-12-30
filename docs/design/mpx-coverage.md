@@ -52,21 +52,15 @@ lead directly to that instance's listener. The shared method alone cannot
 identify the instance. Links that disagree across builds or mounts of the
 same declaration may be omitted. Run `codegraph sync` after changing inputs.
 
-## Build profiles
+## Build conditions
 
-CodeGraph can infer static build settings and falls back to `wx` and
-`test`. To select an entry and its build conditions explicitly, put a
-non-empty array in `.codegraph-mpx.json` at the project root. For example,
-in an app whose entry is `src/app.mpx`, use the following profile and run
-`codegraph sync`.
+CodeGraph reads static settings from the project's Mpx, Vue or webpack
+configuration without executing it. It does not assume a platform or an
+environment. For example, when both `card.mpx` and `card.ios.mpx` exist,
+an unknown platform can leave the component target unresolved. You can
+still look up declarations in the individual files.
 
-```json
-[
-  { "mode": "wx", "env": "test", "entry": "src/app.mpx", "defines": { "FEATURE": true } }
-]
-```
-
-Every profile needs `mode` and `env`. An explicit `entry` limits the analysis
-to statically discoverable paths from that entry. Computed destinations, dynamic registrations and missing
-build settings can leave gaps. A static path describes possible execution.
-Confirm the branch taken on a device at runtime.
+Computed destinations and dynamic registrations may also leave gaps.
+A static path describes possible execution. Confirm the branch taken on a
+device at runtime. An outgoing request links to a matching route in the
+index only when CodeGraph can identify a local target.

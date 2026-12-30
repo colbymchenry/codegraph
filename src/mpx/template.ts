@@ -1,5 +1,4 @@
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
-import { recordMissing } from './build';
 import { configuration, text as scalar } from './config';
 import { getParser } from '../extraction/grammars';
 import { makeLineAt } from '../resolution/synth-utils';
@@ -49,7 +48,8 @@ export function declaration(node: Ast, name: string): Ast | undefined {
         for (const part of params.descendantsOfType('identifier')) add(part.text, params);
       }
       if (scope.type === 'statement_block' || scope.type === 'program') {
-        for (const statement of scope.namedChildren) {
+        for (const item of scope.namedChildren) {
+          const statement = field(item, 'declaration') ?? item;
           const id = field(statement, 'name');
           if (id) add(id.text, statement);
           if (statement.type !== 'lexical_declaration' && statement.type !== 'variable_declaration') continue;
@@ -86,8 +86,8 @@ export function evaluate(node: Ast | null, profile: MpxProfile, locals?: Set<str
           || decl.endIndex > node.startIndex || field(decl, 'name')?.text !== name) return;
         return read(field(decl, 'value'));
       }
-      if (name === '__mpx_mode__') return profile.mode ?? 'wx';
-      if (name === '__mpx_env__') return profile.env ?? 'test';
+      if (name === '__mpx_mode__') return profile.mode ?? missing;
+      if (name === '__mpx_env__') return profile.env ?? missing;
       if (profile.defines && Object.hasOwn(profile.defines, name)) return profile.defines[name];
       if (/^__\w+__$/.test(name)) { unknown?.(name); return missing; }
       return;
@@ -150,7 +150,7 @@ export function isActive(ctx: Analysis, node: Ast): boolean {
       positive = op === '&&';
     }
     if (!condition) continue;
-    const value = evaluate(condition, ctx.profile, undefined, 0, name => recordMissing(ctx, name));
+    const value = evaluate(condition, ctx.profile);
     if (value === missing || parent.type === 'switch_statement') {
       const unit = scriptTrees.get(node.tree);
       const { row, column } = condition.startPosition;
@@ -214,7 +214,7 @@ function extensionSlots(tag: TemplateTag) {
 function selected(guard: string, profile: MpxProfile): boolean {
   return guard.replace(/^\(|\)$/g, '').split('|').some(branch => {
     const [mode, ...envs] = branch.replace(/^_/, '').split(':');
-    return (!mode || mode === (profile.mode ?? 'wx')) && (!envs.length || envs.includes(profile.env ?? 'test'));
+    return (!mode || mode === profile.mode) && (!envs.length || envs.includes(profile.env ?? ''));
   });
 }
 
@@ -270,8 +270,7 @@ export function scan(ctx: Analysis, unit: Unit): TemplateTag[] {
       const otherwise = attr('wx:else') !== undefined;
       if (active && attr('wx:elif') === undefined && !otherwise) parent.taken = false;
       if (active && (test !== undefined || otherwise)) {
-        const value = otherwise || expression(test!.trim().replace(/^\{\{|\}\}$/g, ''), n => evaluate(n, ctx.profile, locals, 0, name => {
-          recordMissing(ctx, name);
+        const value = otherwise || expression(test!.trim().replace(/^\{\{|\}\}$/g, ''), n => evaluate(n, ctx.profile, locals, 0, () => {
           ctx.issue('unknown_build_condition', templateSites(unit)(tag.index));
         }));
         active = !parent.taken && value !== missing && (value === undefined || !!value);
@@ -867,7 +866,7 @@ function scriptExports(code: string): Map<string, number> | undefined {
 
 function templateScripts(ctx: Analysis, unit: Unit, owner: string, tags: TemplateTag[]) {
   const modules = new Map<string, Map<string, string>>();
-  const platform = platformScript[ctx.profile.mode ?? 'wx'];
+  const platform = platformScript[ctx.profile.mode ?? ''];
   const script = (t: TemplateTag) => t.name === 'wxs' || t.name === 'filter' || t.name === platform;
   const declarations = tags.filter(script).map(tag => ({ tag, source: unit }));
   if (/<(?:wxs|filter|import-sjs|sjs|qs|qjs|jds|dds|ks)\b/.test(unit.source)) {

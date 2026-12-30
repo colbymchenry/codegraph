@@ -396,7 +396,7 @@ interface HttpSite {
   display: string;
 }
 
-function httpRoutes(ctx: ResolutionContext): HttpRoute[] {
+function httpRoutes(ctx: Pick<ResolutionContext, 'getNodesByKind'>): HttpRoute[] {
   const out: HttpRoute[] = [];
   for (const node of ctx.getNodesByKind('route')) {
     const space = node.name.indexOf(' ');
@@ -456,7 +456,18 @@ function scorePath(client: readonly string[], route: readonly string[]): number 
   return i === client.length && spelled ? score : null;
 }
 
-function matchHttp(site: HttpSite, routes: readonly HttpRoute[]): HttpRoute | null {
+// Framework analyzers that have already resolved a literal request can
+// reuse the same route specificity and ambiguity rules as fetch and axios.
+export function localHttpRouteMatcher(ctx: Pick<ResolutionContext, 'getNodesByKind'>) {
+  const routes = httpRoutes(ctx);
+  return (method: string, path: string): Node | undefined => {
+    if (!path.startsWith('/') || path.startsWith('//')) return;
+    const parsed = clientPath(path, null);
+    return parsed ? matchHttp({ ...parsed, method }, routes)?.node : undefined;
+  };
+}
+
+function matchHttp(site: Pick<HttpSite, 'method' | 'segs' | 'suffix'>, routes: readonly HttpRoute[]): HttpRoute | null {
   let best: HttpRoute | null = null;
   let bestScore = -1;
   let tied = false;
@@ -1252,8 +1263,7 @@ export async function testRequestEdges(ctx: ResolutionContext, onYield: MaybeYie
     return own;
   };
   for (const site of sites) {
-    const route = matchHttp({ fn: site.from, file: site.from.filePath, line: site.line, column: site.column, callee: site.callee,
-      method: site.method, segs: site.segs, suffix: false, display: site.display }, ownRoutes(site.from.language));
+    const route = matchHttp({ method: site.method, segs: site.segs, suffix: false }, ownRoutes(site.from.language));
     if (!route) continue;
     const key = `${site.from.id}>${route.node.id}`;
     if (seen.has(key)) continue;

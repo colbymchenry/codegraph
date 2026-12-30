@@ -3,8 +3,7 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 
 export interface MpxProfile {
   entry?: string;
-  build?: import('./build').BuildEvidence;
-  dependencySnapshots?: Record<string, string>;
+  srcMode?: string;
   mode?: string;
   env?: string;
   defines?: Record<string, string | boolean | number>;
@@ -21,32 +20,16 @@ export interface Binding extends Site {
   name: string;
   kind: string;
   mount: string;
-  packageRoot?: string;
   endLine?: number;
   usage?: string;
   binding?: string;
   role?: string;
-  sourceMode?: string;
-  targetConstructor?: string;
-  helper?: string;
-  reportedSize?: string;
-  reportVersion?: string;
-  assetPaths?: string[];
-  optimizeSize?: boolean;
-  optimization?: Record<string, boolean>;
-  totalSize?: string;
-  pluginVersion?: string;
-  scoped?: boolean;
   owner?: string;
   factory?: string;
-  versions?: import('./packages').VersionEvidence;
   independent?: boolean;
   enabled?: boolean | null;
   local?: string;
   default?: boolean;
-  bridgeSource?: string;
-  container?: string;
-  document?: string;
   proxy?: boolean;
   inline?: boolean;
   watcher?: { registration: string; source: string; api: string; options: Record<string, boolean | string | number> };
@@ -56,7 +39,6 @@ export interface Binding extends Site {
 }
 
 export interface Relation extends Site, RequestEvidence {
-  excerpt?: string;
   via?: string;
   default?: boolean;
   slot?: string;
@@ -67,12 +49,6 @@ export interface Relation extends Site, RequestEvidence {
   loader?: Record<string, string | boolean>;
   loaderMode?: string;
   request?: string;
-  module?: string;
-  load?: Site;
-  callback?: Site;
-  assignment?: Site;
-  exported?: string;
-  locale?: string;
   fallback?: boolean;
   scope?: string;
   accessor?: 'get' | 'set';
@@ -85,9 +61,6 @@ export interface Relation extends Site, RequestEvidence {
   placeholder?: Site & {tag: string; condition: string; dst?: string};
   alias?: string;
   role?: string;
-  render?: 'client' | 'server';
-  scanConfig?: string;
-  pattern?: string;
   root?: string;
   stage?: number;
   priority?: number;
@@ -95,11 +68,6 @@ export interface Relation extends Site, RequestEvidence {
   candidate?: boolean;
   usages?: string[];
   action?: string;
-  selector?: string;
-  channel?: string;
-  container?: string;
-  document?: string;
-  page?: string;
   directive?: string;
   expression?: string;
   prop?: string;
@@ -124,6 +92,8 @@ export interface Unit {
   scriptPath?: string;
   templatePath?: string;
   configPath?: string;
+  /** The selected external configuration's src attribute in its SFC. */
+  configSite?: Site;
   // Transitive require() inputs of the selected JSON factory.
   configInputs?: Set<string>;
   packages?: Map<string, string>;

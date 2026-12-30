@@ -1,15 +1,8 @@
 import { expect, it } from 'vitest';
+import { analyze } from './helpers/mpx-analysis';
 import { indexed } from './helpers/mpx-indexed';
-import type { CodeGraph } from '../src';
 
-function trace(cg: CodeGraph, symbol: string, direction: 'out' | 'in' = 'out') {
-  const result = cg.mpx({ symbol, direction, depth: 10,
-    kinds: ['calls', 'binds', 'reads', 'writes', 'subscribes', 'extends_store'] });
-  if (!('edges' in result) || !result.edges) throw new Error('No unique Mpx binding for ' + symbol);
-  return result.edges.map(e => [e.src, e.kind, e.dst, e.line]);
-}
-
-it('keeps external actions, string dispatch and mapped aliases in their owning store across sync', async () => {
+it('keeps external actions, string dispatch and mapped aliases in their owning store', async () => {
   const page = (alias: string) => `<template><button bindtap="${alias}"/></template>
 <script>import a from './one'
 import b from './two';import {load as ordinary} from './api'
@@ -20,7 +13,7 @@ Page({methods:{
  masked(a){ a.dispatch('load') },
  plain(){ ordinary() }
 }})</script>`;
-  await indexed({
+  const files = {
     'page.mpx': page('fetch'),
     'refs.mpx': `<template>{{visible}} {{local}}</template>
 <script setup>import a from './one'
@@ -37,37 +30,32 @@ import {request} from './api'
 export default createActionsWithThis({load(){const {commit}=this;commit('apply',request())}})`,
     'api.ts': 'export function request(){};export function load(){}',
     'two.ts': `import {createStore} from '@mpxjs/core'; export default createStore({actions:{load(){}}})`,
-  }, async (cg, write, compare) => {
-    const chain = [
-      ['page.mpx#@tap:0', 'binds', 'page.mpx#fetch', 1],
-      ['page.mpx#fetch', 'calls', 'methods.ts#load', 5],
-      ['methods.ts#load', 'calls', 'one.ts#apply', 3],
-      ['one.ts#apply', 'writes', 'one.ts#@state:rows', 3],
-    ];
-    expect(trace(cg, 'page.mpx#@tap:0')).toEqual(expect.arrayContaining([...chain,
-      ['methods.ts#load', 'calls', 'api.ts#request', 3]]));
-    expect(trace(cg, 'one.ts#@state:rows', 'in')).toEqual(expect.arrayContaining(chain));
-    expect(trace(cg, 'refs.mpx#$component')).toEqual([
-      ['refs.mpx#$component', 'reads', 'refs.mpx#@field:visible', 1],
-      ['refs.mpx#@field:visible', 'reads', 'one.ts#@state:rows', 3],
-    ]);
-    expect(trace(cg, 'page.mpx#run')).toEqual([['page.mpx#run', 'calls', 'two.ts#load', 6]]);
+  };
+  const { edges, diagnostics } = analyze(files);
+  const graph = edges.map(e => [e.src, e.kind, e.dst, e.line]);
+  expect(graph).toEqual(expect.arrayContaining([
+    ['page.mpx#@tap:0', 'binds', 'page.mpx#fetch', 1],
+    ['page.mpx#fetch', 'calls', 'methods.ts#load', 5],
+    ['methods.ts#load', 'calls', 'one.ts#apply', 3],
+    ['one.ts#apply', 'writes', 'one.ts#@state:rows', 3],
+    ['methods.ts#load', 'calls', 'api.ts#request', 3],
+    ['refs.mpx#$component', 'reads', 'refs.mpx#@field:visible', 1],
+    ['refs.mpx#@field:visible', 'reads', 'one.ts#@state:rows', 3],
+  ]));
+  expect(edges.filter(e => e.src === 'page.mpx#run' && e.kind === 'calls')).toMatchObject([{ dst: 'two.ts#load', line: 6 }]);
+  expect(edges.some(e => ['page.mpx#unknown', 'page.mpx#masked'].includes(e.src) && e.kind === 'calls')).toBe(false);
+  expect(edges.filter(e => e.dst === 'api.ts#load' && e.kind === 'calls')).toMatchObject([{ src: 'page.mpx#plain', line: 9 }]);
+  expect(diagnostics).toContainEqual(expect.objectContaining({ reason: 'unresolved_store_dispatch', line: 7, candidate: 'load' }));
+  const updated = analyze({ ...files, 'page.mpx': page('reload') });
+  expect(updated.bindings.has('page.mpx#fetch')).toBe(false);
+  expect(updated.edges.find(e => e.src === 'page.mpx#reload')).toMatchObject({ kind: 'calls', dst: 'methods.ts#load', line: 5 });
+  await indexed(files, async cg => {
     const run = cg.getNodesInFile('page.mpx').find(n => n.name === 'run')!;
     expect(cg.getCallees(run.id).filter(c => c.node.name === 'load').map(c => c.node.filePath)).toEqual(['two.ts']);
-    expect(trace(cg, 'page.mpx#unknown')).toEqual([]);
-    expect(trace(cg, 'page.mpx#masked')).toEqual([]);
-    expect(trace(cg, 'api.ts#load', 'in')).toEqual([['page.mpx#plain', 'calls', 'api.ts#load', 9]]);
-    expect(cg.mpx({ diagnostics: true }).diagnostics?.[0]?.issues).toContainEqual(
-      expect.objectContaining({ reason: 'unresolved_store_dispatch', line: 7, candidate: 'load' }));
-    write('page.mpx', page('reload'));
-    await cg.sync();
-    expect(cg.mpx({ symbol: 'page.mpx#fetch' })).toMatchObject({ candidates: [] });
-    expect(trace(cg, 'methods.ts#load', 'in')).toContainEqual(['page.mpx#reload', 'calls', 'methods.ts#load', 5]);
-    await compare();
   });
 });
 
-it('isolates module, root and dependency state and refreshes changed mutation targets', async () => {
+it('isolates module, root and dependency state and refreshes changed mutation targets', () => {
   const store = (dep: string, target: string) => `import {createStore} from '@mpxjs/core'
 import remote from './remote'
 export default createStore({
@@ -79,43 +67,38 @@ export default createStore({
    mutations:{add(state){state.${target}++}}
  }},deps:{${dep}}
 })`;
-  await indexed({
+  const files = {
     'page.mpx': `<template>{{subtotal}} {{count}}</template><script>import store from './store'
 Page({computed:{...store.mapGetters(['subtotal']),...store.mapState('cart',['count'])},
  methods:{tap(){store.dispatch('run')}}})</script>`,
     'remote.js': `import {createStore} from '@mpxjs/core'
 export default createStore({state:{count:2},mutations:{add(state){state.count++}}})`,
     'store.js': store('remote', 'count'),
-  }, async (cg, write, compare) => {
-    expect(trace(cg, 'page.mpx#@field:subtotal').map(e => e[2]).sort()).toEqual([
-      'remote.js#@state:count', 'store.js#@state:cart.count', 'store.js#@state:count', 'store.js#subtotal',
-    ]);
-    expect(trace(cg, 'store.js#@state:cart.count', 'in')).toEqual(expect.arrayContaining([
-      ['store.js#add', 'writes', 'store.js#@state:cart.count', 9],
-      ['page.mpx#@field:count', 'reads', 'store.js#@state:cart.count', 2],
-      ['page.mpx#$component', 'reads', 'page.mpx#@field:count', 1],
-    ]));
-    expect(trace(cg, 'page.mpx#tap')).toContainEqual(['store.js#run', 'calls', 'remote.js#add', 8]);
-    expect(trace(cg, 'remote.js#@state:count', 'in')).toContainEqual(['store.js#run', 'calls', 'remote.js#add', 8]);
-    write('store.js', store('', 'count'));
-    await cg.sync();
-    expect(trace(cg, 'remote.js#@state:count', 'in')).toEqual([['remote.js#add', 'writes', 'remote.js#@state:count', 2]]);
-    expect(cg.mpx({ diagnostics: true }).diagnostics?.[0]?.issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({ reason: 'unresolved_store_state', line: 7 }),
-      expect.objectContaining({ reason: 'unresolved_store_commit', line: 8 }),
-    ]));
-    await compare();
-    write('store.js', store('', 'other'));
-    await cg.sync();
-    expect(trace(cg, 'page.mpx#tap').map(e => e[2]).sort()).toEqual([
-      'store.js#@state:cart.other', 'store.js#add', 'store.js#run',
-    ]);
-    expect(trace(cg, 'remote.js#@state:count', 'in').some(e => e[0] === 'store.js#subtotal')).toBe(false);
-    await compare();
-  });
+  };
+  const { edges } = analyze(files);
+  expect(edges.filter(e => e.src === 'store.js#subtotal' && e.kind === 'reads').map(e => e.dst).sort()).toEqual([
+    'remote.js#@state:count', 'store.js#@state:cart.count', 'store.js#@state:count',
+  ]);
+  expect(edges.map(e => [e.src, e.kind, e.dst, e.line])).toEqual(expect.arrayContaining([
+    ['page.mpx#@field:subtotal', 'reads', 'store.js#subtotal', 2],
+    ['store.js#add', 'writes', 'store.js#@state:cart.count', 9],
+    ['page.mpx#@field:count', 'reads', 'store.js#@state:cart.count', 2],
+    ['page.mpx#$component', 'reads', 'page.mpx#@field:count', 1],
+    ['store.js#run', 'calls', 'remote.js#add', 8],
+  ]));
+  const missing = analyze({ ...files, 'store.js': store('', 'count') });
+  expect(missing.edges.filter(e => e.dst === 'remote.js#@state:count')).toMatchObject([
+    { src: 'remote.js#add', kind: 'writes', line: 2 },
+  ]);
+  expect(missing.diagnostics).toEqual(expect.arrayContaining([
+    expect.objectContaining({ reason: 'unresolved_store_state', line: 7 }),
+    expect.objectContaining({ reason: 'unresolved_store_commit', line: 8 }),
+  ]));
+  const updated = analyze({ ...files, 'store.js': store('', 'other') });
+  expect(updated.edges.filter(e => e.src === 'store.js#add' && e.kind === 'writes')).toMatchObject([{ dst: 'store.js#@state:cart.other' }]);
 });
 
-it('follows only returned Pinia members, subscriptions and plugins registered before instantiation', async () => {
+it('follows only returned Pinia members, subscriptions and plugins registered before instantiation', () => {
   const page = (factory: string, subscription: string) => `<template><button bindtap="go">{{display}}</button></template><script setup>
 import {createPinia} from '@mpxjs/pinia'
 import {useA,useB} from './stores'
@@ -128,7 +111,7 @@ ${subscription}
 const {login:enter,name:display}=first
 function go(){enter();first.hidden();first.audit();second.audit()}
 defineExpose({go,display})</script>`;
-  await indexed({
+  const files = {
     'page.mpx': page('useA', 'first.$subscribe(()=>log());second.$onAction(log)'),
     'api.ts': 'export function token(){}',
     'stores.ts': `import {defineStore} from '@mpxjs/pinia';import {token} from './api'
@@ -136,57 +119,46 @@ import {ref} from '@mpxjs/core'
 export const useA=defineStore('a',()=>{const name=ref('');function hidden(){}
  function save(){name.value=token()};return {login:save,name}})
 export const useB=defineStore('b',{state:()=>({other:''}),actions:{login(){this.other='two'}}})`,
-  }, async (cg, write, compare) => {
-    const graph = trace(cg, 'page.mpx#go');
-    expect(graph.filter(e => e[0] === 'page.mpx#go')).toHaveLength(2);
-    expect(graph).toContainEqual(['stores.ts#login', 'writes', 'stores.ts#@state:name', 4]);
-    expect(graph).toContainEqual(['page.mpx#@plugin:a:audit', 'calls', 'page.mpx#log', 6]);
-    const login = [
-      ['page.mpx#@tap:0', 'binds', 'page.mpx#go', 1],
-      ['page.mpx#go', 'calls', 'stores.ts#login', 11],
-      ['stores.ts#login', 'calls', 'api.ts#token', 4],
-    ];
-    expect(trace(cg, 'page.mpx#@tap:0')).toEqual(expect.arrayContaining(login));
-    expect(trace(cg, 'api.ts#token', 'in')).toEqual(expect.arrayContaining(login));
-    expect(trace(cg, 'page.mpx#$component')).toContainEqual(['page.mpx#@field:display', 'reads', 'stores.ts#@state:name', 10]);
-    expect(cg.mpx({ symbol: 'page.mpx#@store:first' }).candidates).toMatchObject([{ factory: 'useA' }]);
-    expect(cg.mpx({ symbol: 'stores.ts#hidden' }).candidates).toEqual([]);
-    expect(trace(cg, 'page.mpx#log', 'in').filter(e => e[1] === 'subscribes')).toHaveLength(2);
-    write('page.mpx', page('useB', ''));
-    await cg.sync();
-    const updated = trace(cg, 'page.mpx#go');
-    expect(updated.some(e => e[2] === 'stores.ts#@state:other')).toBe(true);
-    expect(updated.some(e => e[2] === 'stores.ts#@state:name')).toBe(false);
-    expect(trace(cg, 'api.ts#token', 'in')).toEqual([['stores.ts#login', 'calls', 'api.ts#token', 4]]);
-    expect(trace(cg, 'page.mpx#$component')).toEqual([]);
-    expect(trace(cg, 'page.mpx#log', 'in').some(e => e[1] === 'subscribes')).toBe(false);
-    await compare();
-  });
+  };
+  const { edges, bindings } = analyze(files);
+  expect(edges.filter(e => e.src === 'page.mpx#go' && e.kind === 'calls')).toHaveLength(2);
+  expect(edges.map(e => [e.src, e.kind, e.dst, e.line])).toEqual(expect.arrayContaining([
+    ['page.mpx#@tap:0', 'binds', 'page.mpx#go', 1],
+    ['page.mpx#go', 'calls', 'stores.ts#login', 11],
+    ['stores.ts#login', 'calls', 'api.ts#token', 4],
+    ['stores.ts#login', 'writes', 'stores.ts#@state:name', 4],
+    ['page.mpx#@plugin:a:audit', 'calls', 'page.mpx#log', 6],
+    ['page.mpx#@field:display', 'reads', 'stores.ts#@state:name', 10],
+  ]));
+  expect(bindings.get('page.mpx#@store:first')).toMatchObject({ factory: 'useA' });
+  expect(bindings.has('stores.ts#hidden')).toBe(false);
+  expect(edges.filter(e => e.kind === 'subscribes')).toHaveLength(2);
+
+  const updated = analyze({ ...files, 'page.mpx': page('useB', '') });
+  const login = updated.edges.find(e => e.src === 'page.mpx#go' && e.dst.startsWith('stores.ts#login'));
+  expect(updated.edges.filter(e => e.src === login?.dst && e.kind === 'writes')).toMatchObject([{ dst: 'stores.ts#@state:other' }]);
+  expect(updated.edges.some(e => e.src === 'page.mpx#$component' && e.kind === 'reads')).toBe(false);
+  expect(updated.edges.some(e => e.kind === 'subscribes')).toBe(false);
 });
 
-it('rejects oversized module trees before publishing partial Store bindings', async () => {
+it('rejects oversized module trees before publishing partial Store bindings', () => {
   const store = (count: number) => `import {createStore} from '@mpxjs/core'
 const shared = {state:{value:0}}
 export default createStore({actions:{load(){}},modules:{
   ${Array.from({ length: count }, (_, i) => 'child' + i + ':shared').join(',')}
 }})`;
-  await indexed({
+  const files = {
     'page.mpx': "<script>import s from './store';Page({methods:{run(){s.dispatch('load')}}})</script>",
     'store.ts': store(127),
-  }, async (cg, write, compare) => {
-    expect(trace(cg, 'page.mpx#run')).toContainEqual(['page.mpx#run', 'calls', 'store.ts#load', 1]);
-    write('store.ts', store(128));
-    await cg.sync();
-    expect(trace(cg, 'page.mpx#run')).toEqual([]);
-    expect(cg.mpx({ symbol: 'store.ts#load' })).toMatchObject({ candidates: [] });
-    expect(cg.mpx({ diagnostics: true })).toMatchObject({
-      diagnostics: [{ issues: [expect.objectContaining({ reason: 'store_module_limit' })] }],
-    });
-    await compare();
-  });
+  };
+  expect(analyze(files).edges.find(e => e.src === 'page.mpx#run')).toMatchObject({ kind: 'calls', dst: 'store.ts#load', line: 1 });
+  const updated = analyze({ ...files, 'store.ts': store(128) });
+  expect(updated.edges.some(e => e.src === 'page.mpx#run' && e.kind === 'calls')).toBe(false);
+  expect(updated.bindings.has('store.ts#load')).toBe(false);
+  expect(updated.diagnostics).toContainEqual(expect.objectContaining({ reason: 'store_module_limit' }));
 });
 
-it('traces mapped mutations and element writes back to both templates without assigning a replaced item', async () => {
+it('traces mapped mutations and element writes back to both templates without assigning a replaced item', () => {
   const store = (key: string) => `import {createStore} from '@mpxjs/core'
 export default createStore({
  state:{rows:[],other:[],unused:[]},
@@ -197,7 +169,7 @@ export default createStore({
   state.unused.forEach(row=>{row=other;row.done=true})
  }}
 })`;
-  await indexed({
+  const files = {
     'one.ts': store('rows'),
     'page.mpx': `<template><view bindtap="fetch" bindchange="reset">{{items}} {{count}}</view></template>
 <script>import a from './one'
@@ -208,34 +180,29 @@ Page({computed:{...a.mapState({items:'rows'}),...a.mapGetters({count:'size'})},
 const {items:local}=store.mapStateToRefs({items:'rows'})
 const {size}=store.mapGettersToRefs(['size'])
 defineExpose({visible:local,count:size})</script>`,
-  }, async (cg, write, compare) => {
-    const writes = () => cg.mpx({ symbol: 'one.ts#replace', kinds: ['writes'] }).edges;
-    expect(writes()).toMatchObject([{ dst: 'one.ts#@state:rows', line: 7 }]);
-    const consumers = () => trace(cg, 'one.ts#@state:rows', 'in');
-    expect(consumers()).toEqual(expect.arrayContaining([
-      ['page.mpx#@tap:0', 'binds', 'page.mpx#fetch', 1],
-      ['page.mpx#@change:1', 'binds', 'page.mpx#reset', 1],
-      ['one.ts#load', 'calls', 'one.ts#apply', 5],
-      ['one.ts#apply', 'calls', 'one.ts#replace', 5],
-      ['page.mpx#$component', 'reads', 'page.mpx#@field:items', 1],
-      ['setup.mpx#$component', 'reads', 'setup.mpx#@field:visible', 1],
-      ['page.mpx#@field:count', 'reads', 'one.ts#size', 3],
-      ['setup.mpx#@field:count', 'reads', 'one.ts#size', 4],
-      ['one.ts#size', 'reads', 'one.ts#@state:rows', 4],
-    ]));
-    write('one.ts', store('other'));
-    await cg.sync();
-    expect(writes()).toMatchObject([{ dst: 'one.ts#@state:other', line: 7 }]);
-    expect(consumers().every(e => e[1] === 'reads')).toBe(true);
-    expect(trace(cg, 'page.mpx#@tap:0')).toContainEqual(['one.ts#replace', 'writes', 'one.ts#@state:other', 7]);
-    await compare();
-  });
+  };
+  const { edges } = analyze(files);
+  expect(edges.filter(e => e.src === 'one.ts#replace' && e.kind === 'writes')).toMatchObject([{ dst: 'one.ts#@state:rows', line: 7 }]);
+  expect(edges.map(e => [e.src, e.kind, e.dst, e.line])).toEqual(expect.arrayContaining([
+    ['page.mpx#@tap:0', 'binds', 'page.mpx#fetch', 1],
+    ['page.mpx#@change:1', 'binds', 'page.mpx#reset', 1],
+    ['one.ts#load', 'calls', 'one.ts#apply', 5],
+    ['one.ts#apply', 'calls', 'one.ts#replace', 5],
+    ['page.mpx#$component', 'reads', 'page.mpx#@field:items', 1],
+    ['setup.mpx#$component', 'reads', 'setup.mpx#@field:visible', 1],
+    ['page.mpx#@field:count', 'reads', 'one.ts#size', 3],
+    ['setup.mpx#@field:count', 'reads', 'one.ts#size', 4],
+    ['one.ts#size', 'reads', 'one.ts#@state:rows', 4],
+  ]));
+  const updated = analyze({ ...files, 'one.ts': store('other') });
+  expect(updated.edges.filter(e => e.src === 'one.ts#replace' && e.kind === 'writes')).toMatchObject([{ dst: 'one.ts#@state:other', line: 7 }]);
+  expect(updated.edges.some(e => e.kind === 'writes' && e.dst === 'one.ts#@state:rows')).toBe(false);
 });
 
-it('separates block-local Pinia instances with same-line actions and returned computed state', async () => {
+it('separates block-local Pinia instances with same-line actions and returned computed state', () => {
   const page = (factory: string) => `<script>import {useA,useB} from './stores'
 Page({run(){const one=${factory}();one.save()},other(){const one=useB();one.save()},invalid(){useB.save()}})</script>`;
-  await indexed({
+  const files = {
     'page.mpx': page('useA'),
     'stores.ts': `import {defineStore} from '@mpxjs/pinia'
 import {ref,computed} from '@mpxjs/core'
@@ -246,24 +213,22 @@ import {useB} from './stores'
 const account=useB()
 const {loggedIn:ok}=storeToRefs(account)
 defineExpose({ok})</script>`,
-  }, async (cg, write, compare) => {
-    const submit = (name: string) => cg.mpx({ symbol: 'page.mpx#' + name, kinds: ['calls'] }).edges?.[0];
-    const run = submit('run'), other = submit('other');
-    expect(run?.storeInstance).toBeTruthy();
-    expect(other?.storeInstance).not.toBe(run?.storeInstance);
-    expect(other?.dst).not.toBe(run?.dst);
-    expect(submit('invalid')).toBeUndefined();
-    expect(trace(cg, 'page.mpx#run').at(-1)?.[2]).toBe('stores.ts#@state:a');
-    expect(trace(cg, 'page.mpx#other').at(-1)?.[2]).toBe('stores.ts#@state:b');
-    expect(trace(cg, 'account.mpx#$component')).toEqual([
-      ['account.mpx#$component', 'reads', 'account.mpx#@field:ok', 1],
-      ['account.mpx#@field:ok', 'reads', 'stores.ts#@state:loggedIn', 5],
-      ['stores.ts#@state:loggedIn', 'reads', 'stores.ts#@state:b', 3],
-    ]);
-    write('page.mpx', page('useB'));
-    await cg.sync();
-    expect(submit('run')?.dst).toBe(other?.dst);
-    expect(trace(cg, 'stores.ts#@state:a', 'in')).toEqual([['stores.ts#save', 'writes', 'stores.ts#@state:a', 3]]);
-    await compare();
-  });
+  };
+  const { edges } = analyze(files);
+  const run = edges.find(e => e.src === 'page.mpx#run' && e.kind === 'calls');
+  const other = edges.find(e => e.src === 'page.mpx#other' && e.kind === 'calls');
+  expect(run?.storeInstance).toBeTruthy();
+  expect(other?.storeInstance).not.toBe(run?.storeInstance);
+  expect(other?.dst).not.toBe(run?.dst);
+  expect(edges.some(e => e.src === 'page.mpx#invalid' && e.kind === 'calls')).toBe(false);
+  expect(edges.find(e => e.src === run?.dst && e.kind === 'writes')?.dst).toBe('stores.ts#@state:a');
+  expect(edges.find(e => e.src === other?.dst && e.kind === 'writes')?.dst).toBe('stores.ts#@state:b');
+  expect(edges.map(e => [e.src, e.kind, e.dst, e.line])).toEqual(expect.arrayContaining([
+    ['account.mpx#$component', 'reads', 'account.mpx#@field:ok', 1],
+    ['account.mpx#@field:ok', 'reads', 'stores.ts#@state:loggedIn', 5],
+    ['stores.ts#@state:loggedIn', 'reads', 'stores.ts#@state:b', 3],
+  ]));
+  const updated = analyze({ ...files, 'page.mpx': page('useB') });
+  expect(updated.edges.find(e => e.src === 'page.mpx#run' && e.kind === 'calls')?.dst).toBe(other?.dst);
+  expect(updated.edges.some(e => e.dst === run?.dst && e.kind === 'calls')).toBe(false);
 });

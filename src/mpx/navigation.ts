@@ -11,7 +11,6 @@ interface Page {
   path: string;
   component: string;
   route: Binding;
-  output?: boolean;
   ambiguous?: boolean;
 }
 interface Jump extends Call {
@@ -19,38 +18,6 @@ interface Jump extends Call {
   value: Expression;
 }
 
-// Only a registered source page can gain an additional output route. A
-// second build map, another mode or another mount is not evidence of a URL.
-function outputs(ctx: Analysis, pages: Page[]) {
-  const maps = ['outputMap.json', ...['dist', 'build'].map(dir => dir + '/' + (ctx.profile.mode ?? 'wx') + '/outputMap.json')]
-    .filter(f => ctx.sources.has(f));
-  if (!maps.length) return;
-  const file = maps[0]!;
-  const site = { path: file, line: 1, column: 0 };
-  if (maps.length > 1) { ctx.issue('ambiguous_output_map', site); return; }
-  const content = ctx.sources.get(file)!;
-  let entries: unknown;
-  try { entries = JSON.parse(content)?.outputPathMap; }
-  catch { ctx.issue('invalid_output_map', site); return; }
-  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) { ctx.issue('invalid_output_map', site); return; }
-  for (const [source, value] of Object.entries(entries)) {
-    if (typeof value !== 'string' || !value || /[:?#\\]|(?:^|\/)\.\.(?:\/|$)/.test(value)) continue;
-    const matches = pages.filter(p => !p.output && p.path === source);
-    if (!matches.length) continue;
-    if (matches.length > 1 || matches[0]!.ambiguous) { ctx.issue('ambiguous_output_source', site); continue; }
-    const page = matches[0]!;
-    const url = '/' + value.replace(/^\//, '');
-    if (page.route.name === url) continue;
-    const offset = Math.max(0, content.indexOf(JSON.stringify(source)));
-    const location = { path: file, line: content.slice(0, offset).split('\n').length, column: offset - content.lastIndexOf('\n', offset) - 1 };
-    const key = ctx.bind(page.app, url, 'route', location);
-    ctx.link(key, page.component, 'routes_to', location);
-    pages.push({ ...page, route: ctx.bindings.get(key)!, output: true });
-  }
-}
-
-// The path must be literal. Query values, including secrets, are never
-// materialized in the returned evidence. A NUL marks an unknown interpolation.
 function queryInfo(text: string): RequestEvidence {
   const keys = new Set<string>(), dynamic = new Set<string>();
   let incomplete = false;
@@ -100,13 +67,12 @@ function resolveImports(ctx: Analysis, unit: Unit, root: Node, app: Unit | undef
     if (!spec || !local || !new URLSearchParams(spec.split('?')[1]).has('resolve')) continue;
     const site = { path: unit.scriptPath ?? unit.path, line: statement.startPosition.row + 1, column: statement.startPosition.column };
     const file = ctx.resolve(site.path, spec, 'page');
-    const candidates = pages.filter(p => p.app === app && p.path === file);
-    const logical = candidates.filter(p => !p.output);
+    const logical = pages.filter(p => p.app === app && p.path === file);
     if (logical.length !== 1 || logical[0]!.ambiguous) {
       ctx.issue(logical.length ? 'ambiguous_resolve' : 'unresolved_resolve', site);
       continue;
     }
-    const target = candidates.find(p => p.output) ?? logical[0]!;
+    const target = logical[0]!;
     result.set(local.text, target.route.name);
     const src = unit.members.get('$component') ?? ctx.bind(unit, '@module', 'module', site);
     ctx.edges.push({ ...site, src, dst: target.route.key, kind: 'resolves', route: target.route.name });
@@ -171,7 +137,6 @@ export function connectNavigation(ctx: Analysis): void {
       ctx.link(page.component, method.key, 'registers', { path: method.path, line: method.line, column: method.column });
     }
   }
-  outputs(ctx, pages);
   const incoming = new Map<string, Call[]>();
   const jumps: Jump[] = [];
   const sources = new Set<string>();
@@ -206,7 +171,7 @@ export function connectNavigation(ctx: Analysis): void {
       }
       const app = appFor(unit);
       const active = pages.filter(p => p.app === app);
-      const current = active.filter(p => !p.output && p.component === unit.members.get('$component'));
+      const current = active.filter(p => p.component === unit.members.get('$component'));
       const name = literal.startsWith('/') ? literal : current.length === 1 ?
         path.join(path.dirname(current[0]!.route.name), literal) : undefined;
       const candidates = active.filter(p => p.route.name === name);
