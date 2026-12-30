@@ -39571,13 +39571,15 @@ function haskellScope(filePath: string, qualifier: string | undefined, context: 
 
 /**
  * Whether `n`, in another Haskell-family file, is a definition `ref` cannot
- * name: neither its module nor its name (or, for a constructor, field or
- * method, its type's `T (..)`) reaches the file through its imports.
+ * name: a helper of another definition's `where` or `let`, or one that neither
+ * its module nor its name (or, for a constructor, field or method, its type's
+ * `T (..)`) brings into the file.
  */
 function isOutOfHaskellScope(n: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (n.filePath === ref.filePath || ref.referenceKind === 'imports' || !HASKELL_FAMILY.has(n.language) || !HASKELL_FAMILY.has(ref.language)) return false;
   const module = haskellFile(n.filePath, context).module;
   if (module === null) return true;
+  if (n.kind === 'function' && n.qualifiedName !== `${module}::${n.name}`) return true;
   const qualifier = /^((?:[A-Z][\w']*\.)+)[^.]+$/.exec(ref.referenceName)?.[1]?.slice(0, -1);
   const scope = haskellScope(ref.filePath, qualifier, context);
   const owner = n.qualifiedName.split('::').at(-2);
@@ -39615,16 +39617,17 @@ function haskellNamed(name: string, context: ResolutionContext): { reachable: No
 
 /**
  * A Haskell `M.f` is `f` in the module `M` names by the file's imports, its
- * alias or its own name; a member nested in a declaration of that module (a
- * record field, a Daml template's choice) is found under it too. Undefined
- * when `M` names no module that holds `f`, so the other strategies still run.
+ * alias or its own name, or in one that module passes on whole; a member nested
+ * in a declaration of that module (a record field, a Daml template's choice) is
+ * found under it too. Undefined when `M` names no module that holds `f`, so the
+ * other strategies still run.
  */
 function matchHaskellQualified(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
   const written = /^((?:[A-Z][\w']*\.)+)([^.]+)$/.exec(ref.referenceName);
-  const modules = written && haskellFile(ref.filePath, context).qualifiers.get(written[1]!.slice(0, -1));
-  if (!modules) return undefined;
+  if (!written) return undefined;
+  const { modules } = haskellScope(ref.filePath, written[1]!.slice(0, -1), context);
   const member = written[2]!;
-  const ours = (n: Node) => sameLanguageFamily(n.language, ref.language);
+  const ours = (n: Node) => sameLanguageFamily(n.language, ref.language) && !isOutOfHaskellScope(n, ref, context);
   for (const module of modules) {
     const top = context.getNodesByQualifiedName(`${module}::${member}`).filter(ours);
     const found = top.length > 0 ? top : haskellNamed(member, context).reachable.filter((n) =>

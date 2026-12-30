@@ -428,6 +428,21 @@ instance Show Cube where
       expect(calls('quiet')).toEqual(['Main::toUpper']);
     });
 
+    it('never reaches a where or let helper from another file', async () => {
+      const calls = await callsAmong({
+        'Walk.hs': 'module Walk (walk, module Step) where\n\nimport Step\n\nwalk :: Int -> Int\nwalk n = advance n\n  where advance k = k\n',
+        'Step.hs': 'module Step where\n\nadvance :: Int -> Int\nadvance n = n + 1\n',
+        'Lone.hs': 'module Lone where\n\nlone :: Int -> Int\nlone n = inner n\n  where inner k = k\n',
+        'Use.hs': 'module Use where\n\nimport qualified Walk as W\nimport qualified Lone\nimport Lone\n\n' +
+          'passedOn = W.advance 1\nqualifiedLocal = Lone.inner 1\nbareLocal = inner 1\n',
+      });
+      // Walk passes on Step's `advance`; its own is a helper of `walk`.
+      expect(calls('passedOn')).toEqual(['Step::advance']);
+      expect(calls('qualifiedLocal')).toEqual([]);
+      expect(calls('bareLocal')).toEqual([]);
+      expect(calls('walk')).toEqual(['Walk::walk::advance']);
+    });
+
     it('never links a call to a same-named definition in another language', async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-haskell-'));
       fs.writeFileSync(path.join(dir, 'Main.hs'), 'module Main where\n\nmain :: IO ()\nmain = report 1\n');
