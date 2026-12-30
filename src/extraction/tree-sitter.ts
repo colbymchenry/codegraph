@@ -26,6 +26,7 @@ import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './lang
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import {
   findRubyQuotedAppend, mayHaveRubyQuotedAppend, rubyQuotedAppendIsShift, RUBY_QUOTED_APPEND_RETRIES,
+  RubyBlockParameters, rubyHeredocBindings,
 } from './languages/ruby';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
@@ -927,7 +928,8 @@ interface PascalRoutineCandidate {
 type PendingVisit =
   | null // Leave the function scope after its queued body.
   | { node: SyntaxNode; parent?: SyntaxNode }
-  | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] };
+  | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] }
+  | { leaveScope: () => void };
 
 function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: SyntaxNode[]): void {
   // Carry parents forward because reading node.parent walks from the tree root.
@@ -1001,6 +1003,7 @@ export class TreeSitterExtractor {
   private unresolvedReferences: UnresolvedReference[] = [];
   // Spans in the append-only reference list, one per parameter list already scanned inside another.
   private nestedParameterTypeRefs?: Map<number, { start: number; end: number }>;
+  private rubyHeredocBindings?: Map<number, boolean>;
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
@@ -1318,6 +1321,9 @@ export class TreeSitterExtractor {
       const packageNodeId = this.extractFilePackage(this.tree.rootNode);
       if (packageNodeId) this.nodeStack.push(packageNodeId);
 
+      if (this.language === 'ruby' && this.source.includes('<<') && this.source.includes('|')) {
+        this.rubyHeredocBindings = rubyHeredocBindings(this.tree.rootNode);
+      }
       this.visitNode(this.tree.rootNode);
       if (this.cfmlQueryExpressions.length > 0) {
         this.extractCfmlQueryCalls(budgetMs, startTime);
@@ -1379,6 +1385,7 @@ export class TreeSitterExtractor {
       this.source = '';
       this.sourceAsWritten = null;
       this.cfmlQueryExpressions = [];
+      this.rubyHeredocBindings = undefined;
     }
 
     return {
@@ -8485,6 +8492,7 @@ export class TreeSitterExtractor {
     if (!this.extractor) return;
 
     const pending: PendingVisit[] = [{ node: body }];
+    const rubyBlockParameters = this.language === 'ruby' ? new RubyBlockParameters() : undefined;
     const queueNamedBodies = this.language === 'typescript' || this.language === 'tsx';
     const queueBody: QueueFunctionBody | undefined = queueNamedBodies ? (nestedBody, defaults) => {
       // Visit defaults and body in the new scope, then restore the enclosing scope.
@@ -8496,6 +8504,8 @@ export class TreeSitterExtractor {
     // Return children for the walk to visit when no structural handler owns them.
     const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): SyntaxNode[] | undefined => {
       const nodeType = node.type;
+      const leaveScope = rubyBlockParameters?.enter(node, nodeType, parent);
+      if (leaveScope) pending.push({ leaveScope });
 
       // A function-like macro defined inside a body is still a macro (#1838).
       if ((this.language === 'c' || this.language === 'cpp') && nodeType === 'preproc_function_def') {
@@ -8554,7 +8564,9 @@ export class TreeSitterExtractor {
         this.extractKotlinInfixCall(node);
       } else if (this.extractor!.extractBareCall) {
         const calleeName = this.extractor!.extractBareCall(node, this.source);
-        if (calleeName && this.nodeStack.length > 0) {
+        if (calleeName &&
+          !(this.rubyHeredocBindings?.get(node.id) ?? rubyBlockParameters?.has(calleeName)) &&
+          this.nodeStack.length > 0) {
           const callerId = this.nodeStack[this.nodeStack.length - 1];
           if (callerId) {
             this.unresolvedReferences.push({
@@ -8822,6 +8834,10 @@ export class TreeSitterExtractor {
       const step = pending.pop();
       if (!step) {
         this.nodeStack.pop();
+        continue;
+      }
+      if ('leaveScope' in step) {
+        step.leaveScope();
         continue;
       }
       const children = 'body' in step

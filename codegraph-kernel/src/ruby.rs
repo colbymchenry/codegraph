@@ -37,7 +37,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use crate::tree::{Node, Parser, Tree};
 
@@ -115,6 +115,190 @@ struct Scope {
 }
 
 #[derive(Default)]
+struct BlockParameters<'t> {
+    active: HashMap<&'t str, usize>,
+    bindings: Vec<&'t str>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ParameterNode {
+    #[default]
+    Other,
+    List,
+    Parameter,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BindingVisit {
+    parameter_node: ParameterNode,
+    fresh_scope: bool,
+}
+
+struct ChildBindings<'t> {
+    block: Option<Node<'t>>,
+    children_are_parameters: bool,
+    method: bool,
+    scope_body: Option<Node<'t>>,
+}
+
+impl<'t> ChildBindings<'t> {
+    fn visit(&self, child: Node<'t>) -> BindingVisit {
+        let parameter_node = if self.children_are_parameters {
+            ParameterNode::Parameter
+        } else if self.block.is_some_and(|block| {
+            child.kind() == "block_parameters" && block.child_by_field_name("parameters") == Some(child)
+        }) {
+            ParameterNode::List
+        } else {
+            ParameterNode::Other
+        };
+        BindingVisit {
+            parameter_node,
+            fresh_scope: self.scope_body == Some(child)
+                || (self.method && child.kind() == "method_parameters"),
+        }
+    }
+}
+
+impl<'t> BlockParameters<'t> {
+    fn enter(&mut self, node: Node<'t>, kind: &str, visit: BindingVisit, src: &'t str) {
+        if matches!(visit.parameter_node, ParameterNode::Parameter) && kind != "destructured_parameter" {
+            // Activate the name before its default and every later parameter.
+            let name = if kind == "identifier" {
+                Some(node)
+            } else {
+                node.child_by_field_name("name")
+            };
+            if let Some(name) = name.filter(|name| name.kind() == "identifier") {
+                let text = &src[name.byte_range()];
+                self.bindings.push(text);
+                *self.active.entry(text).or_default() += 1;
+            }
+        }
+    }
+
+    fn children(&self, node: Node<'t>, kind: &str, visit: BindingVisit) -> ChildBindings<'t> {
+        let method = !self.active.is_empty() && matches!(kind, "method" | "singleton_method");
+        let scope_body = if method
+            || (!self.active.is_empty() && matches!(kind, "class" | "singleton_class" | "module"))
+        {
+            // Defaults and bodies have their own locals. The receiver keeps
+            // the surrounding scope. Resolve the body once for all children.
+            node.child_by_field_name("body")
+        } else {
+            None
+        };
+        ChildBindings {
+            block: matches!(kind, "block" | "do_block").then_some(node),
+            children_are_parameters: matches!(
+                (visit.parameter_node, kind),
+                (ParameterNode::List, "block_parameters")
+                    | (ParameterNode::Parameter, "destructured_parameter")
+            ),
+            method,
+            scope_body,
+        }
+    }
+
+    fn leave(&mut self, start: usize) {
+        for name in self.bindings.drain(start..) {
+            if let Entry::Occupied(mut binding) = self.active.entry(name) {
+                if *binding.get() == 1 {
+                    binding.remove();
+                } else {
+                    *binding.get_mut() -= 1;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct HeredocPairs<'t> {
+    bodies: HashMap<usize, Node<'t>>,
+    paired: HashSet<usize>,
+}
+
+impl<'t> HeredocPairs<'t> {
+    fn collect(root: Node<'t>) -> Self {
+        let mut pairs = Self::default();
+        // Siblings are read in opening order. Nested bodies use a separate
+        // queue because they are read before the outer body's siblings.
+        let mut queues = vec![(usize::MAX, VecDeque::new())];
+        let mut cursor = root.walk();
+        'tree: loop {
+            let node = cursor.node();
+            let kind = node.kind();
+            if matches!(kind, "heredoc_beginning" | "heredoc_body") {
+                while node.start_byte() >= queues.last().unwrap().0 {
+                    queues.pop();
+                }
+                let (_, openers) = queues.last_mut().unwrap();
+                if kind == "heredoc_beginning" {
+                    openers.push_back(node.id());
+                } else {
+                    if let Some(opener) = openers.pop_front() {
+                        pairs.bodies.insert(opener, node);
+                        pairs.paired.insert(node.id());
+                    }
+                    queues.push((node.end_byte(), VecDeque::new()));
+                }
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'tree;
+                }
+            }
+        }
+        pairs
+    }
+
+    // Walk bodies at their opener for binding decisions. The graph walker
+    // still visits each node at its original position with its original owner.
+    fn classify(
+        &self,
+        node: Node<'t>,
+        in_heredoc: bool,
+        visit: BindingVisit,
+        parameters: &mut BlockParameters<'t>,
+        src: &'t str,
+        bindings: &mut HashMap<usize, bool>,
+    ) {
+        stack_guard!();
+        let mut local_parameters;
+        let parameters = if visit.fresh_scope {
+            local_parameters = BlockParameters::default();
+            &mut local_parameters
+        } else {
+            parameters
+        };
+        let kind = node.kind();
+        parameters.enter(node, kind, visit, src);
+        if in_heredoc && kind == "identifier" {
+            bindings.insert(node.id(), parameters.active.contains_key(&src[node.byte_range()]));
+        }
+        if kind == "heredoc_beginning" {
+            if let Some(&body) = self.bodies.get(&node.id()) {
+                self.classify(body, true, BindingVisit::default(), parameters, src, bindings);
+            }
+        }
+        let children = parameters.children(node, kind, visit);
+        let start = parameters.bindings.len();
+        for child in node.named_children(&mut node.walk()) {
+            if child.kind() != "heredoc_body" || !self.paired.contains(&child.id()) {
+                self.classify(child, in_heredoc, children.visit(child), parameters, src, bindings);
+            }
+        }
+        if matches!(kind, "block" | "do_block") {
+            parameters.leave(start);
+        }
+    }
+}
+
+#[derive(Default)]
 struct Extra {
     docstring: Option<String>,
     signature: Option<String>,
@@ -156,6 +340,7 @@ pub struct Walker<'t> {
     /// For each parent, the last method whose visibility was worked out and what it was:
     /// (parent's id) -> (that method's start byte, its visibility). See `visibility_of`.
     visibility_seen: RefCell<HashMap<usize, (usize, u8)>>,
+    heredoc_bindings: HashMap<usize, bool>,
 }
 
 const RUBY_QUOTED_APPEND_RETRIES: usize = 4;
@@ -620,6 +805,22 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         }
     }
 
+    let mut heredoc_bindings = HashMap::new();
+    if source.contains("<<") && source.contains('|') {
+        let root = tree.root_node();
+        let pairs = HeredocPairs::collect(root);
+        if !pairs.paired.is_empty() {
+            pairs.classify(
+                root,
+                false,
+                BindingVisit::default(),
+                &mut BlockParameters::default(),
+                source,
+                &mut heredoc_bindings,
+            );
+        }
+    }
+
     let mut w = Walker {
         src: source,
         file_path,
@@ -636,6 +837,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
         visibility_seen: RefCell::new(HashMap::new()),
+        heredoc_bindings,
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
@@ -1054,12 +1256,26 @@ impl<'t> Walker<'t> {
 
     fn visit_function_body(&mut self, body: Node<'t>) {
         stack_guard!();
-        self.visit_for_calls_and_structure(body);
+        self.visit_for_calls_and_structure(body, BindingVisit::default(), &mut BlockParameters::default());
     }
 
-    fn visit_for_calls_and_structure(&mut self, node: Node<'t>) {
+    fn visit_for_calls_and_structure(
+        &mut self,
+        node: Node<'t>,
+        visit: BindingVisit,
+        block_parameters: &mut BlockParameters<'t>,
+    ) {
         stack_guard!();
         let kind = node.kind();
+        let mut local_parameters;
+        let block_parameters = if visit.fresh_scope {
+            local_parameters = BlockParameters::default();
+            &mut local_parameters
+        } else {
+            block_parameters
+        };
+        block_parameters.enter(node, kind, visit, self.src);
+
         self.maybe_capture_fn_refs(node);
 
         if kind == "call" {
@@ -1068,9 +1284,12 @@ impl<'t> Walker<'t> {
             // extractBareCall: statement-level identifiers in BLOCK_PARENTS
             // bodies (`do…end` = body_statement; brace blocks are block_body —
             // NOT in the set, so `5.times { beep }` emits nothing for beep).
-            let name = bare.to_string();
-            let from = self.top_row();
-            self.push_ref_at(from, &name, edge_kind_index("calls").unwrap(), node);
+            let bound = self.heredoc_bindings.get(&node.id()).copied()
+                .unwrap_or_else(|| block_parameters.active.contains_key(bare));
+            if !bound {
+                let from = self.top_row();
+                self.push_ref_at(from, bare, edge_kind_index("calls").unwrap(), node);
+            }
         }
 
         // (No INSTANTIATION_KINDS for ruby — `.new` is handled in extract_call;
@@ -1098,8 +1317,13 @@ impl<'t> Walker<'t> {
             return;
         }
 
+        let children = block_parameters.children(node, kind, visit);
+        let start = block_parameters.bindings.len();
         for c in node.named_children(&mut node.walk()) {
-            self.visit_for_calls_and_structure(c);
+            self.visit_for_calls_and_structure(c, children.visit(c), block_parameters);
+        }
+        if matches!(kind, "block" | "do_block") {
+            block_parameters.leave(start);
         }
     }
 

@@ -353,6 +353,133 @@ function isRubyClassMethod(node: SyntaxNode): boolean {
   return parent?.type === 'singleton_class';
 }
 
+/** Track explicit block bindings on the body walk in source order. Counts
+ * retain outer bindings when a same-named nested parameter goes out of scope. */
+export class RubyBlockParameters {
+  private active = new Map<string, number>();
+  private readonly bindings: string[] = [];
+  private readonly scopeBodies = new WeakMap<SyntaxNode, SyntaxNode | null>();
+  private parameterList?: number;
+
+  has(name: string): boolean {
+    return this.active.has(name);
+  }
+
+  enter(node: SyntaxNode, nodeType: string, parent?: SyntaxNode): (() => void) | undefined {
+    if (nodeType === 'block' || nodeType === 'do_block') {
+      const parameters = node.childForFieldName('parameters');
+      if (parameters) {
+        const outer = this.parameterList;
+        const start = this.bindings.length;
+        this.parameterList = parameters.id;
+        return () => {
+          while (this.bindings.length > start) {
+            const name = this.bindings.pop()!;
+            const count = this.active.get(name)!;
+            if (count === 1) this.active.delete(name);
+            else this.active.set(name, count - 1);
+          }
+          this.parameterList = outer;
+        };
+      }
+    }
+
+    if (this.parameterList !== undefined && parent?.id === this.parameterList) {
+      if (nodeType === 'destructured_parameter') {
+        const outer = this.parameterList;
+        this.parameterList = node.id;
+        return () => { this.parameterList = outer; };
+      }
+
+      // Register the name before visiting its default, so the default and
+      // the rest of the block can read the parameter.
+      const name = nodeType === 'identifier' ? node : node.childForFieldName('name');
+      if (name?.type === 'identifier') {
+        const text = name.text;
+        this.bindings.push(text);
+        this.active.set(text, (this.active.get(text) ?? 0) + 1);
+      }
+    } else if (this.active.size > 0 && parent) {
+      // Method defaults and bodies have their own locals even when this walk
+      // keeps their calls on the enclosing graph node. Receivers still see
+      // enclosing block bindings.
+      const parentType = parent.type;
+      const method = parentType === 'method' || parentType === 'singleton_method';
+      if ((method && nodeType === 'method_parameters') ||
+        ((method || parentType === 'class' || parentType === 'singleton_class' || parentType === 'module') &&
+          this.scopeBody(parent)?.id === node.id)) {
+        const outer = this.active;
+        this.active = new Map();
+        return () => { this.active = outer; };
+      }
+    }
+    return undefined;
+  }
+
+  private scopeBody(owner: SyntaxNode): SyntaxNode | null {
+    let body = this.scopeBodies.get(owner);
+    if (body === undefined) {
+      body = owner.childForFieldName('body');
+      this.scopeBodies.set(owner, body);
+    }
+    return body;
+  }
+}
+
+/** Classify bare identifiers in delayed heredoc bodies using opener order. */
+export function rubyHeredocBindings(root: SyntaxNode): Map<number, boolean> | undefined {
+  const bodiesByOpener = new Map<number, SyntaxNode>();
+  const pairedBodies = new Set<number>();
+  // The scanner reads siblings in opening order. Nested heredocs get a separate
+  // queue because their bodies are read before the outer body's siblings.
+  const queues = [{ end: Infinity, openers: [] as number[], next: 0 }];
+  for (const node of root.descendantsOfType(['heredoc_beginning', 'heredoc_body'])) {
+    if (!node) continue;
+    while (node.startIndex >= queues[queues.length - 1]!.end) queues.pop();
+    const queue = queues[queues.length - 1]!;
+    if (node.type === 'heredoc_beginning') {
+      queue.openers.push(node.id);
+    } else {
+      const opener = queue.openers[queue.next];
+      if (opener !== undefined) {
+        queue.next++;
+        bodiesByOpener.set(opener, node);
+        pairedBodies.add(node.id);
+      }
+      queues.push({ end: node.endIndex, openers: [], next: 0 });
+    }
+  }
+  if (pairedBodies.size === 0) return undefined;
+
+  // Walk bindings separately so jumping to a heredoc body never changes graph
+  // ownership, traversal order, or which parts of the Ruby tree emit calls.
+  type Visit = { node: SyntaxNode; parent?: SyntaxNode; inHeredoc: boolean };
+  const pending: (Visit | (() => void))[] = [{ node: root, inHeredoc: false }];
+  const parameters = new RubyBlockParameters();
+  const bindings = new Map<number, boolean>();
+  while (pending.length > 0) {
+    const step = pending.pop()!;
+    if (typeof step === 'function') {
+      step();
+      continue;
+    }
+    const { node, parent, inHeredoc } = step;
+    const kind = node.type;
+    if (parent && kind === 'heredoc_body' && pairedBodies.has(node.id)) continue;
+    const leave = parameters.enter(node, kind, parent);
+    if (leave) pending.push(leave);
+    if (inHeredoc && kind === 'identifier') bindings.set(node.id, parameters.has(node.text));
+    const body = kind === 'heredoc_beginning' ? bodiesByOpener.get(node.id) : undefined;
+    if (body) pending.push({ node: body, inHeredoc: true });
+    const children = node.namedChildren;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i];
+      if (child) pending.push({ node: child, parent: node, inHeredoc });
+    }
+  }
+  return bindings;
+}
+
 export const rubyExtractor: LanguageExtractor = {
   functionTypes: ['method'],
   classTypes: ['class'],
