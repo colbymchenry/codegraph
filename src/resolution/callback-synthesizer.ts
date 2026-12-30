@@ -505,8 +505,9 @@ async function qtSignalChannelEdges(queries: QueryBuilder, ctx: ResolutionContex
     return targets.size === 1 ? [...targets.values()][0]! : null;
   };
 
-  // A QML handler has already been owner-resolved by qtResolver; turn that
-  // association into the runtime signal flow that reaches the handler.
+  // Wiring sites are not calls inside the signal declaration, so record them
+  // only as registeredAt, never as the edge's source-relative call line.
+  // A QML handler has already been owner-resolved by qtResolver.
   for (const candidates of signals.values()) {
     if (candidates.length !== 1) continue;
     const signal = candidates[0]!;
@@ -520,7 +521,7 @@ async function qtSignalChannelEdges(queries: QueryBuilder, ctx: ResolutionContex
         handler.kind !== 'method' ||
         (handler.name !== expectedHandler && !handler.name.endsWith(`.${expectedHandler}`))
       ) continue;
-      add(signal, handler, binding.line, {
+      add(signal, handler, undefined, {
         synthesizedBy: 'qt-signal-channel', channel: 'qt-signal', signal: signal.name, owner,
         registeredAt: `${handler.filePath}:${binding.line ?? handler.startLine}`,
       });
@@ -594,7 +595,7 @@ async function qtSignalChannelEdges(queries: QueryBuilder, ctx: ResolutionContex
       const target = signal && resolveTarget(receiverOwner, macro[4]!, prefixes);
       if (!signal || !target) continue;
       const line = lineAt(macro.index);
-      add(signal, target, line, {
+      add(signal, target, undefined, {
         synthesizedBy: 'qt-signal-channel', channel: 'qt-signal', signal: signal.name, owner: qtOwner(signal) ?? senderOwner,
         connection: 'SIGNAL/SLOT', registeredAt: `${filePath}:${line}`,
       });
@@ -608,7 +609,7 @@ async function qtSignalChannelEdges(queries: QueryBuilder, ctx: ResolutionContex
       const target = signal && resolveTarget(pointer[3]!, pointer[4]!, prefixes);
       if (!signal || !target) continue;
       const line = lineAt(pointer.index);
-      add(signal, target, line, {
+      add(signal, target, undefined, {
         synthesizedBy: 'qt-signal-channel', channel: 'qt-signal', signal: signal.name, owner: qtOwner(signal) ?? pointer[1]!,
         connection: 'pointer', registeredAt: `${filePath}:${line}`,
       });
@@ -807,7 +808,7 @@ async function qtImplicitConnectionsEdges(queries: QueryBuilder, ctx: Resolution
       qmlObjectNames.add(match[2]!);
     }
   }
-  
+
   if (qmlObjectNames.size === 0) return edges;
 
   // Find C++ files using findChild and invokeMethod
@@ -5706,7 +5707,7 @@ export function hasSynthesisPattern(filePath: string, source: string): boolean {
 export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'fieldEdges', gate: ALWAYS, run: (q, c, y) => fieldChannelEdges(q, c, y) },
   { name: 'closureCollEdges', gate: ALWAYS, run: (q, c, y) => closureCollectionEdges(q, c, y) },
-  { name: 'qtSignalEdges', gate: (has) => has('cpp', 'qml'), run: (q, c, y) => qtSignalChannelEdges(q, c, y) },
+  { name: 'qtSignalEdges', gate: (has) => has('cpp', 'c', 'qml'), run: (q, c, y) => qtSignalChannelEdges(q, c, y) },
   // Cross-tier channels — a client's `fetch('/api/x')` onto its own route,
   // a queue job onto its consumer, a bus / socket event onto its handler.
   // Before the in-process emitter pass: the same (source, target) pair

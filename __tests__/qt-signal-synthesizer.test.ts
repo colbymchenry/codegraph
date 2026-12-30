@@ -8,6 +8,7 @@ import { QueryBuilder } from '../src/db/queries';
 import type { Node } from '../src/types';
 import { initGrammars } from '../src/extraction/grammars';
 import { ToolHandler } from '../src/mcp/tools';
+import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
 import { qtResolver } from '../src/resolution/frameworks/qt';
 
 beforeAll(async () => {
@@ -105,6 +106,7 @@ Item {
         );
 
       expect(synthesized(publish!.id, changed!.id)).toMatchObject({
+        line: 3,
         metadata: expect.objectContaining({ registeredAt: 'sender.cpp:3' }),
       });
       expect(graph.getOutgoingEdges(onChanged!.id)).toEqual(expect.arrayContaining([
@@ -114,9 +116,11 @@ Item {
         expect.objectContaining({ kind: 'calls', target: changed!.id }),
       ]));
       expect(synthesized(changed!.id, onChanged!.id)).toMatchObject({
+        line: undefined,
         metadata: expect.objectContaining({ registeredAt: 'Main.qml:4' }),
       });
       expect(synthesized(changed!.id, apply!.id)).toMatchObject({
+        line: undefined,
         metadata: expect.objectContaining({ registeredAt: 'connections.cpp:4' }),
       });
       expect(synthesized(refreshed!.id, update!.id)).toMatchObject({
@@ -174,10 +178,19 @@ void wire(Sender *sender, Receiver *receiver) {
                 const flow = text.slice(0, text.indexOf('\n## '));
                 expect(flow).toMatch(/\*\*Flow/);
                 expect(flow).toMatch(/changed[\s\S]*apply[\s\S]*save/);
+                expect(flow).toContain('dynamic: Qt signal `changed` @backend.cpp:6');
             }
         } finally {
             graph.close();
         }
+    });
+
+    it('runs the signal pass for each language its inputs support', () => {
+        const pass = SYNTH_PASSES.find((candidate) => candidate.name === 'qtSignalEdges')!;
+        for (const language of ['cpp', 'c', 'qml']) {
+            expect(pass.gate((...languages) => languages.includes(language))).toBe(true);
+        }
+        expect(pass.gate((...languages) => languages.includes('typescript'))).toBe(false);
     });
 
     it.each([

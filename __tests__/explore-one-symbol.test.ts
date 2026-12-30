@@ -65,6 +65,39 @@ describe('which queries name one symbol', () => {
   });
 });
 
+describe('a symbol name that is also a question word', () => {
+  let p: Project | undefined;
+  beforeAll(async () => {
+    p = await project('codegraph-word-flow-', {
+      'flow.ts': [
+        'export function changed() { middle(); direct(); }',
+        'export function middle() { save(); }',
+        'export function save() {}',
+        'export function direct() {}',
+        'export function elsewhere() {}',
+      ].join('\n'),
+    });
+  }, 120_000);
+  afterAll(() => destroy(p));
+
+  it('renders the corroborated named flow rather than the one-symbol answer', async () => {
+    const text = await explore(p!, 'changed save');
+    expect(text).toMatch(/\*\*Flow[\s\S]*changed[\s\S]*middle[\s\S]*save/);
+  });
+
+  it('keeps one-symbol answers for prose, disconnected names, and a two-node path', async () => {
+    for (const [query, name] of [
+      ['what would break if save changed', 'save'],
+      ['changed elsewhere', 'elsewhere'],
+      ['changed direct', 'direct'],
+    ]) {
+      const text = await explore(p!, query);
+      expect(text).toContain(`**\`${name}\`**`);
+      expect(text).not.toContain('**Flow');
+    }
+  });
+});
+
 describe('the answer for one TypeScript symbol', () => {
   let ts: Project | undefined;
   beforeAll(async () => {

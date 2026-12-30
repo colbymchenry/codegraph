@@ -101,6 +101,7 @@ import {
   namedSymbolAnchors,
   type NamedSymbolAnchors,
   oneSymbolDefinitions,
+  oneSymbolQueryHasFlow,
   oneSymbolQueryName,
   renderOneSymbolAnswer,
   type OneSymbolAnswer,
@@ -8623,6 +8624,7 @@ export class ToolHandler {
       return null;
     }
     if (!defs) return null;
+    if (oneSymbolQueryHasFlow(cg, matchQuery, name)) return null;
 
     // Each file read once, and only trusted when it still matches the index:
     // a changed file's indexed line numbers can point at other code (#1474).

@@ -102,6 +102,7 @@ describe('describeSynthesizedHop', () => {
     [{ synthesizedBy: 'redux-thunk', via: 'fetchUser' }, 'redux thunk', ''],
     [{ synthesizedBy: 'gin-middleware-chain', via: 'Auth' }, 'gin middleware chain', ''],
     [{ synthesizedBy: 'event-bus', channel: 'event', event: 'user.created' }, 'bus event `user.created`', ''],
+    [{ synthesizedBy: 'qt-signal-channel', signal: 'changed' }, 'Qt signal `changed`', ''],
     // A Go func field, and one whose function was copied in from another field.
     [{ synthesizedBy: 'go-func-field', field: 'Lexer.state' }, 'func field `Lexer.state`', ''],
     [

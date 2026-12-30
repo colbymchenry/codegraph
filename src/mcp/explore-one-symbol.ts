@@ -17,7 +17,7 @@
 import type CodeGraph from '../index';
 import type { Edge, Node, NodeKind } from '../types';
 import { isQueryNameToken, isTestPath } from '../search/query-utils';
-import { findAllSymbols } from '../graph/named-symbol-flow';
+import { findAllSymbols, FLOW_CALLABLE_KINDS, resolveNamedSymbolFlow } from '../graph/named-symbol-flow';
 import {
   collectReferenceSites,
   memberContainer,
@@ -100,6 +100,27 @@ function queryNameTokens(query: string): string[] {
     if (!tokens.includes(token)) tokens.push(token);
   }
   return tokens;
+}
+
+/**
+ * Question words can themselves be symbol names (`changed save`). Let the
+ * general answer render a flow only when a short bag of actual callables and
+ * the shared path finder corroborate both names. Prose and disconnected names
+ * retain the one-symbol answer.
+ */
+export function oneSymbolQueryHasFlow(cg: CodeGraph, query: string, name: string): boolean {
+  const tokens = queryNameTokens(query);
+  if (tokens.length < 2 || tokens.length > 4 || !tokens.includes(name)) return false;
+  for (const token of tokens) {
+    const nodes = /[.\/]|::/.test(token) ? findAllSymbols(cg, token).nodes : cg.getNodesByName(token);
+    if (!nodes.some((node) => FLOW_CALLABLE_KINDS.has(node.kind))) return false;
+  }
+  const flow = resolveNamedSymbolFlow(cg, query);
+  const steps = flow.chains[0]?.steps;
+  if (!steps || steps.length < 3) return false;
+  const path = new Set(steps.map((step) => step.node.id));
+  const onPath = (token: string) => (flow.tokenNodes.get(token) ?? []).some((id) => path.has(id));
+  return onPath(name) && tokens.some((token) => token !== name && onPath(token));
 }
 
 /** The tokens of `query` written like code, in the order written, once each. */

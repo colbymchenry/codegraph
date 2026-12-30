@@ -139,6 +139,7 @@ Item {
         expect(referenceEdges(clickHandlers[0]!.id)[0]?.metadata).toMatchObject({ resolvedBy: 'framework' });
         expect(referenceEdges(clickHandlers[1]!.id)[0]?.metadata).toMatchObject({ resolvedBy: 'framework' });
         expect(synthesized(readySignal!.id, readyHandler!.id)).toMatchObject({
+            line: undefined,
             metadata: expect.objectContaining({ registeredAt: 'Main.qml:4' }),
         });
         expect(synthesized(alphaSignal!.id, clickHandlers[0]!.id)).toBeDefined();

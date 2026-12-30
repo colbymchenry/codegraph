@@ -382,14 +382,14 @@ function extractQtFromCpp(
     let escape = false;
     let args: string[] = [];
     let currentArg = '';
-    
+
     for (let i = startIndex; i < code.length; i++) {
       const char = code[i];
       if (escape) { escape = false; currentArg += char!; continue; }
       if (char === '\\') { escape = true; currentArg += char; continue; }
       if (char === '"' && !inChar) { inString = !inString; }
       else if (char === "'" && !inString) { inChar = !inChar; }
-      
+
       if (!inString && !inChar) {
         if (char === '(' || char === '{' || char === '[') depth++;
         else if (char === ')' || char === '}' || char === ']') {
@@ -403,12 +403,12 @@ function extractQtFromCpp(
       }
       currentArg += char!;
     }
-    
+
     if (depth !== 0) continue;
-    
+
     const lineNum = content.slice(0, connectMatch.index).split('\n').length;
     const matchScope = qtScopeAt(scopes, connectMatch.index);
-    
+
     const addRef = (arg: string) => {
       const macroMatch = arg.match(/^(?:SIGNAL|SLOT)\s*\(\s*(\w+)\s*\([^)]*\)\s*\)$/);
       if (macroMatch) {
@@ -423,7 +423,7 @@ function extractQtFromCpp(
         });
         return;
       }
-      
+
       const ptrMatch = arg.match(/^&\s*((?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*::\s*(\w+)$/);
       if (ptrMatch) {
         const cls = qualifyQtType(ptrMatch[1]!, matchScope.namespaceName);

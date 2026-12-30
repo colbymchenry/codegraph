@@ -847,13 +847,13 @@ export class QmlExtractor {
         const isBrace = handlerMatch[2] === '{';
         const sepIndex = (handlerMatch.index ?? 0) + handlerMatch[0].length - 1;
         const startIdx = isBrace ? sepIndex : sepIndex + 1;
-        
+
         const bodyBalance = consumeStructuralBraces(lexicalLine, 0, startIdx);
         const nextBrace = bodyBalance.closed
           ? lexicalLine.braces.find((brace) => brace.index > bodyBalance.closingIndex)?.index
           : undefined;
         const initializer = rawLine.slice(startIdx, nextBrace);
-        
+
         if (bodyBalance.depth > 0) {
           jsFunctionNodeId = handlerNodeId;
           jsFunctionParentId = currentFrame.nodeId;
