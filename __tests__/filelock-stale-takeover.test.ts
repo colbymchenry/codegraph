@@ -195,6 +195,57 @@ describe('FileLock stale takeover (#2979)', () => {
     }
   });
 
+  describe('uncertain owner probes and stale recovery', () => {
+    describe.each(['lock', 'takeover sentinel'])('owner of the %s', (target) => {
+      it.each(['EPERM', 'EACCES', 'EIO', 'EAGAIN', undefined])('keeps the record on probe error %s', (code) => {
+        const sentinel = target === 'takeover sentinel';
+        const owner = sentinel ? '4242' : '4242:original';
+        fs.writeFileSync(lockPath, sentinel ? DEAD_PID : owner);
+        if (sentinel) fs.writeFileSync(`${lockPath}.break`, owner);
+
+        const kill = vi.spyOn(process, 'kill').mockImplementation((pid) => {
+          if (pid === Number(DEAD_PID)) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+          if (!code) throw new Error('unknown failure');
+          throw Object.assign(new Error(code), { code });
+        });
+        try {
+          expect(() => new FileLock(lockPath).acquire()).toThrow(/locked by another process \(PID 4242\)/);
+          expect(kill).toHaveBeenCalledWith(4242, 0);
+          expect(fs.readFileSync(lockPath, 'utf8')).toBe(sentinel ? DEAD_PID : owner);
+          if (sentinel) expect(fs.readFileSync(`${lockPath}.break`, 'utf8')).toBe(owner);
+          else expect(fs.existsSync(`${lockPath}.break`)).toBe(false);
+        } finally {
+          kill.mockRestore();
+        }
+      });
+    });
+
+    it('recovers both records when their owners are confirmed gone (ESRCH)', () => {
+      fs.writeFileSync(lockPath, '4242:original');
+      fs.writeFileSync(`${lockPath}.break`, '4243');
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      });
+      try {
+        new FileLock(lockPath).withLock(() => {
+          expect(kill).toHaveBeenCalledWith(4242, 0);
+          expect(kill).toHaveBeenCalledWith(4243, 0);
+          expect(fs.readFileSync(lockPath, 'utf8')).toBe(String(process.pid));
+          expect(fs.existsSync(`${lockPath}.break`)).toBe(false);
+        });
+      } finally {
+        kill.mockRestore();
+      }
+    });
+
+    it.each(['invalid', '-1', '0', '2147483648', '9'.repeat(400)])('recovers an invalid PID record %#', (record) => {
+      fs.writeFileSync(lockPath, record);
+      const lock = new FileLock(lockPath);
+      lock.withLock(() => expect(fs.readFileSync(lockPath, 'utf8')).toBe(String(process.pid)));
+      expect(fs.existsSync(lockPath)).toBe(false);
+    });
+  });
+
   it.runIf(process.platform === 'win32')('keeps a lock whose holder Windows will not let us open, like an elevated process', () => {
     // PID 4 is always the System process: opening it to signal is refused (EPERM), as for an elevated one.
     fs.writeFileSync(lockPath, '4');
