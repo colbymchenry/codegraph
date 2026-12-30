@@ -1344,6 +1344,12 @@ impl<'a> Walk<'a> {
             if node.kind == file_kind {
                 continue;
             }
+            if node.start_line == 1 {
+                node.start_column += start_column as u32;
+            }
+            if node.end_line == 1 {
+                node.end_column += start_column as u32;
+            }
             node.start_line += start_line as u32;
             node.end_line += start_line as u32;
             if let Some(class) = class_name {
