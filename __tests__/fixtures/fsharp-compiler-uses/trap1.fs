@@ -1,0 +1,18 @@
+namespace Fx.Trap1
+type Default3 = class end
+type Default2 = class inherit Default3 end
+type Default1 = class inherit Default2 end
+type Lift =
+    inherit Default1
+    static member        Lift (f, (x: 'T list, y: 'U list, z: 'V list), _m: Lift) = List.map3 f x y z
+    static member inline Lift (f, ((a: 'M, x: 'T), (b: 'M, y: 'U), (c: 'M, z: 'U)), _m: Lift) = (a, b, c), f x y z
+    static member inline Lift (f, (struct (a: 'M, x: 'T), struct (b: 'M, y: 'U), struct (c: 'M, z: 'U)), _m: Lift) = struct ((a, b, c), f x y z)
+type Lift with
+    static member inline Lift (f, (x, y, z), _m: Default3) = f, x, y, z
+    static member inline Lift (_, (_: 't when 't: null and 't: struct, _: ^u when ^u: null and ^u: struct, _: ^v when ^v: null and ^v: struct), _m: Default1) = id
+type Map =
+    static member        OfLists (f, (x: 'R list, y: 'S list, z: 'Q list), _m: Map) = Lift.Lift (f, (x, y, z), Unchecked.defaultof<Lift>)
+    static member inline OfPairs (f, (x: 'M * 'T, y: 'M * 'U, z: 'M * 'V), _m: Map) = Lift.Lift (f, (x, y, z), Unchecked.defaultof<Lift>)
+    static member inline OfPairsOfTwo (f, (x: 'M * 'T, y: 'M * 'U, z: 'M * 'U), _m: Map) = Lift.Lift (f, (x, y, z), Unchecked.defaultof<Lift>)
+    static member inline OfStructs (f, (x: struct ('M * 'T), y: struct ('M * 'U), z: struct ('M * 'T)), _m: Map) = Lift.Lift (f, (x, y, z), Unchecked.defaultof<Lift>)
+    static member inline OfStructsOfTwo (f, (x: struct ('M * 'T), y: struct ('M * 'U), z: struct ('M * 'U)), _m: Map) = Lift.Lift (f, (x, y, z), Unchecked.defaultof<Lift>)

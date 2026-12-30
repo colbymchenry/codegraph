@@ -7,3 +7,7 @@
 # reach the files inside it.
 codegraph-kernel/grammars/** linguist-vendored
 codegraph-kernel/grammars/**/parser.c linguist-generated
+
+# What F# and .NET declare, read from their assemblies by
+# scripts/gen-dotnet-library.fsx: collapsed in pull-request diffs.
+src/resolution/dotnet-library.json linguist-generated

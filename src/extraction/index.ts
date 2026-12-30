@@ -36,6 +36,7 @@ import { declaredDependencies } from '../resolution/frameworks/package-deps';
 import type { ResolutionContext } from '../resolution/types';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
+import { keepFsharpFacts } from '../resolution/fsharp-sync';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
@@ -3211,6 +3212,7 @@ export class ExtractionOrchestrator {
             ...(result.unresolvedReferences.length > 0 ? { extraRefs: result.unresolvedReferences } : {}),
           });
         } else {
+          keepFsharpFacts(this.rootDir, filePath, result, []);
           storeWriter.send(this.buildFreshStoreBundle(filePath, content, language, stats, result));
         }
         await storeWriter.waitBelow(STORE_WRITER_WINDOW);
@@ -3868,6 +3870,7 @@ export class ExtractionOrchestrator {
     // has; the stale (or missing) row makes the next sync retry the file.
     if (hasGrammarLoadFailure(result.errors)) return;
 
+    if (result.fsharpFacts) keepFsharpFacts(this.rootDir, filePath, result, this.queries.getNodesByFile(filePath));
 
     // A kernel result can arrive as an undecoded buffer transport (empty
     // node/edge arrays, tables riding in kernelBuffers). Decode it before

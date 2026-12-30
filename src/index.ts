@@ -941,6 +941,7 @@ export class CodeGraph {
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
         if (result.success) this.stampIndexedFrameworks();
+        if (result.success) this.resolver.settleFsharp();
 
         if (result.success && result.filesIndexed > 0) {
           try {
@@ -1475,6 +1476,7 @@ export class CodeGraph {
         // And the last edge before this sync resolved anything: an importer's
         // edge up to it was bound before a module this sync adds was there.
         const edgesBeforeResolution = this.queries.getMaxEdgeId();
+        await this.resolver.syncFsharp();
         if (filesChanged) {
           if (result.changedFilePaths) {
             // Scope resolution to changed files (git fast path — bounded set)

@@ -12,6 +12,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import { extractFromSource } from '../src/extraction';
 import { ReferenceResolver } from '../src/resolution';
 import { cMacroRename } from '../src/resolution/c-macro-renames';
 import type { UnresolvedRef } from '../src/resolution/types';
@@ -249,4 +250,45 @@ describe('C macro renames', () => {
     expect(forward).toEqual([p.id('hisds'), p.id('hisds')]);
     expect(reverse).toEqual(forward);
   }, 120_000);
+});
+
+describe('F# declarations that use one another', () => {
+  // The type of `Second`, of `Write` and of `below` is told only by the declaration that calls it back.
+  const CODE = `namespace Around
+
+type Money = { Amount: decimal }
+    with member this.Show() = string this.Amount
+
+type Ticket = { Code: string }
+    with member this.Show() = this.Code
+
+type Office() =
+    member this.First(n) = if n = 0 then { Amount = 1m } else this.Second(n - 1)
+    member this.Second(n) = this.First(n - 1)
+    member this.Told() = this.First(1).Show() + this.Second(2).Show()
+
+type Reader() =
+    member this.Read(depth) = if depth = 0 then { Code = "a" } else Writer().Write(1)
+    member this.Text() = this.Read(1).Show()
+and Writer() =
+    member this.Write(depth) = Reader().Read(depth - 1)
+    member this.Text() = this.Write(1).Show()
+
+module rec Steps =
+    let above n = if n = 0 then { Code = "c" } else below 1
+    let told () = (above 1).Show() + (below 0).Show()
+    let below n = above (n - 1)
+`;
+
+  it('are linked the same, whichever is asked first: members of a type, types joined by `and`, a `module rec`', async () => {
+    const p = await project({ 'Around.fs': CODE }, 'fsharp');
+    const refs = extractFromSource('Around.fs', CODE, 'fsharp').unresolvedReferences.map((ref): UnresolvedRef => ({ ...ref, filePath: 'Around.fs', language: 'fsharp' }));
+    const { forward, reverse } = p.bothOrders(refs);
+    const shown = refs.flatMap((ref, i) => {
+      const [money, ticket] = [p.id('Around::Money::Show'), p.id('Around::Ticket::Show')];
+      return forward[i] === money ? [`${ref.line} Money`] : forward[i] === ticket ? [`${ref.line} Ticket`] : [];
+    });
+    expect(shown.sort()).toEqual(['12 Money', '12 Money', '16 Ticket', '19 Ticket', '23 Ticket', '23 Ticket']);
+    expect(reverse).toEqual(forward);
+  });
 });
