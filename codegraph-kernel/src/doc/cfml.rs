@@ -350,10 +350,18 @@ fn tag_errors(root: ts::Node, text: &[u16]) -> TagErrors {
     let mut outer_opens = Vec::new();
     let mut tag_starts = Vec::new();
     let mut first_html_tag = None;
-    let finish_tail = |found: &mut TagErrors, start: Option<usize>, limit: usize, tags: &[usize], html: Option<usize>| {
-        let Some(start) = start.filter(|&start| start < limit) else { return };
+    let finish_tail = |found: &mut TagErrors, pending: Option<(usize, bool)>, limit: usize, tags: &[usize], html: Option<usize>| {
+        let Some((start, literal)) = pending.filter(|&(start, _)| start < limit) else { return };
         let tail = adjacent_hashes(text, start, limit, tags);
         if tail > start && text[tail..limit].iter().copied().find(|&u| !is_space(u)) == Some(b'>' as u16) {
+            if literal {
+                // Outside output only the first # is the name. Keep it to
+                // pair the tags and never blank past a markup boundary.
+                if !text[start..tail].iter().any(|&u| u == b'<' as u16 || u == b'>' as u16) {
+                    found.tails.push((start + 1, tail));
+                }
+                return;
+            }
             found.tails.push((start, tail));
             // After a missing #, a quote or comment marker in ordinary text
             // can hide markup. Check the proposed code before erasing it.
@@ -376,7 +384,7 @@ fn tag_errors(root: ts::Node, text: &[u16]) -> TagErrors {
         if node.kind() == "end_tag" && text.get(si(node) + 2) == Some(&(b'#' as u16)) {
             dynamic_opens = dynamic_opens.saturating_sub(1);
         }
-        if let Some(start) = pending {
+        if let Some((start, _)) = pending {
             if !node.has_error() && si(node) >= start {
                 let kind = node.kind();
                 if kind.starts_with("cf_") && kind.ends_with("_tag") {
@@ -394,16 +402,17 @@ fn tag_errors(root: ts::Node, text: &[u16]) -> TagErrors {
             if node.kind() == "cf_script_content" {
                 found.scripts.push((si(node), ei(node), row(node)));
             }
-            // In </#a()##b()#> only #a()# survives as a live expression.
-            // Accept a complete adjacent run up to the tag boundary.
-            if dynamic_opens > 0 && node.kind() == "hash_expression" && text[..si(node)].ends_with(&[b'<' as u16, b'/' as u16])
-                && text.get(ei(node)) == Some(&(b'#' as u16))
+            // In </#a()##b()#> the grammar accepts #a()# in output and just
+            // # elsewhere. Check the complete run before hiding the remainder.
+            let split = node.kind() == "hash_expression" && text.get(ei(node)) == Some(&(b'#' as u16));
+            let literal = node.kind() == "hash_single";
+            if dynamic_opens > 0 && (split || literal) && text[..si(node)].ends_with(&[b'<' as u16, b'/' as u16])
             {
                 dynamic_opens -= 1;
                 finish_tail(&mut found, pending, si(node) - 2, &tag_starts, first_html_tag);
                 tag_starts.clear();
                 first_html_tag = None;
-                pending = Some(ei(node));
+                pending = Some((if literal { si(node) } else { ei(node) }, literal));
             }
         }
         if node.has_error() && cursor.goto_first_child() {

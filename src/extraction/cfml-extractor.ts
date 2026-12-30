@@ -106,6 +106,7 @@ function tagErrors(root: SyntaxNode, text: string): TagErrors {
   // Bound each scan by the next parsed candidate. Even unterminated
   // quotes cannot rescan a suffix once per damaged closing tag.
   let pending = -1;
+  let literal = false;
   let dynamicOpens = 0;
   const outerOpens: { count: number; barrier: boolean }[] = [];
   const tagStarts: number[] = [];
@@ -114,6 +115,12 @@ function tagErrors(root: SyntaxNode, text: string): TagErrors {
     if (pending < 0 || pending >= limit) return;
     const tail = adjacentHashes(text, pending, limit, tagStarts);
     if (tail <= pending || !text.slice(tail, limit).trimStart().startsWith('>')) return;
+    if (literal) {
+      // Outside output the grammar reads only the first # as the name.
+      // Leave it to pair the tags, never blanking past a markup boundary.
+      if (!/[<>]/.test(text.slice(pending, tail))) found.tails.push([pending + 1, tail]);
+      return;
+    }
     found.tails.push([pending, tail]);
     // A missing # can turn ordinary text after > into an apparent string
     // or comment. Before hiding intact markup, check the proposed code.
@@ -143,15 +150,16 @@ function tagErrors(root: SyntaxNode, text: string): TagErrors {
     }
     if (parents[parents.length - 1] === 'ERROR') {
       if (node.type === 'cf_script_content') found.scripts.push(node);
-      // In </#a()##b()#> the grammar accepts only #a()# and loses the
-      // element and often its enclosing output or function. Require a live
-      // hash_expression and a complete adjacent run up to the tag boundary.
-      if (dynamicOpens && node.type === 'hash_expression' && text.slice(node.startIndex - 2, node.startIndex) === '</' && text[node.endIndex] === '#') {
+      // In </#a()##b()#> the grammar accepts #a()# in output and just
+      // # elsewhere. Check the complete run before hiding the remainder.
+      const split = node.type === 'hash_expression' && text[node.endIndex] === '#';
+      if (dynamicOpens && (split || node.type === 'hash_single') && text.slice(node.startIndex - 2, node.startIndex) === '</') {
         dynamicOpens--;
         finishTail(node.startIndex - 2);
         tagStarts.length = 0;
         firstHtmlTag = Infinity;
-        pending = node.endIndex;
+        literal = node.type === 'hash_single';
+        pending = literal ? node.startIndex : node.endIndex;
       }
     }
     if (node.hasError && cursor.gotoFirstChild()) {
