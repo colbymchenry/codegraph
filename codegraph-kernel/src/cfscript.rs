@@ -394,13 +394,16 @@ pub(crate) fn interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
 ) -> impl Iterator<Item = Range<usize>> {
     let mut comments = Vec::new();
     let grouped = prefixed_name || tag_starts.is_some();
-    scan_interpolation_ranges(text, grouped.then_some(&mut comments), None, false, None, tag_starts, None).into_iter().map(|(range, _)| range)
+    scan_interpolation_ranges(text, grouped.then_some(&mut comments), None, false, None, tag_starts, None)
+        .unwrap_or_default().into_iter().map(|(range, _)| range)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueryMask {
     Direct,
+    DirectLegacy,
     Batch,
+    BatchLegacy,
     Comments,
 }
 
@@ -409,30 +412,40 @@ enum QueryMask {
 /// parsing only. The original text supplies the expressions and positions.
 fn mask_query_comment_hashes<'a>(source: &'a str, lines: Option<&[QueryLine]>) -> Cow<'a, str> {
     static QUERY: OnceLock<Regex> = OnceLock::new();
-    let query = QUERY.get_or_init(|| Regex::new(r#"(?i-u:\bqueryexecute[ \t\r\n]*\([ \t\r\n]*['"])"#).unwrap());
+    let query = QUERY.get_or_init(|| Regex::new(r#"(?i-u:\bqueryexecute[ \t\r\n]*\()"#).unwrap());
     if !query.is_match(source) || !source.contains('#') {
         return Cow::Borrowed(source);
     }
-    let mut masked = None;
-    let mode = if lines.is_some() { QueryMask::Batch } else { QueryMask::Direct };
-    let mut mask = |text: &str, offset: usize| {
-        if !text.contains('#') {
-            return;
-        }
-        for (mark, _) in scan_interpolation_ranges(text.as_bytes(), None, Some((text, mode)), false, None, None, None) {
-            masked.get_or_insert_with(|| source.as_bytes().to_vec())[offset + mark.start] = b' ';
-        }
-    };
-    if let Some(lines) = lines {
-        // One range per site, independent of malformed sibling expressions.
-        for (row, line) in lines.iter().enumerate() {
-            if line.first == row {
-                mask(&source[line.range.clone()], line.range.start);
+    let mask = |mode| {
+        let mut masked = None;
+        let mut mask_site = |text: &str, offset: usize| {
+            if !text.contains('#') {
+                return Some(());
             }
+            for (mark, _) in scan_interpolation_ranges(text.as_bytes(), None, Some((text, mode)), false, None, None, None)? {
+                masked.get_or_insert_with(|| source.as_bytes().to_vec())[offset + mark.start] = b' ';
+            }
+            Some(())
+        };
+        if let Some(lines) = lines {
+            // One range per site, independent of malformed sibling expressions.
+            for (row, line) in lines.iter().enumerate() {
+                if line.first == row {
+                    mask_site(&source[line.range.clone()], line.range.start)?;
+                }
+            }
+        } else {
+            mask_site(source, 0)?;
         }
+        Some(masked)
+    };
+    // An ambiguous boundary can change how the grammar reads other queries.
+    // Discard every tentative mask and replay once from the original text.
+    let masked = if lines.is_some() {
+        mask(QueryMask::Batch).or_else(|| mask(QueryMask::BatchLegacy))
     } else {
-        mask(source, 0);
-    }
+        mask(QueryMask::Direct).or_else(|| mask(QueryMask::DirectLegacy))
+    }.flatten();
     match masked {
         Some(bytes) => Cow::Owned(String::from_utf8(bytes).expect("only ASCII delimiters replaced")),
         None => Cow::Borrowed(source),
@@ -509,9 +522,11 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     split_at: Option<&Recovery>,
     tag_starts: Option<&[usize]>,
     query_text_quote: Option<T>,
-) -> Vec<(Range<usize>, bool)> {
+) -> Option<Vec<(Range<usize>, bool)>> {
     static QUERY_START: OnceLock<Regex> = OnceLock::new();
+    let mut awaiting_sql = false;
     let mut query_quote = None;
+    let mut query_has_leading_comment = false;
     let mut query_offset = 0;
     let mut query_body = 0;
     let mut batch_split = false;
@@ -520,6 +535,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     let mut trailer = None;
     let mut trailer_string = None;
     let mask_mode = script_source.map(|(_, mode)| mode);
+    let check_boundaries = matches!(mask_mode, Some(QueryMask::Direct | QueryMask::Batch));
     let mut committed_masks = 0;
     let hash = T::from(b'#');
     let single = T::from(b'\'');
@@ -545,7 +561,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
         let mut comments = Vec::new();
         for (range, joined) in scan_interpolation_ranges(
             &text[start..end], Some(&mut comments), None, false, None, None, None,
-        ) {
+        ).unwrap_or_default() {
             ranges.push((start + range.start..start + range.end, joined));
         }
         query_comments.truncate(before_string);
@@ -639,8 +655,21 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             && !(ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star))
         {
             let (source, _) = script_source.unwrap();
-            if source.is_char_boundary(at) && !source[at..].chars().next().is_some_and(is_js_space) {
-                after_dot = ch == T::from(b'.');
+            if source.is_char_boundary(at) {
+                if !source[at..].chars().next().is_some_and(is_js_space) {
+                    after_dot = ch == T::from(b'.');
+                }
+                // The existing comment paths skip leading trivia. Only the
+                // first argument token can open the SQL literal.
+                if awaiting_sql && !b" \t\r\n".map(T::from).contains(&ch) {
+                    awaiting_sql = false;
+                    if ch == single || ch == double {
+                        query_quote = Some(ch);
+                        query_has_leading_comment = true;
+                        query_body = cursor;
+                        continue;
+                    }
+                }
             }
         }
         if ch == hash && (comment_depth > 0 || context == Some(slash) || context == Some(star)) {
@@ -720,12 +749,20 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             let (source, _) = script_source.unwrap();
             let prev = at.checked_sub(1).map(|i| source.as_bytes()[i]);
             if !prev.is_some_and(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')) {
-                let re = QUERY_START.get_or_init(|| Regex::new(r#"^(?i-u:queryexecute[ \t\r\n]*\([ \t\r\n]*['"])"#).unwrap());
+                let re = QUERY_START.get_or_init(|| {
+                    Regex::new(r#"^(?i-u:queryexecute[ \t\r\n]*\([ \t\r\n]*['"]?)"#).unwrap()
+                });
                 if let Some(found) = re.find(&source[at..]) {
                     query_offset = at;
                     cursor = at + found.end();
-                    query_quote = Some(text[cursor - 1]);
-                    query_body = cursor;
+                    let last = text[cursor - 1];
+                    if last == single || last == double {
+                        query_quote = Some(last);
+                        query_has_leading_comment = false;
+                        query_body = cursor;
+                    } else {
+                        awaiting_sql = check_boundaries;
+                    }
                 }
             }
         } else if context.is_none() && query_quote == Some(ch) {
@@ -748,21 +785,22 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                         }
                     }
                     ranges.truncate(keep);
-                } else if (!pending.is_empty() || batch_split) && mask_mode != Some(QueryMask::Comments)
+                } else if (!pending.is_empty() || batch_split || check_boundaries)
+                    && mask_mode != Some(QueryMask::Comments)
                     && !closes_at(text, query_body, at, pending.iter().map(|(mark, _)| mark.start))
                 {
-                    // A damaged literal without a confirmed boundary can reach a
-                    // sibling. Keep the remainder of this batch site intact.
-                    if batch_split {
+                    // Leave the query open so the caller can discard tentative masks
+                    // after speculative interpolation recovery has settled.
+                    if check_boundaries || batch_split {
                         break;
                     }
                     // Restore the original direct comment mask for this closed literal.
                     ranges.truncate(committed_masks);
-                    if mask_mode == Some(QueryMask::Direct) {
+                    if mask_mode == Some(QueryMask::DirectLegacy) {
                         let literal = &script_source.unwrap().0[query_offset..cursor];
                         for (mark, _) in scan_interpolation_ranges(
                             &text[query_offset..cursor], None, Some((literal, QueryMask::Comments)), false, None, None, None,
-                        ) {
+                        ).unwrap_or_default() {
                             ranges.push((mark.start + query_offset..mark.end + query_offset, false));
                         }
                     }
@@ -770,6 +808,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 committed_masks = ranges.len();
                 batch_split = false;
                 query_quote = None;
+                query_has_leading_comment = false;
             }
         } else if context.is_none() && split_operand && (ch == single || ch == double) && recovery_quote == Some(ch) {
             if text.get(cursor) == Some(&ch) {
@@ -845,6 +884,11 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     if operand {
                         last_operand = at;
                         let next = text[cursor..].iter().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                        // A fresh hash after an unclosed group can be SQL. Leave the
+                        // query open for legacy replay when leading trivia enabled it.
+                        if query_has_leading_comment && !balanced && next == Some(hash) {
+                            break;
+                        }
                         if next == query_quote || next.is_none_or(|ch| b",#)]}".map(T::from).contains(&ch)) {
                             groups.clear();
                             continue;
@@ -917,7 +961,10 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 // A comma can separate nested arguments but cannot occur
                 // at the top level of a single hash operand. In a batch,
                 // confirm this literal's close before masking its siblings.
-                batch_split = mask_mode == Some(QueryMask::Batch);
+                if query_has_leading_comment {
+                    break;
+                }
+                batch_split = mask_mode == Some(QueryMask::BatchLegacy);
                 split_operand = true;
                 // Keep this split if replay would expose a comment's hash in the operand as SQL.
                 if let Some((_, root_open)) = groups.first().filter(|_| comment_hash >= open.start) {
@@ -956,12 +1003,14 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
         }
         return scan_interpolation_ranges(text, query_comments, script_source, split_first, Some(&retry), tag_starts, query_text_quote);
     }
-    // An unterminated comment can run into the next method. Commit
-    // masks only after seeing the end of the query string.
+    if check_boundaries && query_quote.is_some() {
+        return None;
+    }
+    // Commit masks only after seeing the end of the query string.
     if script_source.is_some() {
         ranges.truncate(committed_masks);
     }
-    ranges
+    Some(ranges)
 }
 
 struct QueryExpression<'t> {
@@ -2149,7 +2198,7 @@ impl<'t> Walker<'t> {
         let mut comments = Vec::new();
         let ranges = scan_interpolation_ranges(
             text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None, None, query_text_quote,
-        );
+        ).unwrap_or_default();
         let mut comments = comments.into_iter().peekable();
         for (range, joined) in ranges {
             // CFML comments are statements in the grammar. Blank them inside
