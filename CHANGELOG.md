@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- On macOS and Linux, CodeGraph can recognize when a process ID recorded in a writer or rebuild lock belongs to a different program.
 - A busy CodeGraph daemon stays reachable when a stop or cleanup command times out waiting for it to respond.
 - On Windows, starting a direct MCP session or rebuilding an index now waits briefly if another program still has the previous session’s lock file open.
 - ColdFusion components keep their methods and calls when a prefixed tag name contains a nested interpolation.

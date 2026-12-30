@@ -124,6 +124,8 @@ export interface CfnptrFactsOut {
 }
 
 export interface KernelModule {
+  /** Optional OS process creation identity for detecting PID reuse. */
+  processBirthIdentity?(pid: number): string | null;
   /**
    * `parseBudgetMs`: how long the native parse may run before it is cancelled,
    * with a `timeout:` error (#3274). An older binary ignores it.

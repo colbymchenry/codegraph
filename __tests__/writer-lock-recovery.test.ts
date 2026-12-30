@@ -13,6 +13,7 @@ import {
   tryAcquireWriterLock,
   type WriterAcquireResult,
 } from '../src/mcp/writer-lock';
+import * as processBirth from '../src/mcp/process-birth';
 import { FileLock } from '../src/utils';
 
 vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
@@ -70,6 +71,66 @@ describe('writer lock recovery', () => {
     expect(fs.existsSync(`${pidPath}.break`)).toBe(false);
     expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
     expect(readWriterLock(root)?.pid).toBe(process.pid);
+  });
+
+  it.runIf(process.platform === 'linux' || process.platform === 'darwin').each(
+    ['stale', 'replaced', 'unknown'] as const,
+  )('rechecks a reused process ID after a busy unlink (%s)', async (state) => {
+    const domain = process.platform === 'linux'
+      ? 'linux:12345678-abcd-1234-9abc-123456789abc:4026531836:4026531834'
+      : 'darwin:12345678-abcd-1234-9abc-123456789abc';
+    const birth = domain + ':2';
+    const record = { pid: process.pid, mode: 'direct', startedAt: 1, processBirth: domain + ':1' };
+    const stale = JSON.stringify(record);
+    const live = JSON.stringify({ ...record, processBirth: birth });
+    fs.writeFileSync(pidPath, stale);
+    fs.writeFileSync(path.join(path.dirname(pidPath), 'codegraph.db'), '');
+    const observed = vi.spyOn(processBirth, 'readProcessBirth').mockReturnValue(birth);
+    const unlink = fs.unlinkSync;
+    let attempts = 0;
+    vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+      if (file === pidPath && ++attempts === 1) throw fsError('EBUSY');
+      return unlink(file);
+    });
+    const sleep = vi.fn(async () => {
+      if (state === 'replaced') fs.writeFileSync(pidPath, live);
+      if (state === 'unknown') observed.mockReturnValue(undefined);
+    });
+    const result = await acquireWriterLockForRebuild(root, 5000, undefined, { sleep });
+    expect(sleep).toHaveBeenCalledTimes(1);
+    if (state === 'stale') {
+      expect(result.kind).toBe('acquired');
+      expect(readWriterLock(root)).toMatchObject({ mode: 'rebuild', processBirth: birth });
+      expect(attempts).toBe(2);
+    } else {
+      expect(result.kind).toBe('taken');
+      expect(fs.readFileSync(pidPath, 'utf8')).toBe(state === 'replaced' ? live : stale);
+      expect(attempts).toBe(1);
+    }
+  });
+
+  it.runIf(process.platform === 'linux' || process.platform === 'darwin').each(
+    ['writer.pid', 'rebuild.pid'] as const,
+  )('keeps a newer %s when ownership changes during verification', (name) => {
+    const domain = process.platform === 'linux'
+      ? 'linux:12345678-abcd-1234-9abc-123456789abc:4026531836:4026531834'
+      : 'darwin:12345678-abcd-1234-9abc-123456789abc';
+    const file = getWriterPidPath(root, name);
+    const stale = { pid: process.pid, mode: 'rebuild', startedAt: 1, processBirth: domain + ':1' };
+    const live = { ...stale, startedAt: 2, processBirth: domain + ':2' };
+    fs.writeFileSync(file, JSON.stringify(stale));
+    let observations = 0;
+    vi.spyOn(processBirth, 'readProcessBirth').mockImplementation(() => {
+      if (++observations === 2) {
+        fs.writeFileSync(file + '.new', JSON.stringify(live));
+        fs.renameSync(file + '.new', file);
+      }
+      return live.processBirth;
+    });
+    const result = tryAcquireWriterLock(root, 'rebuild', name);
+    expect(observations).toBeGreaterThanOrEqual(2);
+    expect(result.kind).toBe('taken');
+    expect(fs.readFileSync(file, 'utf8')).toBe(JSON.stringify(live));
   });
 
   describe('busy writer takeover', () => {
@@ -659,6 +720,53 @@ describe('writer lock recovery', () => {
       guard.release();
       vi.useRealTimers();
     }
+  });
+
+  it('reports the new owner if another writer takes the slot during reentry', () => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const replacement = { pid: process.ppid, mode: 'direct', startedAt: 2, ready: false };
+    const link = fs.linkSync;
+    vi.spyOn(fs, 'linkSync').mockImplementation((source, destination) => {
+      if (destination === pidPath) {
+        fs.writeFileSync(pidPath + '.next', JSON.stringify(replacement));
+        fs.renameSync(pidPath + '.next', pidPath);
+      }
+      link(source, destination);
+    });
+
+    expect(tryAcquireWriterLock(root, 'fallback')).toEqual({ kind: 'taken', existing: replacement, pidPath });
+    expect(readWriterLock(root)).toEqual(replacement);
+  });
+
+  it.each(['direct', 'rebuild'] as const)('rechecks a legacy lease without a birth lookup during %s reentry', async (mode) => {
+    const existing = { pid: process.pid, mode: 'fallback', startedAt: 1, ready: true };
+    fs.writeFileSync(pidPath, JSON.stringify(existing));
+    const lookup = vi.spyOn(processBirth, 'readProcessBirth');
+
+    const claim = mode === 'direct' ? await acquireWriterLockForDirect(root) : await acquireWriterLockForRebuild(root, 0);
+    expect(claim).toEqual({ kind: 'acquired', pidPath, info: existing });
+    expect(readWriterLock(root)).toEqual(existing);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it.each(['direct', 'rebuild'] as const)('respects a handover during %s reentry', async (mode) => {
+    expect(tryAcquireWriterLock(root, 'fallback').kind).toBe('acquired');
+    const next = { pid: process.ppid, mode: 'daemon', startedAt: 2, ready: true };
+    const kill = process.kill.bind(process);
+    let handedOver = false;
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      const result = kill(pid, signal);
+      if (!handedOver && pid === process.pid && signal === 0) {
+        handedOver = true;
+        expect(swapWriterLock(root, process.pid, next)).toBe(true);
+      }
+      return result;
+    });
+
+    const claim = mode === 'direct' ? await acquireWriterLockForDirect(root) : await acquireWriterLockForRebuild(root, 0);
+    expect(handedOver).toBe(true);
+    expect(readWriterLock(root)).toEqual(next);
+    expect(claim).toEqual({ kind: 'taken', existing: next, pidPath });
   });
 
   it('cancels the reentered writer release without canceling another writer release', async () => {
