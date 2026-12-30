@@ -1209,7 +1209,8 @@ export class CodeGraph {
         this.fileLock.acquire();
       } catch (err) {
         throw new LockUnavailableError(
-          `Sync could not acquire the file lock; retry when the index is available. ${err instanceof Error ? err.message : String(err)}`
+          `Sync could not acquire the file lock; retry when the index is available. ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err }
         );
       }
       // A full rebuild in another process (`codegraph index` → recreate)
