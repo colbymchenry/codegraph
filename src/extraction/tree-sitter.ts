@@ -24,6 +24,9 @@ import { EXTRACTORS } from './languages';
 import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDeclaratorIdentifier, cMemberTypeNames, isClassLikeDefinition, isUnnamedMemberType, type CTypeName } from './languages/c-cpp';
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
+import {
+  findRubyQuotedAppend, mayHaveRubyQuotedAppend, rubyQuotedAppendIsShift, RUBY_QUOTED_APPEND_RETRIES,
+} from './languages/ruby';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
@@ -45,7 +48,7 @@ import { cfmlQueryExpressions, maskCfmlQueryCommentHashes } from './cfml-interpo
 import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { kernelMintedCppMacroMethods } from './kernel';
-import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
+import { indexParseBudgetMs, parseBeforeDeadline, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
 import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
 import { pushAll } from '../utils';
@@ -1220,9 +1223,45 @@ export class TreeSitterExtractor {
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
-      this.tree = parseWithinBudget(parser, parsed, budgetMs);
+      const rubyDeadline = this.language === 'ruby' ? Date.now() + budgetMs : 0;
+      this.tree = rubyDeadline
+        ? parseBeforeDeadline(parser, parsed, rubyDeadline)
+        : parseWithinBudget(parser, parsed, budgetMs);
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
+      }
+      if (this.language === 'ruby' && mayHaveRubyQuotedAppend(parsed, this.tree)) {
+        let rubySource = parsed;
+        const visibleSites = new Map<number, string>();
+        let tentative: Tree | null = null;
+        try {
+          for (let attempt = 0; Date.now() < rubyDeadline; attempt++) {
+            const append = findRubyQuotedAppend(
+              (tentative ?? this.tree).rootNode, rubySource, rubyDeadline, visibleSites, tentative !== null,
+            );
+            if (append === null && tentative && Date.now() < rubyDeadline) {
+              this.tree.delete();
+              this.tree = tentative;
+              tentative = null;
+            }
+            if (!append || attempt === RUBY_QUOTED_APPEND_RETRIES || Date.now() >= rubyDeadline) break;
+            const { operator } = append;
+            // Move one ASCII space or tab. Keep the first tree until the whole repair is proved.
+            const corrected = rubySource.slice(0, operator - 1) + '<<' +
+              rubySource.charAt(operator - 1) + rubySource.slice(operator + 2);
+            const retry = parseBeforeDeadline(parser, corrected, rubyDeadline);
+            if (!retry) break;
+            if (!rubyQuotedAppendIsShift(retry.rootNode, append)) {
+              retry.delete();
+              break;
+            }
+            tentative?.delete();
+            tentative = retry;
+            rubySource = corrected;
+          }
+        } finally {
+          tentative?.delete();
+        }
       }
       if (this.cfmlQueryBounds && this.tree.rootNode.hasError) {
         // Recovery can put the next wrapper inside an ERROR or read

@@ -35,10 +35,11 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use crate::tree::{Node, Parser};
+use crate::tree::{Node, Parser, Tree};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -157,6 +158,419 @@ pub struct Walker<'t> {
     visibility_seen: RefCell<HashMap<usize, (usize, u8)>>,
 }
 
+const RUBY_QUOTED_APPEND_RETRIES: usize = 4;
+const RUBY_QUOTED_APPEND_MENTION_LIMIT: usize = 4;
+
+struct QuotedAppend {
+    start: usize,
+    operator: usize,
+    end: usize,
+}
+
+fn quoted_append_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?:^|\n)[ \t]*([a-z_][A-Za-z_0-9]*)[ \t]+<<["']"#).unwrap())
+}
+
+// A direct binding needs an identifier at the exact span of its name.
+fn may_bind_before_quoted_append(tree: &Tree, prefix: &str, name: &str) -> bool {
+    let Some(mut start) = prefix.find(name) else { return false };
+    let root = tree.root_node();
+    for _ in 0..RUBY_QUOTED_APPEND_MENTION_LIMIT {
+        let end = start + name.len();
+        let Some(mention) = root.named_descendant_for_byte_range(start, end) else { return true };
+        if mention.kind() == "identifier" && mention.start_byte() == start && mention.end_byte() == end {
+            return true;
+        }
+        let offset = start + 1;
+        let Some(next) = prefix[offset..].find(name) else { return false };
+        start = offset + next;
+    }
+    true
+}
+
+fn may_have_quoted_append(source: &str, tree: &Tree) -> bool {
+    let mut candidates = quoted_append_pattern().captures_iter(source);
+    let Some(first) = candidates.next() else { return false };
+    // Check only the first candidate's prefix. Keep the walk for any other candidate.
+    if !may_bind_before_quoted_append(tree, &source[..first.get(0).unwrap().start()], &first[1])
+        && candidates.next().is_none()
+    {
+        return false;
+    }
+    // An empty marker or a bare Unicode word can parse as a shift in a clean retry.
+    static UNCERTAIN: OnceLock<Regex> = OnceLock::new();
+    !UNCERTAIN.get_or_init(|| Regex::new(r#"<<[-~]?(?:''|""|``|[A-Za-z_0-9]*[^\x00-\x7f])"#).unwrap())
+        .is_match(source)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkScope {
+    File,
+    Class,
+    Method,
+    Skipped,
+}
+
+// Match the method body walker's statement and name filters exactly.
+fn is_bare_call(name: &str, parent: &str) -> bool {
+    matches!(
+        parent,
+        "body_statement" | "then" | "else" | "do" | "begin" | "rescue" | "ensure" | "when"
+    ) && !matches!(
+        name,
+        "true" | "false" | "nil" | "self" | "super" | "__FILE__" | "__LINE__" | "__dir__"
+    ) && name.as_bytes().first().is_some_and(|c| !c.is_ascii_uppercase())
+}
+
+fn local_binding(node: Node, parent: Node) -> bool {
+    let field = match parent.kind() {
+        "method_parameters" | "block_parameters" | "lambda_parameters" | "destructured_parameter" => return true,
+        "assignment" | "operator_assignment" => "left",
+        "optional_parameter" | "keyword_parameter" | "splat_parameter"
+        | "hash_splat_parameter" | "block_parameter" => "name",
+        _ => return false,
+    };
+    parent.child_by_field_name(field).is_some_and(|n| n.id() == node.id())
+}
+
+// In sync with findRubyQuotedAppend in src/extraction/languages/ruby.ts.
+fn find_quoted_append(
+    root: Node<'_>,
+    source: &str,
+    visible_sites: &mut HashMap<usize, &'static str>,
+    retry: bool,
+) -> Result<Option<QuotedAppend>, ()> {
+    let mut locals_by_body = HashMap::from([(root.id(), HashSet::new())]);
+    // Only explicit parameters prove an append receiver in a block body.
+    let mut block_parameters_by_body = HashMap::new();
+    let mut cursor = root.walk();
+    let mut ancestors: Vec<Node<'_>> = Vec::new();
+    let bytes = source.as_bytes();
+    let mut first_words = None;
+    let first_escape = source.find('\\');
+    let mut visited = 0;
+    let mut open_heredocs = 0;
+    let mut scopes = Vec::new();
+    // Local bindings on the retry can disprove a bare call even when
+    // they are insufficient to prove an append receiver.
+    let mut bindings: Vec<(Node<'_>, usize)> = Vec::new();
+    let mut bound_until: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut header_end = 0;
+    let mut candidate = None;
+    loop {
+        if visited & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return Err(());
+        }
+        visited += 1;
+        let node = cursor.node();
+        if candidate.is_none() && (node.is_error() || node.is_missing()) {
+            return Err(());
+        }
+
+        // Record sites visible after the first append. Reject a retry that
+        // moves one into an unvisited subtree, but only when still parsed as
+        // code. An actual heredoc can hide a whole apparent definition.
+        let kind = node.kind();
+        let mut scope = if node.start_byte() < header_end {
+            WalkScope::Skipped
+        } else {
+            scopes.last().copied().unwrap_or(WalkScope::File)
+        };
+        let mut visible = false;
+        if scope != WalkScope::Skipped {
+            if matches!(kind, "class" | "method")
+                || (scope != WalkScope::Method && matches!(kind, "module" | "singleton_method"))
+            {
+                visible = true;
+                scope = if matches!(kind, "class" | "module") { WalkScope::Class } else { WalkScope::Method };
+                // A bodiless class walks the whole header. Methods and modules
+                // visit only their bodies, skipping receivers and default values.
+                header_end = match node.child_by_field_name("body") {
+                    Some(body) => body.start_byte(),
+                    None if kind == "class" => 0,
+                    None => node.end_byte(),
+                };
+            } else if kind == "assignment" && scope != WalkScope::Method {
+                let left = node.child_by_field_name("left").map(|left| left.kind());
+                if scope == WalkScope::File || left == Some("constant") {
+                    visible = matches!(left, Some("identifier" | "constant"));
+                    scope = WalkScope::Skipped;
+                }
+            } else if kind == "call" && scope != WalkScope::Method {
+                let method = node.child_by_field_name("method").and_then(|n| source.get(n.byte_range()));
+                if matches!(method, Some("include" | "extend" | "prepend"))
+                    && node.child_by_field_name("receiver").is_none()
+                    && node.child_by_field_name("arguments").is_some()
+                {
+                    visible = true;
+                    scope = WalkScope::Skipped; // The mixin hook consumes the entire call.
+                } else if matches!(method, Some("require" | "require_relative")) {
+                    visible = true;
+                }
+            }
+        }
+        // The body walker emits ordinary calls. Keep them distinct from
+        // imports and mixins, which also parse as calls outside methods.
+        // The append's own call is visited before its heredoc sets candidate.
+        if kind == "call" {
+            if candidate.is_some()
+                && scope == WalkScope::Method
+                && node.child_by_field_name("method").is_some_and(|m| m.end_byte() > m.start_byte())
+            {
+                visible_sites.insert(node.start_byte(), "body_call");
+            } else if retry && scope != WalkScope::Method && visible_sites.get(&node.start_byte()) == Some(&"body_call") {
+                return Err(());
+            }
+        }
+        if kind == "identifier" && (candidate.is_some() || retry) {
+            if let Some(&parent) = ancestors.last() {
+                let name = source.get(node.byte_range()).ok_or(())?;
+                visible = scope == WalkScope::Method && is_bare_call(name, parent.kind());
+                if let Some(&(local, owner)) = bindings.last() {
+                    if local_binding(node, parent) {
+                        // A block captures outer names. A new name expires at its end.
+                        let end = bound_until.entry((owner, name)).or_insert(0);
+                        *end = (*end).max(local.end_byte());
+                    }
+                }
+            }
+        }
+        if candidate.is_some() && visible {
+            visible_sites.insert(node.start_byte(), kind);
+        }
+        if retry && !visible && visible_sites.get(&node.start_byte()) == Some(&kind) && node.is_named() {
+            // A shadowed identifier in the repaired tree is a variable read.
+            if kind != "identifier" {
+                return Err(());
+            }
+            let &(_, owner) = bindings.last().ok_or(())?;
+            let name = source.get(node.byte_range()).ok_or(())?;
+            if bound_until.get(&(owner, name)).copied().unwrap_or(0) <= node.start_byte() {
+                return Err(());
+            }
+        }
+
+        match kind {
+            _ if candidate.is_some() => {}
+            // The scanner can end embedded documentation at an indented
+            // =end or an =end prefix, exposing the rest as code.
+            "comment" if bytes.get(node.start_byte()) == Some(&b'=') => return Err(()),
+            "argument_list" if matches!(bytes.get(node.start_byte()).copied(), Some(b'/' | b'%')) => {
+                // Ruby whitespace on the right can make a literal an operator.
+                if matches!(bytes.get(node.start_byte() + 1).copied(), Some(b'\t'..=b'\r' | b' ')) {
+                    return Err(());
+                }
+                let parent = ancestors.last();
+                // Bare yield can be the left operand when the operator is adjacent.
+                if parent.is_some_and(|parent| {
+                    parent.kind() == "yield" && parent.start_byte() + "yield".len() == node.start_byte()
+                }) {
+                    return Err(());
+                }
+                // A local name or an unseparated receiver call can be the left
+                // operand of division or modulo, even if the parser sees a literal.
+                if let Some(call) = parent.filter(|call| call.kind() == "call") {
+                    let method = call.child_by_field_name("method").ok_or(())?;
+                    let gap = bytes.get(method.end_byte()..node.start_byte()).ok_or(())?;
+                    if call.child_by_field_name("receiver").is_none()
+                        || gap.is_empty()
+                        || gap.iter().any(|&byte| !matches!(byte, b' ' | b'\t'))
+                    {
+                        return Err(());
+                    }
+                }
+            }
+            "<<" => {
+                // The grammar can read a command heredoc as a binary shift.
+                let start = node.start_byte();
+                if ancestors.last().is_some_and(|parent| parent.kind() == "binary")
+                    && start > 0
+                    && matches!(bytes[start - 1], b'\t'..=b'\r' | b' ')
+                    && !matches!(bytes.get(node.end_byte()).copied(), Some(b'\t'..=b'\r' | b' '))
+                {
+                    return Err(());
+                }
+            }
+            "heredoc_end" => {
+                if node.start_byte() == node.end_byte() || open_heredocs == 0 {
+                    return Err(());
+                }
+                open_heredocs -= 1;
+            }
+            "uninterpreted" => {
+                // The node starts just after __END__, which must occupy its own line.
+                let rest = &bytes[node.start_byte()..];
+                if node.start_position().column != "__END__".len()
+                    || !(rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
+                {
+                    return Err(());
+                }
+            }
+            "class" | "module" | "singleton_class" | "method" | "singleton_method" | "block" | "do_block" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut locals = HashSet::new();
+                    if let Some(params) = node.child_by_field_name("parameters") {
+                        for parameter in params.named_children(&mut params.walk()) {
+                            let name = if parameter.kind() == "optional_parameter" {
+                                parameter.child_by_field_name("name")
+                            } else {
+                                Some(parameter)
+                            };
+                            if let Some(name) = name.filter(|n| n.kind() == "identifier") {
+                                locals.insert(source.get(name.byte_range()).ok_or(())?);
+                            }
+                        }
+                    }
+                    if matches!(kind, "block" | "do_block") {
+                        if !locals.is_empty() {
+                            block_parameters_by_body.insert(body.id(), locals);
+                        }
+                    } else {
+                        locals_by_body.insert(body.id(), locals);
+                    }
+                }
+            }
+            "assignment" => {
+                if let Some(locals) = ancestors.last().and_then(|p| locals_by_body.get_mut(&p.id())) {
+                    if let Some(left) = node.child_by_field_name("left").filter(|n| n.kind() == "identifier") {
+                        locals.insert(source.get(left.byte_range()).ok_or(())?);
+                    }
+                }
+            }
+            "heredoc_beginning" => {
+                open_heredocs += 1;
+                let args = ancestors.last().ok_or(())?;
+                let operator = node.start_byte();
+                let mut gap_start = operator;
+                while gap_start > 0 && matches!(bytes[gap_start - 1], b' ' | b'\t') {
+                    gap_start -= 1;
+                }
+                let separator = gap_start.checked_sub(1).map(|at| bytes[at]);
+                // A separator in an expression's operand position makes this a heredoc.
+                let explicit_operand = match args.kind() {
+                    "argument_list" => matches!(separator, Some(b'(' | b',')),
+                    "array" => matches!(separator, Some(b'[' | b',')),
+                    "assignment" => separator == Some(b'=')
+                        && args.child_by_field_name("right").is_some_and(|right| right.id() == node.id()),
+                    _ => false,
+                };
+                if !explicit_operand {
+                    let [outer @ .., call, args] = ancestors.as_slice() else { return Err(()) };
+                    if args.kind() != "argument_list" || call.kind() != "call" {
+                        return Err(());
+                    }
+                    let name = call.child_by_field_name("method").filter(|n| n.kind() == "identifier").ok_or(())?;
+                    // A sigil or continuation can make a shift look like a command.
+                    if operator == gap_start || name.end_byte() != gap_start {
+                        return Err(());
+                    }
+                    if call.child_by_field_name("receiver").is_none() {
+                        if name.start_byte() != call.start_byte() {
+                            return Err(());
+                        }
+                        let locals = outer.last().and_then(|p| locals_by_body.get(&p.id()));
+                        let start = name.start_byte();
+                        let end = node.end_byte();
+                        let quote = *bytes.get(operator + 2).ok_or(())?;
+                        let p = name.start_position();
+                        let line_start = start.checked_sub(p.column).ok_or(())?;
+                        let word = source.get(name.byte_range()).ok_or(())?;
+                        let block_parameters = outer.last().and_then(|p| block_parameters_by_body.get(&p.id()));
+                        if !locals.is_some_and(|names| names.contains(word))
+                            && !block_parameters.is_some_and(|names| names.contains(word))
+                        {
+                            // A prior mention might bind this name outside the forms we track.
+                            static WORD: OnceLock<Regex> = OnceLock::new();
+                            static LOCAL: OnceLock<Regex> = OnceLock::new();
+                            let local = LOCAL.get_or_init(|| Regex::new(r"^[a-z_][A-Za-z_0-9]*$").unwrap());
+                            let implicit = word.strip_prefix('_').is_some_and(|tail| {
+                                !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+                            });
+                            if locals.is_none()
+                                || !bytes[line_start..start].iter().all(|c| matches!(c, b' ' | b'\t'))
+                                || !local.is_match(word) || implicit
+                                || matches!(word, "it" | "__FILE__" | "__LINE__" | "__ENCODING__")
+                                || first_escape.is_some_and(|escape| escape < start)
+                            {
+                                return Err(());
+                            }
+                            let words = first_words.get_or_insert_with(|| {
+                                let mut result = HashMap::new();
+                                let pattern = WORD.get_or_init(|| Regex::new(r"[A-Za-z_0-9]+").unwrap());
+                                for found in pattern.find_iter(source) {
+                                    result.entry(found.as_str()).or_insert(found.start());
+                                }
+                                result
+                            });
+                            if words.get(word) != Some(&start) {
+                                return Err(());
+                            }
+                        } else if args.named_child_count() != 1
+                            || call.end_byte() != end
+                            || end - operator <= 4
+                            || !matches!(quote, b'"' | b'\'')
+                            || bytes.get(end - 1) != Some(&quote)
+                            || p.row != node.end_position().row
+                            || !quoted_append_pattern().is_match(source.get(line_start..operator + 3).ok_or(())?)
+                        {
+                            return Err(());
+                        } else {
+                            candidate = Some(QuotedAppend { start, operator, end });
+                            if retry {
+                                return Ok(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if cursor.goto_first_child() {
+            if retry {
+                match kind {
+                    "method" | "singleton_method" | "singleton_class" | "class" | "module" => {
+                        bindings.push((node, node.id()));
+                    }
+                    "block" | "do_block" | "lambda" => {
+                        if let Some(&(_, owner)) = bindings.last() {
+                            bindings.push((node, owner));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ancestors.push(node);
+            scopes.push(scope);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                // The scanner can lose a terminator without producing an error node.
+                return if candidate.is_some() || open_heredocs == 0 { Ok(candidate) } else { Err(()) };
+            }
+            if ancestors.pop() == bindings.last().map(|&(node, _)| node) {
+                bindings.pop();
+            }
+            scopes.pop();
+        }
+    }
+}
+
+fn quoted_append_is_shift(root: Node<'_>, append: &QuotedAppend) -> bool {
+    let Some(binary) = root.named_descendant_for_byte_range(append.start, append.end) else { return false };
+    binary.kind() == "binary"
+        && !binary.has_error()
+        && binary.start_byte() == append.start
+        && binary.end_byte() == append.end
+        && binary.child_by_field_name("left")
+            .is_some_and(|n| n.kind() == "identifier" && n.start_byte() == append.start)
+        && binary.child_by_field_name("operator")
+            .is_some_and(|n| n.kind() == "<<" && n.start_byte() == append.operator - 1)
+        && binary.child_by_field_name("right")
+            .is_some_and(|n| n.kind() == "string" && n.start_byte() == append.operator + 2 && n.end_byte() == append.end)
+}
+
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     let grammar = crate::langs::grammar_for("ruby").ok_or("no ruby grammar")?;
     let t0 = std::time::Instant::now();
@@ -164,7 +578,47 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(ruby) failed: {e}"))?;
-    let tree = crate::tree::parse(&mut parser, source, "ruby")?;
+    let mut tree = crate::tree::parse(&mut parser, source, "ruby")?;
+    if may_have_quoted_append(source, &tree) {
+        let mut parsed = Cow::Borrowed(source);
+        let mut tentative: Option<crate::tree::Tree> = None;
+        let mut visible_sites = HashMap::new();
+        for attempt in 0..=RUBY_QUOTED_APPEND_RETRIES {
+            if crate::parse_budget::deadline_reached() {
+                break;
+            }
+            let current = tentative.as_ref().unwrap_or(&tree);
+            let found = find_quoted_append(current.root_node(), &parsed, &mut visible_sites, tentative.is_some());
+            let append = match found {
+                Ok(Some(append)) if attempt < RUBY_QUOTED_APPEND_RETRIES => append,
+                Ok(None) if !crate::parse_budget::deadline_reached() => {
+                    if let Some(repaired) = tentative.take() {
+                        tree = repaired;
+                    }
+                    break;
+                }
+                _ => break,
+            };
+            if crate::parse_budget::deadline_reached() {
+                break;
+            }
+            let mut corrected = parsed.into_owned();
+            let before = append.operator - 1;
+            let shift = if corrected.as_bytes()[before] == b'\t' { "<<\t" } else { "<< " };
+            corrected.replace_range(before..append.operator + 2, shift);
+            let retry = match crate::tree::parse(&mut parser, &corrected, "ruby") {
+                Ok(tree) => tree,
+                // Let WASM judge an error tree outside the native parity policy.
+                Err(err) if err.starts_with("defer:") => return Err(err),
+                Err(_) => break,
+            };
+            if !quoted_append_is_shift(retry.root_node(), &append) {
+                break;
+            }
+            tentative = Some(retry);
+            parsed = Cow::Owned(corrected);
+        }
+    }
 
     let mut w = Walker {
         src: source,
@@ -649,36 +1103,13 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// rubyExtractor.extractBareCall (languages/ruby.ts:77-105).
+    /// rubyExtractor.extractBareCall
     fn bare_call_name(&self, node: Node) -> Option<&'t str> {
         if node.kind() != "identifier" {
             return None;
         }
-        let parent = node.parent()?;
-        if !matches!(
-            parent.kind(),
-            "body_statement" | "then" | "else" | "do" | "begin" | "rescue" | "ensure" | "when"
-        ) {
-            return None;
-        }
         let name = self.text(node);
-        if matches!(
-            name,
-            "true" | "false" | "nil" | "self" | "super" | "__FILE__" | "__LINE__" | "__dir__"
-        ) {
-            return None;
-        }
-        // charCodeAt(0) in [65,90] — ASCII uppercase only (constants).
-        let first = name.as_bytes().first().copied().unwrap_or(0);
-        if (65..=90).contains(&first) {
-            return None;
-        }
-        // The hook returns `''` for an identifier that is a zero-width MISSING
-        // node, and the body walker's `if (calleeName && …)` makes no call of it.
-        if name.is_empty() {
-            return None;
-        }
-        Some(name)
+        is_bare_call(name, node.parent()?.kind()).then_some(name)
     }
 
     // --- extractors --------------------------------------------------------------

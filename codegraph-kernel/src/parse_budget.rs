@@ -36,6 +36,11 @@ pub fn with_budget<T>(budget_ms: Option<u32>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether the extraction's parse deadline has passed.
+pub fn deadline_reached() -> bool {
+    DEADLINE.with(Cell::get).is_some_and(|(deadline, _)| Instant::now() >= deadline)
+}
+
 /// `parser.parse(source, None)`, cancelled once the extraction's deadline
 /// passes: `Err("timeout: …")` then, and the old `Err("parser returned null
 /// tree")` for any other null tree.
