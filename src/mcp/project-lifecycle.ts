@@ -9,7 +9,7 @@ import { watchDisabledReason } from '../sync/watch-policy';
 import { getDaemonSocketCandidates } from './daemon-paths';
 import { addWatchdogProgressPaths } from './liveness-watchdog';
 import { connectWithHello } from './proxy';
-import { isRebuildRunning, markWriterReady, readWriterLock, releaseWriterLock, tryAcquireWriterLock } from './writer-lock';
+import { isOwnWriterLock, isRebuildRunning, markWriterReady, readWriterLock, releaseWriterLock, tryAcquireWriterLock } from './writer-lock';
 
 /**
  * How long a catch-up the WAL valve stopped waits before it starts again, and
@@ -171,7 +171,7 @@ async function activate(root: string, project: Project): Promise<void> {
   // A server that stepped aside for `codegraph index` has let the writer slot
   // go for the rebuild to take; never claim it in that gap. The next access or
   // the timer below tries again once the rebuild is over.
-  if (readWriterLock(root)?.pid !== process.pid && isRebuildRunning(root)) return;
+  if (isRebuildRunning(root) && !isOwnWriterLock(readWriterLock(root))) return;
   const writer = tryAcquireWriterLock(root, 'fallback');
   if (writer.kind === 'taken') {
     // Keep a real daemon session, so its idle timeout cannot strand this reader.
