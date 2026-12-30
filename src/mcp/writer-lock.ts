@@ -13,6 +13,7 @@
  * look like a daemon. `writer.pid` is only about "who owns live auto-sync".
  */
 
+import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { readRegularFileSync } from '../file-limits';
@@ -106,13 +107,18 @@ export function tryAcquireWriterLock(
     if (blocked) return blocked;
   }
   fs.mkdirSync(directory, { recursive: true });
-  const result = acquireSlot(pidPath, mode);
+  const result = acquireSlot(pidPath, mode, lockName === 'writer.pid');
   // A retry of an existing writer leaves its lease for the remover to see.
-  if (result.kind === 'reentered') return { ...result, kind: 'acquired' };
+  if (result.kind === 'reentered') {
+    if (lockName === 'writer.pid' && !cancelReenteredWriterRelease(pidPath, result.info)) {
+      return { kind: 'taken', existing: readLockAt(pidPath), pidPath };
+    }
+    return { ...result, kind: 'acquired' };
+  }
   if (lockName === 'writer.pid' && result.kind === 'acquired') {
     const blocked = blockedByRemoval(true);
     if (blocked) {
-      releaseSlot(pidPath, result.info);
+      releaseWriterSlot(pidPath, result.info);
       return blocked;
     }
     // A remover may have deleted the new writer slot and released its marker
@@ -125,7 +131,7 @@ export function tryAcquireWriterLock(
       const current = database && readDatabaseStat(databasePath);
       if (!database || !current || current.dev !== database.dev || current.ino !== database.ino ||
           current.birthtimeNs !== database.birthtimeNs) {
-        releaseSlot(pidPath, result.info);
+        releaseWriterSlot(pidPath, result.info);
         return { kind: 'taken', existing: null, pidPath };
       }
     }
@@ -155,7 +161,7 @@ function matchesLease(current: WriterLockInfo | null, expected: WriterLockInfo):
   return current?.pid === expected.pid && current.mode === expected.mode && current.startedAt === expected.startedAt;
 }
 
-function acquireSlot(pidPath: string, mode: string): SlotAcquireResult {
+function acquireSlot(pidPath: string, mode: string, writerSlot = false): SlotAcquireResult {
   const info: WriterLockInfo = {
     pid: process.pid,
     mode,
@@ -163,7 +169,9 @@ function acquireSlot(pidPath: string, mode: string): SlotAcquireResult {
     ready: false,
   };
 
-  const breaker = new FileLock(`${pidPath}.break`);
+  const withSlotGuard = <T>(operation: () => T): T => writerSlot
+    ? withWriterGuard(pidPath, operation)
+    : new FileLock(`${pidPath}.break`).withLock(operation);
   const taken = (): WriterAcquireResult => ({ kind: 'taken', existing: readLockAt(pidPath), pidPath });
   const attempt = (): WriterAcquireResult => {
     const tmp = `${pidPath}.${process.pid}.tmp`;
@@ -173,20 +181,21 @@ function acquireSlot(pidPath: string, mode: string): SlotAcquireResult {
     if (linked !== undefined) return linked ? acquired() : taken();
 
     // Keep stale cleanup out between exclusive create and the PID write.
-    try { breaker.acquire(); } catch { return taken(); }
+    let entered = false;
     try {
-      const fd = fs.openSync(pidPath, 'wx', 0o600);
-      try {
-        fs.writeSync(fd, record);
-        return acquired();
-      } finally {
-        fs.closeSync(fd);
-      }
+      return withSlotGuard(() => {
+        entered = true;
+        const fd = fs.openSync(pidPath, 'wx', 0o600);
+        try {
+          fs.writeSync(fd, record);
+          return acquired();
+        } finally {
+          fs.closeSync(fd);
+        }
+      });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return taken();
+      if (!entered || (error as NodeJS.ErrnoException).code === 'EEXIST') return taken();
       throw error;
-    } finally {
-      breaker.release();
     }
   };
 
@@ -202,7 +211,7 @@ function acquireSlot(pidPath: string, mode: string): SlotAcquireResult {
   // Two readers can both see a dead writer. Serialize the recheck and unlink
   // so a late reader cannot delete the winner's live record (#2979).
   try {
-    breaker.withLock(() => {
+    withSlotGuard(() => {
       const raw = readRegularFileSync(pidPath, 'utf8', 4096);
       const current = decodeWriterLockInfo(raw);
       if (current && (current.pid !== existing?.pid || (current.pid > 0 && isProcessAlive(current.pid)))) return;
@@ -237,7 +246,7 @@ export function markWriterReady(projectRoot: string): boolean {
     const info = readWriterLock(projectRoot);
     if (!info || info.pid !== process.pid) return false;
     return publishWriterRecord(pidPath, 'ready', { ...info, ready: true },
-      () => readWriterLock(projectRoot)?.pid === process.pid);
+      () => matchesLease(readLockAt(pidPath), info));
   } catch {
     return false;
   }
@@ -251,15 +260,15 @@ const SWAP_RETRY_DELAYS_MS = [25, 50, 100, 200];
  * the slot passes between two processes without ever falling free (#2335). A
  * stopped daemon's sessions serve themselves in-process the moment it goes, and
  * one that found the slot free or stale would claim it as their own writer.
- * Compare and rename are separate steps, so callers check the result: whether
- * the record was replaced. Never throws.
+ * Returns whether the record was replaced. Never throws.
  */
 export function swapWriterLock(projectRoot: string, fromPid: number, next: WriterLockInfo): boolean {
   const pidPath = getWriterPidPath(projectRoot);
-  const ownsWriter = () => readWriterLock(projectRoot)?.pid === fromPid;
   try {
-    if (!ownsWriter()) return false;
-    return publishWriterRecord(pidPath, 'swap', next, ownsWriter);
+    const current = readLockAt(pidPath);
+    if (!current || current.pid !== fromPid) return false;
+    return publishWriterRecord(pidPath, 'swap', next,
+      () => matchesLease(readLockAt(pidPath), current));
   } catch {
     return false;
   }
@@ -290,26 +299,193 @@ function publishWriterRecord(
       fs.closeSync(fd);
     }
 
-    for (let attempt = 0; ownsStaged(); attempt++) {
-      try {
-        fs.renameSync(tmp, pidPath);
-        created = undefined;
-        return true;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        const delay = retryDelays[attempt];
-        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || delay === undefined) {
+    for (let attempt = 0; ; attempt++) {
+      let refusal: string | undefined;
+      const published = withWriterGuard(pidPath, () => {
+        // Release and stale cleanup use this guard too.
+        if (!ownsStaged() || !ownsWriter()) return false;
+        try {
+          fs.renameSync(tmp, pidPath);
+          created = undefined;
+          return true;
+        } catch (err) {
+          refusal = (err as NodeJS.ErrnoException).code;
           return false;
         }
-        const jitter = operation === 'ready' ? Math.floor(Math.random() * 25) : 0;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay + jitter);
-        if (!ownsWriter()) return false;
+      });
+      if (published) return true;
+      const delay = retryDelays[attempt];
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(refusal ?? '') || delay === undefined) {
+        return false;
       }
+      const jitter = operation === 'ready' ? Math.floor(Math.random() * 25) : 0;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay + jitter);
     }
-    return false;
   } finally {
     if (created) releaseOwnedFileSync(tmp, ownsStaged);
   }
+}
+
+const IMMEDIATE_RELEASE_RETRY_DELAYS_MS = [2, 4, 8];
+// A guard left behind after release can block the next writer's readiness
+// and release. Retry guard cleanup for up to twelve seconds, including a
+// retry just before the project's one-second readiness tick.
+const GUARD_CLEANUP_RETRY_DELAYS_MS = [
+  15, 30, 60, 120, 240, 350, 150, 850, ...Array<number>(9).fill(1000),
+  1185, // The earlier intervals total 10,815 ms, so the last retry lands at 12 seconds.
+];
+// A successor can claim via hard link and start releasing before the previous
+// writer schedules guard cleanup. Allow release retries after that cleanup's
+// last attempt.
+const WRITER_RELEASE_RETRY_DELAYS_MS = [...GUARD_CLEANUP_RETRY_DELAYS_MS, 250, 500];
+const writerGuardTag = randomUUID();
+const activeGuards = new Set<string>();
+const pendingGuardCleanups = new Map<string, NodeJS.Timeout>();
+const pendingWriterReleases = new Map<string, NodeJS.Timeout>();
+
+function writerPathKey(pidPath: string): string {
+  try {
+    const directory = fs.statSync(path.dirname(pidPath), { bigint: true });
+    // A filesystem can preserve distinct path spellings for the same directory.
+    if (directory.ino !== 0n) return `${directory.dev}:${directory.ino}`;
+  } catch { /* the directory may already be gone */ }
+  return pidPath;
+}
+
+class WriterGuardUnavailable extends Error {}
+
+function retryableWriterError(error: unknown): boolean {
+  if (error instanceof WriterGuardUnavailable) {
+    return error.cause === undefined || retryableWriterError(error.cause);
+  }
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'EBUSY' || code === 'EACCES' || code === 'EPERM' || code === 'EINTR' || code === 'EAGAIN';
+}
+
+function scheduleWriterRetry(
+  pending: Map<string, NodeJS.Timeout>, key: string, complete: () => boolean,
+  retryDelays: readonly number[], attempt = 0,
+): void {
+  const delay = retryDelays[attempt];
+  if (delay === undefined || pending.has(key)) return;
+  const timer = setTimeout(() => {
+    pending.delete(key);
+    if (!complete()) scheduleWriterRetry(pending, key, complete, retryDelays, attempt + 1);
+  }, delay);
+  pending.set(key, timer);
+  timer.unref();
+}
+
+function withWriterGuard<T>(pidPath: string, operation: () => T): T {
+  const key = writerPathKey(pidPath);
+  const guardPath = `${pidPath}.break`;
+  if (activeGuards.has(key)) throw new WriterGuardUnavailable('Writer guard is already held');
+  const guard = new FileLock(guardPath, writerGuardTag);
+  const clean = () => guard.releaseTaggedGuard();
+  const cleanWhenIdle = () => !activeGuards.has(key) && clean();
+  activeGuards.add(key);
+  try {
+    // Recover a transiently refused cleanup by this thread. A different
+    // thread or process has a different marker and is left alone.
+    if (fs.existsSync(guardPath) && !clean()) {
+      scheduleWriterRetry(pendingGuardCleanups, key, cleanWhenIdle, GUARD_CLEANUP_RETRY_DELAYS_MS);
+      throw new WriterGuardUnavailable('Writer guard could not be cleared');
+    }
+    try { guard.acquire(); }
+    catch (error) {
+      // FileLock's contention error has no errno. Preserve filesystem errors
+      // so release can stop retrying a permanent refusal.
+      const cause = (error as NodeJS.ErrnoException).code === undefined ? undefined : error;
+      throw new WriterGuardUnavailable('Writer guard could not be acquired', { cause });
+    }
+    // Only a successful acquisition starts a fresh cleanup window. The old
+    // guard may have used nearly all its retries under this same key.
+    const previousCleanup = pendingGuardCleanups.get(key);
+    if (previousCleanup) {
+      clearTimeout(previousCleanup);
+      pendingGuardCleanups.delete(key);
+    }
+    try {
+      return operation();
+    } finally {
+      if (!clean()) scheduleWriterRetry(pendingGuardCleanups, key, cleanWhenIdle, GUARD_CLEANUP_RETRY_DELAYS_MS);
+    }
+  } finally {
+    activeGuards.delete(key);
+  }
+}
+
+function writerEntryKey(entry: fs.BigIntStats): string {
+  return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`;
+}
+
+function cancelWriterRelease(key: string): void {
+  const pending = pendingWriterReleases.get(key);
+  if (pending) clearTimeout(pending);
+  pendingWriterReleases.delete(key);
+}
+
+function statWriterEntry(pidPath: string): fs.BigIntStats | undefined {
+  return fs.lstatSync(pidPath, { bigint: true, throwIfNoEntry: false });
+}
+
+function isSameWriterEntry(current: fs.BigIntStats | undefined, expected: fs.BigIntStats): boolean {
+  return !!current && current.dev === expected.dev && current.ino === expected.ino &&
+    current.birthtimeNs === expected.birthtimeNs;
+}
+
+function inspectWriterEntry<T>(inspect: () => T): T | undefined {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return inspect();
+    } catch (error) {
+      const delay = IMMEDIATE_RELEASE_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined || !retryableWriterError(error)) return undefined;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+    }
+  }
+}
+
+function captureWriterEntry(pidPath: string): fs.BigIntStats | undefined {
+  let transientRefusal = false;
+  const entry = inspectWriterEntry(() => {
+    transientRefusal = false;
+    try { return statWriterEntry(pidPath); }
+    catch (error) {
+      transientRefusal = retryableWriterError(error);
+      throw error;
+    }
+  });
+  if (entry || !transientRefusal) return entry;
+
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  if (!O_NOFOLLOW || !O_NONBLOCK) return undefined;
+  try {
+    const fd = fs.openSync(pidPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      // Capture the identity without reopening the name. Release will verify
+      // it against the pathname under the guard before unlinking.
+      const opened = fs.fstatSync(fd, { bigint: true });
+      return opened.isFile() ? opened : undefined;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function cancelReenteredWriterRelease(pidPath: string, lease: WriterLockInfo): boolean {
+  if (pendingWriterReleases.size === 0) return true;
+  return inspectWriterEntry(() => {
+    const entry = statWriterEntry(pidPath);
+    if (!entry || !matchesLease(readLockAt(pidPath, true), lease) ||
+        !isSameWriterEntry(statWriterEntry(pidPath), entry)) return false;
+    // The physical writer record identifies the pending release even when
+    // the same directory has different path spellings or cannot be statted.
+    cancelWriterRelease(writerEntryKey(entry));
+    return true;
+  }) ?? false;
 }
 
 function releaseSlot(pidPath: string, expected?: WriterLockInfo): void {
@@ -319,9 +495,44 @@ function releaseSlot(pidPath: string, expected?: WriterLockInfo): void {
   });
 }
 
+function releaseWriterSlot(pidPath: string, expected?: WriterLockInfo): void {
+  // Capture a file identity before deferring work. Without an identity there
+  // is no safe way to distinguish our record from a later same-PID lease.
+  const originalEntry = captureWriterEntry(pidPath);
+  if (!originalEntry) return;
+  const key = writerEntryKey(originalEntry);
+  let original: WriterLockInfo | null | undefined;
+  const complete = () => {
+    try {
+      if (!isSameWriterEntry(statWriterEntry(pidPath), originalEntry)) return true;
+      original ??= readLockAt(pidPath, true);
+      if (!original || original.pid !== process.pid || (expected && !matchesLease(original, expected))) return true;
+      const lease = original;
+      withWriterGuard(pidPath, () => {
+        if (isSameWriterEntry(statWriterEntry(pidPath), originalEntry) && matchesLease(readLockAt(pidPath, true), lease)) {
+          fs.unlinkSync(pidPath);
+        }
+      });
+      return true;
+    } catch (error) {
+      return !retryableWriterError(error);
+    }
+  };
+  cancelWriterRelease(key);
+  for (const delay of IMMEDIATE_RELEASE_RETRY_DELAYS_MS) {
+    if (complete()) return;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+  }
+  if (!complete()) {
+    scheduleWriterRetry(pendingWriterReleases, key, complete, WRITER_RELEASE_RETRY_DELAYS_MS);
+  }
+}
+
 /** Release if we still own the lock (pid match). */
 export function releaseWriterLock(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): void {
-  releaseSlot(getWriterPidPath(projectRoot, lockName));
+  const pidPath = getWriterPidPath(projectRoot, lockName);
+  if (lockName === 'writer.pid') releaseWriterSlot(pidPath);
+  else releaseSlot(pidPath);
 }
 
 /** Reserve the exact index directory for removal, using the same slot as init and index. */

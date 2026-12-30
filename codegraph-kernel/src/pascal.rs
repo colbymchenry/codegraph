@@ -707,7 +707,7 @@ pub fn extract(file_path: &str, source: &str, as_written: Option<&str>) -> Resul
     // File node (TreeSitterExtractor.extract): pascal has no getBodyDocstring
     // and no packageTypes.
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-    let base_name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
+    let base_name = crate::jspath::basename_utf8(file_path);
     w.nodes.push(NodeRec {
         kind: "file",
         name: base_name.to_string(),
@@ -1233,7 +1233,7 @@ impl<'t> Walker<'t> {
                 let module_name = self.first_named(node, "moduleName");
                 let name = module_name.map(|m| self.text(m).to_string()).unwrap_or_default();
                 let name = if name.is_empty() {
-                    let base = self.file_path.rsplit(['/', '\\']).next().unwrap_or(self.file_path);
+                    let base = crate::jspath::basename_utf8(self.file_path);
                     // `.replace(/\.[^.]+$/, '')`
                     match base.rfind('.') {
                         Some(dot) if dot + 1 < base.len() => base[..dot].to_string(),

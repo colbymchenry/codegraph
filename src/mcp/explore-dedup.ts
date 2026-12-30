@@ -32,7 +32,7 @@
  * Read. Every threshold below leans to the first.
  */
 
-import { createHash } from 'crypto';
+import { sourceContentHash } from '../graph/file-drift';
 import type { ExploreLineRange, ExploreProjectState } from './explore-session-state';
 
 export const EXPLORE_DEDUP = {
@@ -94,8 +94,8 @@ export function exploreDedupEnabled(): boolean {
  * (dedup would be actively harmful). Length is prefixed so a hash prefix
  * collision cannot alias two files of different size.
  */
-export function fileFingerprint(content: string): string {
-  return `${content.length}:${createHash('sha1').update(content).digest('hex').slice(0, 16)}`;
+export function fileFingerprint(content: string, digest = sourceContentHash(content)): string {
+  return `${content.length}:${digest.slice(0, 16)}`;
 }
 
 /** Sort + merge overlapping/adjacent spans into the smallest equivalent set. */

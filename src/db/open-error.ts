@@ -20,6 +20,13 @@ const SQLITE_CODE_NAMES: readonly string[] = [
   'SQLITE_MISUSE', 'SQLITE_NOLFS', 'SQLITE_AUTH', 'SQLITE_FORMAT', 'SQLITE_RANGE', 'SQLITE_NOTADB',
 ];
 
+// A read-only connection cannot recover a WAL or roll back a hot journal.
+const SQLITE_READONLY_RECOVERY = 264;
+const SQLITE_READONLY_ROLLBACK = 776;
+const RECOVERY_HINT =
+  'SQLite needs to recover the index after an interrupted transaction or unclean shutdown. ' +
+  'Run "codegraph sync" with write access after any current writer finishes, then retry.';
+
 /** What to check, for the failures an open meets in practice. */
 const HINTS: Readonly<Record<string, string>> = {
   SQLITE_BUSY: 'Another process has the database locked; retry when it is done.',
@@ -51,7 +58,9 @@ export class DatabaseOpenError extends Error {
     const codes = original as Error & { code?: unknown; errcode?: unknown; errstr?: unknown };
     const primary = typeof codes.errcode === 'number' ? codes.errcode & 0xff : -1;
     const sqliteCode = SQLITE_CODE_NAMES[primary] ?? `SQLite error ${String(codes.errcode)}`;
-    const hint = HINTS[sqliteCode];
+    const hint = codes.errcode === SQLITE_READONLY_RECOVERY || codes.errcode === SQLITE_READONLY_ROLLBACK
+      ? RECOVERY_HINT
+      : HINTS[sqliteCode];
     super(
       `Could not open the CodeGraph database at ${dbPath}: ${original.message} (${sqliteCode}).${hint ? ` ${hint}` : ''}`,
       { cause: original }

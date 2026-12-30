@@ -13,6 +13,7 @@ import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
+import { pythonOverloadImplementationInScope } from './python-overloads';
 import { routedGate } from './kernel-route';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
 import { SWIFT_TYPE_PATH_CALL, resolveSwiftTypePathCall } from './swift-type-visibility';
@@ -599,6 +600,617 @@ function isPythonBaseFromOutside(cls: Node, sup: string, decl: Node, context: Re
   return isPythonNameFromOutside(written?.[1]?.split('.')[0] ?? sup, cls.filePath, decl, context);
 }
 
+/** A single module-level class declaration of this name, with no indexed rebinding. */
+function pythonTopLevelClass(name: string, file: string, context: ResolutionContext): Node | undefined {
+  return pythonNameScan(context, `explicittoplevel\0${file}\0${name}`, () => {
+    const declarations = nodesNamed(context, file, name).filter((n) => n.name === name && n.qualifiedName === name && n.kind !== 'import');
+    const decl = declarations[0];
+    if (declarations.length !== 1 || decl?.kind !== 'class' || decl.language !== 'python' || decl.startColumn !== 0 || decl.decorators?.length) return undefined;
+    const imports = context.getImportMappings(file, 'python');
+    return importsBoundTo(imports, name).length === 0 ? decl : undefined;
+  });
+}
+
+/** Strip a compound header, skipping colons in brackets such as a slice. */
+function pythonExplicitSuiteBody(statement: string): string {
+  if (!/^(?:if|elif|else|while|try|except|finally|match|case|class|(?:async\s+)?(?:def|for|with))(?:$|[^\p{ID_Continue}])/u.test(statement)) {
+    return statement;
+  }
+  const colon = pythonExplicitTopLevelColon(statement);
+  return colon < 0 ? statement : statement.slice(colon + 1);
+}
+
+function pythonExplicitTopLevelColon(text: string): number {
+  let depth = 0;
+  let lambdas = 0;
+  for (const token of text.matchAll(PYTHON_EXPLICIT_TOKENS)) {
+    const [word] = token;
+    if (word === '(' || word === '[' || word === '{') depth++;
+    else if (word === ')' || word === ']' || word === '}') depth--;
+    else if (depth === 0 && word === 'lambda') lambdas++;
+    else if (depth === 0 && word === ':') {
+      if (lambdas === 0) return token.index!;
+      lambdas--;
+    }
+  }
+  return -1;
+}
+
+const PYTHON_EXPLICIT_TOKENS = /[\p{ID_Start}_]\p{ID_Continue}*|:=|[()[\]{}:]/gu;
+const PYTHON_EXPLICIT_EXPRESSION_BINDER = /(?:^|[^\p{ID_Continue}])(?:lambda|for)(?:$|[^\p{ID_Continue}])/u;
+const PYTHON_EXPLICIT_IDENTIFIER = /[\p{ID_Start}_]\p{ID_Continue}*/gu;
+const PYTHON_EXPLICIT_DEFINITION = /^(?:async\s+)?(def|class)\s+([\p{ID_Start}_]\p{ID_Continue}*)\s*/u;
+
+function pythonExplicitAddNames(text: string, names: Set<string>): void {
+  for (const word of text.matchAll(PYTHON_EXPLICIT_IDENTIFIER)) names.add(word[0].normalize('NFKC'));
+}
+
+/** Candidate binders in a logical statement's lambdas and for clauses. */
+function pythonExplicitExpressionBindings(text: string): Set<string> {
+  const names = new Set<string>();
+  const brackets = [{ lambdas: 0, loop: false }];
+  let open = 0;
+  for (const [token] of text.matchAll(PYTHON_EXPLICIT_TOKENS)) {
+    const bracket = brackets[brackets.length - 1]!;
+    if (token === '(' || token === '[' || token === '{') {
+      brackets.push({ lambdas: 0, loop: false });
+    } else if (token === ')' || token === ']' || token === '}') {
+      if (brackets.length === 1) continue;
+      brackets.pop();
+      open -= bracket.lambdas + Number(bracket.loop);
+    } else if (token === 'lambda') {
+      bracket.lambdas++;
+      open++;
+    } else if (token === ':' && bracket.lambdas > 0) {
+      bracket.lambdas--;
+      open--;
+    } else if (token === 'for' && !bracket.loop) {
+      bracket.loop = true;
+      open++;
+    } else if (token === 'in' && bracket.loop) {
+      bracket.loop = false;
+      open--;
+    } else if (open > 0 && token !== ':' && token !== ':=') {
+      names.add(token.normalize('NFKC'));
+    }
+  }
+  return names;
+}
+
+/** Parameter and type parameter names at the head of a def or class. */
+function pythonExplicitDefinitionParameters(text: string, open: number, kind: string): Set<string> | undefined {
+  const names = new Set<string>();
+  const addParameters = (start: number, end: number): void => {
+    for (const part of pythonTopLevelParts(text.slice(start + 1, end))) {
+      const name = /^\s*\*{0,2}\s*([\p{ID_Start}_]\p{ID_Continue}*)/u.exec(part)?.[1];
+      if (name) names.add(name.normalize('NFKC'));
+    }
+  };
+  if (text[open] === '[') {
+    const end = pythonClosingParen(text, open);
+    if (end === text.length) return undefined;
+    addParameters(open, end);
+    open = end + 1;
+    while (/\s/.test(text[open] ?? '')) open++;
+  }
+  if (kind === 'def') {
+    if (text[open] !== '(') return undefined;
+    const end = pythonClosingParen(text, open);
+    if (end === text.length) return undefined;
+    addParameters(open, end);
+  }
+  return names;
+}
+
+/** Remove escaped-newline string literals before joining logical statements. */
+function pythonExplicitContinuedStringLines(lines: string[]): string[] {
+  let continuation = '';
+  return lines.map(raw => {
+    let quote = continuation;
+    let fromPreviousLine = continuation !== '';
+    let start = 0;
+    let text = raw;
+    continuation = '';
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (!quote) {
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          start = i;
+        }
+      } else if (ch === '\\') {
+        if (i + 1 === raw.length) {
+          continuation = quote;
+          // Keep the continuation marker, even though it came from the
+          // string. The next physical line still belongs to this statement.
+          return text.slice(0, start) + ' '.repeat(i - start) + '\\';
+        }
+        i++;
+      } else if (ch === quote) {
+        if (fromPreviousLine) text = ' '.repeat(i + 1) + raw.slice(i + 1);
+        fromPreviousLine = false;
+        quote = '';
+      }
+    }
+    return text;
+  });
+}
+
+interface PythonTypeParameterRange {
+  start: number;
+  end: number;
+}
+
+/** Sorted ranges, with prefix maxima so a nested class cannot hide an outer range. */
+function pythonExplicitClassTypeParameters(
+  file: string, definitions: Map<number, Set<string>>, context: ResolutionContext,
+): Map<string, PythonTypeParameterRange[]> {
+  const byName = new Map<string, PythonTypeParameterRange[]>();
+  if (!definitions.size) return byName;
+  const classes = context.getNodesInFile(file).filter(node => node.kind === 'class' && definitions.has(node.startLine))
+    .sort((a, b) => a.startLine - b.startLine);
+  for (const cls of classes) {
+    for (const name of definitions.get(cls.startLine)!) {
+      let ranges = byName.get(name);
+      if (!ranges) { ranges = []; byName.set(name, ranges); }
+      const previousEnd = ranges[ranges.length - 1]?.end ?? 0;
+      ranges.push({ start: cls.startLine, end: Math.max(previousEnd, cls.endLine) });
+    }
+  }
+  return byName;
+}
+
+function pythonExplicitClassParameterInScope(ranges: PythonTypeParameterRange[] | undefined, line: number): boolean {
+  if (!ranges) return false;
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (ranges[middle]!.start <= line) low = middle + 1;
+    else high = middle;
+  }
+  return low > 0 && ranges[low - 1]!.end >= line;
+}
+
+interface PythonExplicitBindings {
+  wildcard: boolean;
+  names: Set<string>;
+  scopedFromImports: Set<string>;
+  simpleFromImportLines: Set<number>;
+  functionAssignments: Set<string>;
+  decoratedDefinitions: Set<number>;
+  definitions: Map<number, Set<string>>;
+  locals: Map<number, Set<string>>;
+  expressions: Map<number, Set<string>>;
+  classTypeParameters: Map<string, PythonTypeParameterRange[]>;
+  formattedBinders: boolean;
+}
+
+const PYTHON_EXPLICIT_SIMPLE_FROM_IMPORT = /^from[ \t]+([\w.]+)[ \t]+import(?=[ \t]|\()([\w\s(),]+)$/;
+
+/** The statement scan and AST import index must recognize the same complete list. */
+function pythonExplicitFromImport(statement: string): { source: string; items: RegExpExecArray[] } | undefined {
+  const match = PYTHON_EXPLICIT_SIMPLE_FROM_IMPORT.exec(statement);
+  if (!match) return undefined;
+  let list = match[2]!.trim();
+  if (list.startsWith('(')) {
+    if (!list.endsWith(')')) return undefined;
+    list = list.slice(1, -1).trimEnd().replace(/,$/, '');
+  }
+  const items: RegExpExecArray[] = [];
+  for (const part of list.split(',')) {
+    const item = PYTHON_FROM_IMPORT_ITEM.exec(part.trim());
+    if (!item) return undefined;
+    items.push(item);
+  }
+  return { source: match[1]!, items };
+}
+
+/** Conservative binding evidence for the explicit-parent path, indexed once per file. */
+function pythonExplicitBindingWrites(file: string, context: ResolutionContext): PythonExplicitBindings {
+  return pythonNameScan(context, `explicitbindingwrites\0${file}`, () => {
+    const source = context.readFile(file) ?? '';
+    const hasContinuedLine = /\\\r?\n/.test(source);
+    const memberLines = source.includes('\\\r\n')
+      ? stripCommentsForRegex(source.replace(/\r\n/g, '\n'), 'python').split('\n')
+      : pythonMemberLines(file, context);
+    const lines = hasContinuedLine ? pythonExplicitContinuedStringLines(memberLines) : memberLines;
+    const starts = hasContinuedLine ? pythonStatementStartsOf(lines) : pythonStatementStarts(file, context);
+    const { functions, innermost, parent } = pythonFunctionIndex(file, context);
+    const classDefinitions = new Map<number, Set<string>>();
+    const result: PythonExplicitBindings = {
+      wildcard: false, names: new Set(), scopedFromImports: new Set(), simpleFromImportLines: new Set(),
+      functionAssignments: new Set(), decoratedDefinitions: new Set(),
+      definitions: new Map(), locals: new Map(), expressions: new Map(),
+      classTypeParameters: new Map(),
+      formattedBinders: /\b(?:fr?|rf)["']/i.test(source) && PYTHON_EXPLICIT_EXPRESSION_BINDER.test(source),
+    };
+    const addLocal = (scope: number, name: string): void => {
+      if (scope < 0) return;
+      let names = result.locals.get(scope);
+      if (!names) { names = new Set(); result.locals.set(scope, names); }
+      names.add(name);
+    };
+    // A walrus can run inside a formatted string that the statement scan blanks.
+    // Keep both spellings since a comment can split a target from its operator
+    // and a literal # can precede a formatted field.
+    if (source.includes(':=')) {
+      const candidates = source.includes('#') ? [source, source.replace(/#[^\r\n]*/g, '')] : [source];
+      for (const text of candidates) {
+        const assignment = /(?:^|[^\p{ID_Continue}])([\p{ID_Start}_]\p{ID_Continue}*)(?:[ \t\f]|\\?\r?\n)*:=/gu;
+        for (let write; (write = assignment.exec(text));) {
+          result.names.add(write[1]!.normalize('NFKC'));
+          // The equals sign can be the next match's left boundary.
+          assignment.lastIndex--;
+        }
+      }
+    }
+    let previousDecorator = false;
+    for (let start = 0, end = 0; start < lines.length; start = end) {
+      end = start + 1;
+      while (end < lines.length && !starts[end]) end++;
+      const line = lines.slice(start, end).map(raw => pythonBlankStrings(raw).replace(/\\[ \t\f]*$/, '')).join(' ');
+      if (PYTHON_EXPLICIT_EXPRESSION_BINDER.test(line)) {
+        const names = pythonExplicitExpressionBindings(line);
+        if (names.size) for (let row = start; row < end; row++) result.expressions.set(row, names);
+      }
+
+      const scope = innermost[start + 1] ?? -1;
+      const head = line.trimStart();
+      const definition = PYTHON_EXPLICIT_DEFINITION.exec(head);
+      if (head) {
+        if (definition && previousDecorator) result.decoratedDefinitions.add(start + 1);
+        previousDecorator = head.startsWith('@');
+      }
+      if (definition) {
+        const [prefix, kind, spelling] = definition;
+        const params = pythonExplicitDefinitionParameters(head, prefix.length, kind!);
+        if (params) {
+          result.definitions.set(start + 1, params);
+          if (kind === 'class' && params.size) classDefinitions.set(start + 1, params);
+        }
+        const name = spelling!.normalize('NFKC');
+        const owner = functions[scope]?.startLine === start + 1 ? parent[scope]! : scope;
+        addLocal(owner, name);
+        // The class and import lookups compare raw spellings. A different
+        // spelling with the same normalized name makes that evidence ambiguous.
+        if (name !== spelling) result.names.add(name);
+      }
+
+      // Import mappings cover ordinary module-level from-imports, but can omit
+      // imports in one-line suites or after semicolons.
+      if (/(?:^|[^\p{ID_Continue}])import(?:$|[^\p{ID_Continue}])/u.test(line) && !PYTHON_EXPLICIT_SIMPLE_FROM_IMPORT.test(line)) {
+        if (line.includes('*')) { result.wildcard = true; return result; }
+        // The import nodes can distinguish these statements by their owner.
+        // The existing receiver and parent checks still treat them as writes.
+        const suite = definition?.[1] === 'class' ? pythonExplicitSuiteBody(head).trim() : head.trimEnd();
+        if (pythonExplicitFromImport(suite)) {
+          result.simpleFromImportLines.add(start + 1);
+          pythonExplicitAddNames(suite, result.scopedFromImports);
+        } else {
+          pythonExplicitAddNames(line, result.names);
+        }
+        continue;
+      }
+      for (const part of line.split(';')) {
+        const statement = part.trim();
+        const suite = pythonExplicitSuiteBody(statement).trimStart();
+        const annotation = /^([\p{ID_Start}_]\p{ID_Continue}*)\s*:(?:$|[^=])/u.exec(suite);
+        if (annotation) addLocal(scope, annotation[1]!.normalize('NFKC'));
+        if (suite.includes('=') && !/^(?:return|raise|assert|yield)(?:$|[^\p{ID_Continue}])/u.test(suite)) {
+          for (const target of pythonAssignment(suite)?.targets ?? []) {
+            // A bare lambda on the right can itself have an equals sign.
+            if (/^\s*lambda(?:$|[^\p{ID_Continue}])/u.test(target)) break;
+            const colon = pythonExplicitTopLevelColon(target);
+            const lhs = (colon < 0 ? target : target.slice(0, colon)).trim();
+            const isFunctionLocal = scope >= 0 && /^[\p{ID_Start}_]\p{ID_Continue}*$/u.test(lhs);
+            pythonExplicitAddNames(lhs, isFunctionLocal ? result.functionAssignments : result.names);
+          }
+        }
+        const binder = /^(?:(?:async\s+)?(?:for|with)|case|except|del|global|nonlocal)(?:$|[^\p{ID_Continue}])/u;
+        if (binder.test(statement)) pythonExplicitAddNames(statement, result.names);
+        if (suite !== statement && binder.test(suite)) pythonExplicitAddNames(suite, result.names);
+      }
+    }
+    result.classTypeParameters = pythonExplicitClassTypeParameters(file, classDefinitions, context);
+    return result;
+  });
+}
+
+/** Whether any enclosing function or expression could bind the receiver. */
+function pythonExplicitReceiverMayBeLocal(name: string, ref: UnresolvedRef, scope: number, context: ResolutionContext): boolean {
+  const bindings = pythonExplicitBindingWrites(ref.filePath, context);
+  const { functions, parent } = pythonFunctionIndex(ref.filePath, context);
+  for (let i = scope; i >= 0; i = parent[i]!) {
+    const params = bindings.definitions.get(functions[i]!.startLine);
+    if (!params || params.has(name) || bindings.locals.get(i)?.has(name)) return true;
+  }
+  return pythonExplicitClassParameterInScope(bindings.classTypeParameters.get(name), ref.line) ||
+    (bindings.expressions.get(ref.line - 1)?.has(name) ?? false);
+}
+
+function pythonExplicitNameMayBeRebound(name: string, file: string, context: ResolutionContext): boolean {
+  const writes = pythonExplicitBindingWrites(file, context);
+  return writes.wildcard || writes.names.has(name) || writes.scopedFromImports.has(name) || writes.functionAssignments.has(name);
+}
+
+function pythonExplicitMemberMayBeRebound(cls: Node, name: string, context: ResolutionContext, directImport = false): boolean {
+  const writes = pythonExplicitBindingWrites(cls.filePath, context);
+  if (directImport ? (writes.wildcard || writes.names.has(name)) : pythonExplicitNameMayBeRebound(name, cls.filePath, context)) return true;
+  const members = pythonNameScan(context, `explicitnonmethods\0${cls.filePath}\0${name}\0${directImport}`, () => {
+    const qualifiedNames = new Set<string>();
+    for (const node of nodesNamed(context, cls.filePath, name)) {
+      if (node.kind !== 'method' && (!directImport || node.kind !== 'import')) qualifiedNames.add(node.qualifiedName);
+    }
+    return qualifiedNames;
+  });
+  return members.has(`${cls.qualifiedName}::${name}`);
+}
+
+/** Earliest line ending each module-level from-import, by source and binding. */
+function pythonExplicitImportDates(file: string, context: ResolutionContext): Map<string, number> {
+  return pythonNameScan(context, `explicitimportdates\0${file}`, () => {
+    const earliest = new Map<string, number>();
+    for (const node of context.getNodesInFile(file)) {
+      if (node.kind !== 'import' || node.startColumn !== 0) continue;
+      const from = PYTHON_FROM_IMPORT.exec(node.signature ?? '');
+      if (!from || from[1] !== node.name) continue;
+      const bound = new Set<string>();
+      for (const part of from[2]!.replace(/[()]/g, ' ').split(',')) {
+        const named = PYTHON_FROM_IMPORT_ITEM.exec(part.trim());
+        if (!named) continue;
+        const exported = named[1]!;
+        const local = named[2] ?? exported;
+        // pythonImportBinds answers with the first specifier binding a name.
+        if (bound.has(local)) continue;
+        bound.add(local);
+        const key = `${node.name}\0${local}\0${exported}`;
+        const previous = earliest.get(key);
+        if (previous === undefined || node.endLine < previous) earliest.set(key, node.endLine);
+      }
+    }
+    return earliest;
+  });
+}
+
+/** The one class a module-level from-import directly binds as this class's sole base. */
+function pythonExplicitBase(cls: Node, context: ResolutionContext): { file: string; parent?: Node } | undefined {
+  return pythonNameScan(context, `explicitbase\0${cls.id}`, () => {
+    const base = /^\s*([A-Za-z_]\w*)\s*,?\s*$/.exec(pythonBaseList(cls, context) ?? '')?.[1];
+    if (!base || base === 'object') return undefined;
+    const params = pythonExplicitBindingWrites(cls.filePath, context).definitions.get(cls.startLine);
+    if (!params || params.has(base)) return undefined;
+    const imports = context.getImportMappings(cls.filePath, 'python');
+    const bindings = importsBoundTo(imports, base);
+    const binding = bindings[0];
+    if (bindings.length !== 1 || !binding || binding.isNamespace) return undefined;
+    const local = pythonNameScan(context, `explicitbasebinding\0${cls.filePath}\0${base}`, () =>
+      nodesNamed(context, cls.filePath, base).some((n) => n.qualifiedName === base && n.kind !== 'import'));
+    if (local) return undefined;
+    const imported = pythonExplicitImportDates(cls.filePath, context).get(`${binding.source}\0${base}\0${binding.exportedName}`);
+    if (imported === undefined || imported >= cls.startLine) return undefined;
+    if (pythonExplicitNameMayBeRebound(base, cls.filePath, context)) return undefined;
+    const file = context.resolveModuleFile?.(binding.source, cls.filePath, 'python');
+    if (!file) return undefined;
+    const parent = pythonTopLevelClass(binding.exportedName, file, context);
+    return { file, parent: parent && !pythonExplicitNameMayBeRebound(parent.name, file, context) ? parent : undefined };
+  });
+}
+
+/** Indent of the first statement in a class's suite, read once per class. */
+function pythonExplicitClassIndent(cls: Node, context: ResolutionContext): number | undefined {
+  return pythonNameScan(context, 'explicitclassindent\0' + cls.id, () => {
+    const lines = pythonMemberLines(cls.filePath, context);
+    const starts = pythonStatementStarts(cls.filePath, context);
+    for (let i = cls.startLine; i < cls.endLine; i++) {
+      if (!starts[i]) continue;
+      const line = lines[i] ?? '';
+      if (line.trim()) return line.length - line.trimStart().length;
+    }
+    return undefined;
+  });
+}
+
+interface PythonClassMemberImport {
+  node: Node;
+  exportedName: string;
+}
+
+/** Index from-imports by their declaring class and local name. A duplicate is uncertain. */
+function pythonClassMemberImports(file: string, context: ResolutionContext): Map<string, PythonClassMemberImport | null> {
+  return pythonNameScan(context, `classmemberimports\0${file}`, () => {
+    const imports = new Map<string, PythonClassMemberImport | null>();
+    for (const node of context.getNodesInFile(file)) {
+      if (node.kind !== 'import') continue;
+      const separator = node.qualifiedName.indexOf('::');
+      if (separator < 0 || node.qualifiedName.slice(separator + 2) !== node.name) continue;
+      const signature = node.signature ?? '';
+      const statement = signature.includes('#') ? stripCommentsForRegex(signature, 'python') : signature;
+      const from = pythonExplicitFromImport(statement.replace(/\\[ \t\f]*\r?\n/g, ' '));
+      if (!from || from.source !== node.name) continue;
+      const owner = node.qualifiedName.slice(0, separator);
+      for (const item of from.items) {
+        const exportedName = item[1]!;
+        const key = `${owner}::${item[2] ?? exportedName}`;
+        imports.set(key, imports.has(key) ? null : { node, exportedName });
+      }
+    }
+    return imports;
+  });
+}
+
+/** A direct member import, with its module retained as a dependency even on a miss. */
+function pythonExplicitClassMemberImport(cls: Node, name: string, context: ResolutionContext): { file?: string; target?: Node; missingSource?: string } | undefined {
+  return pythonNameScan(context, `explicitclassmemberimport\0${cls.id}\0${name}`, () => {
+    // Reuse the statement scan to avoid reading every indexed node in files
+    // with no candidate import for this member.
+    const writes = pythonExplicitBindingWrites(cls.filePath, context);
+    if (!writes.scopedFromImports.has(name) || writes.decoratedDefinitions.has(cls.startLine)) return undefined;
+    const binding = pythonClassMemberImports(cls.filePath, context).get(`${cls.qualifiedName}::${name}`);
+    if (!binding || !writes.simpleFromImportLines.has(binding.node.startLine) || pythonExplicitMemberMayBeRebound(cls, name, context, true)) return undefined;
+    const { node, exportedName } = binding;
+    const inlineLine = node.startLine === cls.startLine ? cls.startLine : undefined;
+    if (inlineLine !== undefined) {
+      const header = pythonMemberLines(cls.filePath, context)[cls.startLine - 1] ?? '';
+      if (pythonExplicitSuiteBody(header).trim() !== node.signature) return undefined;
+    } else if (node.startColumn !== pythonExplicitClassIndent(cls, context)) return undefined;
+
+    const file = context.resolveModuleFile?.(node.name, cls.filePath, 'python');
+    if (!file) return { missingSource: node.name };
+    if (file === cls.filePath) return undefined;
+    const target = pythonNameScan(context, `explicitimportedfunction\0${file}\0${exportedName}`, () => {
+      const declarations = nodesNamed(context, file, exportedName)
+        .filter(candidate => candidate.qualifiedName === exportedName && candidate.kind !== 'import');
+      const declaration = declarations[0];
+      if (declarations.length !== 1 || declaration?.language !== 'python' || declaration.kind !== 'function' ||
+        declaration.startColumn !== 0 || declaration.decorators?.length ||
+        pythonExplicitBindingWrites(file, context).decoratedDefinitions.has(declaration.startLine) ||
+        pythonExplicitNameMayBeRebound(exportedName, file, context) ||
+        importsBoundTo(context.getImportMappings(file, 'python'), exportedName).length) return undefined;
+      return declaration;
+    });
+    return { file, target };
+  });
+}
+
+/** Definitions of one name, indexed by full and innermost owner within the file. */
+function pythonExplicitMethodGroups(file: string, name: string, context: ResolutionContext): {
+  exact: Map<string, Node[]>;
+  innermostOwners: Set<string>;
+} {
+  return pythonNameScan(context, 'explicitmethods\0' + file + '\0' + name, () => {
+    const exact = new Map<string, Node[]>();
+    const innermostOwners = new Set<string>();
+    for (const method of fileMethodsNamed(file, name, context)) {
+      const qualifiedName = method.qualifiedName;
+      const group = exact.get(qualifiedName);
+      if (group) group.push(method);
+      else exact.set(qualifiedName, [method]);
+      const parts = qualifiedName.split('::');
+      if (parts.length > 1) innermostOwners.add(parts.slice(-2).join('::'));
+    }
+    return { exact, innermostOwners };
+  });
+}
+
+/** One direct definition, an overload implementation, or null for an uncertain declaration. */
+function pythonExplicitMethod(cls: Node, name: string, context: ResolutionContext): Node | null | undefined {
+  return pythonNameScan(context, 'explicitmethod\0' + cls.id + '\0' + name, () => {
+    const methods = pythonExplicitMethodGroups(cls.filePath, name, context).exact.get(`${cls.qualifiedName}::${name}`);
+    if (!methods) return undefined;
+    const indent = pythonExplicitClassIndent(cls, context);
+    let first = methods[0]!;
+    let last = first;
+    for (const method of methods) {
+      if (method.startColumn !== indent) return null;
+      if (method.startLine < first.startLine) first = method;
+      if (method.startLine > last.startLine) last = method;
+    }
+    // An exact group can keep its sole definition or reach its last
+    // definition through the preceding overload stubs.
+    const implementation = pythonOverloadImplementationInScope(first, methods, context);
+    return implementation === last.id ? last : null;
+  });
+}
+
+/** First possible formatted opener in each scope. */
+function pythonExplicitFormattedOpeners(file: string, context: ResolutionContext): Map<number, number> {
+  return pythonNameScan(context, `explicitformattedopeners\0${file}`, () => {
+    const firstByScope = new Map<number, number>();
+    const { innermost } = pythonFunctionIndex(file, context);
+    const lines = pythonMemberLines(file, context);
+    // Python 3.12 allows the opening delimiter to recur in a field before
+    // it continues on another line. Leave later calls in this scope to the
+    // existing dispatcher instead of guessing where a field ends.
+    const opener = /\b(?:fr?|rf)["']/i;
+    for (let i = 0; i < lines.length; i++) {
+      const line = i + 1;
+      const scope = innermost[line] ?? -1;
+      if (!firstByScope.has(scope) && opener.test(lines[i]!)) firstByScope.set(scope, line);
+    }
+    return firstByScope;
+  });
+}
+
+/** A formatted expression can contain bindings hidden from the regular statement reader. */
+function pythonExplicitCallInCode(ref: UnresolvedRef, receiver: string, scope: number, context: ResolutionContext): boolean {
+  const opener = pythonExplicitFormattedOpeners(ref.filePath, context).get(scope);
+  if (opener !== undefined && opener < ref.line) return false;
+  const code = pythonNameScan(context, `explicitcallcode\0${ref.filePath}\0${ref.line}`, () => {
+    const line = pythonMemberLines(ref.filePath, context)[ref.line - 1] ?? '';
+    // Reused quotes in a formatted field can defeat ordinary string blanking.
+    if (/\b(?:fr?|rf)["']/i.test(line) && PYTHON_EXPLICIT_EXPRESSION_BINDER.test(line)) return '';
+    return pythonBlankStrings(line);
+  });
+  return code.startsWith(receiver, ref.column);
+}
+
+interface PythonClassCallFallback {
+  typeFrom: string[];
+  missingClassImport?: string;
+}
+
+/** A class-name call through explicitly bound bases, or dependencies to keep on its fallback edge. */
+function matchPythonExplicitParentCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | PythonClassCallFallback | null | undefined {
+  const call = /^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/.exec(ref.referenceName);
+  if (!call) return undefined;
+  const receiver = call[1]!;
+  const name = call[2]!;
+  const cls = pythonTopLevelClass(receiver, ref.filePath, context);
+  if (!cls || cls.startLine >= ref.line) return undefined;
+  const base = pythonExplicitBase(cls, context);
+  if (!base) return undefined;
+  // findOwnMethod also recognizes a nested owner with the same final name.
+  if (pythonExplicitMethodGroups(cls.filePath, name, context).innermostOwners.has(`${cls.name}::${name}`)) return undefined;
+  const memberImport = pythonExplicitClassMemberImport(cls, name, context);
+  let parent = base.parent;
+  if (!parent && !memberImport) return undefined;
+  // The line index already holds the caller when the reference belongs to its
+  // innermost function or method. Other source nodes still need the ID lookup.
+  const { functions, innermost } = pythonFunctionIndex(ref.filePath, context);
+  const scopeIndex = innermost[ref.line] ?? -1;
+  const scope = functions[scopeIndex];
+  const inScope = scope?.id === ref.fromNodeId;
+  if (!inScope && context.getNodeById?.(ref.fromNodeId)?.kind === 'class') return undefined;
+  const writes = pythonExplicitBindingWrites(cls.filePath, context);
+  if (pythonExplicitNameMayBeRebound(receiver, cls.filePath, context) ||
+    pythonExplicitReceiverMayBeLocal(receiver, ref, scopeIndex, context) ||
+    (writes.formattedBinders && !pythonExplicitCallInCode(ref, receiver, scopeIndex, context))) return undefined;
+
+  if (parent && memberImport?.target) {
+    return withTypeFrom({ original: ref, targetNodeId: memberImport.target.id, confidence: 0.85, resolvedBy: 'qualified-name' },
+      [memberImport.target.filePath, base.file]);
+  }
+  if (memberImport) {
+    const typeFrom = memberImport.file ? [base.file, memberImport.file] : [base.file];
+    return { typeFrom, missingClassImport: memberImport.missingSource };
+  }
+  if (pythonExplicitMemberMayBeRebound(cls, name, context)) return undefined;
+
+  const seen = new Set([cls.id]);
+  const typeFrom: string[] = [];
+  for (let depth = 0; parent && depth < INHERITED_METHOD_DEPTH && !seen.has(parent.id); depth++) {
+    seen.add(parent.id);
+    if (parent.filePath !== ref.filePath) typeFrom.push(parent.filePath);
+    if (pythonExplicitMemberMayBeRebound(parent, name, context)) break;
+    const method = pythonExplicitMethod(parent, name, context);
+    if (method === null) break;
+    if (method) return withTypeFrom({ original: ref, targetNodeId: method.id, confidence: 0.85, resolvedBy: 'qualified-name' }, typeFrom);
+    const header = pythonMemberLines(parent.filePath, context)[parent.startLine - 1] ?? '';
+    // A plain root class completes the walk. A missing method here must not be guessed on a namesake.
+    if (/^class\s+\w+\s*(?:\(\s*\))?\s*:/.test(header)) return null;
+    parent = pythonExplicitBase(parent, context)?.parent;
+  }
+  return typeFrom.length ? { typeFrom } : undefined;
+}
+
+/** Whether a failed two-part call now resolves using one of the files changed by a sync. */
+export function pythonExplicitParentCallUsesFiles(ref: UnresolvedRef, files: ReadonlySet<string>, context: ResolutionContext): boolean {
+  const match = matchPythonExplicitParentCall(ref, context);
+  const typeFrom = match && 'targetNodeId' in match ? match.metadata?.typeFrom : undefined;
+  return Array.isArray(typeFrom) && typeFrom.some(file => typeof file === 'string' && files.has(file));
+}
+
 function pythonBases(cls: Node, ref: UnresolvedRef, context: ResolutionContext): Node[] {
   let bases = pythonBaseList(cls, context);
   // A parameterized base, `Base[str]` or `Pair[str, Dict[str, int]]`, names its class before the brackets.
@@ -701,10 +1313,16 @@ function pythonStatementStarts(filePath: string, context: ResolutionContext): bo
   if (!files) { files = new Map(); PYTHON_STATEMENT_STARTS.set(context, files); }
   let starts = files.get(filePath);
   if (starts) return starts;
-  starts = [];
+  starts = pythonStatementStartsOf(pythonMemberLines(filePath, context));
+  files.set(filePath, starts);
+  return starts;
+}
+
+function pythonStatementStartsOf(lines: string[]): boolean[] {
+  const starts: boolean[] = [];
   let depth = 0;
   let continued = false;
-  for (const line of pythonMemberLines(filePath, context)) {
+  for (const line of lines) {
     starts.push(depth === 0 && !continued);
     let quote = '';
     for (let i = 0; i < line.length; i++) {
@@ -716,7 +1334,6 @@ function pythonStatementStarts(filePath: string, context: ResolutionContext): bo
     }
     continued = /\\\s*$/.test(line);
   }
-  files.set(filePath, starts);
   return starts;
 }
 
@@ -1227,6 +1844,9 @@ function pythonDeclaresGlobal(statement: string, name: string): boolean {
   return !!m && m[1]!.split(',').some((n) => n.trim() === name);
 }
 
+const PYTHON_FROM_IMPORT = /^from\s+(\.*[\w.]*)\s+import\s+([\s\S]+)$/;
+const PYTHON_FROM_IMPORT_ITEM = /^(\w+)(?:\s+as\s+(\w+))?$/;
+
 /**
  * What an import statement binds `name` to: the module of `import a.b as
  * name`, or the top-level `name` of `import name` / `import name.sub`; the
@@ -1244,10 +1864,10 @@ function pythonImportBinds(statement: string, name: string): Exclude<PythonRecei
     }
     return null;
   }
-  const from = /^from\s+(\.*[\w.]*)\s+import\s+([\s\S]+)$/.exec(statement);
+  const from = PYTHON_FROM_IMPORT.exec(statement);
   if (!from) return undefined;
   for (const part of from[2]!.replace(/[()]/g, ' ').split(',')) {
-    const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
+    const m = PYTHON_FROM_IMPORT_ITEM.exec(part.trim());
     if (m && (m[2] ?? m[1]) === name) return { source: from[1]!, exportedName: m[1]! };
   }
   return null;
@@ -39894,17 +40514,24 @@ function matchReferenceInner(
     return nmTimed('storeAccessorChain', ref, () => matchStoreAccessorChain(ref, context));
   }
 
-  // 2. Method call pattern
+  let classFallback: PythonClassCallFallback | undefined;
+  if (ref.language === 'python' && ref.referenceKind === 'calls') {
+    const explicitParent = matchPythonExplicitParentCall(ref, context);
+    if (explicitParent && 'typeFrom' in explicitParent) classFallback = explicitParent;
+    else if (explicitParent !== undefined) return explicitParent;
+  }
+
+  // Try the method pattern before exact and fuzzy names.
   result = nmTimed('methodCall', ref, () => matchMethodCall(ref, context));
-  if (result) return result;
-
-  // 3. Exact name match
-  result = nmTimed('exactName', ref, () => matchByExactName(ref, context));
-  if (result) return result;
-
-  // 4. Fuzzy match (lowest confidence)
-  result = nmTimed('fuzzy', ref, () => matchFuzzy(ref, context));
-  if (result) return result;
+  result ??= nmTimed('exactName', ref, () => matchByExactName(ref, context));
+  result ??= nmTimed('fuzzy', ref, () => matchFuzzy(ref, context));
+  if (result) {
+    if (!classFallback) return result;
+    const { typeFrom, missingClassImport } = classFallback;
+    const existing = result.metadata?.typeFrom;
+    if (missingClassImport) result = { ...result, metadata: { ...result.metadata, missingClassImport } };
+    return withTypeFrom(result, Array.isArray(existing) ? [...existing, ...typeFrom] : typeFrom);
+  }
 
   // 5. A C / C++ name qualified by a namespace the project opens with a macro
   // (`fmt::format` — `FMT_BEGIN_NAMESPACE`), which the index cannot see.

@@ -546,7 +546,7 @@ export class FileLock {
   private lockPath: string;
   private held = false;
 
-  constructor(lockPath: string) {
+  constructor(lockPath: string, private readonly ownerTag?: string) {
     this.lockPath = lockPath;
   }
 
@@ -617,12 +617,12 @@ export class FileLock {
    * EMPTY_LOCK_GRACE_MS). False when the lock already exists.
    */
   private create(): boolean {
-    const pid = String(process.pid);
+    const record = this.ownerRecord();
     const tmp = `${this.lockPath}.${process.pid}.${threadId}.tmp`;
-    const linked = linkLockFile(this.lockPath, tmp, pid);
+    const linked = linkLockFile(this.lockPath, tmp, record);
     if (linked !== undefined) return linked;
     try {
-      fs.writeFileSync(this.lockPath, pid, { flag: 'wx' });
+      fs.writeFileSync(this.lockPath, record, { flag: 'wx' });
       return true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
@@ -649,9 +649,9 @@ export class FileLock {
       return age < EMPTY_LOCK_GRACE_MS ? { state: 'held' } : { state: 'stale' };
     }
     const pid = parseInt(content, 10);
-    // Malformed: no process owns it.
-    if (!(pid > 0)) return { state: 'stale' };
-    return this.isProcessAlive(pid) ? { state: 'held', pid } : { state: 'stale' };
+    // A process ID must fit the signed 32-bit range accepted by process.kill.
+    if (!(pid > 0 && pid <= 2_147_483_647)) return { state: 'stale' };
+    return this.mayBeAlive(pid) ? { state: 'held', pid } : { state: 'stale' };
   }
 
   /**
@@ -664,6 +664,32 @@ export class FileLock {
       return parseInt(content, 10) === process.pid;
     });
     this.held = false;
+  }
+
+  private ownerRecord(): string {
+    return this.ownerTag === undefined ? String(process.pid) : `${process.pid}:${this.ownerTag}`;
+  }
+
+  /** Clean up an exact tagged guard, including one left by a refused unlink. */
+  releaseTaggedGuard(): boolean {
+    if (this.ownerTag === undefined) return false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (readRegularFileSync(this.lockPath, 'utf8', 4096).trim() === this.ownerRecord()) {
+          fs.unlinkSync(this.lockPath);
+        }
+        this.held = false;
+        return true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          this.held = false;
+          return true;
+        }
+        if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') return false;
+      }
+    }
+    return false;
   }
 
   /**
@@ -690,16 +716,13 @@ export class FileLock {
     }
   }
 
-  /**
-   * Check if a process is still running
-   */
-  private isProcessAlive(pid: number): boolean {
+  private mayBeAlive(pid: number): boolean {
     try {
       process.kill(pid, 0);
       return true;
     } catch (err) {
-      // EPERM: it exists but is not ours to signal (another user's, or elevated on Windows).
-      return (err as NodeJS.ErrnoException).code === 'EPERM';
+      // Only ESRCH confirms the owner is gone. Keep the lock on EPERM or any inconclusive error.
+      return (err as NodeJS.ErrnoException | undefined)?.code !== 'ESRCH';
     }
   }
 }

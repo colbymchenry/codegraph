@@ -1054,7 +1054,7 @@ async function runInit(
       return;
     }
     if (hasSchemalessDb(projectPath)) {
-      clack.log.warn(`Found a codegraph.db without the codegraph schema in ${getCodeGraphDir(projectPath)} (left by an interrupted init?) — rebuilding it.`);
+      clack.log.warn(`Found a codegraph.db without the codegraph schema in ${getCodeGraphDir(projectPath)} (left by an interrupted init?).`);
     }
     const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
     // The folder's .gitignore first, so the lock files below never show in git;
@@ -1462,9 +1462,10 @@ program
         // little changed. It warns and carries on: the git hooks discard this
         // output, so a refusal would quietly stop them after every upgrade.
         const staleIndex = cg.isIndexStale();
+        const denied = result.permissionDeniedPaths;
 
         if (totalChanges === 0 && !result.pendingRefsProcessed) {
-          clack.log.info(staleIndex ? 'No files changed' : 'Already up to date');
+          clack.log.info(staleIndex || denied?.length ? 'No files changed' : 'Already up to date');
         } else if (totalChanges > 0) {
           clack.log.success(`Synced ${formatNumber(totalChanges)} changed files`);
           const details: string[] = [];
@@ -1482,6 +1483,10 @@ program
 
         if (staleIndex) {
           clack.log.warn('This index was built by an older CodeGraph engine, and sync only re-reads changed files. Run "codegraph index" for a full rebuild.');
+        }
+
+        if (denied?.length) {
+          clack.log.warn(`Permission denied for ${samplePaths(denied)}. Sync coverage is incomplete.`);
         }
 
         // Up to date and still not whole: the files left out for their size,

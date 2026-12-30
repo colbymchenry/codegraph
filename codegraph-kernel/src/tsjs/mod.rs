@@ -476,7 +476,7 @@ fn extract_reading(file_path: &str, parsed: &str, source: &str, language: &str, 
     // File node (TreeSitterExtractor.extract): id `file:<path>`, endLine =
     // newline count + 1, isExported explicitly false.
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-    let base_name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
+    let base_name = crate::jspath::basename_utf8(file_path);
     let mut flags = BoolFlags::default();
     flags.set(FLAG_IS_EXPORTED, false);
     let file_id = w.arena.put(&ids::file_node_id(file_path));

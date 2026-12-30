@@ -40,13 +40,8 @@ import {
 } from './types';
 import {
   getMcpServerConfig,
-  jsonDeepEqual,
-  mcpServersForWrite,
-  readJsonFile,
-  readJsonFileForWrite,
-  removeFileUnlessLinked,
-  writeJsonFile,
 } from './shared';
+import { hasCodegraphServer, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 
 function configDir(): string {
   const override = process.env.COPILOT_HOME;
@@ -123,8 +118,7 @@ class CopilotCliTarget implements AgentTarget {
       return { installed: false, alreadyConfigured: false };
     }
     const file = mcpConfigPath();
-    const config = readJsonFile(file);
-    const alreadyConfigured = !!config.mcpServers?.codegraph;
+    const alreadyConfigured = hasCodegraphServer(file, true);
     const installed = cliConfigDirPresent() || copilotOnPath();
     return { installed, alreadyConfigured, configPath: file };
   }
@@ -145,29 +139,7 @@ class CopilotCliTarget implements AgentTarget {
   uninstall(loc: Location): WriteResult {
     if (loc !== 'global') return { files: [] };
 
-    const file = mcpConfigPath();
-    if (!fs.existsSync(file)) {
-      return { files: [{ path: file, action: 'not-found' }] };
-    }
-    const config = readJsonFile(file);
-    if (!config.mcpServers?.codegraph) {
-      return { files: [{ path: file, action: 'not-found' }] };
-    }
-    delete config.mcpServers.codegraph;
-    if (Object.keys(config.mcpServers).length === 0) {
-      delete config.mcpServers;
-    }
-    if (Object.keys(config).length === 0) {
-      // Nothing left but the `{}` we'd write back — delete the file so
-      // uninstall fully reverses a from-scratch install. A leftover
-      // empty file would keep detect() reporting the CLI as installed.
-      // A symbolic link is the user's, so it is kept with `{}` written
-      // through it (#2721).
-      removeFileUnlessLinked(file, '{}\n');
-    } else {
-      writeJsonFile(file, config);
-    }
-    return { files: [{ path: file, action: 'removed' }] };
+    return { files: [removeStrictCodegraphServer(mcpConfigPath(), true)] };
   }
 
   printConfig(loc: Location): string {
@@ -186,17 +158,7 @@ class CopilotCliTarget implements AgentTarget {
 
 function writeMcpEntry(): WriteResult['files'][number] {
   const file = mcpConfigPath();
-  const existing = readJsonFileForWrite(file);
-  const before = existing.mcpServers?.codegraph;
-  const after = buildCopilotMcpConfig();
-
-  if (jsonDeepEqual(before, after)) {
-    return { path: file, action: 'unchanged' };
-  }
-  const existed = fs.existsSync(file);
-  mcpServersForWrite(existing, file).codegraph = after;
-  writeJsonFile(file, existing);
-  return { path: file, action: existed ? 'updated' : 'created' };
+  return upsertStrictCodegraphServer(file, buildCopilotMcpConfig());
 }
 
 export const copilotCliTarget: AgentTarget = new CopilotCliTarget();

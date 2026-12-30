@@ -9,7 +9,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import {
   Language,
   FileRecord,
@@ -28,7 +28,7 @@ import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLangu
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
-import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot } from '../utils';
+import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot, safeJsonParse, lexicalPathWithinRoot } from '../utils';
 import ignore, { Ignore } from 'ignore';
 import { detectFrameworks, getFrameworkResolver } from '../resolution/frameworks';
 import { declaredDependencies } from '../resolution/frameworks/package-deps';
@@ -127,6 +127,7 @@ export interface IndexResult {
 
 /** The languages whose modules pass bindings on with `export … from` (#2978). */
 const RE_EXPORTING_LANGUAGES = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx']);
+const DEFERRED_CALLER_REBINDS = 'deferred_caller_rebinds';
 
 /**
  * Files a resolution answer's receiver type can be read from (`typeFrom`):
@@ -165,6 +166,8 @@ export interface SyncResult {
   addedFilePaths?: string[];
   /** Paths not absorbed because reading or extraction failed; retain for status/retry. */
   failedFilePaths?: string[];
+  /** Project-relative files or directories for which sync encountered access denied. */
+  permissionDeniedPaths?: string[];
   /**
    * Symbol names whose set of definitions this sync CHANGED — names the synced
    * files gained or lost, as the symmetric difference of their `file\0name`
@@ -190,6 +193,8 @@ export interface SyncResult {
   reExportsChangedFilePaths?: string[];
   /** Tracked files this sync found gone and deleted from the index. */
   removedFilePaths?: string[];
+  /** Shopify JSON files whose refs were re-opened after theme ownership changed. */
+  shopifyReopenedFiles?: string[];
   /**
    * The frameworks extraction detected, when this sync had to detect them
    * again because what detection read had changed (#2516). Absent when the
@@ -209,13 +214,14 @@ export function hashContent(content: string): string {
 /**
  * What change detection hashes for a file: its text when it is under the size
  * limit, the size stamp when it is over — an oversize file is never decoded.
- * `null` when the bytes show a `.ts` file is an MPEG transport stream, not
- * TypeScript (#1910): decided from the bytes already read, so it costs no I/O
- * and runs only for a file that is new or changed — never once per `.ts` file
- * at discovery, which on a slow disk is a random read per file per scan.
+ * Returns `null` for directories and MPEG transport streams named `.ts`
+ * (#1910). The stream check uses the bytes already read and runs only for new,
+ * changed or retried files, avoiding a read per `.ts` file at discovery.
  */
-function readSourceOrStamp(fullPath: string): string | null {
-  const { stats, bytes } = readBoundedSourceSync(fullPath);
+function readSourceOrStamp(fullPath: string, initialStats = fs.statSync(fullPath)): string | null {
+  // Git can still name a source file that has been replaced by a directory.
+  if (initialStats.isDirectory()) return null;
+  const { stats, bytes } = readBoundedSourceSync(fullPath, initialStats);
   if (bytes === null) return oversizeStamp(stats.size);
   return isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8');
 }
@@ -777,6 +783,58 @@ function walkRealpath(dir: string): string {
   }
 }
 
+function isPermissionDenied(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'EACCES' || code === 'EPERM';
+}
+
+type DeniedDirectoryFilter = (filePath: string, checkSource: () => boolean) => boolean;
+
+/** Eligibility evidence for paths a scan could not enumerate or resolve. */
+class ScanAccessDenials {
+  private readonly files = new Set<string>();
+  private readonly directories = new Map<string, DeniedDirectoryFilter[]>();
+  gitOmissions?: GitScanOmissions;
+
+  constructor(private readonly reported: Set<string>) {}
+
+  addFile(filePath: string): void {
+    this.files.add(filePath);
+    this.reported.add(filePath);
+  }
+
+  addDirectory(directory: string, allows: DeniedDirectoryFilter): void {
+    const filters = this.directories.get(directory);
+    if (filters) filters.push(allows);
+    else this.directories.set(directory, [allows]);
+    this.reported.add(directory || '.');
+  }
+
+  retains(filePath: string, checkSource: (filePath: string) => boolean): boolean {
+    if (this.files.has(filePath)) return checkSource(filePath);
+    if (this.directories.size === 0 || escapesRoot(filePath) || filePath.split('/').includes('..')) return false;
+    // If both walks encountered a denial, share the direct file check.
+    let isCurrentSource: boolean | undefined;
+    const check = () => isCurrentSource ??= checkSource(filePath);
+    // Only strict descendants of a directory are covered. A file once stored
+    // under the directory's own name was replaced, regardless of its contents.
+    for (let slash = filePath.lastIndexOf('/'); slash > 0; slash = filePath.lastIndexOf('/', slash - 1)) {
+      if (this.directories.get(filePath.slice(0, slash))?.some((allows) => allows(filePath, check))) return true;
+    }
+    return this.directories.get('')?.some((allows) => allows(filePath, check)) ?? false;
+  }
+}
+
+function probeSyncFile(fullPath: string, includeDirectory = false): fs.Stats | 'absent' | 'denied' | 'unknown' {
+  try {
+    const stat = fs.statSync(fullPath, { throwIfNoEntry: false });
+    return stat && (stat.isFile() || (includeDirectory && stat.isDirectory())) ? stat : 'absent';
+  } catch (error) {
+    if (isPermissionDenied(error)) return 'denied';
+    return isMissingPathError(error) ? 'absent' : 'unknown';
+  }
+}
+
 /**
  * Actively discover the source files an `include` whitelist forces in. `git
  * ls-files` never lists gitignored files, so a filtered filesystem walk of just
@@ -796,34 +854,31 @@ function collectIncludedFiles(
   roots: string[],
   overrides: Record<string, Language>,
   isSource = isSourceFile,
+  denials?: ScanAccessDenials,
 ): Set<string> {
   const out = new Set<string>();
   const defaults = defaultsOnlyIgnore();
   const visited = new Set<string>();
 
+  const canWalk = (rel: string): boolean => !rel || (!defaults.ignores(rel + '/') && !exclude?.ignores(rel + '/'));
+  const canInclude = (rel: string): boolean => !defaults.ignores(rel) && include.ignores(rel) && !exclude?.ignores(rel);
+  const retainIncluded: DeniedDirectoryFilter = (filePath, checkSource) => canInclude(filePath) && checkSource();
+
   const consider = (abs: string, rel: string, isDir: boolean): void => {
     if (isDir) {
-      if (defaults.ignores(rel + '/')) return; // never node_modules/dist/… via include
-      // An explicit `exclude` always wins over `include`; prune the whole subtree
-      // here so a large excluded dir (a committed frontend's own vendored deps,
-      // build output, …) is never walked — the per-file guard below still catches
-      // anything a directory pattern doesn't, so this is a pure efficiency win.
-      if (exclude && exclude.ignores(rel + '/')) return;
-      walk(abs);
-    } else {
-      if (defaults.ignores(rel)) return;
-      if (!include.ignores(rel)) return;
-      if (exclude && exclude.ignores(rel)) return;
-      if (!isSource(rel, overrides, rootDir)) return;
+      // Never force in default-ignored directories or explicit exclusions.
+      if (canWalk(rel)) walk(abs, rel);
+    } else if (canInclude(rel) && isSource(rel, overrides, rootDir)) {
       out.add(rel);
     }
   };
 
-  function walk(absDir: string): void {
+  function walk(absDir: string, relDir: string): void {
     let realDir: string;
     try {
       realDir = walkRealpath(absDir);
-    } catch {
+    } catch (error) {
+      if (denials && isPermissionDenied(error) && canWalk(relDir)) denials.addDirectory(relDir, retainIncluded);
       return;
     }
     if (visited.has(realDir)) return; // symlink-cycle guard
@@ -832,7 +887,8 @@ function collectIncludedFiles(
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (denials && isPermissionDenied(error) && canWalk(relDir)) denials.addDirectory(relDir, retainIncluded);
       return;
     }
     for (const entry of entries) {
@@ -843,18 +899,24 @@ function collectIncludedFiles(
       if (entry.isSymbolicLink()) {
         try {
           const st = fs.statSync(fs.realpathSync(abs));
-          consider(abs, rel, st.isDirectory());
-        } catch {
-          // broken symlink — skip
+          if (st.isDirectory()) consider(abs, rel, true);
+          else if (st.isFile()) consider(abs, rel, false);
+        } catch (error) {
+          if (denials && isPermissionDenied(error)) {
+            if (canWalk(rel)) denials.addDirectory(rel, retainIncluded);
+            if (canInclude(rel) && isSource(rel, overrides, rootDir)) denials.addFile(rel);
+          }
         }
         continue;
       }
-      consider(abs, rel, entry.isDirectory());
+      if (entry.isDirectory()) consider(abs, rel, true);
+      else if (entry.isFile()) consider(abs, rel, false);
     }
   }
 
   for (const root of roots) {
-    walk(root === '' ? rootDir : path.join(rootDir, root));
+    const rel = root.slice(0, -1);
+    walk(rel ? path.join(rootDir, rel) : rootDir, rel);
   }
   return out;
 }
@@ -865,11 +927,11 @@ function collectIncludedFiles(
  * roots, exclude, and overrides so both enumeration paths (git and filesystem
  * walk) add the same files.
  */
-function collectIncludedFilesForRoot(rootDir: string, isSource = isSourceFile): Set<string> {
+function collectIncludedFilesForRoot(rootDir: string, isSource = isSourceFile, denials?: ScanAccessDenials): Set<string> {
   const include = loadIncludeMatcher(rootDir);
   if (!include) return new Set();
   const roots = includeStaticRoots(loadIncludePatterns(rootDir));
-  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), roots, loadExtensionOverrides(rootDir), isSource);
+  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), roots, loadExtensionOverrides(rootDir), isSource, denials);
 }
 
 /**
@@ -925,18 +987,19 @@ const EMBEDDED_REPO_SEARCH_ENTRIES = 2000;
  *   (#945). A **submodule** checkout points into `.git/modules/<module>` (no
  *   `worktrees/` segment) and is distinct code, so index it as before.
  *
- * Returns `'none'` when there is no `.git` entry here.
+ * Callers reconciling an incomplete listing can distinguish a denied marker.
  */
-function classifyGitDir(absDir: string): 'embedded' | 'worktree' | 'none' {
+function classifyGitDir(absDir: string, onDenied?: () => void): 'embedded' | 'worktree' | 'none' {
   let st: fs.Stats;
   try {
     st = fs.statSync(path.join(absDir, '.git'));
-  } catch {
+  } catch (error) {
+    if (onDenied && isPermissionDenied(error)) onDenied();
     return 'none';
   }
   if (st.isDirectory()) return 'embedded';
   if (!st.isFile()) return 'none';
-  return gitFileNamesWorktree(path.join(absDir, '.git')) ? 'worktree' : 'embedded';
+  return gitFileNamesWorktree(path.join(absDir, '.git'), onDenied) ? 'worktree' : 'embedded';
 }
 
 /**
@@ -944,7 +1007,7 @@ function classifyGitDir(absDir: string): 'embedded' | 'worktree' | 'none' {
  * An unreadable pointer, or a `.git` that is no file, is no worktree: the
  * folder is indexed, as before.
  */
-function gitFileNamesWorktree(gitFile: string): boolean {
+function gitFileNamesWorktree(gitFile: string, onDenied?: () => void): boolean {
   try {
     const gitdir = fs.readFileSync(gitFile, 'utf8').match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
     // A worktree's gitdir lives under some repo's `.git/worktrees/<name>` —
@@ -953,7 +1016,8 @@ function gitFileNamesWorktree(gitFile: string): boolean {
     // The optional `modules/<module>` segment covers the submodule case (#945).
     // Match both separators so a Windows-style pointer is recognized too.
     return !!gitdir && /(^|[\\/])\.git[\\/](modules[\\/][^\\/]+[\\/])?worktrees[\\/]/.test(gitdir);
-  } catch {
+  } catch (error) {
+    if (onDenied && isPermissionDenied(error)) onDenied();
     return false;
   }
 }
@@ -1126,12 +1190,14 @@ export function preloadLanguagesForFiles(
   return languages;
 }
 
+type EmbeddedGitScope = { root: string; matcher: Ignore };
+
 export class ScopeIgnore {
-  private embedded: Array<{ root: string; matcher: Ignore }>;
+  private embedded: EmbeddedGitScope[];
   private defaults: Ignore = defaultsOnlyIgnore();
   constructor(
     private rootMatcher: Ignore,
-    embedded: Array<{ root: string; matcher: Ignore }>,
+    embedded: EmbeddedGitScope[],
     /**
      * Project `codegraph.json` `exclude` patterns (#999), matched against the
      * full root-relative path. Wins over everything else — an explicit user
@@ -1188,11 +1254,17 @@ export class ScopeIgnore {
     return false;
   }
 
-  ignores(rel: string): boolean {
+  includesFile(rel: string): boolean {
+    return this.include !== null && !this.defaults.ignores(rel) && this.include.ignores(rel);
+  }
+
+  ignores(rel: string, recoveredRepo?: EmbeddedGitScope | null): boolean {
     // User `exclude` (#999) is checked first and against the full root-relative
     // path: it must drop git-TRACKED paths (which `.gitignore` can't) and apply
     // everywhere, including ancestors of embedded repos.
     if (this.exclude && this.exclude.ignores(rel)) return true;
+    // An inaccessible Git boundary leaves only project exclusions certain.
+    if (recoveredRepo === null) return false;
     // User `include`: force first-party source in despite `.gitignore`. Never
     // resurfaces a built-in default-ignored dir (node_modules/dist/…), so an
     // include pattern can't accidentally pull in dependency/build trees.
@@ -1209,12 +1281,12 @@ export class ScopeIgnore {
     // leaves in scope: the rules cost no file call, so the churn under
     // `node_modules` or a build folder never reaches the disk. `exclude` and
     // `include` above are the user's own word and win over it.
-    return this.ignoredByRules(rel) || (this.linkedWorktrees !== null && this.linkedWorktrees.covers(rel));
+    return this.ignoredByRules(rel, recoveredRepo) || (this.linkedWorktrees !== null && this.linkedWorktrees.covers(rel));
   }
 
   /** The embedded repos' own rules, then the root's: everything `ignores` decides without touching the disk. */
-  private ignoredByRules(rel: string): boolean {
-    for (const { root, matcher } of this.embedded) {
+  private ignoredByRules(rel: string, recoveredRepo?: EmbeddedGitScope): boolean {
+    for (const { root, matcher } of recoveredRepo ? [recoveredRepo] : this.embedded) {
       if (rel.startsWith(root)) {
         const inner = rel.slice(root.length);
         if (inner === '') return false;
@@ -1229,6 +1301,153 @@ export class ScopeIgnore {
       return false;
     }
     return this.rootMatcher.ignores(rel) || this.inGitIgnoredDir(rel);
+  }
+}
+
+type GitDirectoryAccess = { denied: string | null; repo: string; ownerUnknown?: true; recoveredRepo?: EmbeddedGitScope };
+
+/** Git can exit successfully without enumerating all untracked files. */
+class GitScanOmissions {
+  private readonly directories = new Map<string, GitDirectoryAccess | null>();
+  private readonly candidates = new Map<string | null, string[]>();
+  private readonly unknownRootFiles = new Map<string, string>();
+  private readonly linkedWorktrees: LinkedWorktreeProbe;
+
+  constructor(
+    private readonly rootDir: string,
+    private readonly listed: ReadonlySet<string>,
+    private readonly scope: ScopeIgnore,
+    private readonly embeddedRoots: ReadonlySet<string>,
+    private readonly includeIgnored: Ignore | null,
+  ) {
+    this.linkedWorktrees = new LinkedWorktreeProbe(rootDir);
+  }
+
+  /** Inspect each ancestor at most once, and only for an omitted indexed path. */
+  private inspectDirectory(dir: string): GitDirectoryAccess | null {
+    const cached = this.directories.get(dir);
+    if (cached !== undefined) return cached;
+    const result = this.probeDirectory(dir);
+    this.directories.set(dir, result);
+    return result;
+  }
+
+  private probeDirectory(dir: string): GitDirectoryAccess | null {
+    const parentDir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
+    const parent = dir ? this.inspectDirectory(parentDir) : { denied: null, repo: '' };
+    if (!parent) return null;
+    let denied = parent.denied;
+    const fullPath = path.join(this.rootDir, dir);
+    try {
+      // Git does not descend through symlink replacements. The scan root
+      // itself may legitimately have been opened through a symlink.
+      if (dir && !fs.lstatSync(fullPath).isDirectory()) return null;
+      if (denied === null) {
+        // Reading entries and searching by name are separate permissions.
+        fs.accessSync(fullPath, fs.constants.R_OK | fs.constants.X_OK);
+        fs.opendirSync(fullPath).closeSync();
+      }
+    } catch (error) {
+      if (isMissingPathError(error)) return null;
+      if (isPermissionDenied(error)) denied ??= dir;
+    }
+    const repoRoot = dir + '/';
+    if (this.embeddedRoots.has(repoRoot)) return { denied, repo: dir };
+    if (dir && denied !== null) {
+      // A search-only ancestor can hide an embedded repo from enumeration
+      // while its .git marker and ignore files are still readable by name.
+      let markerDenied = false;
+      const kind = classifyGitDir(fullPath, () => { markerDenied = true; });
+      if (markerDenied) return { ...parent, denied, ownerUnknown: true };
+      if (kind === 'worktree') return null;
+      if (kind === 'embedded' && !parent.ownerUnknown) {
+        if (!this.includesOmittedRepo(repoRoot, parent.repo)) return null;
+        return { denied, repo: dir, recoveredRepo: { root: repoRoot, matcher: buildDefaultIgnore(fullPath) } };
+      }
+    }
+    return { ...parent, denied };
+  }
+
+  private includesOmittedRepo(repoRoot: string, parentRepo: string): boolean {
+    if (defaultsOnlyIgnore().ignores(repoRoot)) return false;
+    if (this.includeIgnored?.ignores(repoRoot)) return true;
+    // Confirm the boundary's scope in its parent, including rules in any
+    // readable nested .gitignore. This also checks unexpanded gitlinks.
+    const rel = parentRepo ? repoRoot.slice(parentRepo.length + 1) : repoRoot;
+    const { status } = spawnSync('git', ['check-ignore', '-q', '--no-index', '--', './' + rel], {
+      cwd: path.join(this.rootDir, parentRepo), timeout: 5000, stdio: 'ignore', windowsHide: true,
+    });
+    return status !== 0;
+  }
+
+  consider(filePath: string, checkSource: (filePath: string) => boolean, reported: Set<string>): void {
+    if (this.listed.has(filePath) || escapesRoot(filePath) || filePath.split('/').includes('..')) return;
+    const dir = filePath.slice(0, Math.max(0, filePath.lastIndexOf('/')));
+    const access = this.inspectDirectory(dir);
+    if (!access || access.denied === null) return;
+    const repoScope = access.ownerUnknown ? null : access.recoveredRepo;
+    if (this.scope.ignores(filePath, repoScope) || this.linkedWorktrees.covers(filePath)) return;
+    reported.add(access.denied || '.');
+    if (!checkSource(filePath)) return;
+    if (access.ownerUnknown && access.repo === '' && access.denied &&
+        !this.scope.includesFile(filePath) && !this.hasIncludedRepoAncestor(filePath)) {
+      this.unknownRootFiles.set(filePath, access.denied + '/');
+      return;
+    }
+    const repo = access.ownerUnknown ? null : access.repo;
+    const candidates = this.candidates.get(repo);
+    if (candidates) candidates.push(filePath);
+    else this.candidates.set(repo, [filePath]);
+  }
+
+  private gitIgnoredPaths(repo: string, paths: readonly string[], directories = false): Set<string> {
+    const args = ['check-ignore', '-z', '--stdin'];
+    if (directories) args.push('--no-index');
+    const input = paths.map((rel) => './' + rel).join('\0') + '\0';
+    const { stdout } = spawnSync('git', args, {
+      cwd: path.join(this.rootDir, repo), encoding: 'utf8', input, timeout: 5000,
+      maxBuffer: 50 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+    });
+    // Only a complete match is evidence for removal. An interrupted command
+    // may leave a partial path after the last NUL.
+    const matches = stdout?.split('\0') ?? [];
+    matches.pop();
+    return new Set(matches.map((rel) => rel.slice(2)));
+  }
+
+  private hasIncludedRepoAncestor(filePath: string): boolean {
+    if (!this.includeIgnored) return false;
+    for (let slash = filePath.indexOf('/'); slash !== -1; slash = filePath.indexOf('/', slash + 1)) {
+      if (this.includeIgnored.ignores(filePath.slice(0, slash + 1))) return true;
+    }
+    return false;
+  }
+
+  retained(): Set<string> {
+    const retained = new Set<string>();
+    if (this.unknownRootFiles.size > 0) {
+      // Ask Git about the denied directory itself. Files below that boundary
+      // may belong to an embedded repository that the listing could not see.
+      const boundaries = [...new Set(this.unknownRootFiles.values())];
+      const ignored = this.gitIgnoredPaths('', boundaries, true);
+      for (const [filePath, boundary] of this.unknownRootFiles) {
+        if (!ignored.has(boundary)) retained.add(filePath);
+      }
+    }
+    for (const [repo, candidates] of this.candidates) {
+      if (repo === null) {
+        for (const filePath of candidates) retained.add(filePath);
+        continue;
+      }
+      // A directly named path can still be checked against nested .gitignore
+      // files when Git cannot enumerate its directory. Ask once per repo.
+      const prefixLength = repo ? repo.length + 1 : 0;
+      const ignored = this.gitIgnoredPaths(repo, candidates.map((filePath) => filePath.slice(prefixLength)));
+      for (const filePath of candidates) {
+        if (!ignored.has(filePath.slice(prefixLength))) retained.add(filePath);
+      }
+    }
+    return retained;
   }
 }
 
@@ -1397,6 +1616,9 @@ export function findUnindexedIgnoredRepos(rootDir: string): string[] {
     if (defaults.ignores(dir)) continue; // node_modules etc. — never project code
     if (includeIgnored?.ignores(normalizePath(dir))) continue; // already opted in — nothing to nag about
     for (const repo of findNestedGitRepos(path.join(rootDir, dir), dir)) {
+      // The index treats backslashes as separators. A POSIX name containing
+      // a literal backslash cannot be safely expressed by an opt-in hint.
+      if (process.platform !== 'win32' && repo.includes('\\')) continue;
       // Per-repo opt-in check, mirroring findIgnoredEmbeddedRepos: a child
       // pattern (`repos/a/`) doesn't match the parent dir above but DOES
       // cover this repo — it's indexed, so don't nag about it (#1295).
@@ -1413,11 +1635,11 @@ export function findUnindexedIgnoredRepos(rootDir: string): string[] {
  * at `repoDir`, a root-relative, trailing-slashed path from
  * {@link findUnindexedIgnoredRepos}. Patterns are gitignore syntax, so the
  * path is anchored to the root (a bare `child/` also matches every `child/`
- * below it) and its `*` and `[` are escaped (#2849). The `ignore` matcher has
- * no working escape for `?`, so a `?` stays a one-character wildcard.
+ * below it), its `*` and `[` are escaped (#2849), and `[?]` matches a literal
+ * question mark.
  */
 export function includeIgnoredPatternFor(repoDir: string): string {
-  return '/' + repoDir.replace(/[*[]/g, '\\$&');
+  return '/' + repoDir.replace(/[?*[]/g, (char) => char === '?' ? '[?]' : '\\' + char);
 }
 
 /**
@@ -1674,6 +1896,7 @@ function getGitVisibleFiles(
   rootDir: string,
   onManifestEvidence?: (evidence: ManifestEvidence) => void,
   isSource = isSourceFile,
+  denials?: ScanAccessDenials,
 ): Set<string> | null {
   try {
     // Check if the project directory is gitignored by a parent repo.
@@ -1697,7 +1920,8 @@ function getGitVisibleFiles(
     const files = new Set<string>();
     const embeddedRoots = new Set<string>();
     const gitlinks: string[] = [];
-    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks);
+    const includeIgnored = loadIncludeIgnoredMatcher(rootDir);
+    collectGitFiles(rootDir, '', files, embeddedRoots, includeIgnored, gitlinks);
     // Apply built-in default ignores uniformly — to tracked files too, since
     // committing a dependency/build dir doesn't make it project code. A
     // `.gitignore` negation (e.g. `!vendor/`) is the explicit opt-in. (issue #407)
@@ -1720,7 +1944,8 @@ function getGitVisibleFiles(
     // listed them above — discover them directly off disk and add them. (The
     // common SVN+Git dual-VCS case: source committed to SVN, gitignored out of
     // Git, but still wanted in the graph.)
-    for (const f of collectIncludedFilesForRoot(rootDir, isSource)) visible.add(f);
+    for (const f of collectIncludedFilesForRoot(rootDir, isSource, denials)) visible.add(f);
+    if (denials) denials.gitOmissions = new GitScanOmissions(rootDir, files, ig, embeddedRoots, includeIgnored);
     return visible;
   } catch (error) {
     // Any failure here (git missing, a `git rev-parse`/`ls-files` timeout or
@@ -2069,11 +2294,12 @@ export async function scanDirectoryAsync(
   /** Given what git's listings say about the package manifests (git repositories only; see ManifestEvidence). */
   onManifestEvidence?: (evidence: ManifestEvidence) => void,
   isSource = isSourceFile,
+  denials?: ScanAccessDenials,
 ): Promise<string[]> {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
-  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, isSource);
+  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, isSource, denials);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
@@ -2093,7 +2319,7 @@ export async function scanDirectoryAsync(
     return files;
   }
 
-  return scanDirectoryWalk(rootDir, onProgress, stats, isSource);
+  return scanDirectoryWalk(rootDir, onProgress, stats, isSource, denials);
 }
 
 /**
@@ -2104,6 +2330,7 @@ function scanDirectoryWalk(
   onProgress?: (current: number, file: string) => void,
   stats?: ScanSkipStats,
   isSource = isSourceFile,
+  denials?: ScanAccessDenials,
 ): string[] {
   const files: string[] = [];
   let count = 0;
@@ -2140,11 +2367,40 @@ function scanDirectoryWalk(
     return false;
   };
 
+  let descendantIgnores: Map<string, ScopedIgnore | null> | undefined;
+  function isIgnoredBelow(filePath: string, deniedDir: string): boolean {
+    // A search-only directory can hide its listing while known descendant
+    // paths, including .gitignore files, are still directly readable.
+    const cache = descendantIgnores ??= new Map();
+    for (let slash = filePath.indexOf('/', deniedDir.length + 1); slash !== -1; slash = filePath.indexOf('/', slash + 1)) {
+      const parent = filePath.slice(0, slash);
+      let matcher = cache.get(parent);
+      if (matcher === undefined) {
+        matcher = loadIgnore(path.join(rootDir, parent));
+        cache.set(parent, matcher);
+      }
+      if (matcher?.ig.ignores(filePath.slice(slash + 1))) return true;
+    }
+    return false;
+  }
+
+  function recordDeniedDirectory(dir: string, active: ScopedIgnore[]): void {
+    const relativeDir = normalizePath(path.relative(rootDir, dir));
+    denials?.addDirectory(relativeDir, (filePath, checkSource) =>
+      !isIgnored(path.join(rootDir, filePath), false, active) &&
+      checkSource() &&
+      !isIgnoredBelow(filePath, relativeDir));
+  }
+
   function walk(dir: string, matchers: ScopedIgnore[]): void {
     let realDir: string;
     try {
       realDir = fs.realpathSync(dir);
-    } catch {
+    } catch (error) {
+      if (denials && isPermissionDenied(error)) {
+        const own = dir === rootDir ? null : loadIgnore(dir);
+        recordDeniedDirectory(dir, own ? [...matchers, own] : matchers);
+      }
       logDebug('Skipping unresolvable directory', { dir });
       return;
     }
@@ -2165,6 +2421,7 @@ function scanDirectoryWalk(
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (error) {
+      if (denials && isPermissionDenied(error)) recordDeniedDirectory(dir, active);
       logDebug('Skipping unreadable directory', { dir, error: String(error) });
       return;
     }
@@ -2212,7 +2469,16 @@ function scanDirectoryWalk(
               }
             }
           }
-        } catch {
+        } catch (error) {
+          if (denials && isPermissionDenied(error)) {
+            if (!isIgnored(fullPath, true, active)) {
+              const own = loadIgnore(fullPath);
+              recordDeniedDirectory(fullPath, own ? [...active, own] : active);
+            }
+            if (!isIgnored(fullPath, false, active) && isSource(relativePath, overrides, rootDir)) {
+              denials.addFile(relativePath);
+            }
+          }
           logDebug('Skipping broken symlink', { path: fullPath });
         }
         continue;
@@ -2249,7 +2515,7 @@ function scanDirectoryWalk(
   // Force-include first-party source whitelisted in `codegraph.json` `include`
   // — the walk above honours `.gitignore`, so anything gitignored was dropped;
   // add it back here (deduped). Mirrors the git path's union.
-  const included = collectIncludedFilesForRoot(rootDir, isSource);
+  const included = collectIncludedFilesForRoot(rootDir, isSource, denials);
   if (included.size > 0) {
     const seen = new Set(files);
     for (const f of included) {
@@ -2333,6 +2599,12 @@ function pairReindexedNodes(
 export class ExtractionOrchestrator {
   private rootDir: string;
   private queries: QueryBuilder;
+  private callerRecovery?: {
+    deferred: Set<string>;
+    reconciled: Set<string>;
+    readable: Set<string>;
+    dirty: boolean;
+  };
   /**
    * Names of frameworks detected for this project, populated by indexAll().
    * Passed to extractFromSource so framework-specific extractors (route nodes,
@@ -3399,7 +3671,9 @@ export class ExtractionOrchestrator {
   /**
    * Index a single file
    */
-  async indexFile(relativePath: string, shopifyLiquidJson?: boolean): Promise<ExtractionResult> {
+  async indexFile(
+    relativePath: string, shopifyLiquidJson?: boolean, forceStore = false
+  ): Promise<ExtractionResult> {
     // Indexing read: follow in-root symlinks (the `../` guard still applies), #935.
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
 
@@ -3420,6 +3694,11 @@ export class ExtractionOrchestrator {
       // An oversize file is stored as skipped; its bytes are never needed (#1910).
       const read = await readBoundedSource(fullPath);
       stats = read.stats;
+      // An oversized file usually needs only a stat. Before clearing a
+      // deferred caller, also confirm the file can be opened.
+      if (forceStore && read.bytes === null) {
+        fs.closeSync(fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)));
+      }
       // An MPEG transport stream named `.ts` is not TypeScript (#1910).
       if (read.bytes !== null && isMpegTsBytes(relativePath, read.bytes)) {
         return { nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: 0 };
@@ -3446,7 +3725,7 @@ export class ExtractionOrchestrator {
       };
     }
 
-    return this.indexFileWithContent(relativePath, content, stats, shopifyLiquidJson);
+    return this.indexFileWithContent(relativePath, content, stats, shopifyLiquidJson, forceStore);
   }
 
   /**
@@ -3458,6 +3737,7 @@ export class ExtractionOrchestrator {
     content: string,
     stats: fs.Stats,
     shopifyLiquidJson?: boolean,
+    forceStore = false,
   ): Promise<ExtractionResult> {
     // Prevent `../` traversal; follow in-root symlinks like the directory walk (#935).
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
@@ -3490,7 +3770,7 @@ export class ExtractionOrchestrator {
         ],
         durationMs: 0,
       };
-      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined);
+      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined, forceStore);
       return result;
     }
 
@@ -3512,7 +3792,7 @@ export class ExtractionOrchestrator {
     const result = extractFromSource(relativePath, content, language, frameworkNames);
 
     // Store in database
-    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined);
+    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), shopifyLiquidJson !== undefined, forceStore);
 
     return result;
   }
@@ -3556,6 +3836,7 @@ export class ExtractionOrchestrator {
     result: ExtractionResult,
     onYield?: MaybeYield,
     allowLanguageChange = false,
+    forceStore = false,
   ): Promise<void> {
     // The file was never parsed: its grammar failed to load (#2335). Storing
     // this would replace the file's symbols with an empty row under the new
@@ -3586,7 +3867,7 @@ export class ExtractionOrchestrator {
     // successful retry's symbols — a permanent empty file presented as
     // recovered (the #1541 wipe, reintroduced through the marker path).
     const existingFile = this.queries.getFileByPath(filePath);
-    if (existingFile && existingFile.contentHash === contentHash && (!allowLanguageChange || existingFile.language === language)) {
+    if (!forceStore && existingFile && existingFile.contentHash === contentHash && (!allowLanguageChange || existingFile.language === language)) {
       const existingIsMarker =
         existingFile.nodeCount === 0 && (existingFile.errors?.length ?? 0) > 0;
       const incomingHasContent = result.nodes.length > 0;
@@ -3683,6 +3964,7 @@ export class ExtractionOrchestrator {
           this.reattachCrossFileEdges(crossFileIncomingEdges, priorNodes, validNodes);
         }
       });
+      if (language === 'liquid') this.reindexedTemplates?.add(filePath);
       return;
     }
 
@@ -3747,6 +4029,7 @@ export class ExtractionOrchestrator {
       generated,
     };
     this.queries.upsertFile(fileRecord);
+    if (language === 'liquid') this.reindexedTemplates?.add(filePath);
   }
 
   /**
@@ -3816,7 +4099,7 @@ export class ExtractionOrchestrator {
         reinserted.push({ source: e.source, target: newTargetId, kind: e.kind, metadata: e.metadata, line: e.line, column: e.column, provenance: e.provenance });
       } else {
         const ref = resurrectRefFromDroppedEdge(e);
-        if (ref) resurrected.push(ref);
+        if (ref && this.canRebindCaller(e.sourceFilePath, e.sourceLanguage)) resurrected.push(ref);
       }
     }
     if (reinserted.length > 0) {
@@ -3824,6 +4107,87 @@ export class ExtractionOrchestrator {
     }
     if (resurrected.length > 0) {
       this.queries.insertUnresolvedRefsBatch(resurrected);
+    }
+  }
+
+  /**
+   * A name-based rebind needs the caller's imports. Probe only indexed
+   * candidates and remember the result for this sync. A deferred caller must
+   * go through in-scope extraction before any of its old references retry.
+   */
+  canRebindCaller(
+    filePath?: string,
+    language?: Language,
+    stageSource?: (filePath: string, fd: number, stats: fs.Stats) => void
+  ): boolean {
+    const recovery = this.callerRecovery;
+    if (!recovery || !filePath || !language || !RE_EXPORTING_LANGUAGES.has(language)) return true;
+    if (recovery.reconciled.has(filePath)) return true;
+    if (recovery.deferred.has(filePath)) return false;
+    if (recovery.readable.has(filePath)) return true;
+    // Follow in-root links as indexing does, and reject paths outside the
+    // project before opening anything.
+    const fullPath = lexicalPathWithinRoot(this.rootDir, filePath);
+    if (fullPath) {
+      try {
+        const fd = fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+        try {
+          const stats = fs.fstatSync(fd);
+          if (stats.isFile()) {
+            stageSource?.(filePath, fd, stats);
+            recovery.readable.add(filePath);
+            return true;
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        // A stat alone would accept a file whose contents we cannot open.
+      }
+    }
+    this.deferCallerRebind(filePath);
+    return false;
+  }
+
+  deferProbedCallerRebind(filePath: string): boolean {
+    if (!this.callerRecovery?.readable.has(filePath)) return false;
+    this.deferCallerRebind(filePath);
+    return true;
+  }
+
+  deferCallerRebind(filePath: string): void {
+    const recovery = this.callerRecovery;
+    if (!recovery || recovery.deferred.has(filePath)) return;
+    recovery.deferred.add(filePath);
+    recovery.dirty = true;
+  }
+
+  persistCallerRecovery(deniedFiles?: ReadonlySet<string>): void {
+    const recovery = this.callerRecovery;
+    if (!recovery) return;
+    if (deniedFiles) {
+      for (const file of deniedFiles) {
+        recovery.reconciled.delete(file);
+        this.deferCallerRebind(file);
+      }
+    }
+    if (!recovery.dirty) return;
+    this.queries.setMetadata(DEFERRED_CALLER_REBINDS, JSON.stringify([...recovery.deferred]));
+    recovery.dirty = false;
+  }
+
+  finishCallerRecovery(complete: boolean): void {
+    const recovery = this.callerRecovery;
+    if (!recovery) return;
+    try {
+      if (complete) {
+        for (const file of recovery.reconciled) {
+          if (recovery.deferred.delete(file)) recovery.dirty = true;
+        }
+      }
+      this.persistCallerRecovery();
+    } finally {
+      this.callerRecovery = undefined;
     }
   }
 
@@ -3860,7 +4224,13 @@ export class ExtractionOrchestrator {
    *
    * Returns the number of references resurrected.
    */
-  resurrectStaleResolutionEdges(definitionDelta: string[], changedFilePaths: string[], countedUpToEdgeId?: number): number {
+  resurrectStaleResolutionEdges(
+    definitionDelta: string[],
+    changedFilePaths: string[],
+    countedUpToEdgeId: number | undefined,
+    stageSource: (filePath: string, fd: number, stats: fs.Stats) => void,
+    rememberEdge: (filePath: string, ref: UnresolvedReference, edge: Edge) => void
+  ): number {
     if (definitionDelta.length === 0) return 0;
     const alreadyFresh = new Set(changedFilePaths);
     const candidates = this.queries.getResolutionEdgesByTargetName(definitionDelta, undefined, countedUpToEdgeId);
@@ -3870,7 +4240,10 @@ export class ExtractionOrchestrator {
     for (const e of candidates) {
       if (alreadyFresh.has(e.sourceFilePath)) continue;
       const ref = resurrectRefFromDroppedEdge(e);
-      if (!ref) continue; // no stamp — never delete what we cannot restore
+      if (!ref) continue;
+      const mayReadSource = ref.referenceKind === 'calls' || ref.referenceKind === 'instantiates';
+      if (!this.canRebindCaller(e.sourceFilePath, e.sourceLanguage, mayReadSource ? stageSource : undefined)) continue;
+      if (RE_EXPORTING_LANGUAGES.has(e.sourceLanguage)) rememberEdge(e.sourceFilePath, ref, e);
       edgeIds.push(e.edgeId);
       refs.push(ref);
     }
@@ -3897,7 +4270,9 @@ export class ExtractionOrchestrator {
    * The edges go back to pending refs; returns the files they come from, whose
    * pending rows the caller resolves.
    */
-  resurrectTypeDependentEdges(touchedPaths: string[], changedFilePaths: string[]): string[] {
+  resurrectTypeDependentEdges(
+    touchedPaths: string[], changedFilePaths: string[], resolvePythonModule?: (source: string, importer: string) => string | null | undefined,
+  ): string[] {
     const touched = new Set(touchedPaths.filter((p) => TYPE_FROM_FILE.test(p)));
     if (touched.size === 0) return [];
     const alreadyFresh = new Set(changedFilePaths);
@@ -3905,10 +4280,30 @@ export class ExtractionOrchestrator {
     const edgeIds: number[] = [];
     const refs: UnresolvedReference[] = [];
     const files = new Set<string>();
+    const changedModules = new Set<string>();
+    if (resolvePythonModule) for (const file of touched) {
+      const parts = file.split('/');
+      const name = parts.pop();
+      if (name === '__init__.py' || name === '__init__.pyi') changedModules.add(parts.pop() ?? '');
+      else if (name && /\.pyi?$/.test(name)) changedModules.add(name.replace(/\.pyi?$/, ''));
+    }
+    const resolvedModules = new Map<string, boolean>();
+    const classImportNowUsesTouchedFile = (source: unknown, importer: string): boolean => {
+      if (!resolvePythonModule || typeof source !== 'string' || !changedModules.has(source.split('.').pop() ?? '')) return false;
+      const key = `${importer}\0${source}`;
+      let resolved = resolvedModules.get(key);
+      if (resolved === undefined) {
+        const target = resolvePythonModule(source, importer);
+        resolved = !!target && touched.has(target);
+        resolvedModules.set(key, resolved);
+      }
+      return resolved;
+    };
     for (const e of this.queries.getEdgesWithTypeFrom()) {
       if (alreadyFresh.has(e.sourceFilePath)) continue;
       const from = e.metadata?.typeFrom;
-      if (!Array.isArray(from) || !from.some((f) => typeof f === 'string' && touched.has(f))) continue;
+      if ((!Array.isArray(from) || !from.some((f) => typeof f === 'string' && touched.has(f))) &&
+        !classImportNowUsesTouchedFile(e.metadata?.missingClassImport, e.sourceFilePath)) continue;
       const ref = resurrectRefFromDroppedEdge(e);
       if (!ref) continue;
       edgeIds.push(e.edgeId);
@@ -3931,10 +4326,15 @@ export class ExtractionOrchestrator {
    * conservatism as {@link resurrectStaleResolutionEdges}: an edge without a
    * refName stamp is never deleted.
    */
-  resurrectResolutionEdgesForLanguage(language: Language): number {
+  resurrectResolutionEdgesForLanguage(
+    language: Language,
+    rememberCallerEdge?: (filePath: string, ref: UnresolvedReference, edge: Edge) => void
+  ): number {
     return (
-      this.reopenEdges(this.queries.getResolutionEdgesBySourceLanguage(language)) +
-      this.queries.requeueFailedReferencesByLanguage(language)
+      this.reopenEdges(
+        this.queries.getResolutionEdgesBySourceLanguage(language),
+        RE_EXPORTING_LANGUAGES.has(language) ? rememberCallerEdge : undefined
+      ) + this.queries.requeueFailedReferencesByLanguage(language)
     );
   }
 
@@ -3998,17 +4398,103 @@ export class ExtractionOrchestrator {
     return [...moved.keys()];
   }
 
-  private reopenEdges(edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>): number {
+  private reopenEdges(
+    edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>,
+    rememberCallerEdge?: (filePath: string, ref: UnresolvedReference, edge: Edge) => void
+  ): number {
     const edgeIds: number[] = [];
     const refs: UnresolvedReference[] = [];
     for (const e of edges) {
       const ref = resurrectRefFromDroppedEdge(e);
       if (!ref) continue;
+      rememberCallerEdge?.(e.sourceFilePath, ref, e);
       edgeIds.push(e.edgeId);
       refs.push(ref);
     }
     if (refs.length > 0) this.queries.replaceResolutionEdgesWithUnresolvedRefs(edgeIds, refs);
     return refs.length;
+  }
+
+  private reindexedTemplates?: Set<string>;
+
+  // Unlike sync, indexFiles and an indexAll over an existing database do
+  // not reconcile unchanged templates. Update only the rows actually stored:
+  // stamping a hash-skipped template could hide a still-needed rebind.
+  async trackReindexedTemplates(index: () => Promise<IndexResult>): Promise<IndexResult> {
+    const written = new Set<string>();
+    this.reindexedTemplates = written;
+    try {
+      return await index();
+    } finally {
+      this.reindexedTemplates = undefined;
+      if (written.size > 0) {
+        const owners = this.queries.getShopifyJsonOwners();
+        const { classify, owner } = createShopifyJsonClassifier(this.rootDir);
+        const callers = this.queries.getLiquidImportingFiles([...written]);
+        for (const file of written) {
+          if (/\.json$/i.test(file)) {
+            if (classify(file) === undefined) continue;
+          } else if (!callers.has(file)) {
+            owners.delete(file);
+            continue;
+          }
+          const result = owner(file);
+          if ('root' in result) owners.set(file, result.root);
+          else owners.delete(file);
+        }
+        this.saveShopifyOwners(owners);
+      }
+    }
+  }
+
+  /** Seed the owners used to resolve Liquid references in a fresh index. */
+  snapshotShopifyOwners(): Map<string, string | null> {
+    const { classify, owner } = createShopifyJsonClassifier(this.rootDir);
+    const owners = new Map<string, string | null>();
+    const files = this.queries.getFilePathsByLanguage('liquid');
+    const callers = this.queries.getLiquidImportingFiles(files);
+    for (const filePath of files) {
+      if (/\.json$/i.test(filePath) ? classify(filePath) === undefined : !callers.has(filePath)) continue;
+      const result = owner(filePath);
+      if ('root' in result) owners.set(filePath, result.root);
+    }
+    return owners;
+  }
+
+  saveShopifyOwners(owners: Map<string, string | null>): void {
+    this.queries.setShopifyJsonOwners(owners);
+  }
+
+  private refreshShopifyOwners(
+    owners: Map<string, string | null>,
+    observed: Map<string, string | null>,
+    removed: string[],
+    failed: string[],
+  ): string[] {
+    let changed = false;
+    const unavailable = new Set(failed);
+    for (const file of removed) {
+      if (!unavailable.has(file) && owners.delete(file)) changed = true;
+    }
+    const reopen: string[] = [];
+    for (const [file, owner] of observed) {
+      if (unavailable.has(file) || owners.get(file) === owner) continue;
+      // No owner entry on an older index: resolve these refs once against the
+      // current theme, so the upgrade also repairs already-stale edges.
+      // Even a file offered to extraction can be skipped if its hash matches.
+      // Freshly stored files already have pending refs and no edges to reopen.
+      reopen.push(file);
+      owners.set(file, owner);
+      changed = true;
+    }
+    if (reopen.length > 0) {
+      this.reopenEdges(this.queries.getResolutionEdgesFromFiles('liquid', reopen));
+      this.queries.requeueFailedReferencesInFiles(reopen);
+    }
+    // Re-queued refs are durable before recording the new owner. A stopped
+    // sync leaves pending work for the next sync's recovery pass.
+    if (changed) this.saveShopifyOwners(owners);
+    return reopen;
   }
 
   /**
@@ -4038,8 +4524,19 @@ export class ExtractionOrchestrator {
      */
     backpressure?: () => Promise<void> | null,
     /** Inspect changed inputs before deletion/re-extraction cascades their edges. */
-    onFileChange?: (filePath: string, content?: string) => void
+    onFileChange?: (filePath: string, content?: string) => void,
+    /** Recheck previously denied synthesis inputs if this sync encounters them. */
+    synthesisRetry?: { shouldRetry: (filePath: string) => boolean; onReadable: () => void }
   ): Promise<SyncResult> {
+    const metadata = this.queries.getMetadata(DEFERRED_CALLER_REBINDS);
+    const stored = metadata === null ? null : safeJsonParse<unknown>(metadata, null);
+    const recovery = {
+      deferred: new Set(Array.isArray(stored) ? stored.filter((file): file is string => typeof file === 'string') : []),
+      reconciled: new Set<string>(),
+      readable: new Set<string>(),
+      dirty: false,
+    };
+    this.callerRecovery = recovery;
     await initGrammars(); // Initialize WASM runtime (grammars loaded lazily below)
     const startTime = Date.now();
     let filesChecked = 0;
@@ -4069,16 +4566,54 @@ export class ExtractionOrchestrator {
 
     const filesToIndex: string[] = [];
     const failedFilePaths: string[] = [];
+    const permissionDeniedPaths = new Set<string>();
+    const unavailableFiles = new Set<string>();
+    const recordUnavailableFile = (filePath: string, status: 'denied' | 'unknown'): void => {
+      if (status === 'denied') permissionDeniedPaths.add(filePath);
+      unavailableFiles.add(filePath);
+      failedFilePaths.push(filePath);
+    };
     const overrides = loadExtensionOverrides(this.rootDir);
     const liquidOverride = overrides['.json'] === 'liquid';
-    const classifyShopifyJson = createShopifyJsonClassifier(this.rootDir);
+    const { classify: classifyShopifyJson, owner: shopifyOwner } = createShopifyJsonClassifier(this.rootDir);
+    const shopifyOwners = new Map<string, string | null>();
+    let indexedShopifyOwners: Map<string, string | null> | undefined;
+    const getIndexedShopifyOwners = () => indexedShopifyOwners ??= this.queries.getShopifyJsonOwners();
+    const removedShopifyFiles: string[] = [];
+    type LiquidOwner = ReturnType<typeof shopifyOwner>;
+    const liquidOwnersToVerify = new Map<string, { owner: LiquidOwner; checkReadable?: string }>();
+    const applyLiquidOwner = (filePath: string, owner: LiquidOwner, checkReadable?: string): void => {
+      if ('failure' in owner) {
+        recordUnavailableFile(filePath, owner.failure);
+        return;
+      }
+      if (getIndexedShopifyOwners().get(filePath) === owner.root) return;
+      if (checkReadable !== undefined) {
+        // The stat fast path did not open the source. Keep its previous owner
+        // and references if it cannot be read, so a later sync can retry.
+        try {
+          fs.closeSync(fs.openSync(checkReadable, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)));
+        } catch (error) {
+          if (!isMissingPathError(error)) recordUnavailableFile(filePath, isPermissionDenied(error) ? 'denied' : 'unknown');
+          return;
+        }
+      }
+      shopifyOwners.set(filePath, owner.root);
+    };
+    const observeLiquidOwner = (filePath: string, checkReadable?: string): void => {
+      const owner = shopifyOwner(filePath);
+      const indexedOwner = getIndexedShopifyOwners().get(filePath);
+      if ('root' in owner && indexedOwner === owner.root) return;
+      if (indexedOwner === undefined) applyLiquidOwner(filePath, owner, checkReadable);
+      else liquidOwnersToVerify.set(filePath, { owner, checkReadable });
+    };
     const shopifyJson = new Map<string, ShopifyJsonClassification>();
     const isSource: typeof isSourceFile = (filePath, extensionOverrides) => {
       const classification = classifyShopifyJson(filePath);
       if (classification !== undefined) shopifyJson.set(filePath, classification);
       // Retain an eligible template in discovery if its marker is unreadable.
       // Reconciliation below keeps the old graph or defers indexing a new file.
-      return classification === 'theme' || classification === 'unknown' || isSourceFile(filePath, extensionOverrides);
+      return (classification !== undefined && classification !== 'outside-theme') || isSourceFile(filePath, extensionOverrides);
     };
     const shopifyLiquidJson = (filePath: string): boolean | undefined => {
       const classification = shopifyJson.get(filePath);
@@ -4096,6 +4631,8 @@ export class ExtractionOrchestrator {
     const tSyncScan = Date.now();
     let currentFiles: string[];
     let trackedFiles: FileRecord[];
+    let scanDenials: ScanAccessDenials | undefined;
+    let scopedFileStats: Map<string, fs.Stats> | undefined;
     if (scopedPaths && scopedPaths.length > 0) {
       // Scoped reconcile: stat only the reported paths. filesChecked counts
       // the PATHS examined (not the files found) — it must stay non-zero even
@@ -4103,9 +4640,8 @@ export class ExtractionOrchestrator {
       // reads `filesChecked === 0 && durationMs === 0` as the
       // lock-unavailable signature (#449).
       const unique = [...new Set(scopedPaths)];
-      // A scoped path is "present" only if it exists AND is in scope — the
-      // same two gates the full walk applies (source extension, scope
-      // matcher). Without the scope gate a caller's stale view of scope
+      // A scoped path is "present" only if it is a regular source file in
+      // scope. Without the scope gate a caller's stale view of scope
       // leaked straight into the index: the watcher re-parsed a file the
       // user had just excluded in `codegraph.json` while `codegraph sync`
       // removed it (#1590). Out-of-scope paths fall out of `currentFiles`,
@@ -4113,12 +4649,15 @@ export class ExtractionOrchestrator {
       // sync would treat it. (`include`-forced paths pass: ScopeIgnore
       // applies the include precedence itself.)
       const scope = this.scopedSyncMatcher();
-      currentFiles = unique.filter(
-        (p) =>
-          isSource(p, overrides) &&
-          !scope.ignores(p) &&
-          fs.existsSync(path.join(this.rootDir, p))
-      );
+      // Carry each eligible file's stat into change detection and synthesis retry.
+      scopedFileStats = new Map();
+      for (const filePath of unique) {
+        if (!isSource(filePath, overrides) || scope.ignores(filePath)) continue;
+        const status = probeSyncFile(path.join(this.rootDir, filePath));
+        if (typeof status !== 'string') scopedFileStats.set(filePath, status);
+        else if (status === 'denied' || status === 'unknown') recordUnavailableFile(filePath, status);
+      }
+      currentFiles = [...scopedFileStats.keys()];
       trackedFiles = [];
       for (const p of unique) {
         const rec = this.queries.getFileByPath(p);
@@ -4132,7 +4671,10 @@ export class ExtractionOrchestrator {
       // visible to the next scoped sync (#1728).
       this.scopedMatcher = null;
       this.manifestEvidence = null;
-      currentFiles = await scanDirectoryAsync(this.rootDir, undefined, undefined, (evidence) => { this.manifestEvidence = evidence; }, isSource);
+      scanDenials = new ScanAccessDenials(permissionDeniedPaths);
+      currentFiles = await scanDirectoryAsync(
+        this.rootDir, undefined, undefined, (evidence) => { this.manifestEvidence = evidence; }, isSource, scanDenials,
+      );
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-scan: ${Date.now() - tSyncScan}ms (${currentFiles.length} files)`);
       filesChecked = currentFiles.length;
 
@@ -4144,11 +4686,20 @@ export class ExtractionOrchestrator {
       trackedFiles = this.queries.getAllFiles();
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-tracked-load: ${Date.now() - tTracked}ms (${trackedFiles.length} tracked)`);
     }
-    const currentSet = new Set(currentFiles);
+    const currentSet = scopedFileStats ?? new Set(currentFiles);
     const trackedMap = new Map<string, FileRecord>();
+    const unknownLiquidFiles: string[] = [];
     for (const f of trackedFiles) {
       trackedMap.set(f.path, f);
+      // A recorded plain Liquid owner already identifies a caller. Look up
+      // imports only for other files, including those from older indexes.
+      if (f.language === 'liquid' && !/\.json$/i.test(f.path) && !getIndexedShopifyOwners().has(f.path)) {
+        unknownLiquidFiles.push(f.path);
+      }
     }
+    const unrecordedCallers = this.queries.getLiquidImportingFiles(unknownLiquidFiles);
+    const isLiquidCaller = (file: string) =>
+      unrecordedCallers.has(file) || (indexedShopifyOwners?.has(file) && !/\.json$/i.test(file));
 
     // Removals: tracked in the DB but no longer a present source file. Check the
     // filesystem directly — `scanDirectory` (via `git ls-files`) still lists a
@@ -4169,26 +4720,59 @@ export class ExtractionOrchestrator {
       for (const pair of this.queries.getNodeNamePairsByFiles([tracked.path])) pairsBefore.add(pair);
       const incoming = this.queries.getCrossFileIncomingEdgesWithTarget(tracked.path);
       if (incoming.length > 0) {
-        const resurrected = incoming
-          .map((e) => resurrectRefFromDroppedEdge(e))
-          .filter((r): r is UnresolvedReference => r !== null);
+        const resurrected = incoming.flatMap((e) => {
+          const ref = resurrectRefFromDroppedEdge(e);
+          return ref && this.canRebindCaller(e.sourceFilePath, e.sourceLanguage) ? [ref] : [];
+        });
         if (resurrected.length > 0) {
           this.queries.insertUnresolvedRefsBatch(resurrected);
         }
       }
       onFileChange?.(tracked.path);
       this.queries.deleteFile(tracked.path);
+      trackedMap.delete(tracked.path);
+      if (recovery.deferred.delete(tracked.path)) recovery.dirty = true;
       removedFilePaths.push(tracked.path);
+      if (tracked.language === 'liquid') removedShopifyFiles.push(tracked.path);
       filesRemoved++;
     };
-    const removed: FileRecord[] = [];
+    // Only inspect an omitted indexed path when a scan denial covers it.
+    const checkOmittedSource = (filePath: string): boolean => {
+      const fullPath = lexicalPathWithinRoot(this.rootDir, filePath);
+      return !!fullPath && isSource(filePath, overrides) && probeSyncFile(fullPath) !== 'absent';
+    };
+    let removed: FileRecord[] = [];
     for (const tracked of trackedFiles) {
-      if (!currentSet.has(tracked.path) || !fs.existsSync(path.join(this.rootDir, tracked.path))) {
-        removed.push(tracked);
-      }
       if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
+      const filePath = tracked.path;
+      if (!scanDenials) {
+        // Scoped paths already got a direct regular-file/permission check.
+        if (!currentSet.has(filePath) && !unavailableFiles.has(filePath)) removed.push(tracked);
+        continue;
+      }
+      if (currentSet.has(filePath)) {
+        // Keep the ordinary full-scan existence check. Only a negative answer
+        // needs an errno-aware probe, since existsSync also hides access errors.
+        const fullPath = path.join(this.rootDir, filePath);
+        if (fs.existsSync(fullPath)) continue;
+        const status = probeSyncFile(fullPath);
+        if (status === 'absent') removed.push(tracked);
+        else if (status === 'denied' || status === 'unknown') recordUnavailableFile(filePath, status);
+        continue;
+      }
+      if (scanDenials.retains(filePath, checkOmittedSource)) {
+        failedFilePaths.push(filePath);
+      } else {
+        scanDenials.gitOmissions?.consider(filePath, checkOmittedSource, permissionDeniedPaths);
+        removed.push(tracked);
+      }
+    }
+    const retained = scanDenials?.gitOmissions?.retained();
+    if (retained?.size) {
+      for (const filePath of retained) failedFilePaths.push(filePath);
+      removed = removed.filter((tracked) => !retained.has(tracked.path));
     }
     // The references other files make THROUGH the removed ones to files that
     // stay (a package `__init__.py` or an `index.ts` re-exporting what it
@@ -4215,16 +4799,45 @@ export class ExtractionOrchestrator {
       if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
+      if (unavailableFiles.size > 0 && unavailableFiles.has(filePath)) continue;
       const fullPath = path.join(this.rootDir, filePath);
       const tracked = trackedMap.get(filePath);
+      const retryCaller = recovery.deferred.has(filePath);
+      const retrySynthesisInput = tracked && synthesisRetry?.shouldRetry(filePath);
       const shopifyClassification = shopifyJson.get(filePath);
-      if (shopifyClassification === 'unknown' && !liquidOverride) {
-        // A git listing can also name a file that was deleted on disk.
-        if (fs.existsSync(fullPath)) failedFilePaths.push(filePath);
-        continue;
+      let initialStat = scopedFileStats?.get(filePath);
+      if ((shopifyClassification === 'unknown' || shopifyClassification === 'denied') && !liquidOverride) {
+        // A directory replacing the template can be reconciled without its theme marker.
+        const status = initialStat ?? probeSyncFile(fullPath, true);
+        if (typeof status === 'string' || !status.isDirectory()) {
+          if (status === 'denied' || (typeof status !== 'string' && shopifyClassification === 'denied')) recordUnavailableFile(filePath, 'denied');
+          else if (typeof status !== 'string' || status === 'unknown') failedFilePaths.push(filePath);
+          continue;
+        }
+        initialStat = status;
       }
-      const shopifyLanguageChanged = tracked !== undefined && shopifyClassification !== undefined &&
-        (tracked.language === 'liquid') !== (shopifyClassification === 'theme' || liquidOverride);
+      let shopifyLanguageChanged = false;
+      if (shopifyClassification !== undefined) {
+        const useLiquid = shopifyClassification === 'theme' || liquidOverride;
+        if (useLiquid) {
+          const owner = shopifyOwner(filePath);
+          if ('failure' in owner) {
+            // An explicit Liquid override still needs a confirmed owner for
+            // a regular file, but a directory has no template to resolve.
+            const status = initialStat ?? probeSyncFile(fullPath, true);
+            if (typeof status === 'string' || !status.isDirectory()) {
+              if (status !== 'absent') recordUnavailableFile(filePath, status === 'denied' ? 'denied' : owner.failure);
+              continue;
+            }
+            initialStat = status;
+          } else {
+            shopifyOwners.set(filePath, owner.root);
+          }
+        } else if (tracked?.language === 'liquid') {
+          removedShopifyFiles.push(filePath);
+        }
+        shopifyLanguageChanged = tracked !== undefined && (tracked.language === 'liquid') !== useLiquid;
+      }
       // A row an older engine stored while the file's grammar could not load
       // (#2335) holds no parse of these bytes: re-index it even though its
       // size, mtime and hash all match. Rows with a real parse error are
@@ -4236,32 +4849,43 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
-      if (tracked && !neverParsed && !shopifyLanguageChanged) {
+      let unchanged = false;
+      if (tracked && !neverParsed && !shopifyLanguageChanged && !retryCaller) {
         try {
-          const stat = fs.statSync(fullPath);
-          if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
+          initialStat ??= fs.statSync(fullPath);
+          unchanged = !initialStat.isDirectory() && initialStat.size === tracked.size &&
+            Math.floor(initialStat.mtimeMs) === Math.floor(tracked.modifiedAt);
+          if (unchanged && !retrySynthesisInput) {
+            if (tracked.language === 'liquid' && isLiquidCaller(filePath)) observeLiquidOwner(filePath, fullPath);
             continue;
           }
         } catch (error) {
           logDebug('Skipping unstattable file during sync', { filePath, error: String(error) });
+          if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
           failedFilePaths.push(filePath);
           continue;
         }
       }
 
-      // New, or size/mtime changed — read + hash to confirm a real content change.
+      // New, changed, or a retry — read + hash to confirm a real content change.
       // (An oversize file hashes as its size stamp, unread — #1910.)
       let content: string | null;
       try {
-        content = readSourceOrStamp(fullPath);
+        content = readSourceOrStamp(fullPath, initialStat);
       } catch (error) {
-        logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
-        failedFilePaths.push(filePath);
+        if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
+        // An unchanged file probed for synthesis still needs no extraction.
+        if (!unchanged) {
+          logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
+          failedFilePaths.push(filePath);
+        }
         continue;
       }
-      // Not source after all — an MPEG transport stream named `.ts` (#1910):
-      // a new one is ignored, a tracked file that became one is removed.
+      if (retrySynthesisInput) synthesisRetry?.onReadable();
+      // A directory or an MPEG transport stream named `.ts` (#1910) can
+      // replace an indexed source file. Apply the normal graph removal.
       if (content === null) {
+        shopifyOwners.delete(filePath);
         if (tracked) {
           reopenReferencesThroughRemovedFiles(this.queries, importReader, [tracked]);
           removeTracked(tracked);
@@ -4276,12 +4900,27 @@ export class ExtractionOrchestrator {
         changedFilePaths.push(filePath);
         addedFilePaths.push(filePath);
         filesAdded++;
-      } else if (tracked.contentHash !== contentHash || neverParsed || shopifyLanguageChanged) {
+      } else if (tracked.contentHash !== contentHash || neverParsed || shopifyLanguageChanged || retryCaller) {
         onFileChange?.(filePath, content);
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
         if (tracked.nodeCount === 0 && (tracked.errors?.length ?? 0) > 0) indexedFromSkip.push(filePath);
         filesModified++;
+      } else if (tracked.language === 'liquid' && isLiquidCaller(filePath)) {
+        observeLiquidOwner(filePath);
+      }
+    }
+
+    if (liquidOwnersToVerify.size > 0) {
+      // A stopped sync can remove a file's last import before saving owner
+      // metadata. Check changed or uncertain records before acting on them.
+      const callers = this.queries.getLiquidImportingFiles([...liquidOwnersToVerify.keys()]);
+      for (const [file, { owner, checkReadable }] of liquidOwnersToVerify) {
+        if (callers.has(file)) applyLiquidOwner(file, owner, checkReadable);
+        else removedShopifyFiles.push(file);
+        if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
       }
     }
 
@@ -4312,6 +4951,7 @@ export class ExtractionOrchestrator {
 
     // Index changed files
     const total = filesToIndex.length;
+    const reindexedLiquid: string[] = [];
     for (let i = 0; i < filesToIndex.length; i++) {
       const filePath = filesToIndex[i]!;
       onProgress?.({
@@ -4321,13 +4961,32 @@ export class ExtractionOrchestrator {
         currentFile: filePath,
       });
 
-      const result = await this.indexFile(filePath, shopifyLiquidJson(filePath));
-      if (result.errors.some(e => e.severity === 'error')) failedFilePaths.push(filePath);
+      const retryCaller = recovery.deferred.has(filePath);
+      const result = await this.indexFile(filePath, shopifyLiquidJson(filePath), retryCaller);
+      const failed = result.errors.some(e => e.severity === 'error');
+      if (failed) failedFilePaths.push(filePath);
+      else if (retryCaller && (result.nodes.length > 0 || result.errors.some(e => e.code === 'size_exceeded'))) {
+        recovery.reconciled.add(filePath);
+      }
       if (!hasGrammarLoadFailure(result.errors)) nodesUpdated += result.nodes.length; // else nothing was stored (#2335)
+
+      if (!failed && !/\.json$/i.test(filePath) &&
+        (isLiquidCaller(filePath) || detectLanguage(filePath, undefined, overrides) === 'liquid')) {
+        reindexedLiquid.push(filePath);
+      }
 
       const pause = backpressure?.();
       if (pause) await pause;
     }
+
+    const reindexedCallers = this.queries.getLiquidImportingFiles(reindexedLiquid);
+    for (const file of reindexedLiquid) {
+      if (reindexedCallers.has(file)) applyLiquidOwner(file, shopifyOwner(file));
+      else if (isLiquidCaller(file)) removedShopifyFiles.push(file);
+    }
+    const shopifyReopenedFiles = shopifyOwners.size > 0 || removedShopifyFiles.length > 0
+      ? this.refreshShopifyOwners(getIndexedShopifyOwners(), shopifyOwners, removedShopifyFiles, failedFilePaths)
+      : [];
 
     for (const filePath of indexedFromSkip) {
       if ((this.queries.getFileByPath(filePath)?.nodeCount ?? 0) > 0) addedFilePaths.push(filePath);
@@ -4382,9 +5041,11 @@ export class ExtractionOrchestrator {
       changedFilePaths: changedFilePaths.length > 0 ? changedFilePaths : undefined,
       ...(addedFilePaths.length > 0 ? { addedFilePaths } : {}),
       ...(failedFilePaths.length > 0 ? { failedFilePaths } : {}),
+      ...(permissionDeniedPaths.size > 0 ? { permissionDeniedPaths: [...permissionDeniedPaths] } : {}),
       definitionDelta: definitionDelta.length > 0 ? definitionDelta : undefined,
       ...(reExportsChanged.length > 0 ? { reExportsChangedFilePaths: reExportsChanged } : {}),
       ...(removedFilePaths.length > 0 ? { removedFilePaths } : {}),
+      ...(shopifyReopenedFiles.length > 0 ? { shopifyReopenedFiles } : {}),
       ...(detectedFrameworks ? { detectedFrameworks } : {}),
     };
   }
@@ -4530,8 +5191,8 @@ export class ExtractionOrchestrator {
           logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
           continue;
         }
-        // A `.ts` that is an MPEG transport stream is not source (#1910), so an
-        // untracked clip is never pending and a tracked file that became one is gone.
+        // A directory or an MPEG transport stream named `.ts` (#1910) can
+        // replace an indexed source file.
         if (content === null) {
           if (tracked) removed.push(filePath);
           continue;
@@ -4576,7 +5237,7 @@ export class ExtractionOrchestrator {
       }
 
       const tracked = trackedMap.get(filePath);
-      // An MPEG transport stream named `.ts` (#1910) is not source.
+      // Directories and MPEG transport streams named `.ts` (#1910) are ineligible.
       if (content === null) {
         if (tracked) removed.push(filePath);
         continue;

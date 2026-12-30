@@ -22,11 +22,26 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
    feed: the first pattern of the rule _multiline_regex_literal in src/grammar.json. In a file with
    CRLF line endings such a literal broke at its first line. CodeGraph's own change.
 
+5. Upstream's commit 40735af9c8f50ff420963866186882ab583d2336 fixes raw strings with
+   many delimiters by reading each saved byte as unsigned before widening it.
+   CodeGraph also keeps one count for each suspended nested interpolation.
+   Its continuation state restores the innermost count when the parser returns
+   to that string.
+
 --- a/src/scanner.c
 +++ b/src/scanner.c
-@@ -280,12 +280,7 @@
+@@ -275,17 +275,15 @@
+     STOP_PARSING_END_OF_FILE
  };
- 
+
++enum { RAW_STR_STACK_CAPACITY = TREE_SITTER_SERIALIZATION_BUFFER_SIZE / 4 };
++
+ struct ScannerState {
+-    uint32_t ongoing_raw_str_hash_count;
++    unsigned raw_str_depth;
++    uint32_t raw_str_hash_counts[RAW_STR_STACK_CAPACITY];
+ };
+
  void *tree_sitter_swift_external_scanner_create() {
 -    void *payload = calloc(1, sizeof(struct ScannerState));
 -    if (!payload) {
@@ -36,9 +51,73 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
 -    return payload;
 +    return calloc(1, sizeof(struct ScannerState));
  }
- 
+
  void tree_sitter_swift_external_scanner_destroy(void *payload) {
-@@ -924,6 +919,11 @@
+@@ -294,17 +292,24 @@
+
+ void tree_sitter_swift_external_scanner_reset(void *payload) {
+     struct ScannerState *state = (struct ScannerState *)payload;
+-    state->ongoing_raw_str_hash_count = 0;
++    state->raw_str_depth = 0;
+ }
+
+ unsigned tree_sitter_swift_external_scanner_serialize(void *payload, char *buffer) {
+-    struct ScannerState *state = (struct ScannerState *)payload;
+-    uint32_t hash_count = state->ongoing_raw_str_hash_count;
+-    buffer[0] = (hash_count >> 24) & 0xff;
+-    buffer[1] = (hash_count >> 16) & 0xff;
+-    buffer[2] = (hash_count >> 8) & 0xff;
+-    buffer[3] = (hash_count) & 0xff;
+-    return 4;
++    const struct ScannerState *state = payload;
++    if (state->raw_str_depth == 0) {
++        memset(buffer, 0, 4);
++        return 4;
++    }
++
++    for (unsigned i = 0; i < state->raw_str_depth; i++, buffer += 4) {
++        uint32_t hash_count = state->raw_str_hash_counts[i];
++        buffer[0] = (hash_count >> 24) & 0xff;
++        buffer[1] = (hash_count >> 16) & 0xff;
++        buffer[2] = (hash_count >> 8) & 0xff;
++        buffer[3] = hash_count & 0xff;
++    }
++    return state->raw_str_depth * 4;
+ }
+
+ void tree_sitter_swift_external_scanner_deserialize(
+@@ -312,18 +317,21 @@
+     const char *buffer,
+     unsigned length
+ ) {
+-    if (length < 4) {
++    if (length < 4 || length % 4 != 0 || length / 4 > RAW_STR_STACK_CAPACITY) {
+         return;
+     }
+
+-    uint32_t hash_count = (
+-                              (((uint32_t) buffer[0]) << 24) |
+-                              (((uint32_t) buffer[1]) << 16) |
+-                              (((uint32_t) buffer[2]) << 8) |
+-                              (((uint32_t) buffer[3]))
+-                          );
+-    struct ScannerState *state = (struct ScannerState *)payload;
+-    state->ongoing_raw_str_hash_count = hash_count;
++    struct ScannerState *state = payload;
++    state->raw_str_depth = length / 4;
++    for (unsigned i = 0; i < state->raw_str_depth; i++, buffer += 4) {
++        state->raw_str_hash_counts[i] = (((uint32_t) (uint8_t) buffer[0]) << 24) |
++                                        (((uint32_t) (uint8_t) buffer[1]) << 16) |
++                                        (((uint32_t) (uint8_t) buffer[2]) << 8) |
++                                        ((uint32_t) (uint8_t) buffer[3]);
++    }
++    if (state->raw_str_hash_counts[0] == 0) {
++        state->raw_str_depth = 0;
++    }
+ }
+
+ static void advance(TSLexer *lexer) {
+@@ -924,6 +932,11 @@
              if (expected_char == '\0') {
                  full_match = dir_idx;
                  lexer->mark_end(lexer);
@@ -48,8 +127,68 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
 +                possible_directives[dir_idx] = false;
 +                continue;
              }
- 
+
              if (expected_char != lexer->lookahead) {
+@@ -961,11 +974,17 @@
+     const bool *valid_symbols,
+     enum TokenType *symbol_result
+ ) {
+-    uint32_t hash_count = state->ongoing_raw_str_hash_count;
+     if (!valid_symbols[RAW_STR_PART]) {
+         return false;
+-    } else if (hash_count == 0) {
+-        // If this is a raw_str_part, it's the first one - look for hashes
++    }
++
++    // Only the continuation state follows the closing parenthesis of an interpolation.
++    // A new raw string can start inside that interpolation while the outer string is suspended.
++    bool resuming = state->raw_str_depth > 0 && valid_symbols[RAW_STR_CONTINUING_INDICATOR];
++    uint32_t hash_count = 0;
++    if (resuming) {
++        hash_count = state->raw_str_hash_counts[state->raw_str_depth - 1];
++    } else {
+         while (lexer->lookahead == '#') {
+             hash_count += 1;
+             advance(lexer);
+@@ -984,14 +1003,6 @@
+         } else {
+             return false;
+         }
+-
+-    } else if (valid_symbols[RAW_STR_CONTINUING_INDICATOR]) {
+-        // This is the end of an interpolation - now it's another raw_str_part. This is a synthetic
+-        // marker to tell us that the grammar just consumed a `(` symbol to close a raw
+-        // interpolation (since we don't want to fire on every `(` in existence). We don't have
+-        // anything to do except continue.
+-    } else {
+-        return false;
+     }
+
+     // We're in a state where anything other than `hash_count` hash symbols in a row should be eaten
+@@ -1031,14 +1042,21 @@
+         if (current_hash_count == hash_count) {
+             if (last_char == '\\' && lexer->lookahead == '(') {
+                 // Interpolation case! Don't consume those chars; they get saved for grammar.js.
++                if (!resuming) {
++                    if (state->raw_str_depth == RAW_STR_STACK_CAPACITY) {
++                        return false;
++                    }
++                    state->raw_str_hash_counts[state->raw_str_depth++] = hash_count;
++                }
+                 *symbol_result = RAW_STR_PART;
+-                state->ongoing_raw_str_hash_count = hash_count;
+                 return true;
+             } else if (last_char == '"') {
+                 // The string is finished! Mark the end here, on the very last hash symbol.
+                 lexer->mark_end(lexer);
+                 *symbol_result = RAW_STR_END_PART;
+-                state->ongoing_raw_str_hash_count = 0;
++                if (resuming) {
++                    state->raw_str_depth--;
++                }
+                 return true;
+             }
+             // Nothing special happened - let the string continue.
 --- a/src/grammar.json
 +++ b/src/grammar.json
 @@ -1114,7 +1114,7 @@

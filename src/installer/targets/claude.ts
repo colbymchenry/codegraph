@@ -37,17 +37,15 @@ import {
   getMcpServerConfig,
   isJsonObject,
   isPromptHookCommand,
-  jsonDeepEqual,
-  mcpServersForWrite,
   PROMPT_HOOK_FORMS,
   readJsonFile,
-  readJsonFileForWrite,
   readJsonFileSnapshotForWrite,
-  removeFileUnlessLinked,
   removeMarkedSection,
+  sameConfigDestination,
   writeJsonFile,
   upsertInstructionsEntry,
 } from './shared';
+import { hasCodegraphServer, preflightStrictServerRemoval, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 import {
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
@@ -120,8 +118,7 @@ class ClaudeCodeTarget implements AgentTarget {
 
   detect(loc: Location): DetectionResult {
     const mcpPath = mcpJsonPath(loc);
-    const config = readJsonFile(mcpPath);
-    const alreadyConfigured = !!config.mcpServers?.codegraph;
+    const alreadyConfigured = hasCodegraphServer(mcpPath, true);
     // For "installed" we infer from the existence of either the dir
     // (global) or the project marker file (local). Cheap and avoids
     // shelling out to `claude --version`.
@@ -135,7 +132,7 @@ class ClaudeCodeTarget implements AgentTarget {
     const files: WriteResult['files'] = [];
 
     // 1. MCP server entry
-    files.push(writeMcpEntry(loc));
+    files.push(writeMcpEntry(loc, loc === 'local' ? legacyLocalMcpPath() : undefined));
 
     try {
       // 1b. Migrate away any stale ./.claude.json left by a pre-#207
@@ -173,20 +170,14 @@ class ClaudeCodeTarget implements AgentTarget {
 
     // 1. MCP server entry
     const mcpPath = mcpJsonPath(loc);
-    const config = readJsonFile(mcpPath);
-    if (config.mcpServers?.codegraph) {
-      delete config.mcpServers.codegraph;
-      if (Object.keys(config.mcpServers).length === 0) {
-        delete config.mcpServers;
-      }
-      writeJsonFile(mcpPath, config);
-      files.push({ path: mcpPath, action: 'removed' });
-    } else {
-      files.push({ path: mcpPath, action: 'not-found' });
-    }
+    const sweepLegacy = loc === 'local' && !sameConfigDestination(mcpPath, legacyLocalMcpPath());
+    if (sweepLegacy) preflightStrictServerRemoval(legacyLocalMcpPath());
+    files.push(removeStrictCodegraphServer(mcpPath));
 
     // 1b. Also strip the codegraph entry from a legacy ./.claude.json
     // so uninstall fully reverses a pre-#207 local install.
+    // Recheck after replacement. Two names for the same file can now
+    // point at different files, with the old server still in the second.
     if (loc === 'local') {
       const migrated = cleanupLegacyLocalMcp();
       if (migrated) files.push(migrated);
@@ -252,27 +243,9 @@ class ClaudeCodeTarget implements AgentTarget {
  * writes all three files. Without this split the shims silently
  * cause side effects callers don't expect.
  */
-export function writeMcpEntry(loc: Location): WriteResult['files'][number] {
+export function writeMcpEntry(loc: Location, legacyFile?: string): WriteResult['files'][number] {
   const file = mcpJsonPath(loc);
-  const existing = readJsonFileForWrite(file);
-  const before = existing.mcpServers?.codegraph;
-  const after = getClaudeMcpServerConfig();
-
-  if (jsonDeepEqual(before, after)) {
-    // Already exactly what we'd write — preserve byte-identical file.
-    return { path: file, action: 'unchanged' };
-  }
-  // 'created' here means: the file itself did not exist before this
-  // write. A pre-existing MCP JSON file (`~/.claude.json` globally,
-  // `./.mcp.json` locally) containing other MCP servers (no
-  // `codegraph` key) is 'updated', not 'created' — we're adding an
-  // entry to a file that was already there. Codex uses a different
-  // idiom (empty-content => 'created') because its config.toml is
-  // ours alone to manage.
-  const action: 'created' | 'updated' = before ? 'updated' : (fs.existsSync(file) ? 'updated' : 'created');
-  mcpServersForWrite(existing, file).codegraph = after;
-  writeJsonFile(file, existing);
-  return { path: file, action };
+  return upsertStrictCodegraphServer(file, getClaudeMcpServerConfig(), undefined, legacyFile);
 }
 
 /**
@@ -284,18 +257,10 @@ export function writeMcpEntry(loc: Location): WriteResult['files'][number] {
  * file action for reporting, or `null` when there's nothing to migrate.
  */
 function cleanupLegacyLocalMcp(): WriteResult['files'][number] | null {
-  const file = legacyLocalMcpPath();
-  if (!fs.existsSync(file)) return null;
-  const config = readJsonFile(file);
-  if (!config.mcpServers?.codegraph) return null;
-  delete config.mcpServers.codegraph;
-  if (Object.keys(config.mcpServers).length === 0) delete config.mcpServers;
-  if (Object.keys(config).length === 0) {
-    if (!removeFileUnlessLinked(file, '{}\n')) return null;
-  } else {
-    writeJsonFile(file, config);
-  }
-  return { path: file, action: 'removed' };
+  const legacy = legacyLocalMcpPath();
+  if (sameConfigDestination(mcpJsonPath('local'), legacy)) return null;
+  const result = removeStrictCodegraphServer(legacy, true);
+  return result.action === 'removed' ? result : null;
 }
 
 /**

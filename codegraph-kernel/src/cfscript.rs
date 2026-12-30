@@ -36,13 +36,16 @@ use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, NONE, NONE_STR,
 };
+use crate::doc::values;
 use crate::docstring::{clean_comment_markers, preceding_docstring};
 use crate::ids;
 use crate::textutil as util;
 use crate::textutil::{is_js_space, js_trim};
 use regex::Regex;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::OnceLock;
 use crate::tree::{Node, Parser, TreeCursor};
 
@@ -382,6 +385,272 @@ struct Extra {
     is_static: Option<bool>,
 }
 
+/// The expression ranges inside an opaque CFML query or tag-name token.
+pub(crate) fn interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(text: &[T]) -> impl Iterator<Item = Range<usize>> + '_ {
+    scan_interpolation_ranges(text, None, None, false, None).into_iter().map(|(range, _)| range)
+}
+
+/// The grammar pairs hashes and quotes even in comments. Shield these
+/// delimiters so it sees the real SQL closing quote. Read all node text
+/// from the unchanged source.
+fn mask_query_comment_hashes(source: &str) -> Cow<'_, str> {
+    static QUERY: OnceLock<Regex> = OnceLock::new();
+    let query = QUERY.get_or_init(|| Regex::new(r#"(?i-u:\bqueryexecute[ \t\r\n]*\([ \t\r\n]*['"])"#).unwrap());
+    if !query.is_match(source) || !source.contains('#')
+        || !(source.contains("<!---") || source.contains("/*") || source.contains("//"))
+    {
+        return Cow::Borrowed(source);
+    }
+    let delimiters = scan_interpolation_ranges(source.as_bytes(), None, Some(source), false, None);
+    if delimiters.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut masked = source.as_bytes().to_vec();
+    for (delimiter, _) in delimiters {
+        masked[delimiter.start] = b' ';
+    }
+    Cow::Owned(String::from_utf8(masked).expect("only ASCII delimiters replaced"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fragment {
+    start: usize,
+    pending: usize,
+    operand: bool,
+}
+
+fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
+    text: &[T],
+    mut query_comments: Option<&mut Vec<Range<usize>>>,
+    script_source: Option<&str>,
+    split_first: bool,
+    split_at: Option<&HashSet<usize>>,
+) -> Vec<(Range<usize>, bool)> {
+    static QUERY_START: OnceLock<Regex> = OnceLock::new();
+    let mut query_quote = None;
+    let mut committed_masks = 0;
+    let hash = T::from(b'#');
+    let single = T::from(b'\'');
+    let double = T::from(b'"');
+    // The second character of a comment opener identifies its context.
+    let slash = T::from(b'/');
+    let star = T::from(b'*');
+    let mut contexts = Vec::new();
+    let mut cursor = 0;
+    // In #foo(#bar()#, #baz()#)# a matching ')' joins the fragments back
+    // to "foo(". Until then keep any independently balanced spans so an
+    // unmatched opener cannot hide a later #live()#.
+    let mut ranges = Vec::new();
+    // Until a join succeeds, its intervening text might be SQL. In particular
+    // ## and hashes inside quotes have different meanings in the two contexts.
+    let mut unjoined = HashSet::new();
+    let mut open = Fragment { start: 0, pending: 0, operand: false };
+    let mut groups = Vec::new();
+    // A group in SQL after #bad(# can look like a nested call. Only
+    // alternating fragments can stand alone if the outer join fails.
+    let mut standalone = true;
+    let mut last_operand = 0;
+    let mut after_dot = false;
+    let mut broken = false;
+    let mut incomplete = false;
+    let mut comment_depth = 0;
+    let mut comment_start = 0;
+    while let Some(&ch) = text.get(cursor) {
+        let at = cursor;
+        cursor += 1;
+        let context = contexts.last().copied();
+        let script = script_source.is_some() && query_quote.is_none() && context.is_none();
+        let member = after_dot;
+        if script && comment_depth == 0 && !text[at..].starts_with(&b"<!---".map(T::from))
+            && !(ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star))
+        {
+            let source = script_source.unwrap();
+            if source.is_char_boundary(at) && !source[at..].chars().next().is_some_and(is_js_space) {
+                after_dot = ch == T::from(b'.');
+            }
+        }
+        if query_quote.is_some() && (ch == hash || ch == single || ch == double)
+            && (comment_depth > 0 || context == Some(slash) || context == Some(star))
+        {
+            ranges.push((at..cursor, false));
+        }
+        if (query_comments.is_some() || script_source.is_some()) && (context == Some(hash) || script)
+            && text[at..].starts_with(&b"<!---".map(T::from))
+        {
+            if comment_depth == 0 {
+                comment_start = at;
+            }
+            comment_depth += 1;
+            cursor += 4;
+        } else if comment_depth > 0 {
+            if text[at..].starts_with(&b"--->".map(T::from)) {
+                cursor += 3;
+                comment_depth -= 1;
+                if comment_depth == 0 {
+                    if let Some(comments) = &mut query_comments {
+                        comments.push(comment_start..cursor);
+                    }
+                }
+            }
+        } else if context == Some(slash) {
+            // U+2028 and U+2029 end line comments in both UTF-16 tag names and UTF-8 queries.
+            let unit: u32 = ch.into();
+            if matches!(unit, 0x0a | 0x0d | 0x2028 | 0x2029)
+                || (std::mem::size_of::<T>() == 1
+                    && unit == 0xe2
+                    && text.get(cursor) == Some(&T::from(0x80))
+                    && matches!(text.get(cursor + 1).copied().map(Into::<u32>::into), Some(0xa8 | 0xa9)))
+            {
+                contexts.pop();
+            }
+        } else if context == Some(star) {
+            if ch == star && text.get(cursor) == Some(&slash) {
+                contexts.pop();
+                cursor += 1;
+            }
+        } else if context == Some(single) || context == Some(double) {
+            if Some(ch) == context {
+                if text.get(cursor) == Some(&ch) {
+                    cursor += 1;
+                } else {
+                    contexts.pop();
+                }
+            } else if ch == hash {
+                if text.get(cursor) == Some(&hash) {
+                    cursor += 1;
+                } else {
+                    contexts.push(hash);
+                }
+            }
+        } else if script && !member && (ch == T::from(b'q') || ch == T::from(b'Q')) {
+            let source = script_source.unwrap();
+            let prev = at.checked_sub(1).map(|i| source.as_bytes()[i]);
+            if !prev.is_some_and(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')) {
+                let re = QUERY_START.get_or_init(|| Regex::new(r#"^(?i-u:queryexecute[ \t\r\n]*\([ \t\r\n]*['"])"#).unwrap());
+                if let Some(found) = re.find(&source[at..]) {
+                    cursor = at + found.end();
+                    query_quote = Some(text[cursor - 1]);
+                }
+            }
+        } else if context.is_none() && query_quote == Some(ch) {
+            if text.get(cursor) == Some(&ch) {
+                cursor += 1;
+            } else {
+                committed_masks = ranges.len();
+                query_quote = None;
+            }
+        } else if !script && ch == hash {
+            if context == Some(hash) {
+                contexts.pop();
+                if !contexts.is_empty() {
+                    continue;
+                }
+                let balanced = groups.last().map(|&(_, start)| start) != Some(open);
+                if !broken && balanced && standalone && script_source.is_none() {
+                    unjoined.remove(&open.start);
+                    ranges.truncate(open.pending);
+                    ranges.push((open.start..at, last_operand > open.start));
+                }
+                // On a failed join, retry with the first unmatched
+                // expression ending here and the following SQL opaque.
+                if !balanced && ((split_first && open.start == 1) || split_at.is_some_and(|set| set.contains(&open.start))) {
+                    groups.clear();
+                    continue;
+                }
+                if !groups.is_empty() {
+                    // Scan the intervening operand as code too. If it ends
+                    // with a dangling operator, start fresh at this hash.
+                    let operand = !balanced || !open.operand;
+                    if operand {
+                        last_operand = at;
+                        let next = text[cursor..].iter().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                        if next == query_quote || next.is_none_or(|ch| b",#)]}".map(T::from).contains(&ch)) {
+                            groups.clear();
+                            continue;
+                        }
+                    } else if incomplete {
+                        groups.clear();
+                    }
+                    if !balanced && query_comments.is_some() && split_at.is_none() && groups[0].1 == open {
+                        unjoined.insert(open.start);
+                    }
+                    incomplete = false;
+                    standalone = !standalone;
+                    open = Fragment { start: cursor, pending: ranges.len(), operand };
+                    contexts.push(hash);
+                }
+            } else if text.get(cursor) == Some(&hash) {
+                cursor += 1;
+            } else {
+                open = Fragment { start: cursor, pending: ranges.len(), operand: false };
+                standalone = true;
+                broken = false;
+                contexts.push(hash);
+            }
+        } else if (script || context == Some(hash)) && (ch == single || ch == double) {
+            incomplete = false;
+            contexts.push(ch);
+        } else if (script || context == Some(hash)) && ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star) {
+            contexts.push(text[cursor]);
+            cursor += 1;
+        } else if (query_comments.is_some() || query_quote.is_some()) && contexts.len() == 1 && context == Some(hash) && !broken {
+            if !b" \t\r\n".map(T::from).contains(&ch) {
+                incomplete = b"=+-&*/%?:!<>".map(T::from).contains(&ch)
+                    && !((ch == T::from(b'+') || ch == T::from(b'-')) && text[at - 1] == ch);
+            }
+            if ch == T::from(b',') && open.operand && groups.last().map(|&(_, start)| start) != Some(open) {
+                // A comma can separate nested arguments but cannot occur
+                // at the top level of a single hash operand.
+                groups.clear();
+                contexts.pop();
+            } else if ch == T::from(b'(') || ch == T::from(b'[') || ch == T::from(b'{') {
+                let close = if ch == T::from(b'(') { b')' } else if ch == T::from(b'[') { b']' } else { b'}' };
+                groups.push((T::from(close), open));
+            } else if ch == T::from(b')') || ch == T::from(b']') || ch == T::from(b'}') {
+                match groups.pop() {
+                    Some((close, start)) if close == ch => open = start,
+                    _ => {
+                        broken = true;
+                        groups.clear();
+                    }
+                }
+            }
+        }
+    }
+    if !unjoined.is_empty() {
+        // Discard speculative spans and comment masks together. Split every
+        // unmatched outer opener in one rescan, never once per broken group.
+        if let Some(comments) = query_comments {
+            comments.clear();
+            return scan_interpolation_ranges(text, Some(comments), None, split_first, Some(&unjoined));
+        }
+    }
+    // An unterminated comment can run into the next method. Commit
+    // masks only after seeing the end of the query string.
+    if script_source.is_some() {
+        ranges.truncate(committed_masks);
+    }
+    ranges
+}
+
+struct QueryExpression<'t> {
+    range: Range<usize>,
+    text: Cow<'t, str>,
+    owner: u32,
+    joined: bool,
+    site: usize,
+}
+
+struct QueryLine {
+    range: Range<usize>,
+    first: usize,
+    expression: usize,
+    rejected: bool,
+    line: u32,
+    column: i64,
+    owner: u32,
+}
+
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
@@ -409,12 +678,18 @@ pub struct Walker<'t> {
     punct: Option<Punct>,
     vue_store_file: Option<bool>,
     later_exports: OnceCell<HashSet<&'t str>>,
+    query_expressions: Vec<QueryExpression<'t>>,
+    query_lines: Option<&'t [QueryLine]>,
     /// A shape the grammar cannot produce was met: the file is the wasm
     /// extractor's.
     unsupported: bool,
 }
 
 pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut, String> {
+    extract_impl(file_path, source, language, None)
+}
+
+fn extract_impl(file_path: &str, source: &str, language: &str, mut query_lines: Option<&mut [QueryLine]>) -> Result<EmitOut, String> {
     let query = match language {
         "cfscript" => false,
         "cfquery" => true,
@@ -426,7 +701,27 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let tree = crate::tree::parse(&mut parser, source, language)?;
+    let parsed = if !query && query_lines.is_none() { mask_query_comment_hashes(source) } else { Cow::Borrowed(source) };
+    let tree = crate::tree::parse(&mut parser, &parsed, language)?;
+    if let Some(lines) = query_lines.as_deref_mut().filter(|_| tree.root_node().has_error()) {
+        // Recovery can put the next wrapper inside an ERROR or read
+        // it as arguments. Accept only a clean pair at the exact offsets.
+        for line in lines.iter_mut() {
+            line.rejected = true;
+        }
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if !node.has_error() && matches!(node.kind(), "parenthesized_expression" | "arguments") {
+                if let Some(line) = lines.get_mut(node.start_position().row) {
+                    if node.start_byte() + 1 == line.range.start && node.end_byte() == line.range.end + 1 {
+                        line.rejected = false;
+                        continue;
+                    }
+                }
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+    }
 
     let mut w = Walker {
         src: source,
@@ -444,13 +739,15 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         punct: None,
         vue_store_file: None,
         later_exports: OnceCell::new(),
+        query_expressions: Vec::new(),
+        query_lines: query_lines.as_deref(),
         unsupported: false,
     };
 
     // File node (TreeSitterExtractor.extract): id `file:<path>`, endLine =
     // `source.split('\n').length`, isExported explicitly false, no docstring.
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-    let base_name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
+    let base_name = crate::jspath::basename_utf8(file_path);
     let mut flags = BoolFlags::default();
     flags.set(FLAG_IS_EXPORTED, false);
     let file_id = ids::file_node_id(file_path);
@@ -484,6 +781,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     let mut cursor = tree.root_node().walk();
     w.visit(&mut cursor, Ctx { parent: None, doc: Doc::Run(0, 0), decorators: NO_DECOS });
     w.stack.pop();
+    w.extract_query_calls()?;
 
     if w.unsupported {
         return Err("defer: cfscript shape outside the ported surface — wasm is canonical".to_string());
@@ -722,6 +1020,7 @@ impl<'t> Walker<'t> {
             }
             "import_statement" | "include_statement" => self.extract_import(node),
             "call_expression" => self.extract_call(node),
+            "query_text" => self.collect_query_expressions(node),
             // findAnonymousClassBody: no `class_body` / `declaration_list`
             // child exists in this grammar.
             _ if is_instantiation_kind(kind) => self.extract_instantiation(node),
@@ -748,6 +1047,8 @@ impl<'t> Walker<'t> {
         }
         if kind == "call_expression" {
             self.extract_call(node);
+        } else if !self.query && kind == "query_text" {
+            self.collect_query_expressions(node);
         } else if is_instantiation_kind(kind) {
             self.extract_instantiation(node);
         }
@@ -1496,7 +1797,139 @@ impl<'t> Walker<'t> {
 
     // --- extractCall ---------------------------------------------------------------------
 
+    fn collect_query_expressions(&mut self, node: Node<'t>) {
+        if self.query_lines.is_some() {
+            return;
+        }
+        self.add_query_expressions(node.byte_range(), self.top_row(), None);
+    }
+
+    fn add_query_expressions(&mut self, input: Range<usize>, owner: u32, retry_site: Option<usize>) {
+        let offset = input.start;
+        let text = &self.src[input];
+        let mut comments = Vec::new();
+        let ranges = scan_interpolation_ranges(text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None);
+        let mut comments = comments.into_iter().peekable();
+        for (range, joined) in ranges {
+            // CFML comments are statements in the grammar. Blank them inside
+            // arguments too, keeping the original UTF-16 columns and newlines.
+            let mut cursor = range.start;
+            let mut masked = String::new();
+            while let Some(comment) = comments.next_if(|c| c.start < range.end) {
+                if comment.start < cursor {
+                    continue;
+                }
+                masked.push_str(&text[cursor..comment.start]);
+                masked.extend(text[comment.clone()].encode_utf16().map(|unit| match unit {
+                    10 => '\n', 13 => '\r', 0x2028 => '\u{2028}', 0x2029 => '\u{2029}', _ => ' ',
+                }));
+                cursor = comment.end;
+            }
+            let source = if cursor == range.start {
+                Cow::Borrowed(&text[range.clone()])
+            } else {
+                masked.push_str(&text[cursor..range.end]);
+                Cow::Owned(masked)
+            };
+            self.query_expressions.push(QueryExpression {
+                range: offset + range.start..offset + range.end,
+                text: source,
+                owner,
+                joined,
+                site: retry_site.unwrap_or(self.query_expressions.len()),
+            });
+        }
+    }
+
+    /// Only failed joins get a second batch under the extraction's
+    /// original deadline. Keep each site's calls in source order.
+    fn extract_query_calls(&mut self) -> Result<(), String> {
+        let mut refs: Vec<Vec<RefRow>> = self.query_expressions.iter().map(|_| Vec::new()).collect();
+        for pass in 0..2 {
+            if self.query_expressions.is_empty() {
+                break;
+            }
+            self.extract_query_batch(&mut refs, pass == 0)?;
+        }
+        for row in refs.into_iter().flatten() {
+            self.tables.push_ref(&row);
+        }
+        Ok(())
+    }
+
+    fn extract_query_batch(&mut self, refs: &mut [Vec<RefRow>], can_retry: bool) -> Result<(), String> {
+        let batch = std::mem::take(&mut self.query_expressions);
+        let mut synth = String::new();
+        let mut positions = Vec::new();
+        for (expression, expr) in batch.iter().enumerate() {
+            let first = positions.len();
+            let text = expr.text.as_ref();
+            synth.push('(');
+            let range = synth.len()..synth.len() + text.len();
+            synth.push_str(text);
+            synth.push_str(");\n");
+            let mut line = self.line_starts.partition_point(|&start| start <= expr.range.start) as u32;
+            let column = util::col16(self.src, &self.line_starts, line as usize - 1, expr.range.start);
+            positions.push(QueryLine { first, expression, rejected: false, range: range.clone(), line, column: i64::from(column) - 1, owner: expr.owner });
+            for byte in text.bytes() {
+                if byte == b'\n' {
+                    line += 1;
+                    positions.push(QueryLine { first, expression, rejected: false, range: range.clone(), line, column: 0, owner: expr.owner });
+                }
+            }
+        }
+
+        let out = extract_impl(self.file_path, &synth, "cfscript", Some(&mut positions))?;
+        if can_retry {
+            for (row, position) in positions.iter().enumerate() {
+                let expr = &batch[position.expression];
+                if row == position.first && expr.joined && position.rejected {
+                    // Restore both hashes. Use the original bytes, since
+                    // masking a UTF-8 comment can change its byte length.
+                    self.add_query_expressions(expr.range.start - 1..expr.range.end + 1, expr.owner, Some(expr.site));
+                }
+            }
+        }
+        let (result, _) = values::read(&out);
+        let calls = edge_kind_index("calls").unwrap();
+        let instantiates = edge_kind_index("instantiates").unwrap();
+        for rf in result.refs {
+            if rf.kind != calls && rf.kind != instantiates {
+                continue;
+            }
+            let Some(&QueryLine { line, column, owner, expression, first, .. }) = positions.get(rf.line as usize - 1) else { continue };
+            let expr = &batch[expression];
+            if expr.joined && positions[first].rejected {
+                continue;
+            }
+            let column = u32::try_from(i64::from(rf.column) + column)
+                .map_err(|_| "defer: a query expression's call has a column below 0".to_string())?;
+            refs[expr.site].push(RefRow {
+                from_idx: owner,
+                kind: rf.kind,
+                line,
+                column,
+                reference_name: self.arena.put(&rf.name),
+                candidates: rf.candidates.as_deref().map_or(NONE_STR, |value| self.arena.put(value)),
+                from_id_str: NONE_STR,
+            });
+        }
+        Ok(())
+    }
+
+    // Reject recovery nodes that include synthetic delimiters or span two
+    // expressions. Their children are still walked, including genuine calls.
+    fn within_query_expression(&self, node: Node<'t>) -> bool {
+        let Some(lines) = self.query_lines else { return true };
+        lines.get(node.start_position().row).is_some_and(|entry| {
+            node.start_byte() >= entry.range.start && node.end_byte() <= entry.range.end
+        })
+    }
+
     fn extract_call(&mut self, node: Node<'t>) {
+        if !self.within_query_expression(node) {
+            return;
+        }
         let caller = self.top_row();
         if !self.query {
             // `cfinclude(template="x.cfm")` is an include, never a call (#2651).
@@ -1583,6 +2016,9 @@ impl<'t> Walker<'t> {
     // --- extractInstantiation --------------------------------------------------------------
 
     fn extract_instantiation(&mut self, node: Node<'t>) {
+        if !self.within_query_expression(node) {
+            return;
+        }
         let from = self.top_row();
         let ctor = node
             .child_by_field_name("constructor")

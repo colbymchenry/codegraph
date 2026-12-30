@@ -534,11 +534,12 @@ export class CodeGraph {
    * the per-row `nodes_fts` delete-trigger churn blocks the main thread long
    * enough to trip the #850 liveness watchdog before indexing even starts, so a
    * full re-index could never recover the bad state (#1067). Discarding the
-   * files is O(1) regardless of size, reclaims the disk, and sidesteps opening
-   * (and running migrations against) the poisoned database entirely.
+   * files reclaims the disk and avoids per-row work and migration on the old
+   * database.
    *
-   * Takes the write lock before removing any database file. The returned
-   * instance holds it until its first indexAll() finishes or it is closed.
+   * Takes the write lock and verifies the existing database before removing
+   * any files. The returned instance holds the lock until its first indexAll()
+   * finishes or it is closed.
    */
   static async recreate(projectRoot: string): Promise<CodeGraph> {
     await initGrammars();
@@ -563,16 +564,13 @@ export class CodeGraph {
         // On Windows, give a server that holds the project only to read it,
         // and so has no writer lock the rebuild could wait on, time to see the
         // rebuild and close the database (it looks once a second).
-        removeDatabaseFiles(dbPath, { heldRetryMs: 10_000 });
+        removeDatabaseFiles(dbPath, { heldRetryMs: 10_000, verifyReplacement: true });
       } catch (err) {
-        // POSIX unlinks an open file fine; this fires mainly on Windows when a
-        // live daemon/MCP server still holds the database. Turn the raw EBUSY into
-        // an actionable instruction instead of a generic failure.
         const reason = err instanceof Error ? err.message : String(err);
         throw new Error(
-          `Could not rebuild the index — the database file is in use (${reason}). ` +
-            `Stop any running CodeGraph MCP server/daemon for this project and retry, ` +
-            `or remove the ${path.dirname(dbPath)} directory and run "codegraph init".`
+          `Could not rebuild the index (${reason}). Check access and retry. ` +
+            `To start a fresh index, stop all writers, move "${path.dirname(dbPath)}" aside, and run "codegraph init".`,
+          { cause: err },
         );
       }
 
@@ -759,7 +757,7 @@ export class CodeGraph {
         if (freshDb) this.db.beginBulkParseLoad();
         let result: IndexResult;
         try {
-          result = await this.orchestrator.indexAll(
+          const index = () => this.orchestrator.indexAll(
             options.onProgress,
             options.signal,
             options.verbose,
@@ -769,6 +767,7 @@ export class CodeGraph {
             // edge snapshots) and delete, which belongs on one thread.
             freshDb ? { dbPath: this.db.getPath(), fastInit } : null
           );
+          result = freshDb ? await index() : await this.orchestrator.trackReindexedTemplates(index);
         } finally {
           if (freshDb) {
             const tIdx = Date.now();
@@ -805,6 +804,13 @@ export class CodeGraph {
 
         // Resolve references to create call/import/extends edges
         if (result.success && result.filesIndexed > 0) {
+          // A marker can disappear after parsing and still have an indexed
+          // file row. Record the confirmed owners before resolution so both
+          // the main resolver and its workers use the same owners as sync.
+          // If resolution stops, pending references remain for sync to retry.
+          const shopifyOwners = freshDb ? this.orchestrator.snapshotShopifyOwners() : undefined;
+          if (shopifyOwners?.size) this.orchestrator.saveShopifyOwners(shopifyOwners);
+          this.resolver.useIndexedShopifyJsonOwners(!freshDb || Boolean(shopifyOwners?.size));
           // Get count without loading all refs into memory
           const unresolvedCount = this.queries.getUnresolvedReferencesCount();
 
@@ -985,6 +991,7 @@ export class CodeGraph {
         result.durationMs = Date.now() - startedAt;
         return result;
       } finally {
+        this.builtResolver?.useIndexedShopifyJsonOwners(false);
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On
         // the error path the WAL may still be large; correctness is unchanged
@@ -1027,7 +1034,8 @@ export class CodeGraph {
         // are stored, as indexAll and sync hold it: returned unawaited, the
         // promise left the `try` at once and the `finally` let the lock go as
         // soon as indexing started, so another process could write meanwhile.
-        return await this.orchestrator.indexFiles(filePaths).finally(() => this.resolver.clearCaches());
+        return await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
+          .finally(() => this.resolver.clearCaches());
       } finally {
         this.fileLock.release();
       }
@@ -1258,7 +1266,12 @@ export class CodeGraph {
         );
         walValve.start();
       }
+      let syncComplete = false;
       try {
+        this.resolver.trackSyncCallerReadDenials(
+          (filePath) => this.orchestrator.deferProbedCallerRebind(filePath),
+          (files) => this.orchestrator.persistCallerRecovery(files)
+        );
         // Captured BEFORE the sync runs: the sync's own incremental writes
         // populate vocab rows for the files it touches, so an end-of-sync
         // emptiness check would see "non-empty" and skip the backfill forever,
@@ -1282,6 +1295,12 @@ export class CodeGraph {
         let refreshSynthesis = this.queries.getMetadata('synthesis_pending') === '1' ||
           this.queries.getUnresolvedReferencesCount() > 0;
         if (refreshSynthesis) this.queries.setMetadata('synthesis_pending', '1');
+        const retrySynthesisPaths = refreshSynthesis ? undefined : this.resolver.getSynthesisReadRetries();
+        const requestSynthesis = (): void => {
+          if (refreshSynthesis) return;
+          refreshSynthesis = true;
+          this.queries.setMetadata('synthesis_pending', '1');
+        };
         // The route nodes as they were before this sync replaced or removed a
         // file — read at the first change, so a sync that changes nothing
         // reads nothing, and only where a router binds navigation calls to
@@ -1293,13 +1312,18 @@ export class CodeGraph {
           (filePath, content) => {
             flowChange.before(filePath);
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
-            if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
+            if (!refreshSynthesis && (retrySynthesisPaths?.has(filePath) ||
+              this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
               this.queries.wasSynthesisInput(filePath) ||
               (content !== undefined && hasSynthesisPattern(filePath, content)))) {
-              refreshSynthesis = true;
-              this.queries.setMetadata('synthesis_pending', '1');
+              requestSynthesis();
             }
+          }, retrySynthesisPaths && {
+            shouldRetry: (filePath) => !refreshSynthesis && retrySynthesisPaths.has(filePath),
+            onReadable: requestSynthesis,
           });
+
+        this.resolver.useIndexedShopifyJsonOwners(true);
 
         // Frameworks detected again because what detection read changed: the
         // passes below use the new set (#2516).
@@ -1397,7 +1421,14 @@ export class CodeGraph {
           if (changed.length > 0) {
             this.resolver.resetModuleConfig();
             let reopened = 0;
-            for (const language of moduleConfigLanguages(changed)) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            for (const language of moduleConfigLanguages(changed)) {
+              // Even an unchanged caller can lose read access during the sweep.
+              // Keep its previous answer available to the caller recovery path.
+              reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(
+                language,
+                (filePath, ref, edge) => this.resolver.rememberCallerEdge(filePath, ref, edge)
+              );
+            }
             refreshSynthesis = true;
             this.queries.setMetadata('synthesis_pending', '1');
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
@@ -1537,21 +1568,22 @@ export class CodeGraph {
             // the same edge, such as a route's lazily loaded class that its
             // layout also renders, the one written first names it, as it
             // does in a fresh index.
-            retryable.sort((a, b) => (a.rowId ?? 0) - (b.rowId ?? 0));
-            if (retryable.length > 0) {
+            const readableRetries = retryable.filter((ref) => this.orchestrator.canRebindCaller(ref.filePath, ref.language));
+            readableRetries.sort((a, b) => (a.rowId ?? 0) - (b.rowId ?? 0));
+            if (readableRetries.length > 0) {
               options.onProgress?.({
                 phase: 'resolving',
                 current: 0,
-                total: retryable.length,
+                total: readableRetries.length,
               });
-              await this.resolver.resolveAndPersistListYielding(retryable);
+              await this.resolver.resolveAndPersistListYielding(readableRetries);
               options.onProgress?.({
                 phase: 'resolving',
-                current: retryable.length,
-                total: retryable.length,
+                current: readableRetries.length,
+                total: readableRetries.length,
               });
             }
-            if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-failed-ref-retry: ${Date.now() - tRetry}ms (${retryable.length} refs)`);
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-failed-ref-retry: ${Date.now() - tRetry}ms (${readableRetries.length} refs)`);
 
             // A module that appeared, such as a package `__init__.py` or an
             // `index.ts` re-exporting what it imports: what the files importing
@@ -1722,7 +1754,9 @@ export class CodeGraph {
           const rebound = this.orchestrator.resurrectStaleResolutionEdges(
             result.definitionDelta,
             result.changedFilePaths ?? [],
-            edgesBeforeRetry
+            edgesBeforeRetry,
+            (filePath, fd, stats) => this.resolver.stageCallerSource(filePath, fd, stats),
+            (filePath, ref, edge) => this.resolver.rememberCallerEdge(filePath, ref, edge)
           );
           // And the failed refs under those names: a call that failed only
           // because two definitions shared its name (`x.go()` with `go` in two
@@ -1732,7 +1766,8 @@ export class CodeGraph {
           // only deletes files skips it. The sweep below resolves what this
           // re-opens.
           const reopenedFailed = this.queries.reopenFailedReferences(
-            this.queries.getRetryableFailedReferences(result.definitionDelta).flatMap((ref) => (ref.rowId === undefined ? [] : [ref.rowId]))
+            this.queries.getRetryableFailedReferences(result.definitionDelta).flatMap((ref) =>
+              ref.rowId !== undefined && this.orchestrator.canRebindCaller(ref.filePath, ref.language) ? [ref.rowId] : [])
           );
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
             console.error(
@@ -1838,6 +1873,13 @@ export class CodeGraph {
           if (before !== now) this.stampPhpWebRoots(now);
         }
 
+        // A marker edit changes which theme supplies these references even
+        // when no source file changed. Resolve just the affected files.
+        if (result.shopifyReopenedFiles) {
+          const refs = this.queries.getUnresolvedReferencesByFiles(result.shopifyReopenedFiles);
+          if (refs.length > 0) await this.resolver.resolveAndPersistListYielding(refs, false);
+        }
+
         // Orphan sweep (#1187). A resolution pass that dies mid-run — the #850
         // daemon liveness watchdog's SIGKILL (#1122), Ctrl-C, a crash — leaves
         // the refs it never reached in unresolved_refs, and the git-scoped fast
@@ -1884,6 +1926,7 @@ export class CodeGraph {
           result.pendingRefsResolved = recovery.stats.resolved;
           result.pendingRefsUnresolved = recovery.stats.unresolved;
         }
+        this.resolver.clearStagedCallerSources();
 
         // Types read from OTHER files — a Python factory's return, a base
         // class's `__init__`, the type a TS/JS callee's signature gives its
@@ -1898,7 +1941,9 @@ export class CodeGraph {
           const touchedPy = touched.filter((p) => /\.pyi?$/.test(p));
           if (touched.length > 0) {
             const tTypes = Date.now();
-            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? []);
+            const { resolveModuleFile } = this.resolver.getResolutionContext();
+            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? [],
+              resolveModuleFile ? (source, importer) => resolveModuleFile(source, importer, 'python') : undefined);
             // CODEGRAPH_PY_ATTR_RETRY_CEILING overrides the candidate ceiling (tests).
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;
             const failed = touchedPy.length > 0 ? this.resolver.pythonAttrRetryCandidates(touchedPy, ceiling) : [];
@@ -1976,6 +2021,12 @@ export class CodeGraph {
           try { this.queries.setMetadata('index_state', 'complete'); } catch { /* advisory */ }
         }
 
+        const deniedCallers = this.resolver.finishCallerRebinds();
+        if (deniedCallers.size > 0) {
+          for (const file of deniedCallers) this.orchestrator.deferCallerRebind(file);
+          result.failedFilePaths = [...new Set([...(result.failedFilePaths ?? []), ...deniedCallers])];
+          result.permissionDeniedPaths = [...new Set([...(result.permissionDeniedPaths ?? []), ...deniedCallers])];
+        }
         this.orchestrator.finishGitIndexState(gitState, fullReconcile, result.failedFilePaths);
 
         if (fullReconcile && result.filesChecked > 0) this.pendingFullReconcile = false;
@@ -1984,17 +2035,25 @@ export class CodeGraph {
         this.stampModuleConfigSnapshotIfMoved();
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
+        syncComplete = true;
         return result;
       } finally {
-        // Mirror indexAll's teardown: stop the valve, then restore the
-        // auto-checkpoint interval (runMaintenance above already folded the
-        // WAL on the success path; on the error path SQLite replays it on
-        // the next open).
-        if (walValve) { walValve.stop(); await walValve.drain(); }
-        if (deferWal) {
-          try { this.db.setWalAutocheckpoint(priorAutocheckpoint); } catch { /* connection may be closing */ }
+        try {
+          this.resolver.clearStagedCallerSources();
+          this.resolver.useIndexedShopifyJsonOwners(false);
+          for (const file of this.resolver.finishCallerRebinds()) this.orchestrator.deferCallerRebind(file);
+          this.orchestrator.finishCallerRecovery(syncComplete);
+        } finally {
+          // Mirror indexAll's teardown: stop the valve, then restore the
+          // auto-checkpoint interval (runMaintenance above already folded the
+          // WAL on the success path; on the error path SQLite replays it on
+          // the next open).
+          if (walValve) { walValve.stop(); await walValve.drain(); }
+          if (deferWal) {
+            try { this.db.setWalAutocheckpoint(priorAutocheckpoint); } catch { /* connection may be closing */ }
+          }
+          this.fileLock.release();
         }
-        this.fileLock.release();
       }
     });
   }
@@ -3056,6 +3115,14 @@ export class CodeGraph {
    */
   getFile(filePath: string): FileRecord | null {
     return this.queries.getFileByPath(filePath);
+  }
+
+  /**
+   * Verify a selected node's range against an already-read source digest.
+   * Null means the source does not match the indexed file.
+   */
+  isIndexedNodeSourceCurrent(node: Node, contentHash: string): boolean | null {
+    return this.queries.isIndexedNodeSourceCurrent(node, contentHash);
   }
 
   /**

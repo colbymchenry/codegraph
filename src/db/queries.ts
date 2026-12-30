@@ -19,6 +19,7 @@ import {
   NODE_KINDS,
 } from '../types';
 import { safeJsonParse } from '../utils';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { isTestFile, kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
 import { parseQuery, boundedEditDistance, type ParsedQuery } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
@@ -540,6 +541,7 @@ export class QueryBuilder {
     updateFile?: SqliteStatement;
     deleteFile?: SqliteStatement;
     getFileByPath?: SqliteStatement;
+    isIndexedNodeSourceCurrent?: SqliteStatement;
     getAllFiles?: SqliteStatement;
     hasFilesUnder?: SqliteStatement;
     insertUnresolved?: SqliteStatement;
@@ -4697,6 +4699,38 @@ export class QueryBuilder {
   }
 
   /**
+   * Compare a selected node's range and the source digest in one SQLite read.
+   * Methods on different classes or overloads can share an id and range
+   * after a sync. Check the reindex identity fields and distinguish
+   * static and instance methods with the same signature.
+   * Both lookups use primary keys and bypass the node LRU, which may have
+   * cached the selection before another connection synced the file.
+   * Null means the source does not match the indexed file.
+   */
+  isIndexedNodeSourceCurrent(node: Node, contentHash: string): boolean | null {
+    if (!this.stmts.isIndexedNodeSourceCurrent) {
+      this.stmts.isIndexedNodeSourceCurrent = this.db.prepare(`
+        SELECT EXISTS (
+          SELECT 1 FROM nodes
+          WHERE id = ? AND file_path = files.path AND language = ?
+            AND kind = ? AND name = ? AND qualified_name = ? AND signature IS ?
+            AND COALESCE(is_static, 0) = ?
+            AND start_line = ? AND end_line = ?
+            AND start_column = ? AND end_column = ?
+        ) AS matches
+        FROM files
+        WHERE path = ? AND content_hash = ? AND size <= ?
+      `);
+    }
+    const row = this.stmts.isIndexedNodeSourceCurrent.get(
+      node.id, node.language, node.kind, node.name, node.qualifiedName, node.signature ?? null, node.isStatic ? 1 : 0,
+      node.startLine, node.endLine, node.startColumn, node.endColumn,
+      node.filePath, contentHash, MAX_SOURCE_FILE_SIZE_BYTES
+    ) as { matches: number } | undefined;
+    return row ? row.matches === 1 : null;
+  }
+
+  /**
    * Whether any tracked file lives under the project-relative POSIX directory
    * `dir`. A range scan on the `path` primary key — `dir/` up to `dir0` ('0'
    * is the byte after '/') — so it costs one index probe at any repo size.
@@ -5039,6 +5073,27 @@ export class QueryBuilder {
     }
     const rows = this.stmts.getAllFilePaths.all() as Array<{ path: string }>;
     return rows.map((r) => r.path);
+  }
+
+  getFilePathsByLanguage(language: Language): string[] {
+    const rows = this.db.prepare('SELECT path FROM files WHERE language = ?').all(language) as Array<{ path: string }>;
+    return rows.map(({ path }) => path);
+  }
+
+  /** Plain Liquid emits an import node for each literal section or snippet reference. */
+  getLiquidImportingFiles(filePaths: string[]): Set<string> {
+    const files = new Set<string>();
+    for (let i = 0; i < filePaths.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const rows = this.db.prepare(
+        `WITH paths(file_path) AS (VALUES ${chunk.map(() => '(?)').join(',')})
+         SELECT file_path FROM paths
+          WHERE EXISTS (SELECT 1 FROM nodes
+                         WHERE kind = 'import' AND file_path = paths.file_path AND language = 'liquid')`
+      ).all(...chunk) as Array<{ file_path: string }>;
+      for (const { file_path } of rows) files.add(file_path);
+    }
+    return files;
   }
 
   /**
@@ -6000,6 +6055,20 @@ export class QueryBuilder {
     return changed;
   }
 
+  /** Return parked references from the named files to the pending set. */
+  requeueFailedReferencesInFiles(filePaths: string[]): void {
+    if (filePaths.length === 0) return;
+    this.db.transaction(() => {
+      for (let i = 0; i < filePaths.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+        const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+        this.db.prepare(
+          `UPDATE unresolved_refs INDEXED BY idx_unresolved_file_path
+            SET status = 'pending' WHERE status = 'failed' AND file_path IN (${chunk.map(() => '?').join(',')})`
+        ).run(...chunk);
+      }
+    })();
+  }
+
   /** Delete edges by primary key — the rebind pass's half of a re-resolution. */
   deleteEdgesByIds(edgeIds: number[]): number {
     if (edgeIds.length === 0) return 0;
@@ -6100,6 +6169,41 @@ export class QueryBuilder {
       if (wanted.has(r.file_path)) out.push({ id: r.id, fromNodeId: r.from_node_id, referenceName: r.reference_name, filePath: r.file_path });
     }
     return out;
+  }
+
+  /** Failed two-part calls with a preceding module-level receiver class, in the importer closure only. */
+  getFailedPythonExplicitParentCallIds(filePaths: string[], limit: number): number[] {
+    const ids: number[] = [];
+    for (let i = 0; i < filePaths.length && ids.length < limit; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const values = chunk.map(() => '(?)').join(', ');
+      // Look up each affected file through its index. Index the class names
+      // once per chunk rather than searching every class for each failed call.
+      const rows = this.db.prepare(
+        `WITH wanted(file_path) AS (VALUES ${values}),
+              classes AS MATERIALIZED (
+                SELECT n.file_path, n.name, min(n.start_line) AS first_line
+                  FROM wanted w
+                  CROSS JOIN nodes n INDEXED BY idx_nodes_kind
+                 WHERE n.kind = 'class' AND n.file_path = w.file_path AND n.language = 'python'
+                   AND n.qualified_name = n.name AND n.start_column = 0
+                 GROUP BY n.file_path, n.name
+              )
+         SELECT r.id
+           FROM wanted w
+           CROSS JOIN unresolved_refs r INDEXED BY idx_unresolved_file_path
+           CROSS JOIN classes c
+          WHERE r.file_path = w.file_path AND r.status = 'failed' AND r.language = 'python'
+            AND r.reference_kind = 'calls'
+            AND r.reference_name GLOB '[A-Za-z_]*.[A-Za-z_]*'
+            AND r.reference_name NOT GLOB '*.*.*'
+            AND c.file_path = r.file_path AND c.first_line < r.line
+            AND c.name = substr(r.reference_name, 1, instr(r.reference_name, '.') - 1)
+          LIMIT ?`
+      ).all(...chunk, limit - ids.length) as Array<{ id: number }>;
+      for (const row of rows) ids.push(row.id);
+    }
+    return ids;
   }
 
   /** Unresolved refs by row id. */
@@ -6347,6 +6451,24 @@ export class QueryBuilder {
     this.db.prepare(
       'INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
     ).run(key, value, Date.now());
+  }
+
+  getShopifyJsonOwners(): Map<string, string | null> {
+    // Keep the metadata key used before plain Liquid owners were recorded.
+    const entries = safeJsonParse<unknown>(this.getMetadata('shopify_json_owners') ?? '[]', []);
+    const owners = new Map<string, string | null>();
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && (typeof entry[1] === 'string' || entry[1] === null)) {
+          owners.set(entry[0], entry[1]);
+        }
+      }
+    }
+    return owners;
+  }
+
+  setShopifyJsonOwners(owners: Map<string, string | null>): void {
+    this.setMetadata('shopify_json_owners', JSON.stringify([...owners]));
   }
 
   /**

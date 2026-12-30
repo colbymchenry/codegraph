@@ -408,14 +408,17 @@ RISC-V ABIs make it unsigned everywhere but on Apple's and Microsoft's
 systems). A scanner that keeps a character in a `char` and compares it with
 the lexer's full character, that reads `CHAR_MAX`, or that reads its saved
 state back through a `char` and widens it, therefore behaved differently
-there: on Linux ARM64 the kernel closed a Ruby heredoc whose quoted end word
-has a Latin-1 letter (`<<'é'`) where the reference never does, saved a
-Terraform heredoc identifier of 128 to 255 characters where the reference
-cannot, and kept the count of a Swift raw string with 128 or more `#` between
-its tokens where the reference loses it. Both trees were clean in the first
-case, the native one clean and the reference's with an error in the other
-two, and the kernel's graph was not the reference's; on every other platform
-the two were the same.
+there. On Linux ARM64 the kernel saved a Terraform heredoc identifier of
+128 to 255 characters where the reference could not, and kept the count of
+a Swift raw string with 128 or more `#` between its tokens where the reference
+lost it. The native trees were clean and the reference trees had errors.
+The Swift scanner now restores the count from unsigned bytes in both
+builds (see `docs/grammars/tree-sitter-swift.md`).
+
+Ruby used to depend on signedness too. The Linux ARM64 kernel could close
+`<<'é'` where the reference took the rest of the file as the heredoc body.
+Both now preserve the full Unicode marker, as described in
+`docs/grammars/tree-sitter-ruby.md`.
 
 **The rule: every C file of the kernel is compiled with a signed `char`, as
 the wasm build is.** `codegraph-kernel/build.rs` makes every `cc::Build`
@@ -441,13 +444,11 @@ compiler folds into constants, were searched for by name:
 
 | Grammar | Where | A text that shows it |
 |---|---|---|
-| ruby | the heredoc word is an `Array(char)` of `lexer->lookahead`, compared with `lexer->lookahead` | a quoted word with a letter of U+0080 to U+00FF (`ruby-heredoc-accented-word.test.ts`) |
 | terraform | `serialize` saves no heredoc identifier longer than `CHAR_MAX` | an identifier of 128 to 255 characters, all ASCII (`terraform-heredoc-long-identifier.test.ts`) |
 | terraform | the identifier is kept in `char`s and compared with `lexer->lookahead` | a letter outside ASCII in an identifier, which the platform's `iswalnum` decides first (above): deferred |
-| swift | `deserialize` reads the saved count of `#` of an open raw string from `const char *` bytes, widened before they are shifted | a raw string with 128 to 255 `#` (any count whose low byte is 0x80 or more) and an interpolation or several lines, all ASCII (`swift-raw-string-many-hashes.test.ts`) |
 | every other | nothing: a `char` is compared only with ASCII, with another `char`, through `memchr` / `memcmp` / `strcmp`, or holds a value under 0x80, and saved state is read back through an unsigned type | — |
 
-The other scanners: kotlin, lua, scala, dart, nix, vbnet, cobol,
+The other scanners: kotlin, lua, scala, swift, dart, nix, vbnet, cobol,
 cfscript, cfquery (vendored); arkts, c-sharp, cpp (its raw-string delimiter
 is `wchar_t`), erlang, javascript, luau, php (its heredoc word is
 `int32_t`), python, r, rust, typescript and tsx (crates). c, go, java,
@@ -455,22 +456,15 @@ pascal, solidity and objc have no scanner. Terraform's other `CHAR_MAX` test
 (the number of open contexts) cannot differ: the 1,024-byte state runs out
 at the same count either way.
 
-All three are known upstream (as of 2026-12-04). Ruby:
-[tree-sitter/tree-sitter-ruby issue 305](https://github.com/tree-sitter/tree-sitter-ruby/issues/305),
-open, and upstream's scanner at its newest commit is the vendored one.
-Terraform: the `CHAR_MAX` bound is
+The upstream report for the Terraform `CHAR_MAX` bound is
 [tree-sitter-grammars/tree-sitter-hcl issue 78](https://github.com/tree-sitter-grammars/tree-sitter-hcl/issues/78),
 open, with
 [pull request 79](https://github.com/tree-sitter-grammars/tree-sitter-hcl/pull/79)
 open; the identifier outside ASCII is
 [issue 80](https://github.com/tree-sitter-grammars/tree-sitter-hcl/issues/80),
 open; upstream's terraform scanner at its newest commit is the vendored one.
-Swift: fixed in
-[alex-pinkus/tree-sitter-swift commit 40735af9](https://github.com/alex-pinkus/tree-sitter-swift/commit/40735af9c8f50ff420963866186882ab583d2336),
-in no release yet, so not in the vendored 0.7.4 scanner
-(`docs/grammars/tree-sitter-swift.md`). The signed `char` makes the kernel
-read each of them as the reference does; a fix upstream changes what both
-read, and comes in as a grammar update, wasm and native together.
+Signed `char` keeps the kernel's Terraform results in agreement with the
+reference. We ship each grammar fix in both wasm and native builds.
 
 ## The policy table
 

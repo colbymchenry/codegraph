@@ -212,9 +212,11 @@ export async function readBoundedSource(file: string): Promise<BoundedSource> {
   }
 }
 
-/** Synchronous {@link readBoundedSource}. */
-export function readBoundedSourceSync(file: string): BoundedSource {
-  const initial = fs.statSync(file);
+/**
+ * Synchronous {@link readBoundedSource}. Reuse an immediately preceding stat
+ * when provided. The opened file's type and size are still checked.
+ */
+export function readBoundedSourceSync(file: string, initial = fs.statSync(file)): BoundedSource {
   assertRegularFile(initial);
   if (initial.size > MAX_SOURCE_FILE_SIZE_BYTES) return { stats: initial, bytes: null };
   const fd = fs.openSync(file, 'r');

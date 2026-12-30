@@ -25,7 +25,7 @@ import {
   resolveTargetFlag,
 } from './targets/registry';
 import type { AgentTarget, Location, TargetId, WriteResult } from './targets/types';
-import { ConfigNotEditableError } from './targets/in-place-config';
+import { AmbiguousConfigPathError, ConfigNotEditableError } from './targets/in-place-config';
 // Import the lightweight submodules directly (not the ../sync barrel, which
 // re-exports FileWatcher and would transitively pull in ../extraction — the
 // installer must stay importable even when native modules can't load).
@@ -416,7 +416,13 @@ export function uninstallTargets(
         notes: [`no ${location} config — this agent is ${only}-only`],
       };
     }
-    const result = target.uninstall(location);
+    let result: WriteResult;
+    try {
+      result = target.uninstall(location);
+    } catch (error) {
+      if (!(error instanceof AmbiguousConfigPathError)) throw error;
+      result = { files: [], notes: [error.message] };
+    }
     const removedPaths = result.files
       .filter((f) => f.action === 'removed')
       .map((f) => f.path);

@@ -2397,6 +2397,308 @@ describe('Installer — refreshTargets sweep (codegraph install --refresh)', () 
     fs.rmSync(tmpCwd, { recursive: true, force: true });
   });
 
+  it('preserves Claude server settings and surrounding JSON on install and refresh', () => {
+    const claude = getTarget('claude')!;
+    const file = claude.describePaths('global')[0]!;
+    const before = '{\n  "duplicate" : 1.50,\n  "duplicate": 2,\n';
+    const after = '\n  "other" : [ 3, 4 ]\n}\n';
+    fs.writeFileSync(file, before +
+      '  "mcpServers": {\n    "codegraph": {"command":"my-codegraph","env":{"KEEP":"yes"}}\n  },' + after);
+
+    const installed = claude.install('global', { autoAllow: false });
+    expect(installed.files).toContainEqual({ path: file, action: 'updated' });
+    const text = fs.readFileSync(file, 'utf-8');
+    expect(JSON.parse(text).mcpServers.codegraph).toEqual({
+      command: 'my-codegraph', env: { KEEP: 'yes' }, args: ['serve', '--mcp'],
+      type: 'stdio', alwaysLoad: true,
+    });
+    expect(text.startsWith(before)).toBe(true);
+    expect(text.endsWith(after)).toBe(true);
+    expect(refreshTargets([claude], 'global')[0]?.status).toBe('unchanged');
+    expect(refreshTargets([claude], 'global')[0]?.status).toBe('unchanged');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(text);
+  });
+
+  it.each(['opencode', 'copilot-vscode'] as const)('preserves %s server settings and surrounding JSON on refresh and uninstall', (id) => {
+    const target = getTarget(id)!;
+    const file = target.describePaths('global')[0]!;
+    const head = id === 'opencode'
+      ? '{\n  "$schema":"https://opencode.ai/config.json",\n  "mcp": { "servers": {\n'
+      : '{\n  "servers": {\n';
+    const tail = '    // about the other server\n    "other" : { "command":"another-server" }\n' +
+      (id === 'opencode' ? '  } },\n' : '  },\n') + '  "display" : 1.50\n}\n';
+    const command = id === 'opencode' ? '["my-codegraph","serve","--mcp"]' : '"my-codegraph"';
+    const switches = id === 'opencode' ? '      "disabled" : true,\n      "codemode" : true,\n' : '';
+    const server = `    "codegraph": {\n      "command":${command}, // custom launch\n${switches}      "env" : { "KEEP":"yes" }\n    },\n`;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, head + server + tail);
+
+    expect(refreshTargets([target], 'global')[0]?.status).toBe('refreshed');
+    const text = fs.readFileSync(file, 'utf-8');
+    expect(text).toContain(`"command":${command}, // custom launch`);
+    expect(text).toContain('"env" : { "KEEP":"yes" }');
+    if (switches) expect(text).toContain(switches);
+    expect(text.endsWith(tail)).toBe(true);
+    expect(refreshTargets([target], 'global')[0]?.status).toBe('unchanged');
+    expect(refreshTargets([target], 'global')[0]?.status).toBe('unchanged');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(text);
+    target.uninstall('global');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(head + tail);
+  });
+
+  function plantServerConfig(id: string, text: string): string {
+    const file = getTarget(id)!.describePaths('global')[0]!;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+    return file;
+  }
+
+  it.each([
+    ['claude', 'mcpServers', 'command'], ['cursor', 'mcpServers', 'args'],
+    ['gemini', 'mcpServers', 'type'], ['kiro', 'mcpServers', 'command'],
+    ['antigravity', 'mcpServers', 'args'], ['copilot-cli', 'mcpServers', 'tools'],
+    ['copilot-vscode', 'servers', 'args'], ['copilot-jetbrains', 'servers', 'command'],
+    ['bob', 'mcpServers', 'command'], ['droid', 'mcpServers', 'args'],
+    ['windsurf', 'mcpServers', 'command'], ['qwen', 'mcpServers', 'command'],
+    ['kimi', 'mcpServers', 'args'], ['qoder', 'mcpServers', 'command'],
+    ['pi', 'mcpServers', 'args'], ['opencode', 'servers', 'command'],
+  ])('%s refuses repeated keys in its server path', (id, list, field) => {
+    const target = getTarget(id)!;
+    const wrap = (body: string) => id === 'opencode' ? `{"mcp":{${body}}}\n` : `{${body}}\n`;
+    const seed = (body: string) => plantServerConfig(id, wrap(body));
+    const repeatedField = `"${list}":{"codegraph":{"${field}":1,"${field}":2}}`;
+    const fieldFile = seed(repeatedField);
+    expect(() => target.install('global', { autoAllow: false })).toThrow(`${list}.codegraph.${field}`);
+    expect(fs.readFileSync(fieldFile, 'utf-8')).toBe(wrap(repeatedField));
+
+    for (const body of [`"${list}":{},"${list}":{"codegraph":{}}`, `"${list}":{"codegraph":{},"codegr\\u0061ph":{}}`]) {
+      const file = seed(body);
+      expect(() => target.install('global', { autoAllow: false })).toThrow('more than once');
+      expect(refreshTargets([target], 'global')[0]).toMatchObject({ status: 'failed', changedPaths: [], error: expect.stringContaining(file) });
+      const [report] = uninstallTargets([target], 'global');
+      expect(report?.removedPaths).not.toContain(file);
+      expect(report?.notes.join('\n')).toContain(file);
+      expect(fs.readFileSync(file, 'utf-8')).toBe(wrap(body));
+    }
+  });
+
+  it.each([
+    ['cursor', 'mcpServers', ['serve', '--mcp'], ['serve', '--mcp', '--path', '${workspaceFolder}']],
+    ['copilot-vscode', 'servers', ['serve', '--mcp', '--path', '${workspaceFolder}'], ['serve', '--mcp']],
+  ] as const)('%s updates its older default launch arguments while retaining custom commands', (id, list, args, updated) => {
+    const target = getTarget(id)!;
+    for (const command of ['codegraph', 'custom-wrapper']) {
+      const entry = { type: 'stdio', command, args, env: { KEEP: 'yes' } };
+      const bytes = JSON.stringify({ [list]: { codegraph: entry } });
+      const file = plantServerConfig(id, bytes);
+      target.install('global', { autoAllow: false });
+      const text = fs.readFileSync(file, 'utf-8');
+      if (command === 'codegraph') {
+        expect(JSON.parse(text)[list].codegraph).toEqual({ ...entry, args: updated });
+      } else {
+        expect(text).toBe(bytes);
+      }
+    }
+  });
+
+  it('preserves a remote VS Code server without adding local launch fields', () => {
+    const vscode = getTarget('copilot-vscode')!;
+    const bytes = '{ "servers" : { "codegraph": { "type":"http", "url":"https://example.test/mcp" } } }\n';
+    const file = plantServerConfig('copilot-vscode', bytes);
+    expect(vscode.install('global', { autoAllow: false }).files[0]?.action).toBe('unchanged');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+  });
+
+  it.each([
+    ['gemini', 'mcpServers', 'httpUrl'], ['gemini', 'mcpServers', 'url'],
+    ['cursor', 'mcpServers', 'url'], ['copilot-vscode', 'servers', 'url'],
+    ['qwen', 'mcpServers', 'httpUrl'], ['antigravity', 'mcpServers', 'serverUrl'],
+  ])('%s keeps its implicit remote transport in %s.%s', (id, list, endpoint) => {
+    const target = getTarget(id)!;
+    const text = JSON.stringify({ [list]: { codegraph: { [endpoint]: 'https://example.test/mcp', headers: { X: 'keep' } } } });
+    const file = plantServerConfig(id, text);
+    expect(target.install('global', { autoAllow: false }).files[0]?.action).toBe('unchanged');
+    expect(refreshTargets([target], 'global')[0]?.status).toBe('unchanged');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(text);
+  });
+
+  it.each([
+    ['cursor', 'mcpServers', ['serve', '--mcp'], ['serve', '--mcp', '--path', '${workspaceFolder}']],
+    ['copilot-vscode', 'servers', ['serve', '--mcp', '--path', '${workspaceFolder}'], ['serve', '--mcp']],
+  ] as const)('%s updates old default args in one refresh when command is missing', (id, list, args, updated) => {
+    const target = getTarget(id)!;
+    const file = plantServerConfig(id, JSON.stringify({ [list]: { codegraph: { args } } }));
+    expect(refreshTargets([target], 'global')[0]?.status).toBe('refreshed');
+    const text = fs.readFileSync(file, 'utf-8');
+    expect(JSON.parse(text)[list].codegraph).toMatchObject({ command: 'codegraph', args: updated });
+    expect(refreshTargets([target], 'global')[0]?.status).toBe('unchanged');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(text);
+  });
+
+  it.each([
+    ['cursor', 'mcpServers'], ['copilot-vscode', 'servers'], ['qwen', 'mcpServers'],
+  ])('%s reports an ambiguous server list when refresh sees an empty last definition', (id, list) => {
+    const target = getTarget(id)!;
+    const text = `{"${list}":{"codegraph":{"command":"custom"}},"${list}":{}}`;
+    const file = plantServerConfig(id, text);
+    expect(refreshTargets([target], 'global')[0]).toMatchObject({ status: 'failed', changedPaths: [], error: expect.stringContaining('more than once') });
+    expect(fs.readFileSync(file, 'utf-8')).toBe(text);
+  });
+
+  it.each(['claude', 'antigravity'] as const)('%s carries custom settings to its current config and preflights both paths', (id) => {
+    const target = getTarget(id)!;
+    const location = id === 'claude' ? 'local' : 'global';
+    const legacy = id === 'claude' ? path.join(tmpCwd, '.claude.json')
+      : path.join(tmpHome, '.gemini', 'antigravity', 'mcp_config.json');
+    if (id === 'antigravity') {
+      const dir = path.join(tmpHome, '.gemini', 'config');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, '.migrated'), '');
+    }
+    const file = target.describePaths(location)[0]!;
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{}');
+    fs.writeFileSync(legacy, '{"mcpServers":{"codegraph":{"command":"pinned","env":{"CUSTOM":"yes"}}}}');
+    target.install(location, { autoAllow: false });
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.codegraph)
+      .toMatchObject({ command: 'pinned', env: { CUSTOM: 'yes' } });
+
+    const original = '{"mcpServers":{"codegraph":{"env":{"KEEP":"yes"}}}}';
+    const duplicate = '{"mcpServers":{"codegraph":{"command":"one"},"codegraph":{"command":"two"}}}';
+    fs.writeFileSync(file, original);
+    fs.writeFileSync(legacy, duplicate);
+    expect(() => target.install(location, { autoAllow: false })).toThrow('more than once');
+    expect(refreshTargets([target], location)[0]).toMatchObject({ status: 'failed', changedPaths: [] });
+    const [report] = uninstallTargets([target], location);
+    expect(report?.removedPaths).toEqual([]);
+    expect(report?.notes.join(' ')).toContain(legacy);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+    expect(fs.readFileSync(legacy, 'utf-8')).toBe(duplicate);
+  });
+
+  it.each([
+    ['incompatible transports', '{"mcp":{"codegraph":{"type":"local","enabled":true,"command":["pinned"]},"servers":{"codegraph":{"type":"remote","url":"https://example.test"}}}}'],
+    ['more than once', String.raw`{"mcp":{"codegraph":{"type":"local","enabled":false,"environment":{"KEEP":"one","K\u0045EP":"two"}}}}`],
+  ])('OpenCode leaves an ambiguous legacy config intact when it defines %s', (error, text) => {
+    const target = getTarget('opencode')!;
+    const file = plantServerConfig('opencode', text);
+    expect(refreshTargets([target], 'global')[0]).toMatchObject({ status: 'failed', changedPaths: [], error: expect.stringContaining(error) });
+    expect(fs.readFileSync(file, 'utf-8')).toBe(text);
+  });
+
+  it('migrates custom OpenCode settings and refuses conflicting settings', () => {
+    const opencode = getTarget('opencode')!;
+    const legacy = { type: 'local', enabled: false, command: ['custom-wrapper'], environment: { KEEP: 'yes' } };
+    const bytes = JSON.stringify({ mcp: { codegraph: legacy, servers: { codegraph: { timeout: 9000 } } } });
+    const file = plantServerConfig('opencode', bytes);
+    opencode.install('global', { autoAllow: false });
+    const config = parsesAs(fs.readFileSync(file, 'utf-8'));
+    expect(config.mcp.codegraph).toBeUndefined();
+    expect(config.mcp.servers.codegraph).toEqual({
+      type: 'local', command: ['custom-wrapper'], environment: { KEEP: 'yes' },
+      disabled: true, codemode: false, timeout: 9000,
+    });
+
+    const conflicting = JSON.stringify({ mcp: { codegraph: legacy, servers: { codegraph: { command: ['other-wrapper'] } } } });
+    fs.writeFileSync(file, conflicting);
+    expect(() => opencode.install('global', { autoAllow: false })).toThrow('conflicting "command"');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(conflicting);
+  });
+
+  it.each([['claude', 'local'], ['antigravity', 'global']] as const)(
+    '%s rechecks the old path after replacing a hard-linked config on uninstall', (id, location) => {
+      const target = getTarget(id)!;
+      const legacy = id === 'claude' ? path.join(tmpCwd, '.claude.json')
+        : path.join(tmpHome, '.gemini', 'antigravity', 'mcp_config.json');
+      if (id === 'antigravity') {
+        const dir = path.join(tmpHome, '.gemini', 'config');
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, '.migrated'), '');
+      }
+      const current = target.describePaths(location)[0]!;
+      fs.mkdirSync(path.dirname(current), { recursive: true });
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      const other = { command: 'keep' };
+      fs.writeFileSync(current, JSON.stringify({ mcpServers: { codegraph: { command: 'pinned' }, other } }));
+      fs.linkSync(current, legacy);
+
+      target.uninstall(location);
+
+      for (const file of [current, legacy]) {
+        expect(JSON.parse(fs.readFileSync(file, 'utf-8'))).toEqual({ mcpServers: { other } });
+      }
+    },
+  );
+
+  it.runIf(canCreateFileSymlink())('keeps the active server when the old link differs only in case', () => {
+    const target = getTarget('claude')!;
+    const current = path.join(tmpCwd, '.mcp.json');
+    const alternate = path.join(tmpCwd, '.MCP.JSON');
+    const legacy = path.join(tmpCwd, '.claude.json');
+    const settings = { command: 'pinned', env: { KEEP: 'yes' } };
+    const content = JSON.stringify({ mcpServers: { codegraph: settings } });
+    fs.writeFileSync(current, content);
+    const shared = fs.existsSync(alternate);
+    if (!shared) fs.writeFileSync(alternate, content);
+    fs.symlinkSync(alternate, legacy, 'file');
+
+    target.install('local', { autoAllow: false });
+
+    expect(JSON.parse(fs.readFileSync(current, 'utf-8')).mcpServers?.codegraph).toMatchObject(settings);
+    expect(fs.lstatSync(legacy).isSymbolicLink()).toBe(true);
+    if (!shared) expect(JSON.parse(fs.readFileSync(alternate, 'utf-8')).mcpServers?.codegraph).toBeUndefined();
+    expect(refreshTargets([target], 'local')[0]?.status).toBe('unchanged');
+  });
+
+  it.runIf(canCreateFileSymlink()).each([
+    ['claude', 'local', true], ['claude', 'local', false],
+    ['antigravity', 'global', true], ['antigravity', 'global', false],
+  ] as const)('%s keeps aliased old and current %s configs installed (existing: %s)', (id, location, existing) => {
+    const target = getTarget(id)!;
+    const legacy = id === 'claude' ? path.join(tmpCwd, '.claude.json')
+      : path.join(tmpHome, '.gemini', 'antigravity', 'mcp_config.json');
+    if (id === 'antigravity') {
+      const dir = path.join(tmpHome, '.gemini', 'config');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, '.migrated'), '');
+    }
+    const current = target.describePaths(location)[0]!;
+    fs.mkdirSync(path.dirname(current), { recursive: true });
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    if (existing) fs.writeFileSync(current, '{"mcpServers":{"codegraph":{"command":"pinned"}}}');
+    fs.symlinkSync(current, legacy, 'file');
+    target.install(location, { autoAllow: false });
+    expect(target.detect(location).alreadyConfigured).toBe(true);
+    expect(fs.lstatSync(legacy).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(legacy, 'utf-8')).toBe(fs.readFileSync(current, 'utf-8'));
+    if (existing) expect(JSON.parse(fs.readFileSync(current, 'utf-8')).mcpServers.codegraph.command).toBe('pinned');
+    expect(refreshTargets([target], location)[0]?.status).toBe('unchanged');
+  });
+
+  it.each([false, true])('OpenCode migrates a URL-only server as remote (empty native entry: %s)', (emptyNative) => {
+    const target = getTarget('opencode')!;
+    const legacy = { url: 'https://example.test/mcp', headers: { X: 'keep' }, enabled: false };
+    const file = plantServerConfig('opencode', JSON.stringify({ mcp: {
+      codegraph: legacy, ...(emptyNative ? { servers: { codegraph: {} } } : {}),
+    } }));
+    expect(refreshTargets([target], 'global')[0]?.status).toBe('refreshed');
+    const text = fs.readFileSync(file, 'utf-8');
+    const { mcp } = JSON.parse(text);
+    expect(mcp.codegraph).toBeUndefined();
+    expect(mcp.servers.codegraph).toMatchObject({ type: 'remote', url: legacy.url, headers: legacy.headers, disabled: true });
+    expect(mcp.servers.codegraph).not.toHaveProperty('command');
+    expect(refreshTargets([target], 'global')[0]?.status).toBe('unchanged');
+  });
+
+  it('OpenCode refuses a duplicate native setting even when the last value agrees with legacy', () => {
+    const target = getTarget('opencode')!;
+    const text = String.raw`{"mcp":{"codegraph":{"type":"remote","url":"https://b.test","enabled":true},"servers":{"codegraph":{"type":"remote","disabled":false,"url":"https://a.test","u\u0072l":"https://b.test"}}}}`;
+    const file = plantServerConfig('opencode', text);
+    expect(refreshTargets([target], 'global')[0]).toMatchObject({ status: 'failed', changedPaths: [], error: expect.stringContaining('more than once') });
+    expect(fs.readFileSync(file, 'utf-8')).toBe(text);
+  });
+
   describe('Refresh detection failures', () => {
     afterEach(() => vi.restoreAllMocks());
 
@@ -3669,6 +3971,54 @@ describe('Installer targets — opencode XDG config path (#535)', () => {
 
     expect(fs.readFileSync(path.join(legacyDir(), 'opencode.json'), 'utf-8')).not.toContain('codegraph');
     expect(result.files.some((f) => f.action === 'removed' && inLegacyDir(f.path))).toBe(true);
+  });
+
+  it.runIf(FILE_SYMLINKS).each([false, true])('keeps aliased OpenCode server and instructions installed (existing: %s)', (existing) => {
+    const opencode = getTarget('opencode')!;
+    const config = xdgConfigFile();
+    const agents = path.join(path.dirname(config), 'AGENTS.md');
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.mkdirSync(legacyDir(), { recursive: true });
+    if (existing) {
+      fs.writeFileSync(config, '{"mcp":{"servers":{"codegraph":{"command":["pinned"]}}}}');
+      fs.writeFileSync(agents, '# My instructions\n');
+    }
+    const configAlias = path.join(legacyDir(), 'opencode.jsonc');
+    const agentsAlias = path.join(legacyDir(), 'AGENTS.md');
+    fs.symlinkSync(config, configAlias, 'file');
+    fs.symlinkSync(agents, agentsAlias, 'file');
+    opencode.install('global', { autoAllow: false });
+    expect(parseJsonc(fs.readFileSync(config, 'utf-8')).mcp.servers.codegraph).toBeDefined();
+    expect(fs.readFileSync(agents, 'utf-8')).toContain(OPENCODE_INSTRUCTIONS_BLOCK);
+    for (const alias of [configAlias, agentsAlias]) expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(refreshTargets([opencode], 'global')[0]?.status).toBe('unchanged');
+  });
+
+  it.each([
+    ['custom', '{"mcp":{"codegraph":{"type":"local","enabled":false,"command":["pinned"],"environment":{"X":"keep"}}}}'],
+    ['custom disabled shorthand', '{"mcp":{"codegraph":false}}'],
+    ['duplicate', '{"mcp":{"codegraph":{},"codegraph":{}}}'],
+    ['duplicate nested key', String.raw`{"mcp":{"codegraph":{"environment":{"KEEP":"one","K\u0045EP":"two"}}}}`],
+  ])('preflights both APPDATA files before touching current config for a %s legacy server', (name, text) => {
+    const opencode = getTarget('opencode')!;
+    const config = xdgConfigFile();
+    const agents = path.join(path.dirname(config), 'AGENTS.md');
+    const active = '{"mcp":{"servers":{"codegraph":{"command":["mine"]}}}}';
+    const oldDefault = '{"mcp":{"codegraph":{"type":"local","command":["codegraph","serve","--mcp"],"enabled":true}}}';
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.mkdirSync(legacyDir(), { recursive: true });
+    fs.writeFileSync(config, active);
+    const first = path.join(legacyDir(), 'opencode.jsonc');
+    const second = path.join(legacyDir(), 'opencode.json');
+    fs.writeFileSync(first, oldDefault);
+    fs.writeFileSync(second, text);
+    expect(() => opencode.install('global', { autoAllow: false })).toThrow(second);
+    expect(refreshTargets([opencode], 'global')[0]).toMatchObject({ status: 'failed', changedPaths: [], error: expect.stringContaining(second) });
+    if (name.startsWith('duplicate')) expect(uninstallTargets([opencode], 'global')[0]?.removedPaths).toEqual([]);
+    expect(fs.readFileSync(config, 'utf-8')).toBe(active);
+    expect(fs.existsSync(agents)).toBe(false);
+    expect(fs.readFileSync(first, 'utf-8')).toBe(oldDefault);
+    expect(fs.readFileSync(second, 'utf-8')).toBe(text);
   });
 
   it('install after install sweeps only once — second run reports no legacy changes', () => {

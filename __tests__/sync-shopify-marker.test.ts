@@ -222,6 +222,7 @@ describe('sync after Shopify theme markers change', () => {
 
     const incomplete = await live.sync();
     expect(incomplete.failedFilePaths).toEqual(expect.arrayContaining([template, group]));
+    expect((incomplete.permissionDeniedPaths ?? []).sort()).toEqual(code === 'EACCES' ? [group, template] : []);
     expect(fileGraph(live, template)).toEqual(before);
 
     // A known alternate marker is sufficient even when the layout probe fails.
