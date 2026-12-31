@@ -403,6 +403,50 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     expect(calls.some((c) => !c.deferred), `${name}: not every part deferred`).toBe(true);
   });
 
+  it.each(['\n', '\r\n'])('inline <cfscript> calls use file columns with %j line endings', (eol) => {
+    const lines = [
+      '<p>Header</p>',
+      '😀<cfscript> firstCall("🌻");</cfscript><cfscript>  secondCall();',
+      '    laterCall();</cfscript>',
+      '  <cfscript> recoveredCall(); x = "oops;</cfscript>',
+    ];
+    const source = lines.join(eol);
+    const { result } = assertEngineParity('page.cfm', source);
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    countingKernelCalls((calls) => {
+      const doc = extractFromSource('page.cfm', source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      expect(doc.unresolvedReferences.map((r) => [r.referenceName, r.line, r.column])).toEqual([
+        ['firstCall', 2, lines[1]!.indexOf('firstCall')],
+        ['secondCall', 2, lines[1]!.indexOf('secondCall')],
+        ['laterCall', 3, lines[2]!.indexOf('laterCall')],
+        ['recoveredCall', 4, lines[3]!.indexOf('recoveredCall')],
+      ]);
+      expect(canon(doc)).toEqual(canon(result));
+    });
+  });
+
+  it.each(['\n', '\r\n'])('inline <cfscript> calls keep their columns after an overrun with %j', (eol) => {
+    // The quote in the paragraph makes the tag parser read through the first close.
+    const line = '😀<cfscript>callSafe(); x="oops;</cfscript><p>he"re</p><cfscript>callEnd();</cfscript></cffunction>';
+    const source = ['<cffunction name="run">', line].join(eol);
+    const parts = assertEngineParity('Probe.cfm', source);
+    expect(parts.calls).toContainEqual({ language: 'cfscript', deferred: false });
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    countingKernelCalls((calls) => {
+      const doc = extractFromSource('Probe.cfm', source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      expect(canon(doc)).toEqual(canon(parts.result));
+      expect(doc.errors.map((e) => [e.code, e.line])).toEqual([['partial_parse', 2]]);
+      const owner = doc.nodes.find((n) => n.kind === 'function' && n.name === 'run');
+      expect(owner).toBeDefined();
+      expect(doc.unresolvedReferences.map((r) => [r.referenceName, r.line, r.column, r.fromNodeId])).toEqual([
+        ['callSafe', 2, line.indexOf('callSafe'), owner!.id],
+        ['callEnd', 2, line.indexOf('callEnd'), owner!.id],
+      ]);
+    });
+  });
+
   it('a tag-based file sends its <cfscript> bodies, tag expressions and <cfquery> bodies to the kernel', () => {
     const { result, calls } = assertEngineParity('fixtures/torture-tags.cfc', read('torture-tags.cfc'));
     // Three <cfscript> bodies (one broken), two <cfquery> bodies (one broken),

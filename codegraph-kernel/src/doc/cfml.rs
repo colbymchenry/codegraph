@@ -395,7 +395,7 @@ fn confirmed_prefixed_names(root: ts::Node, names: &HashMap<usize, usize>, sourc
 
 #[derive(Default)]
 struct TagErrors {
-    scripts: Vec<(usize, usize, usize)>,
+    scripts: Vec<(usize, usize, ts::Point)>,
     tails: Vec<(usize, usize)>,
     checks: Vec<(usize, std::ops::Range<usize>)>,
 }
@@ -497,7 +497,7 @@ fn tag_errors(root: ts::Node, text: &[u16]) -> TagErrors {
         }
         if parents.last() == Some(&"ERROR") {
             if node.kind() == "cf_script_content" {
-                found.scripts.push((si(node), ei(node), row(node)));
+                found.scripts.push((si(node), ei(node), node.start_position()));
             }
             // In </#a()##b()#> the grammar accepts #a()# in output and just
             // # elsewhere. Check the complete run before hiding the remainder.
@@ -600,13 +600,13 @@ struct Walk<'a> {
     tag_name_exprs: Vec<TagExpr>,
     /// Unpaired dynamic starts. A real HTML container is a barrier.
     dynamic_starts: Vec<Option<Opening>>,
-    /// Blanked `<cfscript>` bodies by where they end: their start and row.
-    blanked: HashMap<usize, (usize, usize)>,
+    /// Blanked `<cfscript>` bodies by where they end: their original offset and position.
+    blanked: HashMap<usize, (usize, ts::Point)>,
     /// The text the tag grammar parses next.
     tag_text: Vec<u16>,
     reparses: u32,
-    /// Closed blocks whose body ran over a close tag: start, row, close.
-    overrun: Vec<(usize, usize, usize)>,
+    /// Closed blocks whose body ran over a close tag: start, position, close.
+    overrun: Vec<(usize, ts::Point, usize)>,
     overrun_checks: bool,
     closes: Vec<usize>,
     script_parser: Option<ts::Parser>,
@@ -666,8 +666,8 @@ impl<'a> Walk<'a> {
             if self.overrun.is_empty() {
                 break;
             }
-            for (start, row, close) in std::mem::take(&mut self.overrun) {
-                self.blank_script_body(start, row, close);
+            for (start, position, close) in std::mem::take(&mut self.overrun) {
+                self.blank_script_body(start, position, close);
             }
             match self.reparse_tag_text(&mut parser)? {
                 Some(next) => tree = next,
@@ -701,14 +701,14 @@ impl<'a> Walk<'a> {
                 }
             }
             let len = self.text.units().len();
-            for (start, end, row) in errors.scripts {
+            for (start, end, position) in errors.scripts {
                 let close = if self.reparses < MAX_SCRIPT_REPARSES { index_of_close(&self.closes, start, len) } else { None };
                 match close {
                     Some(close) if end > close && !self.blanked.contains_key(&close) => {
-                        self.blank_script_body(start, row, close);
+                        self.blank_script_body(start, position, close);
                         blanked = true;
                     }
-                    _ => left.push((start, row)),
+                    _ => left.push((start, position.row)),
                 }
             }
             let next = if blanked { self.reparse_tag_text(parser)? } else { None };
@@ -724,11 +724,11 @@ impl<'a> Walk<'a> {
 
     /// `blankScriptBody`: every unit of `[start, close)` but a line
     /// terminator made a space, once per close.
-    fn blank_script_body(&mut self, start: usize, row: usize, close: usize) {
+    fn blank_script_body(&mut self, start: usize, position: ts::Point, close: usize) {
         if self.blanked.contains_key(&close) {
             return;
         }
-        self.blanked.insert(close, (start, row));
+        self.blanked.insert(close, (start, position));
         self.blank_tag_text(start, close);
     }
 
@@ -1308,16 +1308,17 @@ impl<'a> Walk<'a> {
     /// merged, its top-level functions a component's methods at component scope.
     fn delegate_script_tag(&mut self, tag: ts::Node, parent: u32, class_name: Option<&str>) -> Result<(), String> {
         let Some(content) = first_named(tag, &["cf_script_content"]) else { return Ok(()) };
-        let (cs, ce, crow) = (si(content), ei(content), row(content));
+        let (cs, ce) = (si(content), ei(content));
         let blanked = self.blanked.get(&ce).copied();
         if blanked.is_none() && self.overrun_checks && self.reparses < MAX_SCRIPT_REPARSES {
             if let Some(close) = self.overrun_close(cs, ce)? {
                 // Read past its close tag: the walk starts over once it is done.
-                self.overrun.push((cs, crow, close));
+                self.overrun.push((cs, content.start_position(), close));
                 return Ok(());
             }
         }
-        let (start, start_line) = blanked.unwrap_or((cs, crow));
+        let (start, position) = blanked.unwrap_or((cs, content.start_position()));
+        let (start_line, start_column) = (position.row, position.column / 2);
         let (a, b) = js_substring(start, ce);
         let inner = self.text.string(a, b);
         let part = read_part(self.file_path, &inner, "cfscript")?.result;
@@ -1376,6 +1377,9 @@ impl<'a> Walk<'a> {
             self.out.edges.push(edge);
         }
         for mut rf in part.refs {
+            if rf.line == 1 {
+                rf.column += start_column as u32;
+            }
             rf.line += start_line as u32;
             rf.file_path = true;
             rf.language = REF_LANG_FILE;

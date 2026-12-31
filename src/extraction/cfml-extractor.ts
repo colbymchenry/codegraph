@@ -1,4 +1,4 @@
-import type { Node as SyntaxNode, Parser, Tree } from 'web-tree-sitter';
+import type { Node as SyntaxNode, Parser, Point, Tree } from 'web-tree-sitter';
 import { Node, Edge, ExtractionResult, ExtractionError, UnresolvedReference, Language } from '../types';
 import { generateNodeId, NodeIdAllocator } from './tree-sitter-helpers';
 import { TreeSitterExtractor } from './tree-sitter';
@@ -304,15 +304,15 @@ export class CfmlExtractor {
   /**
    * `<cfscript>` bodies the tag grammar could not close, blanked for its parse
    * (see repairTagErrors): keyed by where the body ends (its
-   * `</cfscript>`), the body's own start and row in the file.
+   * `</cfscript>`), the body's original offset and position in the file.
    */
-  private blankedScriptBodies = new Map<number, { start: number; row: number }>();
+  private blankedScriptBodies = new Map<number, { start: number; position: Point }>();
   /** The text the tag grammar parses: the source with the blanked bodies. */
   private tagText: string;
   /** Re-parses of the tag text so far (MAX_SCRIPT_REPARSES at most). */
   private reparses = 0;
   /** Closed `<cfscript>` blocks whose body ran over a close tag, found by this walk (overrunClose). */
-  private overrunScriptBodies: Array<{ start: number; row: number; close: number }> = [];
+  private overrunScriptBodies: Array<{ start: number; position: Point; close: number }> = [];
   /** False once the text can be parsed no more: the tag grammar's reading of every block stands. */
   private overrunChecks = true;
 
@@ -440,7 +440,7 @@ export class CfmlExtractor {
         if (overrun.length === 0) break;
         // Blocks the tag grammar read past their first `</cfscript>`: end each
         // there, parse again, and walk the new tree from nothing.
-        for (const body of overrun) this.blankScriptBody(body.start, body.row, body.close);
+        for (const body of overrun) this.blankScriptBody(body.start, body.position, body.close);
         const next = this.reparseTagText(parser, budgetMs);
         if (next) {
           tree.delete();
@@ -506,7 +506,7 @@ export class CfmlExtractor {
           left.push(content);
           continue;
         }
-        this.blankScriptBody(content.startIndex, content.startPosition.row, close);
+        this.blankScriptBody(content.startIndex, content.startPosition, close);
         blanked = true;
       }
       const next = blanked ? this.reparseTagText(parser, budgetMs) : null;
@@ -517,9 +517,9 @@ export class CfmlExtractor {
   }
 
   /** Blank a `<cfscript>` body, from its start up to its first `</cfscript>`, in the text the tag grammar parses next. */
-  private blankScriptBody(start: number, row: number, close: number): void {
+  private blankScriptBody(start: number, position: Point, close: number): void {
     if (this.blankedScriptBodies.has(close)) return;
-    this.blankedScriptBodies.set(close, { start, row });
+    this.blankedScriptBodies.set(close, { start, position });
     const text = this.tagText;
     this.tagText = text.slice(0, start) + text.slice(start, close).replace(/[^\r\n\u2028\u2029]/g, ' ') + text.slice(close);
   }
@@ -1161,12 +1161,12 @@ export class CfmlExtractor {
       const close = this.overrunClose(content);
       if (close !== -1) {
         // Read past its close tag: the walk starts over once it is done (extractTagBased).
-        this.overrunScriptBodies.push({ start: content.startIndex, row: content.startPosition.row, close });
+        this.overrunScriptBodies.push({ start: content.startIndex, position: content.startPosition, close });
         return;
       }
     }
     const inner = this.source.substring(blanked?.start ?? content.startIndex, content.endIndex);
-    const startLine = blanked?.row ?? content.startPosition.row;
+    const { row: startLine, column: startColumn } = blanked?.position ?? content.startPosition;
 
     const result = this.extractGrammar(inner, 'cfscript');
 
@@ -1213,6 +1213,8 @@ export class CfmlExtractor {
       this.edges.push(edge);
     }
     for (const ref of result.unresolvedReferences) {
+      // Only the first line of the snippet starts partway through a file line.
+      if (ref.line === 1) ref.column += startColumn;
       ref.line += startLine;
       ref.filePath = this.filePath;
       ref.language = this.language;
