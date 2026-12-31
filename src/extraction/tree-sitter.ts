@@ -2687,7 +2687,7 @@ export class TreeSitterExtractor {
     const isExported = commonJsExport || this.exportedMemberFn === node.id || this.extractor.isExported?.(node, this.source);
     const isAsync = this.extractor.isAsync?.(node);
     const isStatic = this.extractor.isStatic?.(node);
-    const returnType = this.extractor.getReturnType?.(node, this.source);
+    const returnType = this.extractor.getReturnType?.(node, this.source, name);
 
     const funcNode = this.createNode('function', name, node, {
       docstring,
@@ -2779,7 +2779,7 @@ export class TreeSitterExtractor {
       visibility: this.extractor!.getVisibility?.(node),
       isAsync: this.extractor!.isAsync?.(node),
       isStatic: member.isStatic,
-      returnType: this.extractor!.getReturnType?.(node, this.source),
+      returnType: this.extractor!.getReturnType?.(node, this.source, member.name),
     });
     if (method) {
       this.extractTypeAnnotations(node, method.id);
@@ -3217,7 +3217,7 @@ export class TreeSitterExtractor {
     // Only persist abstract when true — a false return must not mint `isAbstract: false`
     // on every ordinary method (breaks kernel↔wasm parity JSON equality).
     const isAbstract = this.extractor.isAbstract?.(node) ? true : undefined;
-    const returnType = this.extractor.getReturnType?.(node, this.source);
+    const returnType = this.extractor.getReturnType?.(node, this.source, name);
     // A method that is a top-level declaration (Go: `func (r *T) Name()`) has
     // the same exportedness rule as a function — the name's case — and a
     // consumer asking "can another package name this?" needs it on methods

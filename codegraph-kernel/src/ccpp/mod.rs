@@ -704,13 +704,14 @@ impl<'t> Walker<'t> {
     /// `Some("")` the empty string, which stops a `??` chain as any string
     /// does.
     ///
-    /// - c: `recoverSingleArgMacroDefinedName ?? unnamedTypeVariableName`
+    /// - c: `recoverSingleArgMacroDefinedName ?? implicitCIntFunctionName ?? unnamedTypeVariableName`
     /// - cpp: `extractCppQualifiedMethodName ?? unnamedTypeVariableName ??
     ///   cppWrittenClassParts?.at(-1) ?? cppSpecializedFunctionName`
     fn resolve_name(&self, node: Node) -> Option<String> {
         if self.variant == Variant::C {
             return self
                 .recover_single_arg_macro_defined_name(node)
+                .or_else(|| self.implicit_c_int_function_name(node).map(str::to_string))
                 .or_else(|| self.unnamed_type_variable_name(node));
         }
         self.extract_cpp_qualified_method_name(node)
@@ -1180,8 +1181,33 @@ impl<'t> Walker<'t> {
         }
     }
 
+    /// C parses an implicit-int definition `f(void) { … }` as a type `f` and declarator `(void)`.
+    fn implicit_c_int_function_name(&self, node: Node) -> Option<&'t str> {
+        if node.kind() != "function_definition" {
+            return None;
+        }
+        let declarator = node.child_by_field_name("declarator")?;
+        if declarator.kind() != "parenthesized_declarator" {
+            return None;
+        }
+        let type_node = node.child_by_field_name("type")?;
+        if type_node.kind() != "type_identifier" {
+            return None;
+        }
+        let mut cursor = declarator.walk();
+        let mut parts = declarator.named_children(&mut cursor).filter(|child| child.kind() != "comment");
+        let parameter = parts.next()?;
+        if parameter.kind() != "identifier" || self.text(parameter) != "void" || parts.next().is_some() {
+            return None;
+        }
+        Some(self.text(type_node))
+    }
+
     /// extractCppReturnType: the `type` field, normalized.
-    fn return_type_of(&self, node: Node) -> Option<String> {
+    fn return_type_of(&self, node: Node, name: &str) -> Option<String> {
+        if self.variant == Variant::C && self.implicit_c_int_function_name(node) == Some(name) {
+            return None;
+        }
         let type_node = node.child_by_field_name("type")?;
         normalize_cpp_return_type(self.text(type_node))
     }
@@ -1495,7 +1521,7 @@ impl<'t> Walker<'t> {
             docstring: preceding_docstring(node, self.src),
             signature: self.constructor_signature(node),
             visibility: if self.variant == Variant::Cpp { self.visibility_of(node) } else { None },
-            return_type: self.return_type_of(node),
+            return_type: self.return_type_of(node, &name),
             ..Extra::default()
         };
         let Some(row) = self.create_node("function", &name, node, extra) else { return };
@@ -1537,7 +1563,7 @@ impl<'t> Walker<'t> {
             } else {
                 None
             },
-            return_type: self.return_type_of(node),
+            return_type: self.return_type_of(node, &name),
             qualified_name: receiver_type
                 .as_ref()
                 .map(|r| self.compose_receiver_qualified_name(r, &name)),
