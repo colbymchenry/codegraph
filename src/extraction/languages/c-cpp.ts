@@ -2915,6 +2915,36 @@ export function blankCNamedVariadicDefineDots(source: string): string {
   return changed ? lines.join('\n') : source;
 }
 
+function holdsCDesignator(args: string): boolean {
+  // Match fields and simple brackets directly. Capture a second '[' in
+  // a bracket candidate before its first ']' to switch to the bounded scan.
+  const match = /(?:^|[,{(\s])(?:\.[A-Za-z_]\w*\s*=[^=]|\[[^[\]]+(?:\]\s*=[^=]|(\[))|(\[\[))/.exec(args);
+  if (!match) return false;
+  if (!(match[1] || match[2])) return true;
+
+  const candidates = /(?:^|[,{(\s])(?:\.|\[)/g;
+  const field = /\.[A-Za-z_]\w*\s*=[^=]/y;
+  const assignment = /\s*=[^=]/y;
+  let bracketSearchFrom = 0;
+  candidates.lastIndex = match.index;
+  while (candidates.test(args)) {
+    const start = candidates.lastIndex - 1;
+    if (args[start] === '.') {
+      field.lastIndex = start;
+      if (field.test(args)) return true;
+    } else if (start >= bracketSearchFrom) {
+      // Only the first eligible '[' before a ']' can give a new answer.
+      // Later '[' candidates see the same suffix, or have empty brackets.
+      const close = args.indexOf(']', start + 1);
+      bracketSearchFrom = close === -1 ? args.length : close + 1;
+      if (close <= start + 1) continue;
+      assignment.lastIndex = close + 1;
+      if (assignment.test(args)) return true;
+    }
+  }
+  return false;
+}
+
 /** C source pre-processing: neutralize `#ifdef __cplusplus` compat-guard
  * bodies (invisible to a C compiler; `extern "C" {` otherwise errors every
  * public header), blank declaration-markup macro calls and lone macro lines
@@ -2967,7 +2997,7 @@ export function blankCDesignatedMacroArgs(source: string): string {
     statementEnd.lastIndex = end;
     if (!statementEnd.test(source)) continue;
     const args = source.slice(open + 1, close);
-    if (!/(^|[,{(\s])(\.[A-Za-z_]\w*|\[[^\]]+\])\s*=[^=]/.test(args)) {
+    if (!holdsCDesignator(args)) {
       designatorMissEnd = close;
       continue;
     }

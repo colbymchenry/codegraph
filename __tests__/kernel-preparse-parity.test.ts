@@ -540,18 +540,87 @@ it('bounds designated macro argument scans for balanced nested calls', () => {
   const source = 'OUTER(\n' + 'INNER(\n'.repeat(512) + 'x = 1\n' + ');\n'.repeat(513);
   let scanned = 0;
   let result: string;
+  const slice = String.prototype.slice;
+  String.prototype.slice = function (this: string, start: number, end?: number): string {
+    if (this.valueOf() === source) scanned += (end ?? source.length) - start;
+    return slice.call(this, start, end);
+  };
+  try {
+    result = blankCDesignatedMacroArgs(source);
+  } finally {
+    String.prototype.slice = slice;
+  }
+  expect(result).toBe(source);
+  expect(scanned).toBeLessThanOrEqual(source.length);
+});
+
+it('bounds designated macro argument scans for unmatched brackets in one call', () => {
+  const args = 'value = 1, ' + '[ '.repeat(512);
+  const source = `OUTER(${args});\nLATER([0] = 1);\n`;
+  let scanned = 0;
+  let result: string;
+  const indexOf = String.prototype.indexOf;
+  String.prototype.indexOf = function (this: string, needle: string, position = 0): number {
+    if (needle === ']' && this.valueOf() === args) scanned += args.length - position;
+    return indexOf.call(this, needle, position);
+  };
   const test = RegExp.prototype.test;
   RegExp.prototype.test = function (input: string): boolean {
-    if (this.source.startsWith('(^|[,{(')) scanned += input.length;
+    // The original matcher reads to the end for each eligible '[' in these arguments.
+    if (input === args && this.source.includes(String.raw`\[[^\]]+\]`)) {
+      for (let i = input.indexOf('['); i !== -1; i = input.indexOf('[', i + 1)) {
+        scanned += input.length - i;
+      }
+    }
     return test.call(this, input);
   };
   try {
     result = blankCDesignatedMacroArgs(source);
   } finally {
     RegExp.prototype.test = test;
+    String.prototype.indexOf = indexOf;
   }
-  expect(result).toBe(source);
+  expect(result).toBe(`OUTER(${args});\nLATER(       );\n`);
   expect(scanned).toBeLessThanOrEqual(source.length);
+});
+
+it.skipIf(!kernelBuilt)('scales for unmatched brackets in one kernel macro call', () => {
+  const name = 'blank_c_designated_macro_args';
+  const measure = (count: number) => {
+    const source = `OUTER(value = 1, ${'[ '.repeat(count)});\n`;
+    expect(step(name, source)).toBe(source);
+    return getKernel()!.debugPreParseStepTime!(name, source, '', 3);
+  };
+  const small = measure(2000);
+  const large = measure(16000);
+  expect(large, `${small.toFixed(2)} ms at 2000 brackets, ${large.toFixed(2)} ms at 16000`).toBeLessThan(Math.max(20, small * 24));
+}, 10000);
+
+describe('bracket designators in macro arguments', () => {
+  const cases = [
+    ['[] = 1', false],
+    ['[x] == 1, [] = 1', false],
+    ['[x]\u0085= 1', false],
+    ['[x] =', false],
+    ['[ [x]\r\n\uFEFF= 😀', true],
+    ['[x] == 1, [y]\u00a0= =1', true],
+    ['[x .field = 1] == 2', true],
+    ['[x .field = 1', true],
+    ['" [x] = 1"', true],
+    ['/* [λ] = 😀 */', true],
+    ['ordinary = 1, R"tag([x] = 1)tag"', false],
+  ] as const;
+  const call = (args: string) => `OUTER(${args});\r\n`;
+  const source = cases.map(([args]) => call(args)).join('');
+  const expected = cases.map(([args, blank]) => call(blank ? args.replace(/[^\n]/g, ' ') : args)).join('');
+
+  it('keeps exact output in TypeScript', () => {
+    expect(blankCDesignatedMacroArgs(source)).toBe(expected);
+  });
+
+  it.skipIf(!kernelBuilt)('keeps exact output in the kernel', () => {
+    expect(step('blank_c_designated_macro_args', source)).toBe(expected);
+  });
 });
 
 describe('balanced designated macro arguments', () => {
