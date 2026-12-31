@@ -394,7 +394,7 @@ pub(crate) fn interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
 ) -> impl Iterator<Item = Range<usize>> {
     let mut comments = Vec::new();
     let grouped = prefixed_name || tag_starts.is_some();
-    scan_interpolation_ranges(text, grouped.then_some(&mut comments), None, false, None, tag_starts, None)
+    scan_interpolation_ranges(text, grouped.then_some(&mut comments), None, false, None, tag_starts, None, None)
         .unwrap_or_default().into_iter().map(|(range, _)| range)
 }
 
@@ -407,22 +407,33 @@ enum QueryMask {
     Comments,
 }
 
+struct OpaqueQuery {
+    body: Range<usize>,
+    interpolations: Vec<Range<usize>>,
+}
+
 /// The grammar pairs hashes flat, so a comment or a quoted argument in
 /// #duo(#alpha(')')#)# can end the SQL early. Shield the delimiters for
 /// parsing only. The original text supplies the expressions and positions.
-fn mask_query_comment_hashes<'a>(source: &'a str, lines: Option<&[QueryLine]>) -> Cow<'a, str> {
+fn mask_query_comment_hashes<'a>(
+    source: &'a str,
+    lines: Option<&[QueryLine]>,
+    opaque_queries: &mut Vec<OpaqueQuery>,
+) -> Cow<'a, str> {
     static QUERY: OnceLock<Regex> = OnceLock::new();
     let query = QUERY.get_or_init(|| Regex::new(r#"(?i-u:\bqueryexecute[ \t\r\n]*\()"#).unwrap());
     if !query.is_match(source) || !source.contains('#') {
         return Cow::Borrowed(source);
     }
-    let mask = |mode| {
+    let mask = |mode, mut opaque: Option<&mut Vec<OpaqueQuery>>| {
         let mut masked = None;
         let mut mask_site = |text: &str, offset: usize| {
             if !text.contains('#') {
                 return Some(());
             }
-            for (mark, _) in scan_interpolation_ranges(text.as_bytes(), None, Some((text, mode)), false, None, None, None)? {
+            for (mark, _) in scan_interpolation_ranges(
+                text.as_bytes(), None, Some((text, mode)), false, None, None, None, opaque.as_deref_mut(),
+            )? {
                 masked.get_or_insert_with(|| source.as_bytes().to_vec())[offset + mark.start] = b' ';
             }
             Some(())
@@ -442,13 +453,67 @@ fn mask_query_comment_hashes<'a>(source: &'a str, lines: Option<&[QueryLine]>) -
     // An ambiguous boundary can change how the grammar reads other queries.
     // Discard every tentative mask and replay once from the original text.
     let masked = if lines.is_some() {
-        mask(QueryMask::Batch).or_else(|| mask(QueryMask::BatchLegacy))
+        mask(QueryMask::Batch, None).or_else(|| mask(QueryMask::BatchLegacy, None))
+    } else if let Some(masked) = mask(QueryMask::Direct, Some(&mut *opaque_queries)) {
+        Some(masked)
     } else {
-        mask(QueryMask::Direct).or_else(|| mask(QueryMask::DirectLegacy))
+        opaque_queries.clear();
+        mask(QueryMask::DirectLegacy, None)
     }.flatten();
     match masked {
         Some(bytes) => Cow::Owned(String::from_utf8(bytes).expect("only ASCII delimiters replaced")),
         None => Cow::Borrowed(source),
+    }
+}
+
+/// Preserve both UTF-8 bytes and UTF-16 units in the parse-only copy.
+fn opaque_query_source(source: &str, queries: &[OpaqueQuery]) -> String {
+    let mut bytes = source.as_bytes().to_vec();
+    for query in queries {
+        for span in &query.interpolations {
+            let interior = &mut bytes[span.clone()];
+            // Keep the token nonempty even when the SQL is all interpolations.
+            interior[0] = b'x';
+            for byte in &mut interior[1..] {
+                if byte.is_ascii_graphic() {
+                    *byte = b' ';
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes).expect("only ASCII syntax replaced")
+}
+
+/// Check all changed query_text ranges in a single source-order tree walk.
+fn matches_query_text(tree: &crate::tree::Tree, queries: &[OpaqueQuery]) -> bool {
+    if tree.root_node().has_error() {
+        return false;
+    }
+    let mut cursor = tree.walk();
+    let mut index = 0;
+    loop {
+        let node = cursor.node();
+        let body = &queries[index].body;
+        let start = node.start_byte();
+        if start > body.start {
+            return false;
+        }
+        if start == body.start && node.kind() == "query_text" {
+            if node.end_byte() != body.end {
+                return false;
+            }
+            index += 1;
+            if index == queries.len() {
+                return true;
+            }
+        } else if node.end_byte() > body.start && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
     }
 }
 
@@ -522,13 +587,18 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     split_at: Option<&Recovery>,
     tag_starts: Option<&[usize]>,
     query_text_quote: Option<T>,
+    mut opaque_queries: Option<&mut Vec<OpaqueQuery>>,
 ) -> Option<Vec<(Range<usize>, bool)>> {
     static QUERY_START: OnceLock<Regex> = OnceLock::new();
+    static QUERY_PRECEDENCE_SYNTAX: OnceLock<Regex> = OnceLock::new();
     let mut awaiting_sql = false;
     let mut query_quote = None;
     let mut query_has_leading_comment = false;
     let mut query_offset = 0;
     let mut query_body = 0;
+    let mut can_hide_interpolations = false;
+    let mut opaque_interpolations = Vec::new();
+    let mut contains_quoted_interpolation = false;
     let mut batch_split = false;
     let mut split_operand = false;
     let mut recovery_quote = query_text_quote;
@@ -560,7 +630,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
         // Each string contributes a disjoint range to this scan.
         let mut comments = Vec::new();
         for (range, joined) in scan_interpolation_ranges(
-            &text[start..end], Some(&mut comments), None, false, None, None, None,
+            &text[start..end], Some(&mut comments), None, false, None, None, None, None,
         ).unwrap_or_default() {
             ranges.push((start + range.start..start + range.end, joined));
         }
@@ -741,6 +811,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 if text.get(cursor) == Some(&hash) {
                     cursor += 1;
                 } else {
+                    contains_quoted_interpolation |= can_hide_interpolations;
                     contexts.push(hash);
                     quoted_groups.push(QuotedGroup::default());
                 }
@@ -760,6 +831,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                         query_quote = Some(last);
                         query_has_leading_comment = false;
                         query_body = cursor;
+                        can_hide_interpolations = opaque_queries.is_some();
                     } else {
                         awaiting_sql = check_boundaries;
                     }
@@ -799,12 +871,33 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     if mask_mode == Some(QueryMask::DirectLegacy) {
                         let literal = &script_source.unwrap().0[query_offset..cursor];
                         for (mark, _) in scan_interpolation_ranges(
-                            &text[query_offset..cursor], None, Some((literal, QueryMask::Comments)), false, None, None, None,
+                            &text[query_offset..cursor], None, Some((literal, QueryMask::Comments)), false, None, None, None, None,
                         ).unwrap_or_default() {
                             ranges.push((mark.start + query_offset..mark.end + query_offset, false));
                         }
                     }
                 }
+                if can_hide_interpolations && !opaque_interpolations.is_empty() {
+                    // Avoid a string which is only part of a dynamic first argument.
+                    let next = text[cursor..].iter().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                    if next.is_some_and(|ch| b",)".map(T::from).contains(&ch)) {
+                        if let (Some(queries), Some((source, _))) = (&mut opaque_queries, script_source) {
+                            // A competing string parse can gain dynamic precedence here.
+                            // Check the full literal, including quotes and sibling spans.
+                            let precedence = QUERY_PRECEDENCE_SYNTAX.get_or_init(|| {
+                                Regex::new(r"[{}]|(?i-u:\b(?:new|property|throw)\b)").unwrap()
+                            });
+                            if !precedence.is_match(&source[query_body..at]) {
+                                queries.push(OpaqueQuery {
+                                    body: query_body..at,
+                                    interpolations: std::mem::take(&mut opaque_interpolations),
+                                });
+                            }
+                        }
+                    }
+                }
+                can_hide_interpolations = false;
+                opaque_interpolations.clear();
                 committed_masks = ranges.len();
                 batch_split = false;
                 query_quote = None;
@@ -830,6 +923,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                         (query_comments.is_some() || query_quote.is_some()) && mask_mode != Some(QueryMask::Comments)
                             && !group.closers.is_empty() && !split_at.is_some_and(|set| set.quoted.contains(&root))
                     }) {
+                        can_hide_interpolations = false;
                         if group.closers.last() == Some(&b'#') {
                             group.closers.pop();
                         } else {
@@ -865,6 +959,14 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 let balanced = groups.last().map(|&(_, start)| start) != Some(open);
                 if !broken && balanced && standalone && groups.is_empty() && !invalid_quote {
                     retry.quoted.remove(&root);
+                }
+                if can_hide_interpolations {
+                    // A joined or repaired expression can include intervening SQL.
+                    if !balanced || !standalone || !groups.is_empty() || broken || invalid_quote || incomplete {
+                        can_hide_interpolations = false;
+                    } else if contains_quoted_interpolation {
+                        opaque_interpolations.push(root..cursor);
+                    }
                 }
                 if !broken && balanced && standalone && script_source.is_none() {
                     retry.unjoined.remove(&open.start);
@@ -914,6 +1016,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             } else {
                 root = at;
                 invalid_quote = false;
+                contains_quoted_interpolation = false;
                 open = Fragment { start: cursor, pending: ranges.len(), operand: false };
                 standalone = true;
                 broken = false;
@@ -938,6 +1041,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 if b"([{".map(T::from).contains(&ch) {
                     group.closers.push(if ch == T::from(b'(') { b')' } else if ch == T::from(b'[') { b']' } else { b'}' });
                 } else if b")]}".map(T::from).contains(&ch) && group.closers.pop().map(T::from) != Some(ch) {
+                    can_hide_interpolations = false;
                     invalid_quote |= group.head.is_some();
                     group.closers.clear();
                 }
@@ -1001,7 +1105,10 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
         if let Some(comments) = &mut query_comments {
             comments.clear();
         }
-        return scan_interpolation_ranges(text, query_comments, script_source, split_first, Some(&retry), tag_starts, query_text_quote);
+        if let Some(queries) = opaque_queries {
+            queries.clear();
+        }
+        return scan_interpolation_ranges(text, query_comments, script_source, split_first, Some(&retry), tag_starts, query_text_quote, None);
     }
     if check_boundaries && query_quote.is_some() {
         return None;
@@ -1083,8 +1190,27 @@ fn extract_impl(file_path: &str, source: &str, language: &str, mut query_lines: 
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let parsed = if !query { mask_query_comment_hashes(source, query_lines.as_deref()) } else { Cow::Borrowed(source) };
-    let tree = crate::tree::parse(&mut parser, &parsed, language)?;
+    let mut opaque_queries = Vec::new();
+    let parsed = if !query {
+        mask_query_comment_hashes(source, query_lines.as_deref(), &mut opaque_queries)
+    } else {
+        Cow::Borrowed(source)
+    };
+    let tree = if opaque_queries.is_empty() {
+        crate::tree::parse(&mut parser, &parsed, language)?
+    } else {
+        let opaque = opaque_query_source(&parsed, &opaque_queries);
+        match crate::tree::parse(&mut parser, &opaque, language) {
+            Ok(tree) if matches_query_text(&tree, &opaque_queries) => tree,
+            Err(message) if message.starts_with("timeout:") => return Err(message),
+            _ => {
+                // A cancelled parse can leave its stack behind. Both
+                // attempts are under the extraction's existing deadline.
+                parser.reset();
+                crate::tree::parse(&mut parser, &parsed, language)?
+            }
+        }
+    };
     if let Some(lines) = query_lines.as_deref_mut().filter(|_| tree.root_node().has_error()) {
         // Recovery can put the next wrapper inside an ERROR or read
         // it as arguments. Accept only a clean pair at the exact offsets.
@@ -2197,7 +2323,7 @@ impl<'t> Walker<'t> {
         let text = &self.src[input];
         let mut comments = Vec::new();
         let ranges = scan_interpolation_ranges(
-            text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None, None, query_text_quote,
+            text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None, None, query_text_quote, None,
         ).unwrap_or_default();
         let mut comments = comments.into_iter().peekable();
         for (range, joined) in ranges {

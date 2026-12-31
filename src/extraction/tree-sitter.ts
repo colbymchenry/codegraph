@@ -45,7 +45,9 @@ import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
-import { cfmlQueryExpressions, maskCfmlQueryCommentHashes } from './cfml-interpolation';
+import {
+  cfmlQueryExpressions, maskCfmlQueryCommentHashes, opaqueCfmlQuerySource, type CfmlOpaqueQuery,
+} from './cfml-interpolation';
 import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { kernelMintedCppMacroMethods } from './kernel';
@@ -1221,15 +1223,27 @@ export class TreeSitterExtractor {
         this.source = preParsed;
         parsed = preParsed;
       }
+      const opaqueQueries: CfmlOpaqueQuery[] | undefined =
+        this.language === 'cfscript' && !this.cfmlQueryBounds ? [] : undefined;
       if (this.language === 'cfscript') {
-        parsed = maskCfmlQueryCommentHashes(parsed, this.cfmlQueryBounds);
+        parsed = maskCfmlQueryCommentHashes(parsed, this.cfmlQueryBounds, opaqueQueries);
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
       const rubyDeadline = this.language === 'ruby' ? Date.now() + budgetMs : 0;
-      this.tree = rubyDeadline
-        ? parseBeforeDeadline(parser, parsed, rubyDeadline)
-        : parseWithinBudget(parser, parsed, budgetMs);
+      if (opaqueQueries?.length) {
+        const deadline = Date.now() + budgetMs;
+        const opaque = opaqueCfmlQuerySource(parsed, opaqueQueries);
+        this.tree = parseBeforeDeadline(parser, opaque, deadline);
+        if (this.tree && !matchesCfmlQueryText(this.tree.rootNode, opaqueQueries)) {
+          this.tree.delete();
+          this.tree = Date.now() < deadline ? parseBeforeDeadline(parser, parsed, deadline) : null;
+        }
+      } else {
+        this.tree = rubyDeadline
+          ? parseBeforeDeadline(parser, parsed, rubyDeadline)
+          : parseWithinBudget(parser, parsed, budgetMs);
+      }
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
       }
@@ -11286,6 +11300,30 @@ export class TreeSitterExtractor {
   }
 }
 
+
+/** A successful trial must still read every changed literal as SQL. Check
+ * all exact ranges in one source-order tree walk. */
+function matchesCfmlQueryText(root: SyntaxNode, queries: readonly CfmlOpaqueQuery[]): boolean {
+  if (root.hasError) return false;
+  const cursor = root.walk();
+  let index = 0;
+  try {
+    for (;;) {
+      const node = cursor.currentNode;
+      const query = queries[index]!;
+      if (node.startIndex > query.start) return false;
+      if (node.startIndex === query.start && node.type === 'query_text') {
+        if (node.endIndex !== query.end) return false;
+        if (++index === queries.length) return true;
+      } else if (node.endIndex > query.start && cursor.gotoFirstChild()) continue;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) return false;
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+}
 
 /** A parse that ran past its budget (parseWithinBudget), recorded as the file's parse timing out. */
 class ParseTimeoutError extends Error {
