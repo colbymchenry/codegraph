@@ -16,6 +16,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { CodeGraph } from '../src';
 import { countWalkedFolders, loadWorkspacePackages, workspaceFingerprint } from '../src/resolution/workspace-packages';
 
@@ -126,6 +127,47 @@ function fingerprints(graph: CodeGraph, root: string): { synced: string | null; 
   return { synced, fresh: workspaceFingerprint(loadWorkspacePackages(root)) };
 }
 
+/**
+ * The workspace digest an earlier release stored for `root`: the same map,
+ * with each package's `exports` and `browser` sorted by key.
+ */
+function keySortedFingerprint(root: string): string {
+  const ws = loadWorkspacePackages(root)!;
+  const sorted = <V>(map: Map<string, V> | undefined): Array<[string, V]> =>
+    map ? [...map.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) : [];
+  return createHash('sha256').update(JSON.stringify({
+    byName: sorted(ws.byName),
+    entryByName: sorted(ws.entryByName),
+    scoped: sorted(ws.scopedByName).map(([dir, names]) => [dir, sorted(names)]),
+    entries: sorted(ws.entriesByDir).map(([dir, e]) => [dir, sorted(e.exports), sorted(e.browser), e.main ?? []]),
+    nested: ws.nestedRoots ?? [],
+  })).digest('hex');
+}
+
+/** `pkg`'s manifest: two `exports` patterns as specific as each other for `pkg/x/a.js`, so the one declared first wins. */
+const WIDE_FIRST = '{"name":"pkg","exports":{"./x/*":"./wide/*","./x/*.js":"./narrow/*.js"}}';
+const NARROW_FIRST = '{"name":"pkg","exports":{"./x/*.js":"./narrow/*.js","./x/*":"./wide/*"}}';
+
+/** A workspace whose member `pkg` has the git-ignored `manifest`, and whose `runChoice` calls the `choose` it imports from `pkg`. */
+function choiceProject(manifest: string): Record<string, string> {
+  return {
+    '.gitignore': 'members/pkg/package.json\n',
+    'package.json': '{"name":"repo","workspaces":["members/*"]}',
+    'src/main.ts': "import { choose } from 'pkg/x/a.js';\nexport function runChoice() { return choose(); }\n",
+    'members/pkg/wide/a.js': 'export function choose() { return 1; }\n',
+    'members/pkg/narrow/a.js': 'export function choose() { return 2; }\n',
+    'members/pkg/package.json': manifest,
+  };
+}
+
+/** The files `runChoice` calls into. */
+function choiceTargets(graph: CodeGraph): string[] {
+  const caller = graph.getNodesInFile('src/main.ts').find(node => node.name === 'runChoice')!;
+  return graph.getOutgoingEdges(caller.id)
+    .filter(edge => edge.kind === 'calls')
+    .map(edge => graph.getNode(edge.target)!.filePath);
+}
+
 describe('a full sync finds the package manifests without walking when git shows none came or went', () => {
   it('reads them where the last walk found them when nothing changed', async () => {
     const { graph, root } = await index(project());
@@ -137,34 +179,30 @@ describe('a full sync finds the package manifests without walking when git shows
   }, 120_000);
 
   it('relinks a call when an ignored manifest reverses equally specific exports', async () => {
-    const manifest = 'members/pkg/package.json';
-    const wide = 'members/pkg/wide/a.js';
-    const narrow = 'members/pkg/narrow/a.js';
-    const files = {
-      '.gitignore': `${manifest}\n`,
-      'package.json': '{"name":"repo","workspaces":["members/*"]}',
-      'src/main.ts': "import { choose } from 'pkg/x/a.js';\nexport function runChoice() { return choose(); }\n",
-      [wide]: 'export function choose() { return 1; }\n',
-      [narrow]: 'export function choose() { return 2; }\n',
-      [manifest]: '{"name":"pkg","exports":{"./x/*":"./wide/*","./x/*.js":"./narrow/*.js"}}',
-    };
-    const callTargets = (graph: CodeGraph): string[] => {
-      const caller = graph.getNodesInFile('src/main.ts').find(node => node.name === 'runChoice')!;
-      return graph.getOutgoingEdges(caller.id)
-        .filter(edge => edge.kind === 'calls')
-        .map(edge => graph.getNode(edge.target)!.filePath);
-    };
-    const { graph, root } = await index(files);
-    expect(callTargets(graph)).toEqual([wide]);
-    git(root, 'check-ignore', manifest);
+    const { graph, root } = await index(choiceProject(WIDE_FIRST));
+    expect(choiceTargets(graph)).toEqual(['members/pkg/wide/a.js']);
+    git(root, 'check-ignore', 'members/pkg/package.json');
 
-    const reordered = '{"name":"pkg","exports":{"./x/*.js":"./narrow/*.js","./x/*":"./wide/*"}}';
-    write(root, { [manifest]: reordered });
-    const { graph: fresh } = await index({ ...files, [manifest]: reordered });
-    expect(callTargets(fresh)).toEqual([narrow]);
+    write(root, { 'members/pkg/package.json': NARROW_FIRST });
+    const { graph: fresh } = await index(choiceProject(NARROW_FIRST));
+    expect(choiceTargets(fresh)).toEqual(['members/pkg/narrow/a.js']);
 
     await graph.sync();
-    expect(callTargets(graph)).toEqual([narrow]);
+    expect(choiceTargets(graph)).toEqual(['members/pkg/narrow/a.js']);
+  }, 120_000);
+
+  it('relinks a call when an index from an earlier release meets exports reversed into key order', async () => {
+    const { graph, root } = await index(choiceProject(NARROW_FIRST));
+    expect(choiceTargets(graph)).toEqual(['members/pkg/narrow/a.js']);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (graph as any).queries.setMetadata('js_workspace_fingerprint', keySortedFingerprint(root));
+
+    write(root, { 'members/pkg/package.json': WIDE_FIRST });
+    const { graph: fresh } = await index(choiceProject(WIDE_FIRST));
+    expect(choiceTargets(fresh)).toEqual(['members/pkg/wide/a.js']);
+
+    await graph.sync();
+    expect(choiceTargets(graph)).toEqual(['members/pkg/wide/a.js']);
   }, 120_000);
 
   it('still sees an edit to a manifest it knows, without walking', async () => {
