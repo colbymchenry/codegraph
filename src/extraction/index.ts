@@ -4883,6 +4883,12 @@ export class ExtractionOrchestrator {
       try {
         content = readSourceOrStamp(fullPath, initialStat);
       } catch (error) {
+        // Git can still list an unstaged deletion. If no indexed row remains,
+        // a missing path has no work to retry.
+        if (scanDenials?.gitOmissions && !tracked && isMissingPathError(error)) {
+          shopifyOwners.delete(filePath);
+          continue;
+        }
         if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
         // An unchanged file probed for synthesis still needs no extraction.
         if (!unchanged) {
