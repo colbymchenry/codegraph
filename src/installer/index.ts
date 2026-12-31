@@ -405,49 +405,84 @@ export interface UninstallReport {
  *
  * Each target's `uninstall()` is already safe to call when nothing was
  * installed (it returns `not-found` actions), so this is safe to run
- * across every target unconditionally.
+ * across every target unconditionally. On fatal errors, report completed
+ * removals and warnings before rethrowing the original failure.
  */
 export function uninstallTargets(
   targets: readonly AgentTarget[],
   location: Location,
+  reportBeforeFailure?: (displayName: string, removedPaths: string[], notes: string[]) => void,
 ): UninstallReport[] {
-  return targets.map((target) => {
+  const reports: UninstallReport[] = [];
+  const reportsBeforeFailure: Pick<UninstallReport, 'displayName' | 'removedPaths' | 'notes'>[] = [];
+  for (const target of targets) {
     if (!target.supportsLocation(location)) {
       const only: Location = location === 'local' ? 'global' : 'local';
-      return {
+      reports.push({
         id: target.id,
         displayName: target.displayName,
-        status: 'unsupported' as const,
+        status: 'unsupported',
         removedPaths: [],
         notes: [`no ${location} config — this agent is ${only}-only`],
-      };
+      });
+      continue;
     }
     let result: WriteResult;
+    let progress: WriteResult | undefined;
     try {
-      result = target.uninstall(location);
+      result = target.uninstall(location, {
+        reportUninstallProgress(completed) {
+          progress = completed;
+        },
+      });
     } catch (error) {
-      if (!(error instanceof AmbiguousConfigPathError)) throw error;
-      result = { files: [], notes: [error.message] };
-    }
-    const removedPaths: string[] = [];
-    const notes = [...(result.notes ?? [])];
-    for (const file of result.files) {
-      if (file.action === 'removed') removedPaths.push(file.path);
-      if (file.action === 'remove-failed') {
-        notes.push(`Could not remove CodeGraph instructions from ${file.path}. Remove the CodeGraph section there or check permissions and retry \`codegraph uninstall\`.`);
+      const partialResult: WriteResult = progress ?? {
+        files: error instanceof ConfigNotEditableError ? error.changedFiles ?? [] : [],
+      };
+      if (!(error instanceof AmbiguousConfigPathError)) {
+        if (reportBeforeFailure) {
+          for (const report of reportsBeforeFailure) {
+            reportBeforeFailure(report.displayName, report.removedPaths, report.notes);
+          }
+          const { removedPaths, notes } = uninstallDetails(partialResult);
+          reportBeforeFailure(target.displayName, removedPaths, notes);
+        }
+        throw error;
       }
-      if (file.action === 'config-remove-failed') {
-        notes.push(`Could not remove CodeGraph from ${file.path}. Remove the CodeGraph entry there or check its directory permissions and retry \`codegraph uninstall\`.`);
-      }
+      result = { files: partialResult.files, notes: [...(partialResult.notes ?? []), error.message] };
+      progress = undefined;
     }
-    return {
+    const { removedPaths, notes } = uninstallDetails(result);
+    const report: UninstallReport = {
       id: target.id,
       displayName: target.displayName,
-      status: removedPaths.length > 0 ? ('removed' as const) : ('not-configured' as const),
+      status: removedPaths.length > 0 ? 'removed' : 'not-configured',
       removedPaths,
       notes,
     };
-  });
+    reports.push(report);
+    if (reportBeforeFailure) {
+      reportsBeforeFailure.push(progress
+        ? { displayName: target.displayName, ...uninstallDetails(progress) }
+        : report);
+    }
+  }
+  return reports;
+}
+
+function uninstallDetails(result: WriteResult): Pick<UninstallReport, 'removedPaths' | 'notes'> {
+  const removedPaths: string[] = [];
+  const notes = [...(result.notes ?? [])];
+  for (const file of result.files) {
+    if (file.action === 'removed') removedPaths.push(file.path);
+    if (file.action === 'remove-failed') {
+      notes.push(`Could not remove CodeGraph instructions from ${file.path}. Remove the CodeGraph section there or check permissions and retry \`codegraph uninstall\`.`);
+    }
+    if (file.action === 'config-remove-failed') {
+      notes.push(`Could not remove CodeGraph from ${file.path}. Remove the CodeGraph entry there or check its directory permissions and retry \`codegraph uninstall\`.`);
+    }
+  }
+  return { removedPaths, notes };
 }
 
 export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsupported' | 'failed';
@@ -615,23 +650,27 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
   }
 
   // Step 3: sweep + per-agent feedback.
-  const reports = uninstallTargets(targets, location);
+  function logUninstallDetails(displayName: string, removedPaths: Iterable<string>, notes: readonly string[]): void {
+    for (const file of removedPaths) {
+      clack.log.success(`${displayName}: removed ${tildify(file)}`);
+    }
+    for (const note of notes) clack.log.warn(`${displayName}: ${note}`);
+  }
+
+  const reports = uninstallTargets(targets, location, (displayName, removedPaths, notes) => {
+    logUninstallDetails(displayName, new Set(removedPaths), notes);
+  });
   const removed = reports.filter((r) => r.status === 'removed');
 
   for (const r of reports) {
-    if (r.status === 'removed') {
-      for (const p of r.removedPaths) {
-        clack.log.success(`${r.displayName}: removed ${tildify(p)}`);
-      }
-    } else if (r.status === 'not-configured') {
-      clack.log.info(r.notes.length > 0 ? `${r.displayName}: nothing removed` : `${r.displayName}: not configured — nothing to remove`);
-    } else {
+    if (r.status === 'unsupported') {
       clack.log.info(`${r.displayName}: skipped — ${r.notes[0] ?? 'unsupported location'}`);
       continue;
     }
-    // What a target couldn't remove on its own, such as a server entry in
-    // an inline table (#2562) or an instructions block in a protected file.
-    for (const note of r.notes) clack.log.warn(`${r.displayName}: ${note}`);
+    if (r.status === 'not-configured') {
+      clack.log.info(r.notes.length > 0 ? `${r.displayName}: nothing removed` : `${r.displayName}: not configured — nothing to remove`);
+    }
+    logUninstallDetails(r.displayName, r.removedPaths, r.notes);
   }
 
   // Step 4: for local uninstall, the index dir is separate — point at

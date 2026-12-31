@@ -32,11 +32,12 @@ import * as os from 'os';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
 } from './types';
-import { atomicWriteFileSync, joinText, splitText } from './shared';
+import { atomicWriteFileSync, joinText, splitText, writeWithFileTracking } from './shared';
 
 class HermesTarget implements AgentTarget {
   readonly id = 'hermes' as const;
@@ -75,29 +76,31 @@ class HermesTarget implements AgentTarget {
     };
   }
 
-  uninstall(loc: Location): WriteResult {
-    if (loc !== 'global') return { files: [] };
-    const file = configPath();
-    if (!fs.existsSync(file)) {
-      return { files: [{ path: file, action: 'not-found' }] };
-    }
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files, notes) => {
+      if (loc !== 'global') return;
+      const file = configPath();
+      if (!fs.existsSync(file)) {
+        files.push({ path: file, action: 'not-found' });
+        return;
+      }
 
-    const text = splitText(readText(file));
-    const notes: string[] = [];
-    const server = findCodeGraphServer(text.lines);
-    let removed = false;
-    if (server?.inFlowParent) {
-      notes.push(`${file} sets mcp_servers.codegraph inside a one-line mcp_servers mapping (line ${server.line + 1}), which CodeGraph can't edit safely. Remove it from there yourself.`);
-    } else if (server) {
-      text.lines.splice(server.line, server.end - server.line);
-      removed = true;
-    }
-    // The line earlier installs wrote, and `codegraph` (what a refresh made of
-    // it in an allowlist): with the server gone, either would be unknown.
-    if (removeCliToolsetEntries(text.lines, ['mcp-codegraph', 'codegraph'])) removed = true;
-    const action = removed ? 'removed' : 'not-found';
-    if (removed) atomicWriteFileSync(file, joinText(text));
-    return notes.length > 0 ? { files: [{ path: file, action }], notes } : { files: [{ path: file, action }] };
+      const text = splitText(readText(file));
+      const server = findCodeGraphServer(text.lines);
+      let removed = false;
+      if (server?.inFlowParent) {
+        notes.push(`${file} sets mcp_servers.codegraph inside a one-line mcp_servers mapping (line ${server.line + 1}), which CodeGraph can't edit safely. Remove it from there yourself.`);
+      } else if (server) {
+        text.lines.splice(server.line, server.end - server.line);
+        removed = true;
+      }
+      // The line earlier installs wrote, and `codegraph` (what a refresh made of
+      // it in an allowlist): with the server gone, either would be unknown.
+      if (removeCliToolsetEntries(text.lines, ['mcp-codegraph', 'codegraph'])) removed = true;
+      const action = removed ? 'removed' : 'not-found';
+      if (removed) atomicWriteFileSync(file, joinText(text));
+      files.push({ path: file, action });
+    });
   }
 
   printConfig(loc: Location): string {

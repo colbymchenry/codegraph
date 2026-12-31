@@ -37,6 +37,7 @@ import * as os from 'os';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
@@ -45,7 +46,7 @@ import {
   atomicWriteFileSync,
   ConfigNotEditableError,
   getMcpServerConfig,
-  installWithFileTracking,
+  writeWithFileTracking,
   stripMarkedSections,
 } from './shared';
 import { hasCodegraphServer, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
@@ -106,7 +107,7 @@ class CursorTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    return installWithFileTracking(opts, (files) => {
+    return writeWithFileTracking(opts, (files) => {
       files.push(writeMcpEntry(loc));
 
       // We no longer write `.cursor/rules/codegraph.mdc` — the codegraph
@@ -122,24 +123,24 @@ class CursorTarget implements AgentTarget {
     });
   }
 
-  uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      const mcpPath = mcpJsonPath(loc);
+      files.push(removeStrictCodegraphServer(mcpPath));
 
-    const mcpPath = mcpJsonPath(loc);
-    files.push(removeStrictCodegraphServer(mcpPath));
-
-    if (loc === 'local') {
-      const file = rulesPath();
-      try {
-        files.push(removeRulesEntry(file, 'uninstall'));
-      } catch (err) {
-        if (!(err instanceof ConfigNotEditableError)) throw err;
-        files.push({ path: file, action: 'kept' });
-        return { files, notes: [err.message] };
+      if (loc === 'local') {
+        const file = rulesPath();
+        try {
+          files.push(removeRulesEntry(file, 'uninstall'));
+        } catch (err) {
+          if (!(err instanceof ConfigNotEditableError)) throw err;
+          files.push({ path: file, action: 'kept' });
+          return [err.message];
+        }
       }
-    }
 
-    return { files };
+      return undefined;
+    });
   }
 
   printConfig(loc: Location): string {

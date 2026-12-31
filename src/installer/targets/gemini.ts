@@ -28,13 +28,14 @@ import * as os from 'os';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
 } from './types';
 import {
   getMcpServerConfig,
-  installWithFileTracking,
+  writeWithFileTracking,
   removeMarkedSection,
   upsertInstructionsEntry,
 } from './shared';
@@ -80,7 +81,7 @@ class GeminiTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    return installWithFileTracking(opts, (files) => {
+    return writeWithFileTracking(opts, (files) => {
       files.push(writeMcpEntry(loc));
 
       // GEMINI.md gets the short marker-fenced CodeGraph block (#704):
@@ -90,15 +91,13 @@ class GeminiTarget implements AgentTarget {
     });
   }
 
-  uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      const file = settingsJsonPath(loc);
+      files.push(removeStrictCodegraphServer(file));
 
-    const file = settingsJsonPath(loc);
-    files.push(removeStrictCodegraphServer(file));
-
-    files.push(removeInstructionsEntry(loc));
-
-    return { files };
+      files.push(removeInstructionsEntry(loc));
+    });
   }
 
   printConfig(loc: Location): string {

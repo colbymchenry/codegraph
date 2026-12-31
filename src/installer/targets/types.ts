@@ -64,7 +64,14 @@ export interface WriteResult {
   notes?: string[];
 }
 
-export interface InstallOptions {
+export interface FileTrackingOptions {
+  /** Report files already changed when the operation stops on an unexpected error. */
+  reportCompletedChanges?: (files: WriteResult['files']) => void;
+  /** Report uninstall operations in execution order when a sweep may need to replay them on failure. */
+  reportUninstallProgress?: (result: WriteResult) => void;
+}
+
+export interface InstallOptions extends Pick<FileTrackingOptions, 'reportCompletedChanges'> {
   /**
    * Whether to write the agent's permissions / auto-allow surface
    * (Claude `settings.json`, others where applicable). When the
@@ -79,8 +86,6 @@ export interface InstallOptions {
    * Targets without a prompt-hook concept ignore it.
    */
   promptHook?: boolean;
-  /** Report files already changed when installation stops on an unexpected error. */
-  reportCompletedChanges?: (files: WriteResult['files']) => void;
 }
 
 export interface AgentTarget {
@@ -121,7 +126,7 @@ export interface AgentTarget {
    * markdown sections. Must be safe to call when nothing was ever
    * installed (returns `not-found` actions).
    */
-  uninstall(loc: Location): WriteResult;
+  uninstall(loc: Location, opts?: FileTrackingOptions): WriteResult;
   /**
    * Print the MCP-server snippet a user would paste manually for this
    * target. Used by `codegraph install --print-config <id>` and by

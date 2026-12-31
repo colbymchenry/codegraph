@@ -38,13 +38,14 @@ import * as os from 'os';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
 } from './types';
 import {
   getMcpServerConfig,
-  installWithFileTracking,
+  writeWithFileTracking,
   isPromptHookCommand,
   PROMPT_HOOK_FORMS,
   removeEmptyConfigFile,
@@ -123,7 +124,7 @@ class CodexTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    return installWithFileTracking(opts, (files) => {
+    return writeWithFileTracking(opts, (files) => {
       const notes: string[] = [];
 
       const mcp = writeTomlTable(tomlConfigPath(loc), TOML_HEADER, buildCodegraphBlock());
@@ -155,20 +156,16 @@ class CodexTarget implements AgentTarget {
     });
   }
 
-  uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
-    const notes: string[] = [];
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files, notes) => {
+      const mcp = deleteTomlTable(tomlConfigPath(loc), TOML_HEADER);
+      files.push(mcp.file);
+      if (mcp.note) notes.push(mcp.note);
+      files.push(removeInstructionsEntry(instructionsPath(loc)));
 
-    const mcp = deleteTomlTable(tomlConfigPath(loc), TOML_HEADER);
-    files.push(mcp.file);
-    if (mcp.note) notes.push(mcp.note);
-
-    files.push(removeInstructionsEntry(instructionsPath(loc)));
-
-    const hook = removePromptHookEntry(loc);
-    if (hook.action === 'removed' || hook.action === 'config-remove-failed') files.push(hook);
-
-    return notes.length > 0 ? { files, notes } : { files };
+      const hook = removePromptHookEntry(loc);
+      if (hook.action === 'removed' || hook.action === 'config-remove-failed') files.push(hook);
+    });
   }
 
   printConfig(loc: Location): string {

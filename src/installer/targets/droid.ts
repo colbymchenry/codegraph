@@ -17,9 +17,9 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { AgentTarget, DetectionResult, InstallOptions, Location, WriteResult } from './types';
+import { AgentTarget, DetectionResult, FileTrackingOptions, InstallOptions, Location, WriteResult } from './types';
 import { hasCodegraphServer, removeCodegraphServer, upsertCodegraphServer } from './json-config';
-import { getMcpServerConfig, installWithFileTracking, removeInstructionsEntry, upsertInstructionsEntry } from './shared';
+import { getMcpServerConfig, writeWithFileTracking, removeInstructionsEntry, upsertInstructionsEntry } from './shared';
 
 function configDir(loc: Location): string {
   return path.join(loc === 'global' ? os.homedir() : process.cwd(), '.factory');
@@ -52,7 +52,7 @@ class DroidTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    return installWithFileTracking(opts, (files) => {
+    return writeWithFileTracking(opts, (files) => {
       files.push(upsertCodegraphServer(mcpJsonPath(loc), getMcpServerConfig()));
       files.push(upsertInstructionsEntry(instructionsPath(loc)));
       if (loc === 'global') return undefined;
@@ -60,13 +60,11 @@ class DroidTarget implements AgentTarget {
     });
   }
 
-  uninstall(loc: Location): WriteResult {
-    return {
-      files: [
-        removeCodegraphServer(mcpJsonPath(loc)),
-        removeInstructionsEntry(instructionsPath(loc)),
-      ],
-    };
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      files.push(removeCodegraphServer(mcpJsonPath(loc)));
+      files.push(removeInstructionsEntry(instructionsPath(loc)));
+    });
   }
 
   printConfig(loc: Location): string {
