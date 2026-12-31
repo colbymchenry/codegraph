@@ -103,7 +103,7 @@ export const luaExtractor: LanguageExtractor = {
   },
 
   // Emit import nodes for `require(...)`. The local-declaration form is handled
-  // explicitly because the variable branch skips the initializer subtree; bare
+  // explicitly because the variable branch makes no import of a require; bare
   // and global `require` calls are caught when the walker reaches the
   // function_call node.
   visitNode: (node, ctx) => {
@@ -139,7 +139,7 @@ export const luaExtractor: LanguageExtractor = {
     }
 
     // `local x = require("x")` — variable_declaration wraps an assignment_statement
-    // whose initializer subtree the variable branch will skip, so dig it out here.
+    // whose value never comes back through this hook, so dig it out here.
     if (node.type === 'variable_declaration') {
       const assign = node.namedChildren.find((c) => c.type === 'assignment_statement');
       const exprList = assign?.namedChildren.find((c) => c.type === 'expression_list');

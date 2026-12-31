@@ -9,7 +9,7 @@
  * (torture.lua: the require quintet incl. Roblox instance paths, the
  * BFS-string-win and .field/dynamic silences, receiver-QN methods
  * `M.sub.deep::chained` and `_G::installed`, the top-level
- * local-vs-global initializer-visibility inversion, body-level
+ * local and global initializer calls, body-level
  * `calls "require"`, table fn-ref registries with dedupe and the
  * `M.cb = cb` param-storage skip, the raw-text callee zoo with colon/
  * bracket/call-result callees and the `(handler)` conversion, LuaDoc
@@ -132,7 +132,7 @@ describe.skipIf(!kernelBuilt)('kernel Lua/Luau extraction parity', () => {
     return viaKernel!;
   }
 
-  it('torture.lua: requires, receiver QNs, visibility inversion, callee zoo, fn-refs', () => {
+  it('torture.lua: requires, receiver QNs, initializer calls, callee zoo, fn-refs', () => {
     const file = path.join(FIXTURE_DIR, 'torture.lua');
     const result = assertParity('fixtures/torture.lua', fs.readFileSync(file, 'utf8'), 'lua', 20);
 

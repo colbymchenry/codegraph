@@ -2143,7 +2143,7 @@ export class TreeSitterExtractor {
       if (definedType) this.visitNode(definedType);
       const walked = this.extractVariable(node);
       // extractVariable doesn't walk every initializer (a store's members are
-      // extracted one by one, and only TS/JS, Python, Go and Rust walk one at
+      // extracted one by one, and only TS/JS, Python, Go, Rust and Lua walk one at
       // all), so scan the declaration subtree for function-as-value candidates
       // — `const routes = { home: renderHome }`, `handlers = {"recv":
       // target_cb}`. The scan halts at nested function definitions (their
@@ -5025,28 +5025,38 @@ export class TreeSitterExtractor {
       const varList = assign.namedChildren.find((c) => c.type === 'variable_list');
       const exprList = assign.namedChildren.find((c) => c.type === 'expression_list');
       const values = exprList ? exprList.namedChildren : [];
-      const targets = varList ? varList.namedChildren : [];
-      targets.forEach((nameNode, i) => {
+      // `local a <const>, b = 1, f()`: an attribute takes no value of its own.
+      const targets = varList ? varList.namedChildren.filter((c) => c.type !== 'attribute') : [];
+      for (let i = 0; i < Math.max(targets.length, values.length); i++) {
+        const nameNode = targets[i];
         const valueNode = values[i];
-        const target = this.luaAssignmentTarget(nameNode);
-        if (!target) return;
+        const target = nameNode ? this.luaAssignmentTarget(nameNode) : null;
 
-        if (valueNode?.type === 'function_definition') {
+        if (target && valueNode?.type === 'function_definition') {
           this.extractLuaFunctionValue(valueNode, target.name, target.receiver, docstring);
-          return;
+          continue;
         }
 
-        if (valueNode?.type === 'table_constructor') {
+        if (target && valueNode?.type === 'table_constructor') {
           this.extractLuaTableFunctions(valueNode, target.fullName);
         }
 
         // A dotted assignment updates a table member; it is not a standalone
         // variable node. Function-valued members were handled above.
-        if (target.receiver || node.type === 'assignment_statement') return;
+        let declared: Node | null = null;
+        if (nameNode && target && !target.receiver && node.type !== 'assignment_statement') {
+          const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
+          declared = this.createNode(kind, target.name, nameNode, { docstring, signature: initSignature, isExported });
+        }
 
-        const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
-        this.createNode(kind, target.name, nameNode, { docstring, signature: initSignature, isExported });
-      });
+        // Walk the rest of the value ATTRIBUTED to the declared name (#693),
+        // or to the enclosing scope when it declares none (#3946).
+        if (valueNode) {
+          if (declared) this.nodeStack.push(declared.id);
+          this.walkLuaValue(valueNode, target !== null, (walked ??= new Set()));
+          if (declared) this.nodeStack.pop();
+        }
+      }
     } else if (this.language === 'c' || this.language === 'objc') {
       // C and Objective-C: a `declaration` node's name nests inside the `declarator` field —
       // `init_declarator` (with value) or bare/pointer/array declarators (no
@@ -5217,6 +5227,45 @@ export class TreeSitterExtractor {
         this.extractLuaTableFunctions(valueNode, `${receiver}.${name}`);
       }
     }
+  }
+
+  /**
+   * Walk a Lua value for the calls in it, adding each subtree walked to `walked`.
+   * Under a `named` target, extractLuaTableFunctions has already walked the
+   * table's functions that a static key names, so those are left out. Of a
+   * `require(…)` that is the value itself, only the arguments are walked: it
+   * loads a module, and is no call to a function of the project.
+   */
+  private walkLuaValue(value: SyntaxNode, named: boolean, walked: Set<number>): void {
+    if (named && value.type === 'table_constructor') {
+      for (const field of value.namedChildren) {
+        const nameNode = field.type === 'field' ? getChildByField(field, 'name') : null;
+        const fieldValue = nameNode ? getChildByField(field, 'value') : null;
+        if (nameNode && fieldValue && (fieldValue.type === 'function_definition' || fieldValue.type === 'table_constructor')) {
+          const bracketed = getNodeText(field, this.source).trimStart().startsWith('[');
+          if (this.luaStaticFieldName(nameNode, bracketed)) {
+            if (fieldValue.type === 'table_constructor') this.walkLuaValue(fieldValue, true, walked);
+            continue;
+          }
+        }
+        this.visitFunctionBody(field, '');
+        walked.add(field.id);
+      }
+      return;
+    }
+    if (value.type === 'function_call') {
+      const callee = getChildByField(value, 'name');
+      if (callee?.type === 'identifier' && getNodeText(callee, this.source) === 'require') {
+        const args = getChildByField(value, 'arguments');
+        if (args) {
+          this.visitFunctionBody(args, '');
+          walked.add(args.id);
+        }
+        return;
+      }
+    }
+    this.visitFunctionBody(value, '');
+    walked.add(value.id);
   }
 
   /**
