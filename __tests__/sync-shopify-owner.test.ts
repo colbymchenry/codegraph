@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { execFileSync } from 'node:child_process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -64,6 +65,93 @@ describe('sync after Shopify theme ownership changes', () => {
     expect((await graph.indexAll()).success).toBe(true);
     return graph;
   }
+
+  it.each([
+    'full', 'denied', 'io-error', 'missing', 'denied-override', 'denied-outer', 'scoped', 'scoped-missing',
+    'directory', 'denied-directory', 'denied-override-directory',
+  ])('clears a deleted template owner left by an older index without a file row (%s)', async (mode) => {
+    const root = path.join(temp, 'live');
+    const template = path.join(root, nestedTemplate);
+    const marker = path.join(root, nestedMarker);
+    const options = mode.startsWith('scoped') ? { paths: [nestedTemplate] } : undefined;
+    const directory = mode.endsWith('directory');
+    const content = templateWithSection('menu');
+    let live = await index('live', {
+      'codegraph.json': JSON.stringify({
+        exclude: ['codegraph.json', nestedMarker],
+        extensions: mode.startsWith('denied-override') ? { '.json': 'liquid' } : {},
+      }),
+      ...(mode === 'denied-outer' ? { [layout]: '{{ content_for_layout }}' } : {}),
+      [nestedMarker]: '[]',
+      [nestedSection]: '<nav>Menu</nav>',
+      [nestedTemplate]: content,
+    });
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    execFileSync('git', ['add', '--', nestedTemplate], { cwd: root });
+    expect(live.getFileDependents(nestedSection)).toContain(nestedTemplate);
+
+    // Older syncs could delete the file row but leave its owner on disk.
+    live['queries'].deleteFile(nestedTemplate);
+    const reopen = () => {
+      live.close();
+      graphs.pop();
+      live = CodeGraph.openSync(root);
+      graphs.push(live);
+    };
+    reopen();
+    const owner = () => live['queries'].getShopifyJsonOwners().get(nestedTemplate);
+    expect(live.getFile(nestedTemplate)).toBeNull();
+    expect(owner()).toBe(nestedRoot);
+
+    // A failed read alone must not discard the saved owner.
+    const stat = fs.statSync;
+    const denied = vi.spyOn(fs, 'statSync').mockImplementation(((...args: Parameters<typeof fs.statSync>) => {
+      if (args[0] === template) throw Object.assign(new Error('template unavailable'), { code: 'EACCES' });
+      return stat(...args);
+    }) as typeof fs.statSync);
+    expect((await live.sync(options)).failedFilePaths).toEqual([nestedTemplate]);
+    expect(owner()).toBe(nestedRoot);
+    denied.mockRestore();
+
+    if (mode.endsWith('missing')) {
+      fs.unlinkSync(marker);
+      // A missing marker alone doesn't establish that a template is gone.
+      await live.sync(options);
+      expect(owner()).toBe(nestedRoot);
+    } else if (mode.startsWith('denied') || mode === 'io-error') {
+      const code = mode === 'io-error' ? 'EIO' : mode === 'denied-override-directory' ? 'EPERM' : 'EACCES';
+      vi.spyOn(fs, 'statSync').mockImplementation(((...args: Parameters<typeof fs.statSync>) => {
+        if (args[0] === marker) throw Object.assign(new Error('marker unavailable'), { code });
+        return stat(...args);
+      }) as typeof fs.statSync);
+    }
+    fs.unlinkSync(template);
+    if (directory) {
+      fs.mkdirSync(template);
+      const cached = execFileSync('git', ['ls-files', '-z', '--cached'], { cwd: root, encoding: 'utf8' });
+      expect(cached.split('\0')).toContain(nestedTemplate);
+    }
+    await live.sync({ paths: [nestedSection] });
+    expect(owner()).toBe(nestedRoot);
+    for (let i = 0; i < 2; i++) {
+      const result = await live.sync(options);
+      reopen();
+      expect(result.failedFilePaths ?? []).toEqual([]);
+      expect(result.permissionDeniedPaths ?? []).toEqual([]);
+      expect(result.filesRemoved).toBe(0);
+      expect(live.getFile(nestedTemplate)).toBeNull();
+      expect(live.getFileDependents(nestedSection)).not.toContain(nestedTemplate);
+      expect.soft(owner()).toBeUndefined();
+    }
+
+    vi.restoreAllMocks();
+    if (directory) fs.rmdirSync(template);
+    if (mode.endsWith('missing')) write(root, nestedMarker, '[]');
+    write(root, nestedTemplate, content);
+    expect((await live.sync()).filesAdded).toBe(1);
+    expect(owner()).toBe(nestedRoot);
+    expect(live.getFileDependents(nestedSection)).toContain(nestedTemplate);
+  });
 
   it('uses the outer theme after a repeat full index rewrites a template and its nearer marker is gone', async () => {
     const marker = `${nestedRoot}/${layout}`;

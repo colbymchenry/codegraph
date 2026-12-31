@@ -4646,6 +4646,7 @@ export class ExtractionOrchestrator {
     let currentFiles: string[];
     let trackedFiles: FileRecord[];
     let scanDenials: ScanAccessDenials | undefined;
+    let scope: ScopeIgnore | undefined;
     let scopedFileStats: Map<string, fs.Stats> | undefined;
     if (scopedPaths && scopedPaths.length > 0) {
       // Scoped reconcile: stat only the reported paths. filesChecked counts
@@ -4662,7 +4663,7 @@ export class ExtractionOrchestrator {
       // so a tracked one takes the removal branch below, exactly as a full
       // sync would treat it. (`include`-forced paths pass: ScopeIgnore
       // applies the include precedence itself.)
-      const scope = this.scopedSyncMatcher();
+      scope = this.scopedSyncMatcher();
       // Carry each eligible file's stat into change detection and synthesis retry.
       scopedFileStats = new Map();
       for (const filePath of unique) {
@@ -4670,6 +4671,7 @@ export class ExtractionOrchestrator {
         const status = probeSyncFile(path.join(this.rootDir, filePath));
         if (typeof status !== 'string') scopedFileStats.set(filePath, status);
         else if (status === 'denied' || status === 'unknown') recordUnavailableFile(filePath, status);
+        else if (shopifyJson.has(filePath)) removedShopifyFiles.push(filePath);
       }
       currentFiles = [...scopedFileStats.keys()];
       trackedFiles = [];
@@ -4721,6 +4723,22 @@ export class ExtractionOrchestrator {
     // `reconcileChecks` drives the cooperative yield shared with the adds/mods loop
     // below (see SYNC_RECONCILE_YIELD_INTERVAL / issue #905).
     let reconcileChecks = 0;
+    // An older sync could remove the file row but leave its owner. If the
+    // marker is gone too, discovery skips the template before the usual stat.
+    // Only probe previously owned paths Git listed or this sync was given.
+    if (scope || scanDenials?.gitOmissions) {
+      for (const [filePath, classification] of shopifyJson) {
+        if (classification !== 'outside-theme' || currentSet.has(filePath) || trackedMap.has(filePath)
+          || unavailableFiles.has(filePath) || !getIndexedShopifyOwners().has(filePath)) continue;
+        const fullPath = lexicalPathWithinRoot(this.rootDir, filePath);
+        if (fullPath && !scope?.ignores(filePath) && probeSyncFile(fullPath) === 'absent') {
+          removedShopifyFiles.push(filePath);
+        }
+        if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      }
+    }
     const removeTracked = (tracked: FileRecord): void => {
       // Before the cascade deletes them, resurrect incoming cross-file
       // resolution edges as their original refs (#1240 removal case): the
@@ -4824,8 +4842,9 @@ export class ExtractionOrchestrator {
         // A directory replacing the template can be reconciled without its theme marker.
         const status = initialStat ?? probeSyncFile(fullPath, true);
         if (typeof status === 'string' || !status.isDirectory()) {
-          if (status === 'denied' || (typeof status !== 'string' && shopifyClassification === 'denied')) recordUnavailableFile(filePath, 'denied');
-          else if (typeof status !== 'string' || status === 'unknown') failedFilePaths.push(filePath);
+          if (status === 'absent') removedShopifyFiles.push(filePath);
+          else if (status === 'denied' || (typeof status !== 'string' && shopifyClassification === 'denied')) recordUnavailableFile(filePath, 'denied');
+          else failedFilePaths.push(filePath);
           continue;
         }
         initialStat = status;
@@ -4840,7 +4859,8 @@ export class ExtractionOrchestrator {
             // a regular file, but a directory has no template to resolve.
             const status = initialStat ?? probeSyncFile(fullPath, true);
             if (typeof status === 'string' || !status.isDirectory()) {
-              if (status !== 'absent') recordUnavailableFile(filePath, status === 'denied' ? 'denied' : owner.failure);
+              if (status === 'absent') removedShopifyFiles.push(filePath);
+              else recordUnavailableFile(filePath, status === 'denied' ? 'denied' : owner.failure);
               continue;
             }
             initialStat = status;
@@ -4891,6 +4911,7 @@ export class ExtractionOrchestrator {
         // a missing path has no work to retry.
         if (scanDenials?.gitOmissions && !tracked && isMissingPathError(error)) {
           shopifyOwners.delete(filePath);
+          if (shopifyClassification !== undefined) removedShopifyFiles.push(filePath);
           continue;
         }
         if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
@@ -4909,6 +4930,8 @@ export class ExtractionOrchestrator {
         if (tracked) {
           reopenReferencesThroughRemovedFiles(this.queries, importReader, [tracked]);
           removeTracked(tracked);
+        } else if (shopifyClassification !== undefined) {
+          removedShopifyFiles.push(filePath);
         }
         continue;
       }
