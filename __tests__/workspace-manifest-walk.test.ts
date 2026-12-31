@@ -136,6 +136,37 @@ describe('a full sync finds the package manifests without walking when git shows
     expect(synced).toBe(fresh);
   }, 120_000);
 
+  it('relinks a call when an ignored manifest reverses equally specific exports', async () => {
+    const manifest = 'members/pkg/package.json';
+    const wide = 'members/pkg/wide/a.js';
+    const narrow = 'members/pkg/narrow/a.js';
+    const files = {
+      '.gitignore': `${manifest}\n`,
+      'package.json': '{"name":"repo","workspaces":["members/*"]}',
+      'src/main.ts': "import { choose } from 'pkg/x/a.js';\nexport function runChoice() { return choose(); }\n",
+      [wide]: 'export function choose() { return 1; }\n',
+      [narrow]: 'export function choose() { return 2; }\n',
+      [manifest]: '{"name":"pkg","exports":{"./x/*":"./wide/*","./x/*.js":"./narrow/*.js"}}',
+    };
+    const callTargets = (graph: CodeGraph): string[] => {
+      const caller = graph.getNodesInFile('src/main.ts').find(node => node.name === 'runChoice')!;
+      return graph.getOutgoingEdges(caller.id)
+        .filter(edge => edge.kind === 'calls')
+        .map(edge => graph.getNode(edge.target)!.filePath);
+    };
+    const { graph, root } = await index(files);
+    expect(callTargets(graph)).toEqual([wide]);
+    git(root, 'check-ignore', manifest);
+
+    const reordered = '{"name":"pkg","exports":{"./x/*.js":"./narrow/*.js","./x/*":"./wide/*"}}';
+    write(root, { [manifest]: reordered });
+    const { graph: fresh } = await index({ ...files, [manifest]: reordered });
+    expect(callTargets(fresh)).toEqual([narrow]);
+
+    await graph.sync();
+    expect(callTargets(graph)).toEqual([narrow]);
+  }, 120_000);
+
   it('still sees an edit to a manifest it knows, without walking', async () => {
     const { graph, root } = await index(project({ 'apps/web/package.json': JSON.stringify({ name: 'web' }) }));
     expect(moduleImports(graph, 'apps/web/web.ts')).toEqual([]);
