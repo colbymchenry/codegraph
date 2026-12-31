@@ -5969,6 +5969,70 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
     });
   });
 
+  it.each([
+    ['cursor', 'local', 'Cursor'],
+    ['opencode', 'global', 'opencode'],
+  ] as const)('reports %s as already configured when only legacy cleanup fails', (id, location, displayName) => {
+    const appData = path.join(dirs.home(), 'legacy-appdata');
+    if (id === 'opencode') process.env.APPDATA = appData;
+    const args = ['install', '--yes', '--location', location, '--target', id];
+    const initial = run(...args);
+    expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+
+    const [config, extra] = getTarget(id)!.describePaths(location);
+    const activeFiles = id === 'cursor' ? [config!] : [config!, extra!];
+    const legacy = id === 'cursor' ? extra! : path.join(appData, 'opencode', 'AGENTS.md');
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.writeFileSync(legacy, `${LEGACY_BLOCK}\n`);
+
+    const contents = activeFiles.map((file) => fs.readFileSync(file, 'utf-8'));
+    const preload = path.join(dirs.home(), 'deny-legacy-cleanup.cjs');
+    fs.writeFileSync(preload, `
+      const fs = require('node:fs');
+      const unlink = fs.unlinkSync;
+      fs.unlinkSync = file => {
+        if (file === ${JSON.stringify(legacy)}) {
+          throw Object.assign(new Error('Fixture denied legacy cleanup'), { code: 'EACCES' });
+        }
+        return unlink(file);
+      };
+    `);
+
+    const result = runWithNodeArgs([...WASM_RUNTIME_FLAGS, '--require', preload], args);
+
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toContain(legacy);
+    expect(activeFiles.map((file) => fs.readFileSync(file, 'utf-8'))).toEqual(contents);
+    expect(fs.readFileSync(legacy, 'utf-8')).toBe(`${LEGACY_BLOCK}\n`);
+    expect(result.stdout).toContain(`${displayName}: already configured (legacy cleanup incomplete)`);
+    expect(result.stdout).toContain(`Already configured (legacy cleanup incomplete): ${displayName}.`);
+    expect(result.stdout).not.toMatch(/Done!|No agent was set up|Left alone:|not installed|Partially set up:|Removed /);
+
+    const retry = run(...args);
+    expect(retry.status, retry.stdout + retry.stderr).toBe(0);
+    expect(fs.existsSync(legacy)).toBe(false);
+    expect(activeFiles.map((file) => fs.readFileSync(file, 'utf-8'))).toEqual(contents);
+  });
+
+  it('leaves OpenCode alone when custom legacy settings block setup before the active config is written', () => {
+    process.env.APPDATA = path.join(dirs.home(), 'legacy-appdata');
+    const legacy = path.join(process.env.APPDATA, 'opencode', 'opencode.json');
+    const custom = '{"mcp":{"codegraph":{"type":"local","command":["custom"],"enabled":true}}}\n';
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.writeFileSync(legacy, custom);
+
+    const result = run('install', '--yes', '--location', 'global', '--target', 'opencode');
+
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toContain(`${legacy} may contain custom CodeGraph settings`);
+    expect(result.stdout).toContain('No agent was set up. Left alone: opencode.');
+    expect(result.stdout).not.toContain('legacy cleanup incomplete');
+    expect(fs.readFileSync(legacy, 'utf-8')).toBe(custom);
+    for (const file of getTarget('opencode')!.describePaths('global')) {
+      expect(fs.existsSync(file)).toBe(false);
+    }
+  });
+
   it('flushes piped uninstall output before a fatal exit', () => {
     const cursor = getTarget('cursor')!;
     const [config, rules] = cursor.describePaths('local');
