@@ -1001,6 +1001,9 @@ export class TreeSitterExtractor {
   private unresolvedReferences: UnresolvedReference[] = [];
   // Spans in the append-only reference list, one per parameter list already scanned inside another.
   private nestedParameterTypeRefs?: Map<number, { start: number; end: number }>;
+  // Slint member_access is visited before the function_call under its member.
+  // Carry the receiver down without walking back up the tree from each call.
+  private slintCallReceivers = new Map<number, string | null>();
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
@@ -2575,6 +2578,7 @@ export class TreeSitterExtractor {
       parentNode.kind === 'trait' ||
       parentNode.kind === 'enum' ||
       parentNode.kind === 'module' ||
+      (parentNode.kind === 'component' && parentNode.language === 'slint') ||
       // A Java / Kotlin enum constant with a body of its own (see extractEnum).
       parentNode.kind === 'enum_member'
     );
@@ -3580,6 +3584,15 @@ export class TreeSitterExtractor {
    */
   private propertyBodies(node: SyntaxNode): SyntaxNode[] {
     if (this.language === 'vbnet') return [node];
+    if (this.language === 'slint') {
+      const binding = getChildByField(node, 'binding') ?? getChildByField(node, 'alias')
+        ?? node.namedChildren.find((child) => child.type === 'expression');
+      // A Slint call requires parentheses. Plain literals and property
+      // reads have no executable call subtree; do not run the body walker
+      // for every scalar value in a wide component. Slice only this binding,
+      // never search the rest of the file for the next opening paren.
+      return binding && getNodeText(binding, this.source).includes('(') ? [binding] : [];
+    }
     if (this.language !== 'csharp') return [];
     const bodies: SyntaxNode[] = [];
     for (const accessor of getChildByField(node, 'accessors')?.namedChildren ?? []) {
@@ -6196,6 +6209,32 @@ export class TreeSitterExtractor {
 
     const callerId = this.nodeStack[this.nodeStack.length - 1];
     if (!callerId) return;
+
+    if (this.language === 'slint') {
+      if (node.type === 'member_access') {
+        const member = getChildByField(node, 'member');
+        const call = member?.type === 'expression' ? member.firstNamedChild : member;
+        if (call?.type === 'function_call') {
+          const base = getChildByField(node, 'base');
+          const receiver = base?.type === 'expression' ? base.firstNamedChild : base;
+          // Keep simple receiver names; a complex/dynamic base must not
+          // silently become an unqualified call to a namesake.
+          this.slintCallReceivers.set(call.id, (receiver?.type === 'simple_identifier' || receiver?.type === 'reference_identifier')
+            ? getNodeText(receiver, this.source) : null);
+        }
+        return;
+      }
+      const name = getChildByField(node, 'name');
+      const receiver = this.slintCallReceivers.get(node.id);
+      this.slintCallReceivers.delete(node.id);
+      if (!name || receiver === null) return;
+      const written = getNodeText(name, this.source);
+      this.unresolvedReferences.push({
+        fromNodeId: callerId, referenceName: receiver ? `${receiver}.${written}` : written,
+        referenceKind: 'calls', line: node.startPosition.row + 1, column: node.startPosition.column,
+      });
+      return;
+    }
 
     // CFML `cfinclude(template="x.cfm")` includes a template, as `include
     // "x.cfm";` does (#2651): an import of the file, never a call.

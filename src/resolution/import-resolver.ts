@@ -10,6 +10,8 @@ import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, LANGUAGES, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
+import { extractSlintImports, extractSlintReExports } from './slint-imports';
+import { slintImportPath, resolveSlintReference } from './slint-resolver';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
@@ -451,7 +453,7 @@ const IMPORT_PATH_LANGUAGES: ReadonlySet<string> = new Set<string>(LANGUAGES);
  * loaded (kernel-route.ts, `routedStrings`).
  */
 export const resolveImportPath: (importPath: string, fromFile: string, language: Language, context: ResolutionContext) => string | null =
-  routedStrings('resolveImportPath', (_importPath, _fromFile, language) => IMPORT_PATH_LANGUAGES.has(language), (a, b, c, context) =>
+  routedStrings('resolveImportPath', (_importPath, _fromFile, language) => IMPORT_PATH_LANGUAGES.has(language) && language !== 'slint', (a, b, c, context) =>
     resolveImportPathReference(a, b, c as Language, context)
   );
 
@@ -480,6 +482,8 @@ function resolveImportPathUncached(
   language: Language,
   context: ResolutionContext
 ): string | null {
+  if (language === 'slint') return slintImportPath(importPath, fromFile, context);
+
   // COBOL COPY/EXEC SQL INCLUDE names a copybook member, not a path — the
   // compiler searches a library, so we match against indexed file basenames.
   // Must run before isExternalImport: a bare member name would otherwise be
@@ -2365,6 +2369,7 @@ export function extractImportMappings(
   content: string,
   language: Language
 ): ImportMapping[] {
+  if (language === 'slint') return extractSlintImports(content);
   // Each language's list is handed on as it is. Spread into a `push`, a
   // file of some hundred thousand imports overflowed the stack.
   if (language === 'typescript' || language === 'javascript' || language === 'tsx' || language === 'jsx' || language === 'arkts') {
@@ -2968,6 +2973,7 @@ function stripJsComments(content: string): string {
  * fall through silently; resolution simply skips the broken file.
  */
 export function extractReExports(content: string, language: Language): ReExport[] {
+  if (language === 'slint') return extractSlintReExports(content);
   if (language === 'python') return extractPythonReExports(content);
   if (
     language !== 'typescript' &&
@@ -3629,12 +3635,18 @@ function namespaceExportModule(
  * shows (every branch asks the context), so the gate passes every reference,
  * and `null` is its answer when nothing resolves.
  */
-export const resolveViaImport: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null = routed(
+const resolveViaImportRouted: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null = routed(
   'resolveViaImport',
   () => true,
   (ref, context) => resolveViaImportReference(ref, context),
   null,
 );
+
+// Slint is extracted and resolved in TypeScript, including with a native
+// kernel loaded for other languages.
+export function resolveViaImport(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  return ref.language === 'slint' ? resolveViaImportReference(ref, context) : resolveViaImportRouted(ref, context);
+}
 
 // The name matcher's functions the port of resolveViaImport calls back, until
 // the name-matching packages port them (codegraph-kernel/src/resolve/context.rs,
@@ -3686,6 +3698,8 @@ export function resolveViaImportReference(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
+  if (ref.language === 'slint') return resolveSlintReference(ref, context);
+
   // A JS/TS module specifier — `import './polyfills'`, the module of `import x
   // from '../lib/a'`, a CommonJS `require('./application')` — names a FILE,
   // found the way the runtime finds it: extensions, `index` files, path

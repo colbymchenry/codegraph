@@ -92,6 +92,14 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(MAX_SOURCE_FILE_SIZE_BYTES).toBeGreaterThanOrEqual(4 * MB);
   });
 
+  it('a Slint component with a long flat run of properties retains every member', async () => {
+    const { text, count } = fill(1.2 * MB, (i) => `    in property <int> value-${i}: ${i};\n`,
+      'export component Big inherits Rectangle {\n', '}\n');
+    expect(await index({ 'ui/Big.slint': text })).toBeLessThan(ALLOWED_MS);
+    expect(inFile('ui/Big.slint', 'property')).toHaveLength(count);
+    expect(named('ui/Big.slint', `value-${count - 1}`).qualifiedName).toBe(`Big::value-${count - 1}`);
+  });
+
   it('a Python file of decorated functions: each decorator on the function under it', async () => {
     const { text, count } = fill(1.2 * MB, (i) => `@cached\ndef thing${i}(name):\n    return name + "${i}"\n\n`, 'def cached(f):\n    return f\n\n');
     expect(await index({ 'src/big.py': text })).toBeLessThan(ALLOWED_MS);
