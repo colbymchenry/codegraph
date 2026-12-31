@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Indexing stays responsive when Python, Go, Java, Kotlin, C, or C++ files contain long runs of unfinished imports or block comments.
 - C and C++ files with many unclosed macro calls no longer stall indexing.
 - C files with deeply nested macro calls index faster.
 - C files with many unmatched brackets inside macro arguments no longer stall indexing.

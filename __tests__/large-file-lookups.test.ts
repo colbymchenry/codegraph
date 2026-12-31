@@ -26,7 +26,8 @@
  * stack.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { extractImportMappings } from '../src/resolution/import-resolver';
 import { enclosingFn, enclosingValue, firstIndexOfEach, lineAt } from '../src/resolution/synth-utils';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from '../src/resolution/import-lookup';
 import { nodesAroundLine, nodesAroundLineIn, nodesNamed, nodesNamedIn, nodesNamedLower, nodesUnder } from '../src/resolution/nodes-around';
@@ -424,5 +425,127 @@ describe('a list too long to spread into a call', () => {
       expect(maxOf(values)).toBe(Math.max(...values));
       expect(minOf(values)).toBe(Math.min(...values));
     }
+  });
+});
+
+describe('unterminated import syntax', () => {
+  const named = (localName: string, exportedName: string, source: string): ImportMapping =>
+    ({ localName, exportedName, source, isDefault: false, isNamespace: false });
+  const namespace = (localName: string, source: string): ImportMapping =>
+    ({ localName, exportedName: '*', source, isDefault: false, isNamespace: true });
+  const cases = [
+    {
+      language: 'python',
+      line: 'from p import (\n',
+      endingScan: '[^)]*',
+      valid: 'from stable import (\n  item as alias,\n)\n',
+      mapping: named('alias', 'item', 'stable'),
+    },
+    {
+      language: 'go',
+      line: 'import (\n',
+      endingScan: '[^)]+',
+      valid: 'package stable\nimport (\n  alias "example/pkg"\n)\n',
+      mapping: namespace('alias', 'example/pkg'),
+    },
+    {
+      language: 'java',
+      line: '/*\n',
+      endingScan: '[\\s\\S]*?',
+      valid: '/* note */\nimport stable.Type;\n',
+      mapping: named('Type', 'Type', 'stable.Type'),
+    },
+    {
+      language: 'cpp',
+      line: '#include <\n',
+      endingScan: '[^>"]+',
+      valid: '#include "stable/header.hpp"\n',
+      mapping: namespace('header', 'stable/header.hpp'),
+    },
+  ] as const;
+
+  for (const { language, line, endingScan, valid, mapping } of cases) {
+    for (const withPrefix of [false, true]) {
+      it(`bounds the ${language} ending search ${withPrefix ? 'after a valid import' : 'on repeated misses'}`, () => {
+        const prefix = withPrefix ? valid : '';
+        for (const size of [500, 2000, 8000]) {
+          const content = prefix + line.repeat(size);
+          let suffixVisits = 0;
+          const exec = RegExp.prototype.exec;
+          const spy = vi.spyOn(RegExp.prototype, 'exec').mockImplementation(function (this: RegExp, input) {
+            const start = this.lastIndex;
+            const match = exec.call(this, input);
+            if (this.source.includes(endingScan)) {
+              // Every suffix line opens a candidate and none can terminate.
+              // A failed global exec tries all remaining candidates. A successful
+              // Python exec takes its single-line fallback after trying that line.
+              // A sticky exec starts inside its one candidate's line.
+              const startLine = (start - prefix.length) / line.length;
+              const lineCount = Math.ceil((input.length - prefix.length) / line.length);
+              const firstLine = Math.max(0, this.sticky ? Math.floor(startLine) : Math.ceil(startLine));
+              const lastLine = this.sticky
+                ? Math.floor(startLine)
+                : match ? Math.floor((match.index - prefix.length) / line.length) : lineCount - 1;
+              for (let i = firstLine; i <= lastLine; i++) suffixVisits += lineCount - i;
+            }
+            return match;
+          });
+          let mappings: ImportMapping[];
+          try {
+            mappings = extractImportMappings('sample', content, language);
+          } finally {
+            spy.mockRestore();
+          }
+          expect(mappings, `${size} lines`).toEqual(withPrefix ? [mapping] : []);
+          expect.soft(suffixVisits, `suffix line visits at ${size} lines`).toBeLessThanOrEqual(size);
+        }
+      });
+    }
+  }
+
+  it('preserves Python aliases, CRLF continuations and fallback after the last closing parenthesis', () => {
+    const source = 'from pkg import (\n  alpha as renamed, # comment\n  beta,\n)\n'
+      + 'from lead import first, \\\r\n  second as alias\n'
+      + 'from missing import (bad, good as fallback\n'
+      + 'import mod.deep as mod\n';
+    expect(extractImportMappings('sample.py', source, 'python')).toEqual([
+      named('renamed', 'alpha', 'pkg'),
+      named('beta', 'beta', 'pkg'),
+      named('first', 'first', 'lead'),
+      named('alias', 'second', 'lead'),
+      named('bad', 'bad', 'missing'),
+      named('fallback', 'good', 'missing'),
+      namespace('mod', 'mod.deep'),
+    ]);
+  });
+
+  it('keeps single Go imports ahead of block imports and skips unclosed blocks', () => {
+    const source = 'package p\nimport (\n  x "project/alpha" // comment\n  . "project/beta"\n)\n'
+      + 'import plain "project/plain"\nimport (\n  "project/missing"\n';
+    expect(extractImportMappings('sample.go', source, 'go')).toEqual([
+      namespace('plain', 'project/plain'),
+      namespace('x', 'project/alpha'),
+      namespace('beta', 'project/beta'),
+    ]);
+  });
+
+  it('deletes closed Java block comments and keeps the text of an unclosed comment', () => {
+    const source = '/*\nimport ignored.Example;\n*/\nim/* merge */port first.Type; // line\n'
+      + 'import static owner.Tools.build;\nimport wildcard.*;\n/*\nimport valid.After;\n';
+    expect(extractImportMappings('Sample.java', source, 'java')).toEqual([
+      named('Type', 'Type', 'first.Type'),
+      named('build', 'build', 'owner.Tools.build'),
+      named('After', 'After', 'valid.After'),
+    ]);
+  });
+
+  it('preserves quoted C++ includes and multiline captures while skipping unclosed includes', () => {
+    const source = '#include <some/one.h>\n# include "local/two.hpp"\n'
+      + '#include <partial\nnext/finish.h>\n#include <missing\n';
+    expect(extractImportMappings('sample.cpp', source, 'cpp')).toEqual([
+      namespace('one', 'some/one.h'),
+      namespace('two', 'local/two.hpp'),
+      namespace('finish', 'partial\nnext/finish.h'),
+    ]);
   });
 });

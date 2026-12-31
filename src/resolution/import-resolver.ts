@@ -2643,12 +2643,21 @@ interface PythonFromImport {
  */
 function pythonFromImports(code: string): PythonFromImport[] {
   const out: PythonFromImport[] = [];
-  const fromRe = /^[ \t]*from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]*(\([^)]*\)|(?:[^\n\\;]|\\\r?\n)+)/gm;
+  const fromRe = /^[ \t]*from[ \t]+(\.*[\w.]*)[ \t]+import/gm;
+  const listRe = /[ \t]*(\([^)]*\)|(?:[^\n\\;]|\\\r?\n)+)/y;
+  const lineRe = /[ \t]*((?:[^\n\\;]|\\\r?\n)+)/y;
+  // Past the last close, only the single-line alternative can match.
+  const lastClose = code.lastIndexOf(')');
   let m: RegExpExecArray | null;
   while ((m = fromRe.exec(code)) !== null) {
+    const bodyRe = fromRe.lastIndex < lastClose ? listRe : lineRe;
+    bodyRe.lastIndex = fromRe.lastIndex;
+    const body = bodyRe.exec(code);
+    if (!body) continue;
+    fromRe.lastIndex = bodyRe.lastIndex;
     const source = m[1]!;
     if (!source) continue;
-    const list = m[2]!.replace(/^\(|\)$/g, '').replace(/\\\r?\n/g, ' ');
+    const list = body[1]!.replace(/^\(|\)$/g, '').replace(/\\\r?\n/g, ' ');
     const names: PythonFromImport['names'] = [];
     let star = false;
     for (const raw of list.split(',')) {
@@ -2730,9 +2739,10 @@ function extractGoImports(content: string): ImportMapping[] {
     specs.push({ name: match[1], source: match[2]! });
   }
 
-  // import ( ... ) block
+  // import ( ... ) block. An opener after the last close cannot match.
+  const blocks = code.slice(0, code.lastIndexOf(')') + 1);
   const blockImportRegex = /\bimport\s*\(\s*([^)]+)\s*\)/g;
-  while ((match = blockImportRegex.exec(code)) !== null) {
+  while ((match = blockImportRegex.exec(blocks)) !== null) {
     const lineRegex = /(?:([A-Za-z_]\w*|\.)[ \t]*)?["']([^"']+)["']/g;
     let lineMatch;
     while ((lineMatch = lineRegex.exec(match[1]!)) !== null) {
@@ -2811,9 +2821,12 @@ function goAssumedPackageName(importPath: string): string {
 function extractJavaImports(content: string): ImportMapping[] {
   const mappings: ImportMapping[] = [];
   // Strip line and block comments so `// import foo;` doesn't false-match.
-  const stripped = content
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\/\/[^\n]*/g, '');
+  // Keep the unclosed tail verbatim before stripping line comments.
+  const lastClose = content.lastIndexOf('*/');
+  const blockCommentEnd = lastClose < 0 ? 0 : lastClose + 2;
+  const withoutBlockComments = content.slice(0, blockCommentEnd)
+    .replace(/\/\*[\s\S]*?\*\//g, '') + content.slice(blockCommentEnd);
+  const stripped = withoutBlockComments.replace(/\/\/[^\n]*/g, '');
   // `import [static] <fqn>[.*];` — and Kotlin's `import <fqn> [as Alias]`, with no `;`.
   const re = /^\s*import\s+(static\s+)?([\w.]+(?:\.\*)?)(?:\s+as\s+([\w]+))?\s*(?:;|$)/gm;
   let match: RegExpExecArray | null;
@@ -2874,11 +2887,13 @@ function extractPHPImports(content: string): ImportMapping[] {
 function extractCppImports(content: string): ImportMapping[] {
   const mappings: ImportMapping[] = [];
 
-  // Match both #include <...> and #include "..."
+  // A directive can only end at a quote or closing angle bracket.
+  const lastClose = Math.max(content.lastIndexOf('>'), content.lastIndexOf('"'));
+  const includes = content.slice(0, lastClose + 1);
   const includeRegex = /^\s*#\s*include\s+[<"]([^>"]+)[>"]/gm;
   let match;
 
-  while ((match = includeRegex.exec(content)) !== null) {
+  while ((match = includeRegex.exec(includes)) !== null) {
     const modulePath = match[1]!;
     // Basename without extension for localName matching
     const basename = modulePath.split('/').pop()!.replace(/\.(h|hpp|hxx|hh|inl|ipp|cxx|cc|cpp)$/,'');
