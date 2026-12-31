@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Full status scans no longer report unchanged Shopify templates and section groups as removed when CodeGraph cannot read the theme marker.
 - ColdFusion now keeps calls inside nested SQL queries when arguments contain comments or quotes that match the SQL string.
 - Uninstall now finishes writing its report and error message to a pipe before exiting.
 - If `codegraph uninstall` stops with an error, it now lists the files it already changed and warns about settings it could not remove.
