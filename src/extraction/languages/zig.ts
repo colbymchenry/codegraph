@@ -771,7 +771,223 @@ function walkZigExpression(node: SyntaxNode, ctx: ExtractorContext): void {
   }
 }
 
+function isZigIdentChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 // _
+  );
+}
+
+function skipZigStringLiteral(source: string, i: number, quote: string): number {
+  const n = source.length;
+  i++; // opening quote
+  while (i < n) {
+    const c = source[i]!;
+    if (c === '\\' && i + 1 < n) {
+      i += 2;
+      continue;
+    }
+    if (c === quote) return i + 1;
+    if (c === '\n') return i;
+    i++;
+  }
+  return i;
+}
+
+function skipZigTrivia(source: string, i: number): number {
+  const n = source.length;
+  while (i < n) {
+    const c = source[i]!;
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') {
+      i++;
+      continue;
+    }
+    if (c === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i++;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * Blank Zig 0.16+ inline-asm clobber expressions (e.g. `asm volatile ("mfence" ::: .{ .memory = true })`)
+ * before passing source to `tree-sitter-zig` (which expects Zig <=0.15 string clobbers or an empty
+ * clobber list after the 3rd top-level `:`). Offset-preserving (`\r`/`\n` kept, other chars replaced
+ * with ASCII spaces) and paired with `readAsWritten: true` so extracted text/signatures stay verbatim.
+ */
+export function preParseZig(source: string): string {
+  if (!source.includes('asm')) return source;
+
+  const n = source.length;
+  const blankRanges: Array<[number, number]> = [];
+  let i = 0;
+  let prevNonTrivia = '';
+
+  while (i < n) {
+    const c = source[i]!;
+
+    // Whitespace
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') {
+      i++;
+      continue;
+    }
+
+    // Line comment (//, ///, //!)
+    if (c === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i++;
+      continue;
+    }
+
+    // Multiline string literal (\\ ... \n)
+    if (c === '\\' && source[i + 1] === '\\') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i++;
+      prevNonTrivia = '"';
+      continue;
+    }
+
+    // Quoted identifier @"..."
+    if (c === '@' && source[i + 1] === '"') {
+      i = skipZigStringLiteral(source, i + 1, '"');
+      prevNonTrivia = '"';
+      continue;
+    }
+
+    // String or character literal
+    if (c === '"' || c === "'") {
+      i = skipZigStringLiteral(source, i, c);
+      prevNonTrivia = c;
+      continue;
+    }
+
+    // Check for standalone `asm` keyword (not `.asm` or `@asm`)
+    if (
+      c === 'a' &&
+      source.startsWith('asm', i) &&
+      (i === 0 || !isZigIdentChar(source[i - 1]!)) &&
+      (i + 3 >= n || !isZigIdentChar(source[i + 3]!)) &&
+      prevNonTrivia !== '.' &&
+      prevNonTrivia !== '@'
+    ) {
+      let j = skipZigTrivia(source, i + 3);
+      if (
+        source.startsWith('volatile', j) &&
+        (j + 8 >= n || !isZigIdentChar(source[j + 8]!))
+      ) {
+        j = skipZigTrivia(source, j + 8);
+      }
+      if (j < n && source[j] === '(') {
+        let k = j + 1;
+        let parenDepth = 1;
+        let bracketDepth = 0;
+        let braceDepth = 0;
+        let colonCount = 0;
+        let clobberStart = -1;
+
+        while (k < n && parenDepth > 0) {
+          const ch = source[k]!;
+          if (ch === '/' && source[k + 1] === '/') {
+            k += 2;
+            while (k < n && source[k] !== '\n') k++;
+            continue;
+          }
+          if (ch === '\\' && source[k + 1] === '\\') {
+            k += 2;
+            while (k < n && source[k] !== '\n') k++;
+            continue;
+          }
+          if (ch === '@' && source[k + 1] === '"') {
+            k = skipZigStringLiteral(source, k + 1, '"');
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            k = skipZigStringLiteral(source, k, ch);
+            continue;
+          }
+          if (ch === '(') {
+            parenDepth++;
+            k++;
+            continue;
+          }
+          if (ch === ')') {
+            parenDepth--;
+            if (parenDepth === 0) break;
+            k++;
+            continue;
+          }
+          if (ch === '[') {
+            bracketDepth++;
+            k++;
+            continue;
+          }
+          if (ch === ']') {
+            if (bracketDepth > 0) bracketDepth--;
+            k++;
+            continue;
+          }
+          if (ch === '{') {
+            braceDepth++;
+            k++;
+            continue;
+          }
+          if (ch === '}') {
+            if (braceDepth > 0) braceDepth--;
+            k++;
+            continue;
+          }
+          if (ch === ':' && parenDepth === 1 && bracketDepth === 0 && braceDepth === 0) {
+            colonCount++;
+            if (colonCount === 3) {
+              const cStart = skipZigTrivia(source, k + 1);
+              if (cStart < n && source[cStart] !== ')' && source[cStart] !== '"') {
+                clobberStart = cStart;
+              }
+            }
+          }
+          k++;
+        }
+
+        if (parenDepth === 0) {
+          if (clobberStart >= 0 && clobberStart < k) {
+            blankRanges.push([clobberStart, k]);
+          }
+          i = k + 1;
+          prevNonTrivia = ')';
+          continue;
+        }
+      }
+      prevNonTrivia = 'm';
+      i += 3;
+      continue;
+    }
+
+    prevNonTrivia = c;
+    i++;
+  }
+
+  if (blankRanges.length === 0) return source;
+
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const [start, end] of blankRanges) {
+    if (start > cursor) parts.push(source.slice(cursor, start));
+    parts.push(source.slice(start, end).replace(/[^\r\n]/g, ' '));
+    cursor = end;
+  }
+  if (cursor < n) parts.push(source.slice(cursor));
+  return parts.join('');
+}
+
 export const zigExtractor: LanguageExtractor = {
+  preParse: preParseZig,
+  readAsWritten: true,
   functionTypes: ['function_declaration'],
   classTypes: [],
   methodTypes: [],

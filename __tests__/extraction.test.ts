@@ -11,7 +11,8 @@ import * as os from 'os';
 import { execFileSync } from 'child_process';
 import { CodeGraph } from '../src';
 import { extractFromSource, scanDirectory, scanDirectoryAsync, buildDefaultIgnore, discoverEmbeddedRepoRoots, buildScopeIgnore, type ScanSkipStats } from '../src/extraction';
-import { detectLanguage, isLanguageSupported, getSupportedLanguages, initGrammars, loadAllGrammars, isSourceFile, shopifyThemeRoot } from '../src/extraction/grammars';
+import { detectLanguage, isLanguageSupported, getSupportedLanguages, initGrammars, loadAllGrammars, isSourceFile, shopifyThemeRoot, getParser } from '../src/extraction/grammars';
+import { preParseZig } from '../src/extraction/languages/zig';
 import { stripCppTemplateArgs, blankCppExportMacros, blankCppInlineMacros, blankMetalAttributes, blankCudaConstructs, blankCppAnnotationMacroCalls, blankCppApiPrefixMacros, blankCppInlineAnnotationMacros, blankCLeadingAttrMacros, recoverMangledCppName } from '../src/extraction/languages/c-cpp';
 import { normalizePath } from '../src/utils';
 import { generateNodeId } from '../src/extraction/tree-sitter-helpers';
@@ -497,6 +498,78 @@ test Alias {
       .filter((r) => r.fromNodeId === namedTest?.id && r.referenceKind === 'calls')
       .map((r) => r.referenceName);
     expect(callsFromTest).toContain('compute');
+  });
+
+  it('should parse Zig 0.16 inline-asm clobber expressions cleanly without losing symbols or offsets', () => {
+    const code = `
+pub fn fence(x: usize) usize {
+    beforeFence();
+    asm volatile ("mfence" ::: .{ .memory = true });
+    const res = asm volatile (
+        \\\\mov %[in], %[out]
+        \\\\nop
+        : [out] "=r" (-> usize),
+        : [in] "r" (prepareInput(x)),
+        : .{
+            .rax = true,
+            .memory = true,
+        }
+    );
+    asm ("pause" ::: .{});
+    return afterFence(res);
+}
+
+pub const Cpu = struct {
+    pub fn barrier(self: *Cpu) void {
+        asm volatile ("dmb ish" : : : .{ .memory = true });
+        self.done();
+    }
+    pub fn done(self: *Cpu) void {
+        _ = self;
+    }
+};
+`;
+    const preParsed = preParseZig(code);
+    expect(preParsed.length).toBe(code.length);
+    expect(preParsed.split('\n').length).toBe(code.split('\n').length);
+
+    const parser = getParser('zig');
+    expect(parser).not.toBeNull();
+    const tree = parser!.parse(preParsed);
+    expect(tree.rootNode.hasError).toBe(false);
+
+    const result = extractFromSource('src/asm016.zig', code);
+    const fence = result.nodes.find((n) => n.kind === 'function' && n.name === 'fence');
+    const cpu = result.nodes.find((n) => n.kind === 'struct' && n.name === 'Cpu');
+    const barrier = result.nodes.find((n) => n.kind === 'method' && n.name === 'barrier');
+    const done = result.nodes.find((n) => n.kind === 'method' && n.name === 'done');
+
+    expect(fence).toBeDefined();
+    expect(fence?.startLine).toBe(2);
+    expect(cpu).toBeDefined();
+    expect(barrier).toBeDefined();
+    expect(done).toBeDefined();
+
+    const fenceCalls = result.unresolvedReferences
+      .filter((r) => r.fromNodeId === fence?.id && r.referenceKind === 'calls')
+      .map((r) => r.referenceName);
+    expect(fenceCalls).toEqual(['beforeFence', 'prepareInput', 'afterFence']);
+
+    const barrierCalls = result.unresolvedReferences
+      .filter((r) => r.fromNodeId === barrier?.id && r.referenceKind === 'calls')
+      .map((r) => r.referenceName);
+    expect(barrierCalls).toContain('Cpu.done');
+  });
+
+  it('should leave Zig <=0.15 string clobbers, member .asm calls, and unterminated asm untouched', () => {
+    const legacy = 'pub fn f() void { asm volatile ("mfence" ::: "memory", "cc"); }\n';
+    expect(preParseZig(legacy)).toBe(legacy);
+
+    const memberCall = 'pub fn f(obj: anytype) void { obj.asm("a" ::: b); const @"asm" = 1; _ = @"asm"; }\n';
+    expect(preParseZig(memberCall)).toBe(memberCall);
+
+    const unterminated = 'pub fn broken() void { asm volatile ("mfence" ::: .{ .memory = true }\n';
+    expect(preParseZig(unterminated)).toBe(unterminated);
   });
 });
 
