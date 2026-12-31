@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- In Git projects, status no longer reports indexed files as removed just because their folder is temporarily unreadable.
 - Strict status now reports a removed file when a directory replaces a Git-ignored file explicitly included in the index.
 - Full status scans no longer report indexed files as removed when Git lacks permission to list their folder.
 - Full status scans no longer report unchanged Shopify templates and section groups as removed when CodeGraph cannot read the theme marker.
