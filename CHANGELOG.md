@@ -133,6 +133,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
 - Sync preserves existing symbols when it cannot inspect files or directories because of permissions and reports which paths need attention.
 - In projects without Git, `codegraph status` keeps temporarily inaccessible source files out of its list of removals.
+- `codegraph status` now reports deleted source files during a full scan even before you stage their deletion in Git.
 - Sync keeps untracked files and their call links in the index when directory permissions prevent Git from listing them.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
 - Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.

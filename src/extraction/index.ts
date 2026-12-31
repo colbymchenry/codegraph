@@ -5271,14 +5271,10 @@ export class ExtractionOrchestrator {
       try {
         content = readSourceOrStamp(fullPath);
       } catch (error) {
-        // Git can still list a deleted template whose extension override kept
-        // it eligible for the scan while its marker was inaccessible.
-        if (isMissingPathError(error) && tracked?.language === 'liquid') {
-          const classification = classifyShopifyJson(filePath);
-          if (classification === 'denied' || classification === 'unknown') {
-            removed.push(filePath);
-            continue;
-          }
+        // Git keeps listing a tracked file until its deletion is staged.
+        if (tracked && isMissingPathError(error)) {
+          removed.push(filePath);
+          continue;
         }
         logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
         continue;
