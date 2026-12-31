@@ -1275,12 +1275,13 @@ export class CfmlExtractor {
     if (!content) return;
 
     const sql = this.source.substring(content.startIndex, content.endIndex);
-    const startLine = content.startPosition.row;
+    const { row: startLine, column: startColumn } = content.startPosition;
 
     const result = this.extractGrammar(sql, 'cfquery');
 
     const innerFileNodeId = result.nodes.find((n) => n.kind === 'file')?.id;
     for (const ref of result.unresolvedReferences) {
+      if (ref.line === 1) ref.column += startColumn;
       ref.line += startLine;
       ref.filePath = this.filePath;
       ref.language = this.language;

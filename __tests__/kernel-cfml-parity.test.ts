@@ -336,6 +336,31 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     expect(result.nodes.find((n) => n.name === 'getOne')?.docstring).toBe('get one');
   });
 
+  it.each(['\n', '\r\n'])('inline <cfquery> calls keep their file columns with %j', (eol) => {
+    const first = '<cfquery name="q">SELECT #getId()#</cfquery>';
+    const second = `🦊<cfquery name="a">SELECT '🍏', #one()#, #two()#</cfquery><cfquery name="b">SELECT #three()#`;
+    const last = '  WHERE id = #four()#</cfquery>';
+    const source = [first, '<cffunction name="lookup">', second, last, '</cffunction>'].join(eol);
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    const result = countingKernelCalls((calls) => {
+      const extracted = extractFromSource('lookup.cfm', source);
+      expect(calls).toEqual([{ language: 'cfml document', deferred: false }]);
+      return extracted;
+    });
+    process.env.CODEGRAPH_KERNEL = '0';
+    expect(canon(result)).toEqual(canon(extractFromSource('lookup.cfm', source)));
+    const owner = result.nodes.find((n) => n.kind === 'function' && n.name === 'lookup');
+    expect(owner).toBeDefined();
+    expect(result.unresolvedReferences.filter((r) => r.referenceKind === 'calls')).toMatchObject([
+      { referenceName: 'getId', line: 1, column: 26 },
+      { referenceName: 'one', line: 3, column: second.indexOf('one'), fromNodeId: owner!.id },
+      { referenceName: 'two', line: 3, column: second.indexOf('two'), fromNodeId: owner!.id },
+      { referenceName: 'three', line: 3, column: second.indexOf('three'), fromNodeId: owner!.id },
+      { referenceName: 'four', line: 4, column: last.indexOf('four'), fromNodeId: owner!.id },
+    ]);
+  });
+
   it('every <cfquery> body of the tag-based fixtures (cfquery)', () => {
     let calls = 0;
     for (const name of ['torture-tags.cfc', 'torture-template.cfm']) {

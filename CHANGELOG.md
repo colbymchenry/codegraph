@@ -116,6 +116,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing Swift files now keeps declarations that follow interpolated or multiline raw strings with long `#` delimiters.
 - On macOS and Linux, Pascal modules with a missing declaration name keep literal backslashes from the filename in their indexed name.
 - The native engine preserves literal backslashes in Unix filenames when displaying file nodes.
+- In CFML, calls on the same line as the opening `<cfquery>` tag now point to the correct column in the file.
 - The TypeScript fallback reader no longer loses calls and later declarations in deeply nested arrow functions assigned to variables.
 - The TypeScript fallback reader now retains calls and later declarations when parameter defaults contain deeply nested functions.
 - The fallback reader indexes deeply nested TypeScript and TSX declarations faster by reusing export checks.

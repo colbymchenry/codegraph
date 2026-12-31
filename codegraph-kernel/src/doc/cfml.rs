@@ -1410,12 +1410,16 @@ impl<'a> Walk<'a> {
         let Some(content) = first_named(tag, &["cf_query_content"]) else { return Ok(()) };
         let (a, b) = js_substring(si(content), ei(content));
         let start_line = row(content);
+        let start_column = col(content) as u32;
         let sql = self.text.string(a, b);
         let part = read_part(self.file_path, &sql, "cfquery")?.result;
         let file_kind = self.k.file;
         let ids: Vec<String> = part.nodes.iter().map(|n| n.id.clone()).collect();
         let inner_file: Option<String> = part.nodes.iter().find(|n| n.kind == file_kind).map(|n| n.id.clone());
         for mut rf in part.refs {
+            if rf.line == 1 {
+                rf.column += start_column;
+            }
             rf.line += start_line as u32;
             rf.file_path = true;
             rf.language = REF_LANG_FILE;

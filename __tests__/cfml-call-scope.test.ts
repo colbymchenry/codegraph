@@ -69,6 +69,38 @@ afterAll(() => {
   if (root) fs.rmSync(root, { recursive: true, force: true });
 });
 
+describe('inline <cfquery> calls', () => {
+  beforeAll(async () => {
+    const { loadGrammarsForLanguages } = await import('../src/extraction/grammars');
+    await loadGrammarsForLanguages(['cfml', 'cfscript', 'cfquery']);
+  });
+
+  it('reports the column in the template', async () => {
+    const { extractFromSource } = await import('../src/extraction');
+    const result = extractFromSource('page.cfm', '<cfquery name="q">SELECT #getId()#</cfquery>');
+    expect(result.unresolvedReferences).toMatchObject([
+      { referenceName: 'getId', referenceKind: 'calls', line: 1, column: 26 },
+    ]);
+  });
+
+  it.each(['\n', '\r\n'])('keeps the function and UTF-16 columns across two queries with %j', async (eol) => {
+    const { extractFromSource } = await import('../src/extraction');
+    const first = `🦊<cfquery name="q">SELECT '🍏', #getId()#, #getName()#</cfquery><cfquery name="r">SELECT #getKey()#`;
+    const next = '  WHERE id = #getOwner()#</cfquery>';
+    const source = ['<cffunction name="lookup">', first, next, '</cffunction>'].join(eol);
+    const result = extractFromSource('lookup.cfm', source);
+    const owner = result.nodes.find((n) => n.kind === 'function' && n.name === 'lookup');
+    expect(owner).toBeDefined();
+    const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls');
+    expect(calls).toMatchObject([
+      { referenceName: 'getId', line: 2, column: first.indexOf('getId'), fromNodeId: owner!.id },
+      { referenceName: 'getName', line: 2, column: first.indexOf('getName'), fromNodeId: owner!.id },
+      { referenceName: 'getKey', line: 2, column: first.indexOf('getKey'), fromNodeId: owner!.id },
+      { referenceName: 'getOwner', line: 3, column: next.indexOf('getOwner'), fromNodeId: owner!.id },
+    ]);
+  });
+});
+
 describe('CFML calls reached by name alone', () => {
   it('keep the inherited method and the receiver named after its component; drop the built-ins', () => {
     const ids = cg.getNodesInFile('system/Handler.cfc').map((n) => n.id);
