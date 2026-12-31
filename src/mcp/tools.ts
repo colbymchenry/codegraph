@@ -167,7 +167,7 @@ function wslSharedIndexGuidance(err: WslSharedIndexError): string {
 export { PathRefusalError } from '../errors';
 import { PathRefusalError } from '../errors';
 import { containedSourceDrift, fileDrift, sourceContentHash } from '../graph/file-drift';
-import { readSourceText } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText } from '../file-limits';
 import { resolve as resolvePath, relative as relativePath, dirname } from 'path';
 
 /** Maximum output length to prevent context bloat (characters) */
@@ -8634,7 +8634,9 @@ export class ToolHandler {
       let entry: Source | null = null;
       try {
         const abs = validatePathWithinRoot(projectRoot, filePath);
-        if (abs && existsSync(abs)) {
+        // A file that grew past the index limit cannot supply indexed slices.
+        // Leave its read and drift notice to the general path.
+        if (abs && statSync(abs).size <= MAX_SOURCE_FILE_SIZE_BYTES) {
           const content = readFileSync(abs, 'utf-8');
           const digest = sourceContentHash(content);
           if (!this.isFileStaleOnDisk(cg, filePath, content, digest)) {
