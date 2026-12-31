@@ -5,6 +5,7 @@
  */
 
 import { execFileSync } from 'child_process';
+import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -201,12 +202,21 @@ function hasCodeGraphSchema(dbPath: string, st: fs.Stats): boolean {
 }
 
 /**
+ * Inspect the schema before removing a candidate. Always read it fresh to see
+ * changes even when size and mtime match. The caller supplies a fresh stat.
+ */
+export function inspectCodeGraphRemovalSchema(dbPath: string, st: fs.BigIntStats): ReturnType<typeof probeSchema> {
+  return st.isFile() && st.size >= SQLITE_HEADER_SIZE ? probeSchema(dbPath, true) : 'no-schema';
+}
+
+/**
  * What `codegraph.db` holds, asked of SQLite itself through a read-only
  * connection: the codegraph schema, a database without it, not a database at
  * all (SQLITE_NOTADB), or `unknown` — locked, busy, a WAL db in a directory we
  * cannot create `-shm` in (read-only checkout, mount, another user's tree),
  * disk I/O. Callers treat `unknown` as initialized: the pre-existing behaviour
- * for a database we cannot inspect.
+ * for a database we cannot inspect. Removal also distinguishes `unverified`,
+ * where a `nodes` table exists but the core schema does not match.
  *
  * The file is never read through a descriptor of our own, not even for its
  * 16-byte header. Closing ANY descriptor on a database file drops every POSIX
@@ -216,7 +226,7 @@ function hasCodeGraphSchema(dbPath: string, st: fs.Stats): boolean {
  * its writer. SQLite's own connections share one lock table per file, so a
  * second connection opened and closed here leaves the first one's locks alone.
  */
-function probeSchema(dbPath: string): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' {
+function probeSchema(dbPath: string, forRemoval = false): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' | 'unverified' {
   let db: any = null;
   try {
     // A runtime without node:sqlite can't inspect the file: `unknown`, so the
@@ -224,7 +234,31 @@ function probeSchema(dbPath: string): 'schema' | 'no-schema' | 'not-sqlite' | 'u
     const { DatabaseSync } = loadNodeSqlite();
     db = new DatabaseSync(dbPath, { readOnly: true });
     const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get();
-    return row !== undefined ? 'schema' : 'no-schema';
+    if (row === undefined) return 'no-schema';
+    if (forRemoval) {
+      // Legacy core columns identify the index without relying on migrations,
+      // FTS, or indexes that temporarily disappear during bulk loading.
+      const missing = db.prepare(`
+        WITH required(table_name, column_name) AS (VALUES
+          ('schema_versions', 'version'), ('schema_versions', 'applied_at'),
+          ('nodes', 'id'), ('nodes', 'qualified_name'), ('nodes', 'file_path'), ('nodes', 'start_line'),
+          ('files', 'path'), ('files', 'content_hash'), ('files', 'indexed_at'),
+          ('edges', 'source'), ('edges', 'target'), ('edges', 'kind'),
+          ('unresolved_refs', 'from_node_id'), ('unresolved_refs', 'reference_name'),
+          ('unresolved_refs', 'reference_kind')
+        )
+        SELECT table_name, column_name FROM required
+        EXCEPT
+        SELECT schema.name, column_info.name
+        FROM sqlite_master AS schema
+        JOIN pragma_table_info(schema.name, 'main') AS column_info
+        WHERE schema.type = 'table' AND schema.rootpage > 0
+          AND schema.name IN (SELECT table_name FROM required)
+        LIMIT 1
+      `).get();
+      if (missing !== undefined) return 'unverified';
+    }
+    return 'schema';
   } catch (error) {
     return (error as { errcode?: number })?.errcode === SQLITE_NOTADB ? 'not-sqlite' : 'unknown';
   } finally {
@@ -937,22 +971,27 @@ function isStaleDefaultGitignore(content: string): boolean {
 /**
  * Write `.codegraph/.gitignore` if it's absent, or upgrade a stale
  * CodeGraph-generated default in place; a user-customized file is left alone.
- * Best-effort — returns `false` only if a needed write failed.
+ * Best effort. Report failure only if the file still could not be created.
  */
 function ensureGitignore(gitignorePath: string): boolean {
-  let existing: string | null;
+  let created = false;
   try {
-    existing = fs.readFileSync(gitignorePath, 'utf-8');
-  } catch {
-    existing = null; // absent (ENOENT) or unreadable — (re)create below
-  }
-  // Current default or a user-authored file: nothing to do.
-  if (existing !== null && !isStaleDefaultGitignore(existing)) return true;
-  try {
-    fs.writeFileSync(gitignorePath, GITIGNORE_CONTENT, 'utf-8');
+    updateGitignore(
+      gitignorePath,
+      GITIGNORE_CONTENT,
+      (existing) => existing === undefined || isStaleDefaultGitignore(existing) ? undefined : 'unchanged',
+      () => { created = true; },
+    );
     return true;
   } catch {
-    return false;
+    if (created) return false; // Our own creation failed even if it left a file behind.
+    // A competing open may have already created the file, even with a mode
+    // that prevents us from reading it. Failed upgrades are non-fatal too.
+    try {
+      return fs.lstatSync(gitignorePath, { throwIfNoEntry: false }) !== undefined;
+    } catch {
+      return true; // An inaccessible ignore file does not prove the entry is missing.
+    }
   }
 }
 
@@ -972,44 +1011,180 @@ export type LocalOnlyGitignoreResult =
   | 'unchanged'
   /** It holds rules CodeGraph didn't write, so it was left alone. */
   | 'customized'
-  /** It is committed, so rewriting it would show up as a change. Left alone. */
+  /** The ignore file is a symlink or hard link. Left alone. */
+  | 'linked'
+  /** Git tracks the path, so local-only conversion was skipped. */
   | 'tracked';
 
-/** Whether git tracks `file`. False outside a repository, or without git. */
-function isTrackedByGit(file: string): boolean {
+/** Return false if another creator already opened this pathname. */
+function createGitignoreExclusively(file: string, text: string, onCreated?: (fd: number) => void): boolean {
+  let writer: number;
   try {
-    execFileSync('git', ['ls-files', '--error-unmatch', '--', path.basename(file)], {
-      cwd: path.dirname(file),
-      stdio: 'ignore',
-      windowsHide: true,
-      timeout: 10_000,
-    });
+    writer = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  }
+
+  try {
+    onCreated?.(writer);
+    fs.writeFileSync(writer, text, 'utf-8');
+  } catch (error) {
+    try { fs.closeSync(writer); } catch { /* Preserve the write error. */ }
+    throw error;
+  }
+  fs.closeSync(writer);
+  return true;
+}
+
+/**
+ * On Windows an exclusive open can follow a dangling symlink. Publish a
+ * complete file with a hard link, which fails if the destination entry exists.
+ */
+function createGitignore(file: string, text: string, onCreated?: () => void): boolean {
+  if (process.platform !== 'win32') return createGitignoreExclusively(file, text, onCreated);
+
+  const staged = path.join(path.dirname(file), '.gitignore-new-' + randomBytes(16).toString('hex'));
+  let owned: fs.BigIntStats | undefined;
+  const matchesStaged = (candidate: string, requireUnlinked = false): boolean => {
+    const entry = fs.lstatSync(candidate, { bigint: true, throwIfNoEntry: false });
+    return !!owned && !!entry && entry.isFile() && (!requireUnlinked || entry.nlink === 1n) &&
+      entry.dev === owned.dev && entry.ino === owned.ino;
+  };
+  let failed = false;
+  try {
+    if (fs.lstatSync(staged, { throwIfNoEntry: false }) ||
+        !createGitignoreExclusively(staged, text, (fd) => {
+          owned = fs.fstatSync(fd, { bigint: true });
+          if (!matchesStaged(staged, true)) throw new Error(`Cannot safely prepare the temporary ignore file: ${staged}`);
+        })) {
+      throw new Error(`The temporary ignore file already exists: ${staged}`);
+    }
+    if (!matchesStaged(staged, true)) throw new Error(`Cannot safely publish the temporary ignore file: ${staged}`);
+    try {
+      fs.linkSync(staged, file);
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === 'EEXIST') return false;
+      if (code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS') throw error;
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) return false;
+      // On filesystems without hard links, Windows has no no-follow exclusive
+      // open. This fallback requires fresh absence but cannot rule out a link
+      // arriving between that check and the open.
+      return createGitignoreExclusively(file, text, onCreated);
+    }
+    // Publication is path-based. Refuse success if the source was swapped
+    // between its identity check and linkSync.
+    if (!matchesStaged(file)) throw new Error(`Cannot safely publish the ignore file: ${file}`);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    try {
+      if (owned) {
+        if (!matchesStaged(staged)) throw new Error(`Cannot safely clean up the temporary ignore file: ${staged}`);
+        fs.unlinkSync(staged);
+      }
+    } catch (error) {
+      if (!failed) throw error;
+    }
   }
 }
 
 /**
- * Make `.codegraph/.gitignore` local-only, for `codegraph init --local-only`.
- * Only a file CodeGraph generated is replaced: anything else, or one a project
- * has committed to share the rule, stays as it is and the caller says why.
+ * Create only on absence, then inspect a competing creator's entry without
+ * rewriting it. Pin the existing inode while checking a separate write handle
+ * and check the pathname too, including on Windows where O_NOFOLLOW is absent.
+ * The checks precede truncation: they cannot lock out later renames or edits.
+ */
+function updateGitignore(
+  file: string,
+  text: string,
+  keep: (existing: string | undefined) => Exclude<LocalOnlyGitignoreResult, 'written'> | undefined,
+  onCreated?: () => void,
+): LocalOnlyGitignoreResult {
+  let entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  let appeared = false;
+  if (!entry) {
+    const reason = keep(undefined);
+    if (reason) return reason;
+    if (createGitignore(file, text, onCreated)) return 'written';
+    appeared = true;
+    entry = fs.lstatSync(file, { bigint: true });
+  }
+  if (entry.isSymbolicLink()) return 'linked';
+  if (!entry.isFile()) throw new Error(`Not a regular file: ${file}`);
+  if (entry.nlink > 1n) return 'linked';
+
+  const { dev, ino } = entry;
+  const sameFile = (stat: fs.BigIntStats) =>
+    stat.isFile() && stat.nlink === 1n && stat.dev === dev && stat.ino === ino;
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const flags = noFollow | (fs.constants.O_NONBLOCK ?? 0);
+  const reader = fs.openSync(file, fs.constants.O_RDONLY | flags);
+  try {
+    if (!sameFile(fs.fstatSync(reader, { bigint: true })) ||
+        (!noFollow && !sameFile(fs.lstatSync(file, { bigint: true })))) {
+      throw new Error(`Cannot safely read ${file}`);
+    }
+    const reason = keep(fs.readFileSync(reader, 'utf-8'));
+    if (reason) return reason;
+    if (appeared) throw new Error(`Ignore file appeared during creation: ${file}`);
+
+    const writer = fs.openSync(file, fs.constants.O_WRONLY | flags);
+    try {
+      if (!sameFile(fs.fstatSync(writer, { bigint: true })) || !sameFile(fs.lstatSync(file, { bigint: true }))) {
+        throw new Error(`Cannot safely replace ${file}`);
+      }
+      fs.ftruncateSync(writer, 0);
+      fs.writeFileSync(writer, text, 'utf-8');
+      return 'written';
+    } finally {
+      fs.closeSync(writer);
+    }
+  } finally {
+    fs.closeSync(reader);
+  }
+}
+
+/** Whether Git tracks the ignore path, including a missing working-tree file. */
+function isTrackedByGit(file: string): boolean {
+  try {
+    const matches = execFileSync('git', ['ls-files', '-z', '--', path.basename(file)], {
+      cwd: path.dirname(file),
+      env: { ...process.env, LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      timeout: 10_000,
+    });
+    return matches.length > 0;
+  } catch (error) {
+    // No Git installed and no repository are both supported. Propagate other
+    // failures, such as timeouts or EMFILE, rather than treating them as untracked.
+    const failure = error as NodeJS.ErrnoException & { status?: number; stderr?: Buffer };
+    if (failure.code === 'ENOENT') return false;
+    if (failure.status === 128 && failure.stderr?.toString().startsWith('fatal: not a git repository (or any ')) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Make `.codegraph/.gitignore` local-only for `codegraph init --local-only`.
+ * Preserve linked files, the user's rules and paths tracked by Git.
  */
 export function makeGitignoreLocalOnly(projectRoot: string): LocalOnlyGitignoreResult {
   const gitignorePath = path.join(getCodeGraphDir(projectRoot), '.gitignore');
-  let existing: string | null;
-  try {
-    existing = fs.readFileSync(gitignorePath, 'utf-8').replace(/\r\n/g, '\n');
-  } catch {
-    existing = null;
-  }
-  if (existing === LOCAL_ONLY_GITIGNORE_CONTENT) return 'unchanged';
-  if (existing !== null) {
-    if (existing !== GITIGNORE_CONTENT && !isStaleDefaultGitignore(existing)) return 'customized';
-    if (isTrackedByGit(gitignorePath)) return 'tracked';
-  }
-  fs.writeFileSync(gitignorePath, LOCAL_ONLY_GITIGNORE_CONTENT, 'utf-8');
-  return 'written';
+  return updateGitignore(gitignorePath, LOCAL_ONLY_GITIGNORE_CONTENT, (content) => {
+    if (content !== undefined) {
+      const existing = content.replace(/\r\n/g, '\n');
+      if (existing === LOCAL_ONLY_GITIGNORE_CONTENT) return 'unchanged';
+      if (existing !== GITIGNORE_CONTENT && !isStaleDefaultGitignore(existing)) return 'customized';
+    }
+    return isTrackedByGit(gitignorePath) ? 'tracked' : undefined;
+  });
 }
 
 /**
@@ -1153,7 +1328,7 @@ export function ensureSubdirectory(projectRoot: string, subdirName: string): str
 /**
  * Check if the .codegraph directory has valid structure
  */
-export function validateDirectory(projectRoot: string): {
+export function validateDirectory(projectRoot: string, options: { repairGitignore?: boolean } = {}): {
   valid: boolean;
   errors: string[];
 } {
@@ -1174,8 +1349,7 @@ export function validateDirectory(projectRoot: string): {
   // recreated; a stale pre-wildcard default that never ignored daemon.pid is
   // regenerated in place (issue #788); a user-authored file is left alone.
   const gitignorePath = path.join(codegraphDir, '.gitignore');
-  const existedBefore = fs.existsSync(gitignorePath);
-  if (!ensureGitignore(gitignorePath) && !existedBefore) {
+  if (options.repairGitignore !== false && !ensureGitignore(gitignorePath)) {
     // Only a missing-and-uncreatable file is surfaced; a failed in-place
     // upgrade of an existing file is non-fatal — the index still works.
     errors.push('.gitignore missing in .codegraph directory and could not be created');

@@ -39,8 +39,8 @@ function mkWorkspaceRoot(dir: string): string {
  * Run the built CLI's `prompt-hook` in `dir` with a UserPromptSubmit payload
  * shaped like the one Claude Code sends, and return what it injects.
  */
-function runPromptHook(dir: string, prompt: string): string {
-  const payload = {
+function runPromptHook(dir: string, prompt: string, payloadOverride?: Record<string, unknown>): string {
+  const payload = payloadOverride ?? {
     session_id: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
     transcript_path: path.join(dir, 'transcript.jsonl'),
     cwd: dir,
@@ -515,6 +515,53 @@ describe('isStructuralPrompt — cheap candidate gate (keyword OR code-token)', 
     expect(isStructuralPrompt('修复这个拼写错误')).toBe(false);
     expect(isStructuralPrompt('water the flower')).toBe(false);
     expect(isStructuralPrompt('')).toBe(false);
+  });
+});
+
+describe('prompt-hook answers Codex CLI as it answers Claude Code (#3335)', () => {
+  let tmp: string;
+
+  beforeAll(async () => {
+    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-hook-codex-')));
+    fs.writeFileSync(path.join(tmp, 'orders.ts'), `
+export class OrderStateMachine {
+  submitOrder() { return this.transition('submitted'); }
+  transition(state: string) { return state.length > 0; }
+}
+`);
+    const cg = await CodeGraph.init(tmp, { silent: true });
+    try { await cg.indexAll(); } finally { cg.destroy(); }
+  });
+  afterAll(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
+
+  // What Codex pipes to a UserPromptSubmit hook (its hooks reference: the
+  // common fields, then `turn_id` and `prompt`). No transcript yet on a
+  // session's first prompt.
+  const codexPayload = (prompt: string): Record<string, unknown> => ({
+    session_id: '019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b',
+    transcript_path: null,
+    cwd: tmp,
+    hook_event_name: 'UserPromptSubmit',
+    model: 'gpt-5.1-codex',
+    permission_mode: 'default',
+    turn_id: '019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5c',
+    prompt,
+  });
+
+  it('prints the same plain-text context for the same prompt', () => {
+    const prompt = 'how does submitOrder reach transition?';
+    const forCodex = runPromptHook(tmp, prompt, codexPayload(prompt));
+    expect(forCodex).toContain('Structural context from CodeGraph');
+    expect(forCodex).toContain('**Exploration: how does submitOrder reach transition?**');
+    expect(forCodex).toBe(runPromptHook(tmp, prompt));
+    // Plain text, which Codex adds to the model's context as it is. Output
+    // that looks like JSON is read as a hook's JSON reply, and refused when
+    // it is not one.
+    expect(forCodex.trimStart().startsWith('<codegraph_context')).toBe(true);
+  });
+
+  it('prints nothing for a prompt that is not about structure', () => {
+    expect(runPromptHook(tmp, 'thanks', codexPayload('thanks'))).toBe('');
   });
 });
 

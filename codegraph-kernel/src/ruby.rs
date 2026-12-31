@@ -13,7 +13,18 @@
 //! `private def` stays public), brace-block bodies (`block_body`) are
 //! invisible to bare-call extraction while `do…end` bodies emit, and the
 //! value-ref DFS visits statements in REVERSE source order. Positions in
-//! UTF-16 code units. Files with parse errors defer to wasm (~0% incidence).
+//! UTF-16 code units.
+//!
+//! Trees with errors (policy `Ascii`, docs/design/kernel-error-trees.md): an
+//! all-ASCII file with a parse error is read from its UTF-16 tree, the
+//! reference's own; one with a character outside ASCII still defers (the
+//! grammar's scanner asks the platform about characters). What a tree with an
+//! error reaches that a clean one did not, each the reference's text: a name
+//! that is a zero-width MISSING node is the empty string, which the reference
+//! tests for truthiness (a nested `def` named so is walked as any node, a bare
+//! call so named is none), the value-reference scope takes in a `block` that
+//! follows its node, and a file whose every symbol was lost carries the parse
+//! warning.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -24,9 +35,11 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser, Tree};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -78,7 +91,16 @@ fn posix_normalize(p: &str) -> String {
         joined = format!("/{joined}");
     }
     if joined.is_empty() || joined == "/" {
-        return if is_abs { "/".to_string() } else { ".".to_string() };
+        // Node: an absolute path that normalizes to nothing is `/`, a relative
+        // one `./` when it ended in a separator and `.` otherwise
+        // (`require_relative "../"` in `lib/x.rb` is `./`, which holds a `/`).
+        return if is_abs {
+            "/".to_string()
+        } else if had_trailing {
+            "./".to_string()
+        } else {
+            ".".to_string()
+        };
     }
     if had_trailing {
         joined.push('/');
@@ -119,7 +141,7 @@ struct Cand {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -131,6 +153,422 @@ pub struct Walker<'t> {
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
+    /// For each parent, the last method whose visibility was worked out and what it was:
+    /// (parent's id) -> (that method's start byte, its visibility). See `visibility_of`.
+    visibility_seen: RefCell<HashMap<usize, (usize, u8)>>,
+}
+
+const RUBY_QUOTED_APPEND_RETRIES: usize = 4;
+const RUBY_QUOTED_APPEND_MENTION_LIMIT: usize = 4;
+
+struct QuotedAppend {
+    start: usize,
+    operator: usize,
+    end: usize,
+}
+
+fn quoted_append_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?:^|\n)[ \t]*([a-z_][A-Za-z_0-9]*)[ \t]+<<["']"#).unwrap())
+}
+
+// A direct binding needs an identifier at the exact span of its name.
+fn may_bind_before_quoted_append(tree: &Tree, prefix: &str, name: &str) -> bool {
+    let Some(mut start) = prefix.find(name) else { return false };
+    let root = tree.root_node();
+    for _ in 0..RUBY_QUOTED_APPEND_MENTION_LIMIT {
+        let end = start + name.len();
+        let Some(mention) = root.named_descendant_for_byte_range(start, end) else { return true };
+        if mention.kind() == "identifier" && mention.start_byte() == start && mention.end_byte() == end {
+            return true;
+        }
+        let offset = start + 1;
+        let Some(next) = prefix[offset..].find(name) else { return false };
+        start = offset + next;
+    }
+    true
+}
+
+fn may_have_quoted_append(source: &str, tree: &Tree) -> bool {
+    let mut candidates = quoted_append_pattern().captures_iter(source);
+    let Some(first) = candidates.next() else { return false };
+    // Check only the first candidate's prefix. Keep the walk for any other candidate.
+    if !may_bind_before_quoted_append(tree, &source[..first.get(0).unwrap().start()], &first[1])
+        && candidates.next().is_none()
+    {
+        return false;
+    }
+    // An empty marker or a bare Unicode word can parse as a shift in a clean retry.
+    static UNCERTAIN: OnceLock<Regex> = OnceLock::new();
+    !UNCERTAIN.get_or_init(|| Regex::new(r#"<<[-~]?(?:''|""|``|[A-Za-z_0-9]*[^\x00-\x7f])"#).unwrap())
+        .is_match(source)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkScope {
+    File,
+    Class,
+    Method,
+    Skipped,
+}
+
+// Match the method body walker's statement and name filters exactly.
+fn is_bare_call(name: &str, parent: &str) -> bool {
+    matches!(
+        parent,
+        "body_statement" | "then" | "else" | "do" | "begin" | "rescue" | "ensure" | "when"
+    ) && !matches!(
+        name,
+        "true" | "false" | "nil" | "self" | "super" | "__FILE__" | "__LINE__" | "__dir__"
+    ) && name.as_bytes().first().is_some_and(|c| !c.is_ascii_uppercase())
+}
+
+fn local_binding(node: Node, parent: Node) -> bool {
+    let field = match parent.kind() {
+        "method_parameters" | "block_parameters" | "lambda_parameters" | "destructured_parameter" => return true,
+        "assignment" | "operator_assignment" => "left",
+        "optional_parameter" | "keyword_parameter" | "splat_parameter"
+        | "hash_splat_parameter" | "block_parameter" => "name",
+        _ => return false,
+    };
+    parent.child_by_field_name(field).is_some_and(|n| n.id() == node.id())
+}
+
+// In sync with findRubyQuotedAppend in src/extraction/languages/ruby.ts.
+fn find_quoted_append(
+    root: Node<'_>,
+    source: &str,
+    visible_sites: &mut HashMap<usize, &'static str>,
+    retry: bool,
+) -> Result<Option<QuotedAppend>, ()> {
+    let mut locals_by_body = HashMap::from([(root.id(), HashSet::new())]);
+    // Only explicit parameters prove an append receiver in a block body.
+    let mut block_parameters_by_body = HashMap::new();
+    let mut cursor = root.walk();
+    let mut ancestors: Vec<Node<'_>> = Vec::new();
+    let bytes = source.as_bytes();
+    let mut first_words = None;
+    let first_escape = source.find('\\');
+    let mut visited = 0;
+    let mut open_heredocs = 0;
+    let mut scopes = Vec::new();
+    // Local bindings on the retry can disprove a bare call even when
+    // they are insufficient to prove an append receiver.
+    let mut bindings: Vec<(Node<'_>, usize)> = Vec::new();
+    let mut bound_until: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut header_end = 0;
+    let mut candidate = None;
+    loop {
+        if visited & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return Err(());
+        }
+        visited += 1;
+        let node = cursor.node();
+        if candidate.is_none() && (node.is_error() || node.is_missing()) {
+            return Err(());
+        }
+
+        // Record sites visible after the first append. Reject a retry that
+        // moves one into an unvisited subtree, but only when still parsed as
+        // code. An actual heredoc can hide a whole apparent definition.
+        let kind = node.kind();
+        let mut scope = if node.start_byte() < header_end {
+            WalkScope::Skipped
+        } else {
+            scopes.last().copied().unwrap_or(WalkScope::File)
+        };
+        let mut visible = false;
+        if scope != WalkScope::Skipped {
+            if matches!(kind, "class" | "method")
+                || (scope != WalkScope::Method && matches!(kind, "module" | "singleton_method"))
+            {
+                visible = true;
+                scope = if matches!(kind, "class" | "module") { WalkScope::Class } else { WalkScope::Method };
+                // A bodiless class walks the whole header. Methods and modules
+                // visit only their bodies, skipping receivers and default values.
+                header_end = match node.child_by_field_name("body") {
+                    Some(body) => body.start_byte(),
+                    None if kind == "class" => 0,
+                    None => node.end_byte(),
+                };
+            } else if kind == "assignment" && scope != WalkScope::Method {
+                let left = node.child_by_field_name("left").map(|left| left.kind());
+                if scope == WalkScope::File || left == Some("constant") {
+                    visible = matches!(left, Some("identifier" | "constant"));
+                    scope = WalkScope::Skipped;
+                }
+            } else if kind == "call" && scope != WalkScope::Method {
+                let method = node.child_by_field_name("method").and_then(|n| source.get(n.byte_range()));
+                if matches!(method, Some("include" | "extend" | "prepend"))
+                    && node.child_by_field_name("receiver").is_none()
+                    && node.child_by_field_name("arguments").is_some()
+                {
+                    visible = true;
+                    scope = WalkScope::Skipped; // The mixin hook consumes the entire call.
+                } else if matches!(method, Some("require" | "require_relative")) {
+                    visible = true;
+                }
+            }
+        }
+        // The body walker emits ordinary calls. Keep them distinct from
+        // imports and mixins, which also parse as calls outside methods.
+        // The append's own call is visited before its heredoc sets candidate.
+        if kind == "call" {
+            if candidate.is_some()
+                && scope == WalkScope::Method
+                && node.child_by_field_name("method").is_some_and(|m| m.end_byte() > m.start_byte())
+            {
+                visible_sites.insert(node.start_byte(), "body_call");
+            } else if retry && scope != WalkScope::Method && visible_sites.get(&node.start_byte()) == Some(&"body_call") {
+                return Err(());
+            }
+        }
+        if kind == "identifier" && (candidate.is_some() || retry) {
+            if let Some(&parent) = ancestors.last() {
+                let name = source.get(node.byte_range()).ok_or(())?;
+                visible = scope == WalkScope::Method && is_bare_call(name, parent.kind());
+                if let Some(&(local, owner)) = bindings.last() {
+                    if local_binding(node, parent) {
+                        // A block captures outer names. A new name expires at its end.
+                        let end = bound_until.entry((owner, name)).or_insert(0);
+                        *end = (*end).max(local.end_byte());
+                    }
+                }
+            }
+        }
+        if candidate.is_some() && visible {
+            visible_sites.insert(node.start_byte(), kind);
+        }
+        if retry && !visible && visible_sites.get(&node.start_byte()) == Some(&kind) && node.is_named() {
+            // A shadowed identifier in the repaired tree is a variable read.
+            if kind != "identifier" {
+                return Err(());
+            }
+            let &(_, owner) = bindings.last().ok_or(())?;
+            let name = source.get(node.byte_range()).ok_or(())?;
+            if bound_until.get(&(owner, name)).copied().unwrap_or(0) <= node.start_byte() {
+                return Err(());
+            }
+        }
+
+        match kind {
+            _ if candidate.is_some() => {}
+            // The scanner can end embedded documentation at an indented
+            // =end or an =end prefix, exposing the rest as code.
+            "comment" if bytes.get(node.start_byte()) == Some(&b'=') => return Err(()),
+            "argument_list" if matches!(bytes.get(node.start_byte()).copied(), Some(b'/' | b'%')) => {
+                // Ruby whitespace on the right can make a literal an operator.
+                if matches!(bytes.get(node.start_byte() + 1).copied(), Some(b'\t'..=b'\r' | b' ')) {
+                    return Err(());
+                }
+                let parent = ancestors.last();
+                // Bare yield can be the left operand when the operator is adjacent.
+                if parent.is_some_and(|parent| {
+                    parent.kind() == "yield" && parent.start_byte() + "yield".len() == node.start_byte()
+                }) {
+                    return Err(());
+                }
+                // A local name or an unseparated receiver call can be the left
+                // operand of division or modulo, even if the parser sees a literal.
+                if let Some(call) = parent.filter(|call| call.kind() == "call") {
+                    let method = call.child_by_field_name("method").ok_or(())?;
+                    let gap = bytes.get(method.end_byte()..node.start_byte()).ok_or(())?;
+                    if call.child_by_field_name("receiver").is_none()
+                        || gap.is_empty()
+                        || gap.iter().any(|&byte| !matches!(byte, b' ' | b'\t'))
+                    {
+                        return Err(());
+                    }
+                }
+            }
+            "<<" => {
+                // The grammar can read a command heredoc as a binary shift.
+                let start = node.start_byte();
+                if ancestors.last().is_some_and(|parent| parent.kind() == "binary")
+                    && start > 0
+                    && matches!(bytes[start - 1], b'\t'..=b'\r' | b' ')
+                    && !matches!(bytes.get(node.end_byte()).copied(), Some(b'\t'..=b'\r' | b' '))
+                {
+                    return Err(());
+                }
+            }
+            "heredoc_end" => {
+                if node.start_byte() == node.end_byte() || open_heredocs == 0 {
+                    return Err(());
+                }
+                open_heredocs -= 1;
+            }
+            "uninterpreted" => {
+                // The node starts just after __END__, which must occupy its own line.
+                let rest = &bytes[node.start_byte()..];
+                if node.start_position().column != "__END__".len()
+                    || !(rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
+                {
+                    return Err(());
+                }
+            }
+            "class" | "module" | "singleton_class" | "method" | "singleton_method" | "block" | "do_block" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut locals = HashSet::new();
+                    if let Some(params) = node.child_by_field_name("parameters") {
+                        for parameter in params.named_children(&mut params.walk()) {
+                            let name = if parameter.kind() == "optional_parameter" {
+                                parameter.child_by_field_name("name")
+                            } else {
+                                Some(parameter)
+                            };
+                            if let Some(name) = name.filter(|n| n.kind() == "identifier") {
+                                locals.insert(source.get(name.byte_range()).ok_or(())?);
+                            }
+                        }
+                    }
+                    if matches!(kind, "block" | "do_block") {
+                        if !locals.is_empty() {
+                            block_parameters_by_body.insert(body.id(), locals);
+                        }
+                    } else {
+                        locals_by_body.insert(body.id(), locals);
+                    }
+                }
+            }
+            "assignment" => {
+                if let Some(locals) = ancestors.last().and_then(|p| locals_by_body.get_mut(&p.id())) {
+                    if let Some(left) = node.child_by_field_name("left").filter(|n| n.kind() == "identifier") {
+                        locals.insert(source.get(left.byte_range()).ok_or(())?);
+                    }
+                }
+            }
+            "heredoc_beginning" => {
+                open_heredocs += 1;
+                let args = ancestors.last().ok_or(())?;
+                let operator = node.start_byte();
+                let mut gap_start = operator;
+                while gap_start > 0 && matches!(bytes[gap_start - 1], b' ' | b'\t') {
+                    gap_start -= 1;
+                }
+                let separator = gap_start.checked_sub(1).map(|at| bytes[at]);
+                // A separator in an expression's operand position makes this a heredoc.
+                let explicit_operand = match args.kind() {
+                    "argument_list" => matches!(separator, Some(b'(' | b',')),
+                    "array" => matches!(separator, Some(b'[' | b',')),
+                    "assignment" => separator == Some(b'=')
+                        && args.child_by_field_name("right").is_some_and(|right| right.id() == node.id()),
+                    _ => false,
+                };
+                if !explicit_operand {
+                    let [outer @ .., call, args] = ancestors.as_slice() else { return Err(()) };
+                    if args.kind() != "argument_list" || call.kind() != "call" {
+                        return Err(());
+                    }
+                    let name = call.child_by_field_name("method").filter(|n| n.kind() == "identifier").ok_or(())?;
+                    // A sigil or continuation can make a shift look like a command.
+                    if operator == gap_start || name.end_byte() != gap_start {
+                        return Err(());
+                    }
+                    if call.child_by_field_name("receiver").is_none() {
+                        if name.start_byte() != call.start_byte() {
+                            return Err(());
+                        }
+                        let locals = outer.last().and_then(|p| locals_by_body.get(&p.id()));
+                        let start = name.start_byte();
+                        let end = node.end_byte();
+                        let quote = *bytes.get(operator + 2).ok_or(())?;
+                        let p = name.start_position();
+                        let line_start = start.checked_sub(p.column).ok_or(())?;
+                        let word = source.get(name.byte_range()).ok_or(())?;
+                        let block_parameters = outer.last().and_then(|p| block_parameters_by_body.get(&p.id()));
+                        if !locals.is_some_and(|names| names.contains(word))
+                            && !block_parameters.is_some_and(|names| names.contains(word))
+                        {
+                            // A prior mention might bind this name outside the forms we track.
+                            static WORD: OnceLock<Regex> = OnceLock::new();
+                            static LOCAL: OnceLock<Regex> = OnceLock::new();
+                            let local = LOCAL.get_or_init(|| Regex::new(r"^[a-z_][A-Za-z_0-9]*$").unwrap());
+                            let implicit = word.strip_prefix('_').is_some_and(|tail| {
+                                !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+                            });
+                            if locals.is_none()
+                                || !bytes[line_start..start].iter().all(|c| matches!(c, b' ' | b'\t'))
+                                || !local.is_match(word) || implicit
+                                || matches!(word, "it" | "__FILE__" | "__LINE__" | "__ENCODING__")
+                                || first_escape.is_some_and(|escape| escape < start)
+                            {
+                                return Err(());
+                            }
+                            let words = first_words.get_or_insert_with(|| {
+                                let mut result = HashMap::new();
+                                let pattern = WORD.get_or_init(|| Regex::new(r"[A-Za-z_0-9]+").unwrap());
+                                for found in pattern.find_iter(source) {
+                                    result.entry(found.as_str()).or_insert(found.start());
+                                }
+                                result
+                            });
+                            if words.get(word) != Some(&start) {
+                                return Err(());
+                            }
+                        } else if args.named_child_count() != 1
+                            || call.end_byte() != end
+                            || end - operator <= 4
+                            || !matches!(quote, b'"' | b'\'')
+                            || bytes.get(end - 1) != Some(&quote)
+                            || p.row != node.end_position().row
+                            || !quoted_append_pattern().is_match(source.get(line_start..operator + 3).ok_or(())?)
+                        {
+                            return Err(());
+                        } else {
+                            candidate = Some(QuotedAppend { start, operator, end });
+                            if retry {
+                                return Ok(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if cursor.goto_first_child() {
+            if retry {
+                match kind {
+                    "method" | "singleton_method" | "singleton_class" | "class" | "module" => {
+                        bindings.push((node, node.id()));
+                    }
+                    "block" | "do_block" | "lambda" => {
+                        if let Some(&(_, owner)) = bindings.last() {
+                            bindings.push((node, owner));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ancestors.push(node);
+            scopes.push(scope);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                // The scanner can lose a terminator without producing an error node.
+                return if candidate.is_some() || open_heredocs == 0 { Ok(candidate) } else { Err(()) };
+            }
+            if ancestors.pop() == bindings.last().map(|&(node, _)| node) {
+                bindings.pop();
+            }
+            scopes.pop();
+        }
+    }
+}
+
+fn quoted_append_is_shift(root: Node<'_>, append: &QuotedAppend) -> bool {
+    let Some(binary) = root.named_descendant_for_byte_range(append.start, append.end) else { return false };
+    binary.kind() == "binary"
+        && !binary.has_error()
+        && binary.start_byte() == append.start
+        && binary.end_byte() == append.end
+        && binary.child_by_field_name("left")
+            .is_some_and(|n| n.kind() == "identifier" && n.start_byte() == append.start)
+        && binary.child_by_field_name("operator")
+            .is_some_and(|n| n.kind() == "<<" && n.start_byte() == append.operator - 1)
+        && binary.child_by_field_name("right")
+            .is_some_and(|n| n.kind() == "string" && n.start_byte() == append.operator + 2 && n.end_byte() == append.end)
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -140,9 +578,46 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(ruby) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
+    let mut tree = crate::tree::parse(&mut parser, source, "ruby")?;
+    if may_have_quoted_append(source, &tree) {
+        let mut parsed = Cow::Borrowed(source);
+        let mut tentative: Option<crate::tree::Tree> = None;
+        let mut visible_sites = HashMap::new();
+        for attempt in 0..=RUBY_QUOTED_APPEND_RETRIES {
+            if crate::parse_budget::deadline_reached() {
+                break;
+            }
+            let current = tentative.as_ref().unwrap_or(&tree);
+            let found = find_quoted_append(current.root_node(), &parsed, &mut visible_sites, tentative.is_some());
+            let append = match found {
+                Ok(Some(append)) if attempt < RUBY_QUOTED_APPEND_RETRIES => append,
+                Ok(None) if !crate::parse_budget::deadline_reached() => {
+                    if let Some(repaired) = tentative.take() {
+                        tree = repaired;
+                    }
+                    break;
+                }
+                _ => break,
+            };
+            if crate::parse_budget::deadline_reached() {
+                break;
+            }
+            let mut corrected = parsed.into_owned();
+            let before = append.operator - 1;
+            let shift = if corrected.as_bytes()[before] == b'\t' { "<<\t" } else { "<< " };
+            corrected.replace_range(before..append.operator + 2, shift);
+            let retry = match crate::tree::parse(&mut parser, &corrected, "ruby") {
+                Ok(tree) => tree,
+                // Let WASM judge an error tree outside the native parity policy.
+                Err(err) if err.starts_with("defer:") => return Err(err),
+                Err(_) => break,
+            };
+            if !quoted_append_is_shift(retry.root_node(), &append) {
+                break;
+            }
+            tentative = Some(retry);
+            parsed = Cow::Owned(corrected);
+        }
     }
 
     let mut w = Walker {
@@ -160,10 +635,11 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
+        visibility_seen: RefCell::new(HashMap::new()),
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-    let base_name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
+    let base_name = crate::jspath::basename_utf8(file_path);
     let mut flags = BoolFlags::default();
     flags.set(FLAG_IS_EXPORTED, false);
     let file_id = w.arena.put(&ids::file_node_id(file_path));
@@ -195,8 +671,17 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is a
+    // symbol (a module and an import too); Ruby has no re-export imports.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
+
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -366,11 +851,9 @@ impl<'t> Walker<'t> {
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -382,22 +865,51 @@ impl<'t> Walker<'t> {
     /// Bug-for-bug: a BARE `private` line parses as identifier (invisible),
     /// and a matching call poisons every later sibling def regardless of
     /// ruby's actual arg-scoped semantics.
+    ///
+    /// The walk stops at the method it last answered for under the same parent
+    /// and takes that answer: nothing between the two changed it. Without that,
+    /// every method walked back over every sibling before it, and a class or a
+    /// file of seven thousand methods took twelve seconds over this alone.
     fn visibility_of(&self, node: Node) -> u8 {
+        let parent = node.parent().map_or(0, |p| p.id());
+        let start = node.start_byte();
+        // Only a method further down than the remembered one may lean on it.
+        let seen = self
+            .visibility_seen
+            .borrow()
+            .get(&parent)
+            .copied()
+            .filter(|(at, _)| *at < start);
+        let mut visibility = 1; // public
         let mut sibling = node.prev_named_sibling();
         while let Some(s) = sibling {
+            if let Some((at, known)) = seen {
+                if s.start_byte() <= at {
+                    visibility = known;
+                    break;
+                }
+            }
             if s.kind() == "call" {
                 if let Some(method) = s.child_by_field_name("method") {
-                    match self.text(method) {
-                        "private" => return 2,
-                        "protected" => return 3,
-                        "public" => return 1,
-                        _ => {}
+                    let decided = match self.text(method) {
+                        "private" => Some(2),
+                        "protected" => Some(3),
+                        "public" => Some(1),
+                        _ => None,
+                    };
+                    if let Some(decided) = decided {
+                        visibility = decided;
+                        break;
                     }
                 }
             }
             sibling = s.prev_named_sibling();
         }
-        1 // public
+        let mut memo = self.visibility_seen.borrow_mut();
+        if memo.get(&parent).is_none_or(|(at, _)| *at < start) {
+            memo.insert(parent, (start, visibility));
+        }
+        visibility
     }
 
     // --- the visitNode hook (languages/ruby.ts:19-76) ---------------------------
@@ -412,19 +924,16 @@ impl<'t> Walker<'t> {
         if kind == "call" && node.child_by_field_name("receiver").is_none() {
             if let Some(method) = node.child_by_field_name("method") {
                 if matches!(self.text(method), "include" | "extend" | "prepend") {
-                    let args = node.child_by_field_name("arguments").or_else(|| {
-                        (0..node.named_child_count())
-                            .filter_map(|i| node.named_child(i))
-                            .find(|c| c.kind() == "argument_list")
-                    });
+                    let args = node
+                        .child_by_field_name("arguments")
+                        .or_else(|| first_named_of_kind(node, "argument_list"));
                     // (nodeStack is never empty — the file node is pushed.)
                     if let Some(args) = args {
                         let parent = self.top_row();
                         let implements = edge_kind_index("implements").unwrap();
                         let line = self.line_of(node);
                         let col = self.col_of(node);
-                        for i in 0..args.named_child_count() {
-                            let Some(arg) = args.named_child(i) else { continue };
+                        for arg in args.named_children(&mut args.walk()) {
                             // `Mod` is constant, `Foo::Bar` is scope_resolution;
                             // `extend self` / dynamic args are skipped. Unlike
                             // every other extraction ref, the hook sets
@@ -463,10 +972,8 @@ impl<'t> Walker<'t> {
         };
         self.stack.push(Scope { row, kind: "module", name });
         if let Some(body) = node.child_by_field_name("body") {
-            for i in 0..body.named_child_count() {
-                if let Some(c) = body.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in body.named_children(&mut body.walk()) {
+                self.visit_node(c);
             }
         }
         self.stack.pop();
@@ -531,10 +1038,8 @@ impl<'t> Walker<'t> {
         // `uninterpreted`, operator_assignment: no branch — recursed.
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -575,9 +1080,15 @@ impl<'t> Walker<'t> {
         // A `module` inside a body mints NOTHING (the visitNode hook does not
         // run here) — its children just recurse. Same for singleton_method
         // (functionTypes-only check): unmatched, recursed.
+        // `nestedName && nestedName !== '<anonymous>'`: a name that is a
+        // zero-width MISSING node is the empty string, which is falsy, so such a
+        // `def` is walked as any node (its calls the enclosing scope's) and no
+        // visibility is asked for it. The hooks the reference asks next
+        // (React's handler hooks, curried wrappers, declarator-bound functions,
+        // constructor members) are TypeScript and JavaScript's alone.
         if kind == "method" {
             let name = self.extract_name(node);
-            if name != "<anonymous>" {
+            if !name.is_empty() && name != "<anonymous>" {
                 self.extract_function(node);
                 return;
             }
@@ -587,38 +1098,18 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
-    /// rubyExtractor.extractBareCall (languages/ruby.ts:77-105).
+    /// rubyExtractor.extractBareCall
     fn bare_call_name(&self, node: Node) -> Option<&'t str> {
         if node.kind() != "identifier" {
             return None;
         }
-        let parent = node.parent()?;
-        if !matches!(
-            parent.kind(),
-            "body_statement" | "then" | "else" | "do" | "begin" | "rescue" | "ensure" | "when"
-        ) {
-            return None;
-        }
         let name = self.text(node);
-        if matches!(
-            name,
-            "true" | "false" | "nil" | "self" | "super" | "__FILE__" | "__LINE__" | "__dir__"
-        ) {
-            return None;
-        }
-        // charCodeAt(0) in [65,90] — ASCII uppercase only (constants).
-        let first = name.as_bytes().first().copied().unwrap_or(0);
-        if (65..=90).contains(&first) {
-            return None;
-        }
-        Some(name)
+        is_bare_call(name, node.parent()?.kind()).then_some(name)
     }
 
     // --- extractors --------------------------------------------------------------
@@ -680,8 +1171,7 @@ impl<'t> Walker<'t> {
         // text (scope_resolution / even `Struct.new(:a)` expressions verbatim),
         // positioned at the type child.
         let extends_kind = edge_kind_index("extends").unwrap();
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() == "superclass" {
                 if let Some(target) = child.named_child(0) {
                     let tname = self.text(target).to_string();
@@ -694,10 +1184,8 @@ impl<'t> Walker<'t> {
         // Bodiless `class X; end` has no body field → the class node itself
         // is walked (name/superclass children revisit harmlessly).
         let body = node.child_by_field_name("body").unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -715,7 +1203,7 @@ impl<'t> Walker<'t> {
             return;
         }
         let name = self.text(left).to_string();
-        let signature = right.map(|r| util::init_signature(self.text(r)));
+        let signature = right.and_then(|r| util::init_signature(self.text(r)));
         self.create_node("variable", &name, node, Extra { docstring, signature, ..Extra::default() });
     }
 
@@ -727,31 +1215,22 @@ impl<'t> Walker<'t> {
     /// string_content → moduleName. Then the generic imports ref and
     /// emitRubyRequireRefs' path ref.
     fn extract_import(&mut self, node: Node<'t>) {
-        let ident = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .find(|c| c.kind() == "identifier");
-        let Some(ident) = ident else { return };
+        // `namedChildren.find(…)`, read with a cursor: an argument list may
+        // hold thousands of arguments before (or without) a string.
+        let Some(ident) = first_named_of_kind(node, "identifier") else { return };
         let mname = self.text(ident);
         if mname != "require" && mname != "require_relative" {
             return;
         }
-        let arg_list = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .find(|c| c.kind() == "argument_list");
-        let Some(arg_list) = arg_list else { return };
-        let string = (0..arg_list.named_child_count())
-            .filter_map(|i| arg_list.named_child(i))
-            .find(|c| c.kind() == "string");
-        let Some(string) = string else { return };
-        let content = (0..string.named_child_count())
-            .filter_map(|i| string.named_child(i))
-            .find(|c| c.kind() == "string_content");
-        let Some(content) = content else { return };
+        let Some(arg_list) = first_named_of_kind(node, "argument_list") else { return };
+        let Some(string) = first_named_of_kind(arg_list, "string") else { return };
+        let Some(content) = first_named_of_kind(string, "string_content") else { return };
 
         // Interpolated paths take the FIRST string_content only — moduleName
         // `interp/` (+ a garbage `interp/.rb` path ref) — deterministic quirk.
         let module_name = self.text(content).to_string();
-        let import_text = self.text(node).trim().to_string();
+        // JavaScript's `trim()` (U+FEFF is a space to it, U+0085 is not).
+        let import_text = util::js_trim(self.text(node)).to_string();
         if module_name.is_empty() {
             return;
         }
@@ -767,7 +1246,9 @@ impl<'t> Walker<'t> {
 
         // emitRubyRequireRefs (3532): the file-path ref. Bare gem/stdlib
         // requires (no `/`) emit nothing; paths get `.rb` appended.
-        let req = self.text(content).trim();
+        // `.trim()` is JavaScript's: a BOM at either end of the string's text
+        // goes, a NEXT LINE stays (clean trees reach it).
+        let req = util::js_trim(self.text(content));
         if req.is_empty() {
             return;
         }
@@ -809,7 +1290,7 @@ impl<'t> Walker<'t> {
 
         let Some(receiver) = node.child_by_field_name("receiver") else {
             // Bare `foo(...)` — just the method name.
-            self.push_ref(caller, &method_name.to_string(), calls_kind, line, col);
+            self.push_ref(caller, method_name, calls_kind, line, col);
             return;
         };
         let receiver_name = self.text(receiver);
@@ -825,7 +1306,7 @@ impl<'t> Walker<'t> {
             if class_name.as_bytes().first().map(|b| b.is_ascii_uppercase()).unwrap_or(false) {
                 self.push_ref(
                     caller,
-                    &class_name.to_string(),
+                    class_name,
                     edge_kind_index("instantiates").unwrap(),
                     line,
                     col,
@@ -856,7 +1337,7 @@ impl<'t> Walker<'t> {
         if !skip && is_constant_path(receiver) {
             self.push_ref_at(
                 caller,
-                &receiver_name.to_string(),
+                receiver_name,
                 edge_kind_index("references").unwrap(),
                 receiver,
             );
@@ -883,10 +1364,8 @@ impl<'t> Walker<'t> {
         let mut values: Vec<Node> = Vec::new();
         match mode {
             Mode::Args => {
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        values.push(c);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    values.push(c);
                 }
             }
             Mode::PairValue => {
@@ -918,10 +1397,8 @@ impl<'t> Walker<'t> {
         }
         match v.kind() {
             "block_argument" => {
-                for i in 0..v.named_child_count() {
-                    if let Some(c) = v.named_child(i) {
-                        self.normalize_fn_ref_value(c, from, depth + 1);
-                    }
+                for c in v.named_children(&mut v.walk()) {
+                    self.normalize_fn_ref_value(c, from, depth + 1);
                 }
             }
             "call" => {
@@ -995,10 +1472,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1);
         }
     }
 
@@ -1074,23 +1549,19 @@ impl<'t> Walker<'t> {
                             *decl_counts.entry(nm).or_insert(0) += 1;
                         }
                     } else {
-                        for i in 0..left.named_child_count() {
-                            if let Some(c) = left.named_child(i) {
-                                if c.kind() == "identifier" {
-                                    let nm = self.text(c);
-                                    if targets.contains_key(nm) {
-                                        *decl_counts.entry(nm).or_insert(0) += 1;
-                                    }
+                        for c in left.named_children(&mut left.walk()) {
+                            if c.kind() == "identifier" {
+                                let nm = self.text(c);
+                                if targets.contains_key(nm) {
+                                    *decl_counts.entry(nm).or_insert(0) += 1;
                                 }
                             }
                         }
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -1109,6 +1580,19 @@ impl<'t> Walker<'t> {
         for scope in &scopes {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut stack: Vec<Node> = vec![scope.node];
+            // flushValueRefs takes in the scope node's next named sibling when
+            // it is a `block` or a `function_body` (written for Dart's and
+            // Pascal's bodies). Ruby has a `block` (`{ |x| … }`), which a clean
+            // tree only ever hangs on a call, but error recovery can leave one
+            // right after a `def` or an assignment; walked first (the stack pops
+            // it first). A scope node is never zero-width (an empty name makes
+            // no node, and a `def` or an assignment holds a token),
+            // so tree-sitter's sibling is exact.
+            if let Some(sib) = scope.node.next_named_sibling() {
+                if matches!(sib.kind(), "function_body" | "block") {
+                    stack.push(sib);
+                }
+            }
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {
                 if visited >= MAX_VALUE_REF_NODES {
@@ -1141,10 +1625,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
@@ -1157,8 +1639,8 @@ fn is_constant_path(node: Node) -> bool {
     match node.kind() {
         "constant" => true,
         "scope_resolution" => {
-            node.child_by_field_name("name").map_or(false, |n| n.kind() == "constant")
-                && node.child_by_field_name("scope").map_or(true, is_constant_path)
+            node.child_by_field_name("name").is_some_and(|n| n.kind() == "constant")
+                && node.child_by_field_name("scope").is_none_or(is_constant_path)
         }
         _ => false,
     }
@@ -1171,10 +1653,10 @@ fn is_class_method(node: Node) -> bool {
         "singleton_method" => true,
         "method" => {
             let mut parent = node.parent();
-            if parent.map_or(false, |p| p.kind() == "body_statement") {
+            if parent.is_some_and(|p| p.kind() == "body_statement") {
                 parent = parent.and_then(|p| p.parent());
             }
-            parent.map_or(false, |p| p.kind() == "singleton_class")
+            parent.is_some_and(|p| p.kind() == "singleton_class")
         }
         _ => false,
     }
@@ -1192,6 +1674,14 @@ fn ruby_enclosing_call(node: Node) -> Option<Node> {
         cur = c.parent();
     }
     None
+}
+
+/// `node.namedChildren.find((c) => c.type === kind)`: the first named child of
+/// that kind, read with a cursor (an index loop is the square of a long run).
+fn first_named_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    let mut cursor = node.walk();
+    let found = node.named_children(&mut cursor).find(|c| c.kind() == kind);
+    found
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {
@@ -1213,5 +1703,11 @@ mod tests {
         assert_eq!(posix_normalize("./foo/bar"), "foo/bar");
         assert_eq!(posix_normalize("a//b"), "a/b");
         assert_eq!(posix_normalize("a/b/"), "a/b/");
+        // Normalized to nothing: `./` with a trailing separator, `.` without, `/` when absolute.
+        assert_eq!(posix_normalize("lib/../"), "./");
+        assert_eq!(posix_normalize("lib/.."), ".");
+        assert_eq!(posix_normalize("./"), "./");
+        assert_eq!(posix_normalize("/../"), "/");
+        assert_eq!(posix_normalize("/a/../"), "/");
     }
 }

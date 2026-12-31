@@ -43,6 +43,7 @@ import { getTelemetry, ClientInfo } from '../telemetry';
 import { installMainThreadWatchdog, WatchdogHandle } from './liveness-watchdog';
 import type { MCPEngine } from './engine';
 import { WORKER_START_SETTLE_MS } from '../worker-teardown';
+import { RebuildInProgressError } from './writer-lock';
 
 /** Default poll cadence for the PPID watchdog (same as the direct server). */
 const DEFAULT_PPID_POLL_MS = 5000;
@@ -62,6 +63,13 @@ export const DAEMON_HELLO_TIMEOUT_MS = 3_000;
  */
 const DEFAULT_DAEMON_RETRY_MS = 5_000;
 const DEFAULT_DAEMON_RETRY_MAX_MS = 300_000;
+
+/**
+ * How often a daemon retry waiting for a running sync looks for its end: well
+ * under the watcher's shortest debounce (100 ms), so it can't miss the gap
+ * before the next one.
+ */
+const SYNC_END_POLL_MS = 25;
 
 /**
  * Longest the proxy waits, once it is shutting down, for its in-process engines
@@ -239,6 +247,9 @@ export interface LocalHandshakeDeps {
    *  unreachable, preserving the "a broken daemon never wedges a session"
    *  guarantee. Called again whenever the previous engine was retired (#2277). */
   makeEngine(): MCPEngine;
+  /** Whether {@link makeEngine} would return an engine that writes. Asked while
+   *  a read-only one serves: its writer may have left since. */
+  canWrite?(): boolean;
   /** Project root for the fallback engine's lazy init. */
   root: string;
 }
@@ -280,6 +291,10 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
   const pending: string[] = [];            // client lines buffered until the daemon resolves
   let engine: MCPEngine | null = null;
   let engineReady: Promise<void> | null = null;
+  // A writing engine was stopped to let a daemon start, and none has come up:
+  // the session starts one again by itself, or nothing watches the project
+  // until the next tool call.
+  let engineOwed = false;
   // Calls being served in-process; the engine is only ever stopped after they finish.
   const localCalls = new Set<Promise<void>>();
   // Engines retired but not yet stopped; shutdown() waits for them too.
@@ -357,11 +372,21 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
   const ensureEngine = async (): Promise<MCPEngine> => {
     // shutdown() stops only the engines it can see; never start one after it.
     if (!engine && shuttingDown) throw new Error('codegraph is shutting down');
-    if (!engine) {
-      engine = deps.makeEngine();
-      engineReady = engine.ensureInitialized(deps.root).catch(() => { /* degraded */ });
+    // A read-only engine serves next to the process that keeps the index up to
+    // date. Once that one is gone, nobody does: take its place.
+    const writerLeft = engine !== null && !shuttingDown && deps.canWrite !== undefined && engine.isReadOnly() && deps.canWrite();
+    if (!engine || writerLeft) {
+      let made: MCPEngine | null = null;
+      // The engine that reads can still answer when none can take its place.
+      try { made = deps.makeEngine(); } catch (err) { if (!engine) throw err; }
+      if (made) {
+        if (engine) void retireEngine();
+        engine = made;
+        engineOwed = false;
+        engineReady = made.ensureInitialized(deps.root).catch(() => { /* degraded */ });
+      }
     }
-    const current = engine;
+    const current = engine!;
     await engineReady;
     return current;
   };
@@ -403,6 +428,13 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         writeClient({ jsonrpc: '2.0', id, result });
         getTelemetry().recordUsage('mcp_tool', params.name, !result.isError, clientInfo);
       } catch (err) {
+        // No engine can open the project while `codegraph index` rebuilds it.
+        // Expected and brief: guidance, never a JSON-RPC error, which an agent
+        // reads as the toolset being broken (#1325).
+        if (err instanceof RebuildInProgressError) {
+          writeClient({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: err.message }] } });
+          return;
+        }
         writeClient({ jsonrpc: '2.0', id, error: { code: -32603, message: err instanceof Error ? err.message : String(err) } });
       }
     } else if (msg.method === 'ping' && id !== undefined) {
@@ -521,15 +553,29 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     retryTimer = setTimeout(() => { retryTimer = null; void retryDaemon(); }, delay);
     retryTimer.unref?.();
   };
+  // A writing engine in the middle of a sync can't let go of the slot until that
+  // sync ends, so retiring it then brings a daemon no sooner and only holds the
+  // session's calls meanwhile. Let the sync that is running end first, for as
+  // long as the longest wait between retries. The next sync is not waited for:
+  // a file rewritten over and over must not keep a daemon away.
+  const engineSyncEnds = async (): Promise<void> => {
+    const deadline = Date.now() + retryMaxMs;
+    while (!shuttingDown && Date.now() < deadline && engine && !engine.isReadOnly() && engine.isSyncing?.()) {
+      await new Promise<void>((resolve) => { setTimeout(resolve, SYNC_END_POLL_MS); });
+    }
+  };
   const retryDaemon = async (): Promise<void> => {
     if (shuttingDown || daemonStatus !== 'failed') return;
     // While a writing engine owns writer.pid no daemon can start (#2277). Hand
     // the lock back first, once the calls it is serving have answered, and
     // buffer new calls until a daemon answers or we resume in-process. One
     // writer at a time: the engine is fully stopped before a daemon is spawned.
+    await engineSyncEnds();
+    if (shuttingDown) return;
     const handover = engine !== null && !engine.isReadOnly();
     if (handover) {
       daemonStatus = 'connecting';
+      engineOwed = true;
       await retireEngine();
     }
     const socket = await connectDaemon();
@@ -537,12 +583,17 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     if (socket) {
       process.stderr.write('[CodeGraph MCP] Shared daemon reachable; proxying this session to it instead of serving in-process.\n');
       attachDaemon(socket, true);
+      engineOwed = false;
       // A read-only engine holds no lock: let its calls finish, then close it.
       if (!handover) void retireEngine();
       return;
     }
     daemonStatus = 'failed';
     serveBufferedLocally();
+    // Watching resumes now, not at the next tool call. An engine that can't be
+    // made at this moment (a rebuild is running) stays owed until the next retry.
+    // So does a read-only engine whose writer has left (see ensureEngine).
+    if (engineOwed || engine) void ensureEngine().catch(() => { /* still owed */ });
     scheduleDaemonRetry();
   };
 

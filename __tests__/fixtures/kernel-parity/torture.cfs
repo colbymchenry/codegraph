@@ -1,0 +1,60 @@
+// A top-level CFScript file: the JS-shaped corners of extractVariable.
+var api = { save: function( x ) { return persist( x ); }, load( id ) { return fetchIt( id ); } };
+var actions = { go: function() { doGo(); }, /* go2 doc */ go2() { doGo2(); } };
+var mutations = 1;
+var Button = memo( function( props ) { return render( props ); } );
+var Wrapped = React.forwardRef( arrowLess );
+var Styled = styled.div( "x", function() { styleFn(); } );
+var Plain = notAWrapper( 1 );
+var store = defineStore( "cart", function() {
+	// add doc
+	function add() { push(); }
+	/* rm doc */
+	var rm = function() { pop(); };
+	return {};
+} );
+var options = defineStore( { actions: { a1: function() { act1(); } }, getters: { g1() { get1(); } } } );
+var vx = new Vuex.Store( { mutations: { m1: function() { mut1(); } } } );
+var svc = createApi( { endpoints: function( build ) { return {
+	getX: build.query( { query: function() { return q(); } } ),
+	getY: build.mutation( { queryFn( arg ) { return qf(); }, query: function() { return notChosen(); } } ),
+	getZ: build.query( makeQuery( "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀" ) ),
+	notEp: other.thing( {} )
+}; } } );
+var injected = api.injectEndpoints( { endpoints( build ) { return { getW: build.infiniteQuery( { query: () => w() } ) }; } } );
+var [p, q] = pair();
+var zz = create( function( set ) { return { inc: function() { set( 1 ); } }; } );
+var deep = a( b( c( d( e( function() { return { f1: function() {} }; } ) ) ) ) );
+// doc for fn
+var fn = function() { inner(); };
+var arrow = ( a ) => a * helper( a );
+var single = x => x;
+var a1 = 1, b1 = makeB(), c1 = function() { c1Call(); };
+var long1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀b";
+var long2 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀b";
+/* block doc */
+function topLevel( required string a ) {
+	var local1 = new Foo.Bar();
+	nested = function() { nestedCall(); };
+	function innerNamed() { deep2(); }
+	var obj = { m() { inObj(); } };
+	return new component { function anon() { anonCall(); } };
+}
+obj2 = { @dec m2() { m2call(); }, @a.b.c( 1 ) m3() {} };
+for ( var i = 1; i < 10; i++ ) { loopCall( i ); }
+variables.svc.save();
+(new Foo()).bar();
+new a.b.Batch().init();
+createObject( "component", "a.b.Batch" ).init();
+createObject( type = "component", component = "x.Y" );
+createObject( "q.R" );
+createObject( "java", "x" ).init();
+import com.foo.*;
+include template="inc.cfm";
+cfinclude( "a.cfm" );
+queryExecute( "select 1" );
+lock name="x" timeout="1" { locked(); }
+property name="notInClass";
+x = function() { anonTop(); };
+y = ( z ) => arrowTop( z );
+component { function inComp() { compCall(); } }

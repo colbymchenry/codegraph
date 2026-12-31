@@ -11,6 +11,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -50,6 +51,109 @@ function runCodegraph(args: string[], cwd: string): RunResult {
     };
   }
 }
+
+describe('initialization stopped after creating the nodes table', () => {
+  let project: string;
+  let directory: string;
+  let file: string;
+
+  beforeEach(() => {
+    project = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-init-schema-'));
+    directory = path.join(project, '.codegraph');
+    fs.mkdirSync(directory);
+    file = path.join(directory, 'codegraph.db');
+    const schema = fs.readFileSync(path.resolve(__dirname, '../src/db/schema.sql'), 'utf8');
+    const stop = schema.indexOf('CREATE TABLE IF NOT EXISTS edges');
+    expect(stop).toBeGreaterThan(0);
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(schema.slice(0, stop));
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all())
+        .toEqual([{ name: 'nodes' }, { name: 'schema_versions' }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  afterEach(() => {
+    fs.rmSync(project, { recursive: true, force: true });
+  });
+
+  it.each([
+    { args: ['init', '--yes'] },
+    { args: ['install', '--yes', '--target', 'none', '--init'] },
+  ])('explains how to set the incomplete database aside for $args', ({ args }) => {
+    const original = fs.readFileSync(file);
+    const run = runCodegraph(args, project);
+    const out = run.stdout + run.stderr;
+    expect(fs.readFileSync(file)).toEqual(original);
+    expect(out).not.toContain('Already initialized');
+    expect(out).not.toContain('codegraph sync');
+    expect(out).toMatch(/move .*aside/i);
+    expect(out).toContain('codegraph init');
+  });
+
+  it.each(['direct', 'daemon', 'fallback'])('waits for a live %s writer before suggesting recovery', (mode) => {
+    const lock = { pid: process.pid, mode, startedAt: Date.now(), ready: true };
+    fs.writeFileSync(path.join(directory, 'writer.pid'), JSON.stringify(lock));
+    const run = runCodegraph(['init', '--yes'], project);
+    const out = run.stdout + run.stderr;
+    expect(out).toContain('in use');
+    expect(out).not.toMatch(/move .*aside/i);
+    expect(out).not.toContain('codegraph sync');
+  });
+
+  it.each([
+    ['live', String(process.pid)],
+    ['unreadable', '1'.repeat(5000)],
+  ])('keeps an incomplete database in place with a %s file lock', (_kind, contents) => {
+    const lock = path.join(directory, 'codegraph.lock');
+    fs.writeFileSync(lock, contents);
+    const run = runCodegraph(['init', '--yes'], project);
+    const out = run.stdout + run.stderr;
+    expect(fs.readFileSync(lock, 'utf8')).toBe(contents);
+    expect(out).toContain('in use');
+    expect(out).not.toMatch(/move .*aside/i);
+    expect(out).not.toContain('codegraph sync');
+  });
+
+  it.each(['WAL', 'DELETE'])('warns about an active %s journal without a writer record', (mode) => {
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`PRAGMA journal_mode = ${mode}; BEGIN IMMEDIATE; UPDATE schema_versions SET applied_at = 0;`);
+      const run = runCodegraph(['init', '--yes'], project);
+      const out = run.stdout + run.stderr;
+      expect(out).toContain('in use');
+      expect(out).toMatch(/close any processes using the index, then retry/i);
+      expect(out).toMatch(/if the journal files persist after retrying and you have confirmed that no process is using the index/i);
+      expect(out).not.toMatch(/move .*aside/i);
+      expect(out).not.toContain('codegraph sync');
+      db.exec('ROLLBACK');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('still explains recovery after the previous writer has exited', () => {
+    fs.writeFileSync(path.join(directory, 'codegraph.lock'), '2147483000');
+    const lock = { pid: 2_147_483_000, mode: 'rebuild', startedAt: Date.now(), ready: false };
+    fs.writeFileSync(path.join(directory, 'rebuild.pid'), JSON.stringify(lock));
+    const run = runCodegraph(['init', '--yes'], project);
+    expect(run.stdout + run.stderr).toMatch(/move .*aside/i);
+  });
+
+  it('does not advise moving a database while a rebuild is running', () => {
+    const lock = { pid: process.pid, mode: 'rebuild', startedAt: Date.now(), ready: false };
+    fs.writeFileSync(path.join(directory, 'rebuild.pid'), JSON.stringify(lock));
+    const original = fs.readFileSync(file);
+    const run = runCodegraph(['init', '--yes'], project);
+    const out = run.stdout + run.stderr;
+    expect(fs.readFileSync(file)).toEqual(original);
+    expect(out).toContain('running in another process');
+    expect(out).not.toMatch(/move .*aside/i);
+    expect(out).not.toContain('codegraph sync');
+  });
+});
 
 describe('codegraph install --init / init --yes (#1578)', () => {
   let tempDir: string;
@@ -130,8 +234,6 @@ describe('codegraph init on an index whose last run did not finish (#3228)', () 
 
   /** The marker a run leaves in the index when it dies or ends badly. */
   function setIndexState(state: string): void {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { DatabaseSync } = require('node:sqlite');
     const db = new DatabaseSync(path.join(tempDir, '.codegraph', 'codegraph.db'));
     try {
       db.prepare(

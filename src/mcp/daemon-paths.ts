@@ -26,8 +26,16 @@
  * daemon binds the first that works (relocating past a capability error); the
  * proxy connects the first that answers. Both walk the SAME list, so they still
  * converge on whichever the daemon bound with zero coordination.
+ *
+ * Third special-case (#3417): a folder other users can write to. The prompt
+ * hook refuses a socket there, since they could put their own in its place
+ * (`isDaemonSocketFolderPrivate`), and `.codegraph/` is such a folder under a
+ * umask of 0002, the default where each user has a private group. The daemon
+ * skips the in-project candidate then (`getDaemonBindCandidates`) and binds
+ * the tmpdir one, which whoever connects finds by walking the same list.
  */
 
+import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
@@ -85,15 +93,60 @@ export function getDaemonSocketCandidates(projectRoot: string): string[] {
 }
 
 /**
- * The PREFERRED (primary) socket path — candidate 0. Use this only where a
- * single representative path is wanted (the lockfile's informational
- * `socketPath` field, status display). For binding/connecting, walk the full
- * {@link getDaemonSocketCandidates} list — the daemon may bind a fallback when
- * candidate 0 is unusable.
+ * Whether a socket in `folder` can only be the one its owner put there: the
+ * folder is this user's or root's, and no one else can write to it unless a
+ * sticky bit keeps each file for its owner to remove, as `/tmp` has. Anyone
+ * who can write to a folder without one can move a socket aside and listen in
+ * its place, and the folder's owner can remove any file in it. False for a
+ * folder that can't be read. A Windows named pipe is in no folder.
+ *
+ * The prompt hook asks this of the folder of a socket before it connects, and
+ * the daemon of the in-project folder before it binds there, so the two agree
+ * on where the daemon is ({@link getDaemonBindCandidates}).
+ */
+export function isDaemonSocketFolderPrivate(folder: string): boolean {
+  if (process.platform === 'win32') return true;
+  try {
+    const uid = process.getuid?.();
+    const stat = fs.statSync(folder);
+    const othersCanReplace = (stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0;
+    return (stat.uid === uid || stat.uid === 0) && !othersCanReplace;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The candidates the daemon binds, most-preferred first: those of {@link
+ * getDaemonSocketCandidates}, without the in-project path when its folder is
+ * there and other users can write to it (#3417). `codegraph init` creates
+ * `.codegraph/` with the mode the umask gives it, group-writable under 0002,
+ * and the prompt hook refuses a socket in such a folder, so a daemon bound
+ * there was one the hook never asked. Skipped like a path too long to bind,
+ * the tmpdir candidate is the one bound: `/tmp` has the sticky bit, and the
+ * hook and the proxy reach it by walking the full list.
+ *
+ * Only the daemon's bind reads this. Whoever connects or cleans up walks every
+ * candidate, so a daemon bound in the project before the folder's mode changed
+ * is still found. A folder that is not there yet has no mode to judge.
+ */
+export function getDaemonBindCandidates(projectRoot: string): string[] {
+  const candidates = getDaemonSocketCandidates(projectRoot);
+  if (process.platform === 'win32' || candidates.length < 2) return candidates;
+  const folder = path.dirname(candidates[0]!);
+  return !fs.existsSync(folder) || isDaemonSocketFolderPrivate(folder) ? candidates : candidates.slice(1);
+}
+
+/**
+ * The PREFERRED (primary) socket path: the first the daemon tries to bind.
+ * Use this only where a single representative path is wanted (the lockfile's
+ * informational `socketPath` field, status display). For connecting, walk the
+ * full {@link getDaemonSocketCandidates} list — the daemon may bind a fallback
+ * when its first candidate is unusable.
  */
 export function getDaemonSocketPath(projectRoot: string): string {
   // The candidate list is never empty (≥1 on every platform), so [0] is safe.
-  return getDaemonSocketCandidates(projectRoot)[0]!;
+  return getDaemonBindCandidates(projectRoot)[0]!;
 }
 
 /** Whether `CODEGRAPH_NO_DAEMON` was set to a truthy value. */
@@ -131,47 +184,63 @@ export function canProbeDaemonIdentity(info: DaemonLockInfo): boolean {
  * its socket. A bare PID liveness probe is insufficient because OSes reuse PIDs
  * after an OOM/SIGKILL (#1553).
  */
-export function probeDaemonIdentity(info: DaemonLockInfo, timeoutMs = 1_000): Promise<boolean> {
-  if (!canProbeDaemonIdentity(info)) return Promise.resolve(false);
-  return new Promise<boolean>((resolve) => {
+export async function probeDaemonIdentity(info: DaemonLockInfo, timeoutMs = 1_000): Promise<boolean> {
+  return await checkDaemonIdentity(info, timeoutMs) === 'verified';
+}
+
+type DaemonIdentityCheck = 'verified' | 'stale' | 'unverified' | 'not-socket';
+
+/** A busy listener can time out while its socket and ownership are still valid. */
+export function checkDaemonIdentity(info: DaemonLockInfo, timeoutMs = 1_000): Promise<DaemonIdentityCheck> {
+  if (!canProbeDaemonIdentity(info)) return Promise.resolve('stale');
+  return new Promise<DaemonIdentityCheck>((resolve) => {
     let socket: net.Socket;
     let buffer = '';
+    let connected = false;
     let done = false;
-    const finish = (ok: boolean) => {
+    const finish = (result: DaemonIdentityCheck) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       socket.destroy();
-      resolve(ok);
+      resolve(result);
     };
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    const timer = setTimeout(() => finish('unverified'), timeoutMs);
     timer.unref?.();
     try {
       socket = net.createConnection(info.socketPath);
     } catch {
       clearTimeout(timer);
-      resolve(false);
+      resolve('unverified');
       return;
     }
+    socket.once('connect', () => { connected = true; });
     socket.setEncoding('utf8');
     socket.on('data', (chunk) => {
       buffer += String(chunk);
-      if (buffer.length > 4096) return finish(false);
+      if (buffer.length > 4096) return finish('unverified');
       const newline = buffer.indexOf('\n');
       if (newline < 0) return;
       try {
         const hello = JSON.parse(buffer.slice(0, newline)) as Record<string, unknown>;
-        finish(
-          hello.protocol === 1 &&
-          hello.pid === info.pid &&
-          (info.version === 'unknown' || hello.codegraph === info.version)
-        );
+        if (hello.protocol !== 1) return finish('unverified');
+        if (hello.pid === info.pid && (info.version === 'unknown' || hello.codegraph === info.version)) {
+          return finish('verified');
+        }
+        // A complete hello can contradict the recorded identity.
+        if (typeof hello.pid === 'number' && Number.isInteger(hello.pid) && hello.pid > 0 &&
+            typeof hello.codegraph === 'string') return finish('stale');
+        finish('unverified');
       } catch {
-        finish(false);
+        finish('unverified');
       }
     });
-    socket.on('error', () => finish(false));
-    socket.on('close', () => finish(false));
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      if (!connected && error.code === 'ENOTSOCK') return finish('not-socket');
+      const absent = error.code === 'ENOENT' || error.code === 'ECONNREFUSED';
+      finish(!connected && absent ? 'stale' : 'unverified');
+    });
+    socket.on('close', () => finish('unverified'));
   });
 }
 

@@ -231,12 +231,18 @@ describe.skipIf(!kernelBuilt)('kernel Dart extraction parity', () => {
     expect(viaKernel!.edges.some((e) => e.metadata?.valueRef === true)).toBe(false);
   });
 
-  it('a file with parse errors defers (an augmentation, a template brick)', () => {
+  // Dart is on policy Ascii (kernel-error-trees.md): an all-ASCII file with
+  // parse errors is read natively, at parity; the same text with a character
+  // outside ASCII still defers.
+  it('a file with parse errors (an augmentation, a template brick): parity, and a deferral outside ASCII', () => {
     const broken = 'augment class Foo {\n  void f() {}\n}\n';
+    const brick = 'class {{name.pascalCase()}}Page {}\n';
+    assertParity('lib/aug.dart', broken, 1);
+    assertParity('lib/brick.dart', brick, 1);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('lib/aug.dart', broken, 'dart')).toBeNull();
-    expect(tryKernelExtract('lib/brick.dart', 'class {{name.pascalCase()}}Page {}\n', 'dart')).toBeNull();
+    expect(tryKernelExtract('lib/aug.dart', `// é\n${broken}`, 'dart')).toBeNull();
+    expect(tryKernelExtract('lib/brick.dart', `// é\n${brick}`, 'dart')).toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('lib/aug.dart', broken, 'dart');
     delete process.env.CODEGRAPH_KERNEL;

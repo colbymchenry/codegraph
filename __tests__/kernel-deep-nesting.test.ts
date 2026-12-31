@@ -15,7 +15,8 @@
  * its `defer:` routing signal, so the file takes the wasm path — whose walker
  * catches its own JS `RangeError` per file and stores a partial result with a
  * `parse_error`. These tests pin that contract on every default-routed
- * language, on the main thread AND inside a default-sized worker, and
+ * language (and on each kernel language that is not routed by default, routed
+ * explicitly: OPT_IN), on the main thread AND inside a default-sized worker, and
  * end-to-end through the built CLI.
  *
  * Like the other kernel suites: skipped without a staged .node; CI that
@@ -30,7 +31,7 @@ import { execFileSync } from 'child_process';
 import { Worker } from 'worker_threads';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { kernelRoutes, resetKernelForTests } from '../src/extraction/kernel';
+import { kernelRoutes, kernelSupports, resetKernelForTests } from '../src/extraction/kernel';
 import type { Language } from '../src/types';
 
 const REPO = path.resolve(__dirname, '..');
@@ -55,12 +56,41 @@ const BRACES_DEPTH = 16_384;
 const CANDIDATES: Language[] = [
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go', 'c', 'cpp',
   'rust', 'csharp', 'ruby', 'php', 'swift', 'kotlin', 'r', 'lua', 'luau', 'scala', 'dart',
+  'nix',
+  'vbnet',
+  'terraform',
+  'arkts',
+  'solidity',
+  'erlang',
+  'objc',
+  'pascal',
+  'cobol',
+  'cfscript',
+  'cfquery',
 ];
+
+/**
+ * In the kernel but not routed by default (kernel/index.ts says why). They are
+ * covered all the same: each one's cases route it explicitly (`routeFor`).
+ * None today: every language of the kernel is routed by default.
+ */
+const OPT_IN: ReadonlySet<Language> = new Set<Language>([]);
 
 const EXT: Record<string, string> = {
   typescript: 'ts', tsx: 'tsx', javascript: 'js', jsx: 'jsx', java: 'java', python: 'py',
   go: 'go', c: 'c', cpp: 'cpp', rust: 'rs', csharp: 'cs', ruby: 'rb', php: 'php',
   swift: 'swift', kotlin: 'kt', r: 'R', lua: 'lua', luau: 'luau', scala: 'scala', dart: 'dart',
+  nix: 'nix',
+  vbnet: 'vb',
+  terraform: 'tf',
+  arkts: 'ets',
+  solidity: 'sol',
+  erlang: 'erl',
+  objc: 'm',
+  pascal: 'pas',
+  cobol: 'cbl',
+  cfscript: 'cfs',
+  cfquery: 'sql',
 };
 
 /** A function `f` whose body is a `depth`-deep parenthesized expression. */
@@ -100,6 +130,50 @@ function deepParens(language: Language, depth: number): string {
       return `object A {\n  def f(): Int = ${open}1${close}\n}\n`;
     case 'dart':
       return `int f() { return ${open}1${close}; }\n`;
+    case 'nix':
+      return `{\n  f = x: ${open}1${close};\n}\n`;
+    case 'vbnet':
+      return `Class A\n  Function f() As Integer\n    Return ${open}1${close}\n  End Function\nEnd Class\n`;
+    case 'terraform':
+      // A local holds one expression (read breadth-first, no recursion); an
+      // unrecognized block holds another, which the walker recurses into.
+      return `locals {\n  f = ${open}1${close}\n}\n\nwrapper {\n  g = ${open}1${close}\n}\n`;
+    case 'arkts':
+      return `function f() { return ${open}1${close}; }\n`;
+    case 'solidity':
+      return `function f() pure returns (uint) { return ${open}1${close}; }\n`;
+    case 'erlang':
+      return `-module(deep).\nf() -> ${open}1${close}.\n`;
+    case 'objc':
+      return `int f(void) { return ${open}1${close}; }\n`;
+    case 'pascal':
+      return `procedure f;\nbegin\n  X := ${open}1${close};\nend;\n`;
+    case 'cobol': {
+      // Fixed format: the parentheses run over lines (the code area ends at
+      // column 72), in an IF condition, which collectRefs walks.
+      const wrap = (s: string) => (s.match(/.{1,60}/g) ?? []).join('\n           ');
+      return [
+        '       IDENTIFICATION DIVISION.',
+        '       PROGRAM-ID. DEEP.',
+        '       DATA DIVISION.',
+        '       WORKING-STORAGE SECTION.',
+        '       01  X PIC 9.',
+        '       PROCEDURE DIVISION.',
+        '       f.',
+        '           IF',
+        `           ${wrap(open)}`,
+        '           X = 1',
+        `           ${wrap(close)}`,
+        "              CALL 'DEEPCALL'",
+        '           END-IF.',
+        '',
+      ].join('\n');
+    }
+    case 'cfscript':
+      return `function f() { return ${open}1${close}; }\n`;
+    case 'cfquery':
+      // A `<cfquery>` body declares nothing: its `f` is the call it reads.
+      return `SELECT #f(${open}1${close})# FROM t\n`;
     default:
       throw new Error(`no deep fixture for ${language}`);
   }
@@ -113,13 +187,23 @@ function deepBraces(depth: number): string {
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS', 'CODEGRAPH_KERNEL_PATH'] as const;
 let savedEnv: Record<string, string | undefined>;
 
+/**
+ * Route `language` for the case about to run: an opt-in language by name, any
+ * other by whatever routing the run started with. afterEach restores the env.
+ */
+function routeFor(language: Language): void {
+  if (OPT_IN.has(language)) process.env.CODEGRAPH_KERNEL_LANGS = language;
+  else if (savedEnv.CODEGRAPH_KERNEL_LANGS === undefined) delete process.env.CODEGRAPH_KERNEL_LANGS;
+  else process.env.CODEGRAPH_KERNEL_LANGS = savedEnv.CODEGRAPH_KERNEL_LANGS;
+}
+
 // CODEGRAPH_KERNEL=0 turns the kernel off: these assert what it does.
 describe.skipIf(!kernelBuilt || process.env.CODEGRAPH_KERNEL === '0')('kernel deep-nesting guard (#1581)', () => {
   let routed: Language[] = [];
 
   beforeAll(async () => {
     resetKernelForTests();
-    routed = CANDIDATES.filter((l) => kernelRoutes(l));
+    routed = CANDIDATES.filter((l) => (OPT_IN.has(l) ? kernelSupports(l) : kernelRoutes(l)));
     expect(routed.length).toBeGreaterThan(0);
     await initGrammars();
     await loadGrammarsForLanguages(routed);
@@ -141,19 +225,22 @@ describe.skipIf(!kernelBuilt || process.env.CODEGRAPH_KERNEL === '0')('kernel de
   it('every default-routed language survives a 60k-deep expression on the main thread', () => {
     const failures: string[] = [];
     for (const language of routed) {
+      routeFor(language);
       const file = `deep.${EXT[language]}`;
       const source = deepParens(language, PARENS_DEPTH);
       // The ONLY acceptable outcomes: a clean result (the thread's stack was
       // big enough for the walk), or the wasm fallback's partial result with
       // its parse_error. A native overflow would have killed this process.
       const result = extractFromSource(file, source, language);
-      const fn = result.nodes.find((n) => n.name === 'f' && (n.kind === 'function' || n.kind === 'method'));
+      // Terraform declares no functions: its `f` is a local (`constant`).
+      const fn = result.nodes.find((n) => n.name === 'f' && (n.kind === 'function' || n.kind === 'method' || (language === 'terraform' && n.kind === 'constant')));
       // R's wasm walker mints `f <- function()` only after walking the
       // assignment's value, so its partial result for a file this deep holds
       // just the file node — the same shape main's wasm-only path produces
       // (verified with CODEGRAPH_KERNEL=0). Pre-existing and out of scope
       // here; what this test pins for R is that the process survives.
-      if (!fn && language !== 'r') failures.push(`${language}: no function node 'f' (nodes=${result.nodes.map((n) => `${n.kind}:${n.name}`).join(',')})`);
+      // cfquery mints no nodes at all; what it pins is that the process survives.
+      if (!fn && language !== 'r' && language !== 'cfquery') failures.push(`${language}: no function node 'f' (nodes=${result.nodes.map((n) => `${n.kind}:${n.name}`).join(',')})`);
       for (const e of result.errors) {
         if (!/Maximum call stack|parse_error|Parse error/.test(`${e.code} ${e.message}`)) {
           failures.push(`${language}: unexpected error ${e.message}`);
@@ -172,9 +259,16 @@ describe.skipIf(!kernelBuilt || process.env.CODEGRAPH_KERNEL === '0')('kernel de
     // Sanity for the perf-neutral claim: a 200-deep expression is far inside
     // any thread's stack, so it must come back clean with no parse_error.
     for (const language of routed) {
+      routeFor(language);
+      expect(kernelRoutes(language), `${language} reaches the kernel`).toBe(true);
       const result = extractFromSource(`ok.${EXT[language]}`, deepParens(language, 200), language);
       expect(result.errors, language).toEqual([]);
-      expect(result.nodes.some((n) => n.name === 'f'), language).toBe(true);
+      if (language === 'cfquery') {
+        // A `<cfquery>` body's `f` is the call it makes.
+        expect(result.unresolvedReferences.some((r) => r.referenceName === 'f'), language).toBe(true);
+      } else {
+        expect(result.nodes.some((n) => n.name === 'f'), language).toBe(true);
+      }
     }
   }, 60_000);
 
@@ -221,6 +315,8 @@ describe.skipIf(!kernelBuilt || process.env.CODEGRAPH_KERNEL === '0')('kernel de
 
     it('defers a 60k-deep expression in every default-routed language', async () => {
       for (const language of routed) {
+        // A worker takes a copy of process.env when it starts.
+        routeFor(language);
         const r = await runInWorker(`deep.${EXT[language]}`, deepParens(language, PARENS_DEPTH), language);
         expect(r.exitCode, language).toBe(0);
         // Either the guard tripped (deferred) or the walk fit — never a crash.

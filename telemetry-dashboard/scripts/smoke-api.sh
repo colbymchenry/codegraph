@@ -112,14 +112,47 @@ field "nobody active yesterday" machines_yesterday 0 "$META"
 echo
 echo "/api/summary — the big numbers (12 machines, one of them CI)"
 SUMMARY="$(get "/api/summary?$RANGE")"
-field "production users (m12 is CI)" production_users 11 "$SUMMARY"
-field "active machines"              active_machines  12 "$SUMMARY"
-field "new machines"                 new_machines     12 "$SUMMARY"
+# Machines over a range are counted by the cron for the windows the presets ask for.
+# The fixture's ten days are none of them, so the machine numbers are absent, not zero
+# and not a scan of machine_days.
+field "ten days is no counted window"      machines_window  null "$SUMMARY"
+field "…so no machine count is claimed"    production_users null "$SUMMARY"
+field "…and the page is told which exist"  counted_windows  '[7,14,30,90]' "$SUMMARY"
+field "new users"                    new_users        12 "$SUMMARY"
 field "installs"                     installs         12 "$SUMMARY"
 field "uninstalls"                   uninstalls        2 "$SUMMARY"
 field "indexing runs"                index_runs       13 "$SUMMARY"
 field "tool calls (SUM of count)"    tool_calls       85 "$SUMMARY"
 field "range echoed back"            range.days       10 "$SUMMARY"
+
+# A 14-day range ending on the fixture's last day holds all ten of its days.
+SUMMARY="$(get "/api/summary?from=2026-06-27&to=$TO")"
+field "the 14-day window is counted"       machines_window.days    14         "$SUMMARY"
+field "…through the cron's last day"       machines_window.through 2026-07-10 "$SUMMARY"
+field "machines outside CI (m12 is CI)"    production_users        11         "$SUMMARY"
+field "all machines"                       active_machines         12         "$SUMMARY"
+field "seen on two or more days"           returning_machines       8         "$SUMMARY"
+# Every machine of the fixture ran the installer on its first day, so each one outside CI is a user.
+field "users: installed, outside CI"       users                   11         "$SUMMARY"
+field "…of them on two or more days"       returning_users          8         "$SUMMARY"
+field "…and none from a container"         container_machines       0         "$SUMMARY"
+field "seen on five or more (m01 has four)" regular_machines        0         "$SUMMARY"
+field "the events are the range's own"     installs                12         "$SUMMARY"
+# The last week: m08, m09 and m11 are the ones seen twice in it.
+SUMMARY="$(get "/api/summary?from=2026-07-04&to=$TO")"
+field "the 7-day window"                   production_users         7         "$SUMMARY"
+field "…and who came back within it"       returning_machines       3         "$SUMMARY"
+# A preset ends today, and the newest window the cron counts ends four days back (five
+# before the day's first run): that one stands for it, an older one does not.
+SUMMARY="$(get "/api/summary?from=2026-07-09&to=2026-07-15")"
+field "a window five days old still answers" machines_window.through 2026-07-10 "$SUMMARY"
+SUMMARY="$(get "/api/summary?from=2026-07-10&to=2026-07-16")"
+field "a window six days old does not"       machines_window         null       "$SUMMARY"
+# One day reads that day's own count.
+SUMMARY="$(get "/api/summary?from=2026-07-09&to=2026-07-09")"
+field "a single day: m11 and m12"          active_machines          2         "$SUMMARY"
+field "…one of them outside CI"            production_users         1         "$SUMMARY"
+field "…and nobody returns within a day"   returning_machines      null       "$SUMMARY"
 
 echo
 echo "/api/timeseries — one dense point per day, zeros where nothing happened"
@@ -133,7 +166,9 @@ TS="$(get "/api/timeseries?metric=new_installs&$RANGE")"
 field "new installs by first-seen day" datasets.0.data '[4,2,1,0,2,0,0,1,2,0]' "$TS"
 
 TS="$(get "/api/timeseries?metric=production_users&$RANGE")"
-field "daily production users" datasets.0.data '[4,3,4,1,2,3,2,1,1,1]' "$TS"
+field "daily users"               datasets.0.data '[4,3,4,1,2,3,2,1,1,1]' "$TS"
+field "…named as users"           datasets.0.label 'Users' "$TS"
+field "…beside every machine outside CI" datasets.1.data '[4,3,4,1,2,3,2,1,1,1]' "$TS"
 
 TS="$(get "/api/timeseries?metric=indexing_activity&$RANGE")"
 field "indexing runs"     datasets.0.data '[2,2,2,1,1,1,1,1,1,1]' "$TS"
@@ -161,12 +196,12 @@ field "installs stop at the rollup"   datasets.0.data '[2,0,null,null]' "$TS"
 field "…and say where"                covered_through 2026-07-10        "$TS"
 field "the table twin keeps the gap"  rows.2.Installs  null             "$TS"
 TS="$(get "/api/timeseries?metric=production_users&$LATE")"
-field "daily production users too"    datasets.0.data '[1,1,null,null]' "$TS"
+field "daily users too"               datasets.0.data '[1,1,null,null]' "$TS"
 TS="$(get "/api/timeseries?metric=duration_buckets&$LATE")"
 field "run length over time too"      datasets.0.data '[0,0,null,null]' "$TS"
 TS="$(get "/api/timeseries?metric=new_installs&$LATE")"
-field "new installs are live: zeros, not gaps" datasets.0.data '[2,0,0,0]' "$TS"
-field "…and claim no rollup coverage"          covered_through null        "$TS"
+field "new installs stop at the newest counted cohort" datasets.0.data '[2,0,null,null]' "$TS"
+field "…and say where"                                 covered_through 2026-07-10     "$TS"
 
 echo
 echo "/api/breakdown — bars and pies"
@@ -236,7 +271,7 @@ field "…so two dropped"                    dropped    2 "$ACT"
 field "window"                             window_days 7 "$ACT"
 field "daily rate, null where no cohort"   datasets.0.data '[75,50,100,null,100,null,null,100,100,null]' "$ACT"
 field "recent cohorts flagged incomplete"  incomplete_from 2026-07-04 "$ACT"
-field "cohorts counted through the rollup" covered_through 2026-07-10 "$ACT"
+field "cohorts counted through the newest" covered_through 2026-07-10 "$ACT"
 field "…and the completed ones are not"    rows.2.complete true "$ACT"
 field "…while the last week is"            rows.8.complete false "$ACT"
 
@@ -288,8 +323,9 @@ field "…kept against the recent end"         range.from 2025-07-10 "$CLAMPED"
 echo
 echo "An empty range renders as empty, not as an error"
 EMPTY="$(get "/api/summary?from=2025-01-01&to=2025-01-07")"
-field "no machines"     production_users 0 "$EMPTY"
+field "no machine count for a week nothing was counted in" production_users null "$EMPTY"
 field "no installs"     installs 0 "$EMPTY"
+field "no new users" new_users 0 "$EMPTY"
 EMPTY="$(get "/api/breakdown?dim=os&from=2025-01-01&to=2025-01-07")"
 field "no bars"         labels '[]' "$EMPTY"
 EMPTY="$(get "/api/timeseries?metric=production_users&from=2025-01-01&to=2025-01-03")"
@@ -305,6 +341,22 @@ npx wrangler d1 execute codegraph-telemetry --local \
 META="$(get "/api/meta")"
 field "rollup behind once a day goes un-rolled" rollup_behind true "$META"
 field "…and yesterday's machine is counted"     machines_yesterday 1 "$META"
+field "…with no error on record to name"        rollup_error null "$META"
+# What the cron stores when a run fails: the page shows it instead of sending anyone to the logs.
+npx wrangler d1 execute codegraph-telemetry --local \
+  --command "INSERT INTO rollup_state (key, value, updated_at) VALUES ('last_error', '{\"at\":\"2026-07-11T00:31:00.000Z\",\"message\":\"rollup of 2026-07-10: D1_ERROR: D1 DB is overloaded.\"}', '2026-07-11T00:31:00.000Z')" >/dev/null 2>&1
+META="$(get "/api/meta")"
+field "the last run's error is passed on"       rollup_error.message 'rollup of 2026-07-10: D1_ERROR: D1 DB is overloaded.' "$META"
+field "…with when it happened"                  rollup_error.at      2026-07-11T00:31:00.000Z "$META"
+field "nothing is said to be catching up"       rollup_catching_up   null "$META"
+# What a run after an outage leaves for the next ones: the page says how much is not counted yet.
+npx wrangler d1 execute codegraph-telemetry --local \
+  --command "INSERT INTO rollup_state (key, value, updated_at) VALUES ('last_run', '{\"msg\":\"rollup run\",\"deferred\":2,\"short_left\":17,\"days_left\":19,\"failed\":0,\"windows_left\":1,\"cohorts_complete\":true}', '2026-07-11T00:41:00.000Z')" >/dev/null 2>&1
+META="$(get "/api/meta")"
+field "days a run left for the next are counted" rollup_catching_up.days    19    "$META"
+field "…and windows not counted yet"            rollup_catching_up.windows 1     "$META"
+field "…and the cohorts, which were"            rollup_catching_up.cohorts false "$META"
+npx wrangler d1 execute codegraph-telemetry --local --command "DELETE FROM rollup_state" >/dev/null 2>&1
 npx wrangler d1 execute codegraph-telemetry --local \
   --command "DELETE FROM machine_days WHERE machine_id = '$STALE_ID'" >/dev/null 2>&1
 

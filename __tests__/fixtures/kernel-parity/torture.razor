@@ -1,0 +1,92 @@
+@page "/orders/{Id:int}"
+@using Shop.Services
+@inherits OwningComponentBase<Shop.Services.OrderService>
+@inject IOrderRepository<Order, int> Orders
+@inject  NavigationManager   Nav
+@inject ILogger<OrdersPage>Log
+@implements IDisposable
+@attribute [Authorize(Roles = "Admin")]
+@typeparam TItem where TItem : IEntity
+
+<PageTitle>Orders</PageTitle>
+<CascadingValue Value="this"><OrderHeader Title="@title" /></CascadingValue>
+
+@* <Hidden /> in a comment is still a tag; a <script>notRead()</script> is not read *@
+
+<Grid TItem="Shop.Models.OrderLine" TValue = "decimal" Items="@lines" xT="NotAType" Tx="IsAType">
+    <Column Field="@nameof(OrderLine.Total)" />
+    <Template Context="line"><LineCell Line="@line" /></Template>
+</Grid>
+<DynamicComponent Type="@typeof(Shared.Widgets.Chart)" /> @typeof(lowercase) @typeof( Spaced.Name )
+<my-element></my-element> <Lower.case /> <A1_b/> <Unclosed attr="x"
+<Next />
+
+@if (lines.Count > 0)
+{
+    <ul>
+    @foreach (var l in lines)
+    {
+        <li @key="l.Id">@Format.Money(l.Total) <Badge Kind="@l.Kind" /></li>
+    }
+    </ul>
+}
+else
+{
+    <EmptyState Message='@("none {")' />
+}
+
+<button @onclick="() => Save(order)">Save</button>
+
+<script>
+    function localHelper(x) { return x * 2; }
+    window.ordersPage = {
+        init: function (id) {
+            var total = @lines.Count;
+            var name = "@title";
+            @if (showChart) {
+                renderChart(id, localHelper(total));
+            }
+            @foreach (var l in lines) {
+                <text>addLine(@l.Id);</text>
+            }
+            Shop.analytics.track('orders', id);
+        }
+    };
+    localHelper(3);
+</script>
+<script src="_content/Shop/site.js"></script>
+<script type="text/template"><div>@title {{ notRead() }}</div></script>
+
+@code {
+    [Parameter] public int Id { get; set; }
+    [Inject] private IMapper Mapper { get; set; } = default!;
+    private Order order = new Order();
+    private List<OrderLine> lines = new();
+    private string title = "Orders {";
+    private bool showChart;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        order = await Orders.FindAsync(Id) ?? throw new OrderNotFoundException(Id);
+        lines = Mapper.Map<List<OrderLine>>(order.Lines); // a } in a comment
+        /* a { in a block comment */
+        var c = '}';
+        showChart = Features.IsEnabled("charts");
+    }
+
+#if DEBUG
+    private void Trace() => Log.LogDebug("trace {0}", Id);
+#endif
+
+    private async Task Save(Order o)
+    {
+        await Orders.SaveAsync(o);
+        Nav.NavigateTo($"/orders/{o.Id}");
+    }
+
+    public void Dispose() => Subscriptions.Clear();
+}
+
+@functions {
+    private static string Money(decimal d) => Formatting.Currency(d);
+}

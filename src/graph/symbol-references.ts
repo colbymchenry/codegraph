@@ -172,6 +172,7 @@ function codeMentionLines(
   to: number,
   pattern: RegExp,
   language: string | undefined,
+  names: (code: string) => boolean = (code) => pattern.test(code),
 ): number[] {
   const syntax = language ? SYNTAX[language] : undefined;
   const found: number[] = [];
@@ -179,13 +180,13 @@ function codeMentionLines(
   for (let ln = Math.max(1, from); ln <= Math.min(to, lines.length); ln++) {
     const text = lines[ln - 1]!;
     if (!syntax) {
-      if (pattern.test(text)) found.push(ln);
+      if (pattern.test(text) && names(text)) found.push(ln);
       continue;
     }
     // Cheap reject first: most lines don't name it at all, but a block that
     // opens on one must still be tracked.
     if (!pattern.test(text) && state.close === null && !syntax.block.some(([open]) => text.includes(open))) continue;
-    if (pattern.test(codeOf(text, syntax, state))) found.push(ln);
+    if (names(codeOf(text, syntax, state))) found.push(ln);
   }
   return found;
 }
@@ -226,6 +227,92 @@ function codeOf(line: string, syntax: Syntax, state: { close: string | null }): 
 export function wholeNamePattern(name: string): RegExp {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?<![\\p{L}\\p{N}_$])${escaped}(?![\\p{L}\\p{N}_$])`, 'u');
+}
+
+/** `->` reaches a member here; elsewhere it opens a return type or a lambda's body. */
+const ARROW_MEMBER_LANGUAGES: ReadonlySet<string> = new Set(['c', 'cpp', 'objc', 'php']);
+/** `::` names a scope here; elsewhere it is a slice (`xs[0::STEP]`), a cons or a type annotation. */
+const SCOPE_OPERATOR_LANGUAGES: ReadonlySet<string> = new Set(['cpp', 'objc', 'rust', 'php', 'ruby', 'java', 'kotlin', 'csharp']);
+/** `:` reaches a member (`obj:method()`, `mod:fun()`); elsewhere it is a type, a key or a label. */
+const COLON_MEMBER_LANGUAGES: ReadonlySet<string> = new Set(['lua', 'luau', 'erlang']);
+/** `.` joins strings (PHP) or ends a clause (Erlang) and reaches no member. */
+const DOT_IS_NOT_MEMBER_LANGUAGES: ReadonlySet<string> = new Set(['php', 'erlang']);
+
+const WORD_CHAR = /[\p{L}\p{N}_$]/u;
+
+/**
+ * What the mention of a name at `at` hangs on: '' when the name stands alone,
+ * the word before the access when it is a member of something (`self` in
+ * `self.prompt`, `binding` in `binding.Query`), and '?' for a member of an
+ * expression (`f().prompt`, a `.prompt` that continues a chain) or a Ruby
+ * instance variable (`@prompt`).
+ *
+ * Only an operator written right before the name counts: `a . b` with spaces
+ * is as often composition or concatenation as a member. `..` is a range or a
+ * spread, so `...rest` and `0..limit` stand alone.
+ */
+function qualifierAt(code: string, at: number, language: string | undefined): string {
+  const lang = language ?? '';
+  const two = code.slice(Math.max(0, at - 2), at);
+  const one = two.slice(-1);
+  let operator = 0;
+  let scope = false;
+  if (two === '->' && ARROW_MEMBER_LANGUAGES.has(lang)) operator = 2;
+  else if (two === '::' && SCOPE_OPERATOR_LANGUAGES.has(lang)) { operator = 2; scope = true; }
+  else if (one === ':' && two !== '::' && COLON_MEMBER_LANGUAGES.has(lang)) operator = 1;
+  else if (one === '.' && two !== '..' && !DOT_IS_NOT_MEMBER_LANGUAGES.has(lang)) operator = 1;
+  else if (one === '@' && lang === 'ruby') return '?';
+  if (operator === 0) return '';
+  let end = at - operator;
+  while (end > 0 && '?!&'.includes(code[end - 1]!)) end--;
+  let start = end;
+  while (start > 0 && WORD_CHAR.test(code[start - 1]!)) start--;
+  if (start < end) return code.slice(start, end);
+  // `::name` with nothing in front is the global scope: the name itself.
+  const before = code[end - 1];
+  return scope && (before === undefined || !/[>)\]]/.test(before)) ? '' : '?';
+}
+
+/** What each mention of the name in `code` hangs on (see {@link qualifierAt}). */
+function mentionQualifiers(code: string, everyMention: RegExp, language: string | undefined): string[] {
+  const found: string[] = [];
+  everyMention.lastIndex = 0;
+  for (let m = everyMention.exec(code); m; m = everyMention.exec(code)) {
+    found.push(qualifierAt(code, m.index, language));
+    if (m[0].length === 0) everyMention.lastIndex++;
+  }
+  return found;
+}
+
+/**
+ * The word a reference written `written` puts in front of `name`
+ * (`termui` for `termui.prompt`, `binding` for `binding.Query`), or '' for
+ * the bare name or a reference written some other way (an alias).
+ */
+function writtenQualifier(written: unknown, name: string): string {
+  if (typeof written !== 'string' || written.length <= name.length || !written.endsWith(name)) return '';
+  let end = written.length - name.length;
+  while (end > 0 && !WORD_CHAR.test(written[end - 1]!)) end--;
+  let start = end;
+  while (start > 0 && WORD_CHAR.test(written[start - 1]!)) start--;
+  return written.slice(start, end);
+}
+
+/** Files that stand for their folder: the module is the folder's name. */
+const FOLDER_MODULE_FILES: ReadonlySet<string> = new Set(['index', 'mod', '__init__', 'init', 'lib', 'main']);
+
+/**
+ * The module a file is, as code elsewhere may write it in front of one of its
+ * top-level names (`termui.prompt`, `limits::LIMIT`): the file's name, and
+ * its folder's when the file stands for the folder.
+ */
+function moduleWords(filePath: string): string[] {
+  const parts = filePath.split(/[\\/]/).filter(Boolean);
+  const stem = (parts[parts.length - 1] ?? '').split('.')[0] ?? '';
+  const words = stem ? [stem] : [];
+  const folder = parts[parts.length - 2];
+  if (folder && FOLDER_MODULE_FILES.has(stem)) words.push(folder);
+  return words;
 }
 
 /**
@@ -285,6 +372,19 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
   const incoming = cg.getIncomingEdges(def.id);
   const container = memberContainer(cg, def, incoming);
   const pattern = wholeNamePattern(def.name);
+  const everyMention = new RegExp(pattern.source, 'gu');
+  const homes = homeQualifiers(cg, def, container);
+  const modules = moduleWords(def.filePath);
+  /**
+   * Whether a line's code names THIS definition: the bare name, or the name
+   * as a member of something code writes to mean it (its package, its module,
+   * or a word in `through`). `self.prompt`, `option.prompt` and `@prompt`
+   * name an attribute that is spelled the same (#3431). A member is told from
+   * its class by the caller, so a member's mentions are taken as they come.
+   */
+  const namesIt = (language: string | undefined, through?: ReadonlySet<string>) => (code: string): boolean =>
+    mentionQualifiers(code, everyMention, language).some((q) =>
+      container !== null || q === '' || homes.includes(q) || modules.includes(q) || (through?.has(q) ?? false));
   const linked = incoming.filter((e) => e.kind !== 'contains' && RELATION_OF[e.kind] !== undefined);
   const sources = cg.getNodesByIds([...new Set(linked.map((e) => e.source))]);
   // A definition's own members naming it (a Go receiver, a `self: Foo`
@@ -328,12 +428,20 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
   const filesWithSymbolSites = new Set<string>();
   /** Linked functions and values whose other lines naming the definition are uses too. */
   const bodiesToScan = new Map<string, Node>();
+  /** What each linked symbol writes in front of the name when it reaches the definition through something (`termui` in `termui.prompt(…)`). */
+  const writtenThrough = new Map<string, Set<string>>();
   for (const edge of linked) {
     const source = sources.get(edge.source);
     if (!source) continue;
     const relation = RELATION_OF[edge.kind]!;
     const filePath = source.filePath;
     const atFileLevel = source.kind === 'file';
+    const through = writtenQualifier(edge.metadata?.refName, def.name);
+    if (through) {
+      let words = writtenThrough.get(source.id);
+      if (!words) writtenThrough.set(source.id, (words = new Set()));
+      words.add(through);
+    }
     if (relation === 'imports' && !importingFiles.includes(filePath)) importingFiles.push(filePath);
     if (!atFileLevel) filesWithSymbolSites.add(filePath);
     if (typeof edge.line === 'number' && edge.line > 0) {
@@ -349,9 +457,13 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
     // No line on the edge: find the name in the referring symbol's code (not
     // a comment or a string about it).
     const lines = opts.readLines(filePath);
-    const hits = lines
-      ? codeMentionLines(lines, source.startLine, source.endLine ?? source.startLine, pattern, source.language)
+    const end = source.endLine ?? source.startLine;
+    let hits = lines
+      ? codeMentionLines(lines, source.startLine, end, pattern, source.language, namesIt(source.language, through ? new Set([through]) : undefined))
       : [];
+    // The edge is real, so some line holds it: when none names the definition
+    // plainly, take the lines that name it at all.
+    if (lines && hits.length === 0) hits = codeMentionLines(lines, source.startLine, end, pattern, source.language);
     for (const ln of hits) add({ relation, filePath, line: ln, owner: ownerAt(source, ln), edge });
     if (hits.length === 0) add({ relation, filePath, line: 0, owner: source, edge });
   }
@@ -363,7 +475,8 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
     for (const source of bodiesToScan.values()) {
       const lines = opts.readLines(source.filePath);
       if (!lines) continue;
-      for (const ln of codeMentionLines(lines, source.startLine, source.endLine ?? source.startLine, pattern, source.language)) {
+      const names = namesIt(source.language, writtenThrough.get(source.id));
+      for (const ln of codeMentionLines(lines, source.startLine, source.endLine ?? source.startLine, pattern, source.language, names)) {
         if (byLine.has(keyOf(source.filePath, ln))) continue;
         add({ relation: 'uses', filePath: source.filePath, line: ln, owner: ownerAt(source, ln) });
       }
@@ -382,7 +495,7 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
       const lines = opts.readLines(filePath);
       if (!lines) continue;
       const nodes = nodesIn(filePath);
-      for (const ln of codeMentionLines(lines, 1, lines.length, pattern, nodes[0]?.language)) {
+      for (const ln of codeMentionLines(lines, 1, lines.length, pattern, nodes[0]?.language, namesIt(nodes[0]?.language))) {
         if (byLine.has(keyOf(filePath, ln))) continue;
         add({ relation: 'uses', filePath, line: ln, owner: innermostOwner(nodes, ln) });
       }
@@ -390,7 +503,6 @@ export function collectReferenceSites(cg: CodeGraph, def: Node, opts: ReferenceR
   }
 
   // Parked references written as this definition's (`binding.Query`): sites.
-  const homes = homeQualifiers(cg, def, container);
   const written = homes.flatMap((h) => [`${h}.${def.name}`, `${h}::${def.name}`]);
   let writtenAsThis: UnresolvedReference[] = [];
   try { writtenAsThis = cg.getUnlinkedReferencesWritten(written, MAX_UNLINKED_READ); } catch { /* none */ }

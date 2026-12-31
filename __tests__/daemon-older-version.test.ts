@@ -31,9 +31,10 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { encodeLockInfo, getDaemonPidPath, getDaemonSocketPath } from '../src/mcp/daemon-paths';
 import { isProcessAlive, stopOlderDaemon } from '../src/mcp/daemon-registry';
+import { readProcessBirth } from '../src/mcp/process-birth';
 import { connectWithHello } from '../src/mcp/proxy';
 import { CodeGraphPackageVersion, isOlderRelease } from '../src/mcp/version';
-import { getWriterPidPath, readWriterLock, swapWriterLock } from '../src/mcp/writer-lock';
+import { getWriterPidPath, readWriterLock, swapWriterLock, tryAcquireWriterLock } from '../src/mcp/writer-lock';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { recordSpawns, removeSpawnLog, settleLosingCandidates } from './daemon-candidates';
 
@@ -527,9 +528,8 @@ describe('a launcher meeting a daemon of another version (#2335)', () => {
 
   /** The slot as a launcher that just stopped an older daemon holds it: this test process stands in. */
   function holdWriterSlotForSuccessor(): string {
-    const claim = JSON.stringify({ pid: process.pid, mode: 'handover', startedAt: Date.now(), ready: false }) + '\n';
-    fs.writeFileSync(path.join(realRoot, '.codegraph', 'writer.pid'), claim);
-    return claim;
+    expect(tryAcquireWriterLock(realRoot, 'handover').kind).toBe('acquired');
+    return fs.readFileSync(getWriterPidPath(realRoot), 'utf8');
   }
 
   it('a daemon takes over the writer slot held for it, and only that one', async () => {
@@ -548,6 +548,10 @@ describe('a launcher meeting a daemon of another version (#2335)', () => {
       20000, 'the successor to listen',
     );
     expect(writerLock()).toMatchObject({ pid: successor.child.pid, mode: 'daemon' });
+    const birth = readProcessBirth(successor.child.pid!);
+    expect(writerLock()?.processBirth).toBe(birth);
+    await waitFor(() => writerLock()?.ready === true, 20000, 'the successor to publish readiness');
+    expect(writerLock()?.processBirth).toBe(birth);
     expect(successor.log.join('\n')).toContain(`Took over the writer lock from launcher pid ${process.pid}`);
   }, 60000);
 

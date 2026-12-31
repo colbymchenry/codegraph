@@ -26,7 +26,9 @@ import type CodeGraph from '../index';
 import type { Edge, Node } from '../types';
 import { scanDynamicDispatch, type BoundaryMatch } from '../mcp/dynamic-boundaries';
 import { validatePathWithinRoot } from '../utils';
-import { existsSync, readFileSync } from 'fs';
+import { readBoundedSourceSync } from '../file-limits';
+import { isBareScriptCfml } from '../extraction/cfml-source';
+import { containedSourceDrift, sourceContentHash } from './file-drift';
 
 /** Below this resolution confidence an edge is a name-only guess, not a call. */
 export const UNCERTAIN_BELOW = 0.6;
@@ -34,7 +36,7 @@ export const UNCERTAIN_BELOW = 0.6;
 /** Dispatch sites reported across one scan. Matches explore's bullet budget. */
 export const MAX_BOUNDARY_SITES = 4;
 
-/** Bodies read off disk per scan, however many symbols were handed in. */
+/** Symbol bodies considered per scan, however many symbols were handed in. */
 const MAX_SCAN = 8;
 
 /** Total body characters read per scan — a god-function tail must not stall a request. */
@@ -117,6 +119,74 @@ export interface BoundaryScanOptions {
 // The scan
 // =============================================================================
 
+interface ColumnSpan {
+  start: number;
+  end: number;
+}
+
+const WHOLE_LINE_COLUMNS = { startColumn: 0, endColumn: Infinity };
+const EMBEDDED_SCRIPT_LANGUAGES = new Set(['astro', 'svelte', 'vue']);
+
+/** Check whether the indexed bounds line up with a CFML function tag. */
+function spansCfFunctionTag(content: string, from: number, to: number): boolean {
+  const open = '<cffunction';
+  const close = '</cffunction';
+  const openEnd = from + open.length;
+  if (
+    content.slice(from, openEnd).toLowerCase() !== open ||
+    !/[\s>]/.test(content.charAt(openEnd)) || content.charAt(to - 1) !== '>'
+  ) return false;
+
+  let closeEnd = to - 1;
+  while (closeEnd > openEnd && /\s/.test(content.charAt(closeEnd - 1))) closeEnd--;
+  return closeEnd - close.length > openEnd &&
+    content.slice(closeEnd - close.length, closeEnd).toLowerCase() === close;
+}
+
+/** Slice the indexed declaration, keeping its interior line breaks verbatim. */
+function sourceBody(
+  content: string,
+  { startLine, endLine, startColumn, endColumn, language, kind }: Node,
+  hasTaggedCfmlScript: boolean
+): { body: string; startColumn: number; endColumn: number } | null {
+  if (endLine < startLine) return null;
+  let start = 0;
+  for (let line = 1; line < startLine; line++) {
+    const newline = content.indexOf('\n', start);
+    if (newline === -1) return null;
+    start = newline + 1;
+  }
+  const firstNewline = content.indexOf('\n', start);
+  let lastLineStart = start;
+  let newline = firstNewline;
+  for (let line = startLine; line < endLine; line++) {
+    if (newline === -1) return { body: content.slice(start), ...WHOLE_LINE_COLUMNS };
+    lastLineStart = newline + 1;
+    newline = content.indexOf('\n', lastLineStart);
+  }
+
+  const firstLineEnd = firstNewline === -1 ? content.length : firstNewline;
+  const end = newline === -1 ? content.length : newline;
+  const from = start + startColumn;
+  const to = lastLineStart + endColumn;
+  // Both parsers index UTF-16 columns (an inclusive start and exclusive end).
+  // Some nodes, including file nodes, only record line ranges.
+  const hasColumns = Number.isInteger(startColumn) && Number.isInteger(endColumn) &&
+    startColumn >= 0 && endColumn >= 0 && (startColumn !== 0 || endColumn !== 0) &&
+    from <= firstLineEnd && to <= end && from <= to;
+  // Embedded script columns can be snippet-relative. A CFML function tag has
+  // document-relative columns even in a file that also has embedded scripts.
+  // Dart callables can pair the body's end line with the signature's end column.
+  if (
+    !hasColumns || EMBEDDED_SCRIPT_LANGUAGES.has(language) ||
+    (hasTaggedCfmlScript && !spansCfFunctionTag(content, from, to)) ||
+    (language === 'dart' && (kind === 'function' || kind === 'method'))
+  ) {
+    return { body: content.slice(start, end), ...WHOLE_LINE_COLUMNS };
+  }
+  return { body: content.slice(from, to), startColumn, endColumn };
+}
+
 /**
  * Scan the given symbols' bodies for dynamic-dispatch sites, in order.
  *
@@ -145,33 +215,70 @@ export function findDynamicBoundaries(
 
   const out: NodeBoundary[] = [];
   const seenNode = new Set<string>();
-  const seenSite = new Set<string>();
+  const seenSites = new Map<string, ColumnSpan[]>();
+  const staleFiles = new Set<string>();
+  const verifyNode = typeof cg.isIndexedNodeSourceCurrent === 'function';
+  let lastSource: { filePath: string; content: string; digest: string; hasTaggedCfmlScript: boolean } | undefined;
   let sites = 0;
   let scanned = 0;
   let charsScanned = 0;
 
   for (const node of scanList) {
     if (sites >= maxSites || scanned >= MAX_SCAN || charsScanned > MAX_TOTAL_CHARS) break;
-    if (seenNode.has(node.id) || !node.startLine || !node.endLine) continue;
+    if (seenNode.has(node.id) || staleFiles.has(node.filePath) || !node.startLine || !node.endLine) continue;
     seenNode.add(node.id);
-    const absPath = validatePathWithinRoot(projectRoot, node.filePath);
-    if (!absPath || !existsSync(absPath)) continue;
-    let content: string;
-    try {
-      content = readFileSync(absPath, 'utf-8');
-    } catch {
-      continue;
+    if (lastSource?.filePath !== node.filePath) {
+      lastSource = undefined;
+      const absPath = validatePathWithinRoot(projectRoot, node.filePath, { readOnly: true });
+      if (!absPath) continue;
+      let content: string;
+      try {
+        const { bytes } = readBoundedSourceSync(absPath);
+        if (!bytes) continue;
+        content = bytes.toString('utf-8');
+      } catch {
+        continue;
+      }
+      const digest = sourceContentHash(content);
+      // Lightweight scan contexts may only expose file drift.
+      if (!verifyNode && containedSourceDrift(cg, node.filePath, content, digest) !== 'current') {
+        scanned++;
+        staleFiles.add(node.filePath);
+        continue;
+      }
+      const hasTaggedCfmlScript = (node.language === 'cfml' || node.language === 'cfscript') &&
+        !isBareScriptCfml(content) && /<cfscript(?=[\s>])/i.test(content);
+      lastSource = { filePath: node.filePath, content, digest, hasTaggedCfmlScript };
     }
-    const body = content.split('\n').slice(node.startLine - 1, node.endLine).join('\n');
     scanned++;
-    charsScanned += body.length;
+    if (verifyNode) {
+      // A sync can move a selected symbol while making the file hash current.
+      // Validate every range against the same index snapshot as the digest.
+      let matches: boolean | null;
+      try {
+        matches = cg.isIndexedNodeSourceCurrent(node, lastSource.digest);
+      } catch {
+        matches = null;
+      }
+      if (matches === null) staleFiles.add(node.filePath);
+      if (matches !== true) continue;
+    }
+    const source = sourceBody(lastSource.content, node, lastSource.hasTaggedCfmlScript);
+    if (!source) continue;
+    charsScanned += source.body.length;
 
     const found: BoundarySite[] = [];
-    for (const match of scanDynamicDispatch(body, node.language || '', node.startLine)) {
+    for (const match of scanDynamicDispatch(source.body, node.language || '', node.startLine)) {
       if (sites >= maxSites) break;
       const siteKey = `${node.filePath}:${match.line}:${match.form}`;
-      if (seenSite.has(siteKey)) continue;
-      seenSite.add(siteKey);
+      const start = match.line === node.startLine ? source.startColumn : 0;
+      const end = match.line === node.endLine ? source.endColumn : Infinity;
+      const seen = seenSites.get(siteKey);
+      // Overlapping scans keep the first report for each form on a line.
+      // Separate declarations sharing a line have disjoint column spans.
+      if (seen?.some((span) => start < span.end && span.start < end)) continue;
+      if (seen) seen.push({ start, end });
+      else seenSites.set(siteKey, [{ start, end }]);
       const shortlist = match.key
         ? shortlistBoundaryCandidates(cg, match.key, !!match.keyIsType, named, node.id)
         : { candidates: [], note: null };

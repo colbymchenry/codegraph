@@ -105,10 +105,13 @@ describe('FTS5 fallback (#1532)', () => {
 
   it('keeps every non-FTS table and index when FTS5 creation fails', () => {
     const control = initialize('control.db');
+    // The two text indexes and the triggers that keep them: over the nodes,
+    // and over the member names object literals list (#3408).
     const nonFtsSchema = (connection: DatabaseConnection) => connection.getDb().prepare(`
       SELECT type, name, sql FROM sqlite_master
       WHERE name NOT LIKE 'nodes_fts%'
-        AND name NOT IN ('nodes_ai', 'nodes_ad', 'nodes_au')
+        AND name NOT LIKE 'object_members_fts%'
+        AND name NOT IN ('nodes_ai', 'nodes_ad', 'nodes_au', 'object_members_ai', 'object_members_ad')
       ORDER BY type, name
     `).all();
     const expected = nonFtsSchema(control);
@@ -119,6 +122,18 @@ describe('FTS5 fallback (#1532)', () => {
 
     expect(fallback.fts5Available).toBe(false);
     expect(nonFtsSchema(fallback)).toEqual(expected);
+    // The table of the lists is one of them, and is written without its text
+    // index: the names are stored, and a search by name finds none.
+    expect((expected as Array<{ name: string }>).map((row) => row.name)).toContain('object_members');
+    const queries = new QueryBuilder(fallback.getDb());
+    queries.insertNode({ ...makeNode('SETTINGS'), kind: 'constant', objectMembers: { names: 'max.Retries cache.Ttl', lines: '2 1' } });
+    expect(fallback.getDb().prepare('SELECT owner, names FROM object_members').all()).toEqual([{ owner: 'SETTINGS', names: 'max.Retries cache.Ttl' }]);
+    expect(queries.findObjectMembers('maxRetries')).toEqual([]);
+    expect(queries.searchNodes('SETTINGS', { listedMembers: true }).map((result) => result.node.name)).toEqual(['SETTINGS']);
+    // With the text index, the same list is found.
+    const withIndex = new QueryBuilder(control.getDb());
+    withIndex.insertNode({ ...makeNode('SETTINGS'), kind: 'constant', objectMembers: { names: 'max.Retries cache.Ttl', lines: '2 1' } });
+    expect(withIndex.findObjectMembers('maxRetries').map((result) => `${result.node.qualifiedName}:${result.node.startLine}`)).toEqual(['SETTINGS::maxRetries:2']);
   });
 
   it.each(['initialization', 'reopening'])('uses real FTS5 after %s', (state) => {

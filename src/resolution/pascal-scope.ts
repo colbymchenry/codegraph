@@ -46,6 +46,7 @@ import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { declaredSupertypes } from './name-matcher';
 import { PASCAL_SYSTEM_NAMES } from '../extraction/languages/pascal-system';
+import { addPascalHistoryAdopter, dropKernelPascalMemos, routed, routedGate, routedOnReference } from './kernel-route';
 
 type Mode = 'call' | 'read' | 'ref' | 'recv' | 'args';
 interface Found {
@@ -74,12 +75,12 @@ const RTL_PROCEDURAL_TYPES: ReadonlySet<string> = new Set([
 const MAX_HIERARCHY_DEPTH = 8;
 
 /** Whether `ref` is a paren-less Pascal name (see the file comment), which only this module resolves. */
-export function isPascalParenlessRef(ref: UnresolvedRef): boolean {
+export function isPascalParenlessRefReference(ref: UnresolvedRef): boolean {
   return ref.language === 'pascal' && ref.referenceKind === 'references' && PARENLESS.test(ref.referenceName);
 }
 
 /** The routine a paren-less Pascal name reaches in its scope, or null (see the file comment). */
-export function matchPascalParenlessRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function matchPascalParenlessRefReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const m = PARENLESS.exec(ref.referenceName);
   if (!m) return null;
   let mode = m[1] as Mode;
@@ -135,7 +136,7 @@ export function matchPascalParenlessRef(ref: UnresolvedRef, context: ResolutionC
 }
 
 /** Whether `ref` is a bare Pascal call to one of the System unit's names (see PASCAL_SYSTEM_NAMES). */
-export function isPascalSystemCall(ref: UnresolvedRef, context: ResolutionContext): boolean {
+export function isPascalSystemCallReference(ref: UnresolvedRef, context: ResolutionContext): boolean {
   return ref.language === 'pascal' && ref.referenceKind === 'calls' && PASCAL_SYSTEM_NAMES.has(ref.referenceName.toLowerCase()) &&
     isBareCall(ref, context);
 }
@@ -161,13 +162,118 @@ function isBareCall(ref: UnresolvedRef, context: ResolutionContext): boolean {
  * (`{$IFNDEF UNICODE} UnicodeString = WideString; {$ENDIF}`): the code is
  * most likely built with one that has it.
  */
-export function matchPascalSystemCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function matchPascalSystemCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const decl = declarationInScope(ref.referenceName.toLowerCase(), classOfCall(ref, context), ref, context);
   if (!decl) return null;
   if (DATA_KINDS.has(decl.node.kind) && !isProceduralData(decl.node, context)) return null;
   if (!decl.node.qualifiedName.includes('::') && declaredUnderCondition(decl.node, context)) return null;
   context.rememberNode?.(decl.node);
   return { original: ref, targetNodeId: decl.node.id, confidence: decl.confidence, resolvedBy: decl.resolvedBy };
+}
+
+/**
+ * A Pascal `inherited` call as the extractor records it: `{inherited@TChild}.Run`
+ * for `inherited Run(N)`, and `{inherited/1@TChild}.Run` for a bare
+ * `inherited;` in a method of one parameter, which passes its own.
+ */
+const INHERITED = /^\{inherited(?:\/(\d+))?@([^}]+)\}\.([A-Za-z_]\w*)$/;
+
+/** Whether `ref` is a Pascal `inherited` call (see INHERITED), which only this module resolves. */
+export function isPascalInheritedCallReference(ref: UnresolvedRef): boolean {
+  return ref.language === 'pascal' && ref.referenceKind === 'calls' && INHERITED.test(ref.referenceName);
+}
+
+/**
+ * The method a Pascal `inherited` call runs: of the name it is written with,
+ * or a bare `inherited`'s own routine's, the one the nearest ancestor of the
+ * calling method's class declares (see inheritedAncestry), never the class's
+ * own. Of that ancestor's overloads, one the call's arguments fit — a bare
+ * call passes its routine's parameters, so one of the same types first —
+ * and when none does, one an ancestor further up declares, as an `overload`
+ * set reaches them. Null when the nearest declaration of the name is data (a
+ * property, a field), when none of the project's ancestors declares it (the
+ * RTL's `TComponent.Create`), or when no overload takes the arguments.
+ */
+export function matchPascalInheritedCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  const m = INHERITED.exec(ref.referenceName);
+  if (!m) return null;
+  const cls = classByQualifiedName(m[2]!, ref.filePath!, context);
+  if (!cls) return null;
+  const lower = m[3]!.toLowerCase();
+  const bare = m[1] !== undefined;
+  const count = bare ? Number(m[1]) : pascalCallArgumentCount(ref, context);
+  const caller = routineNode(ref.fromNodeId, context);
+  if (caller && classInitializer(caller, context)) return null;
+  // A bare call passes the routine's own parameters: an override's match the
+  // method it overrides, types and all.
+  const own = bare && caller && caller.name.toLowerCase() === lower ? pascalParameterTypes(caller.signature) : null;
+  for (const c of inheritedAncestry(cls, context)) {
+    const owner = c.qualifiedName.toLowerCase();
+    const members = pascalNamed(lower, context).filter((n) => MEMBER_KINDS.has(n.kind) && n.filePath === c.filePath && ownerOf(n) === owner);
+    if (members.length === 0) continue;
+    if (!members.some(isRoutine)) return null;
+    const routines = members.filter((n) => isRoutine(n) && !classInitializer(n, context));
+    const fitting = count === null ? routines : routines.filter((n) => {
+      const range = pascalParameterRange(n.signature);
+      return range === null || (count >= range[0] && count <= range[1]);
+    });
+    if (fitting.length === 0) continue;
+    const exact = (n: Node): boolean => pascalParameterRange(n.signature)?.[1] === count;
+    const sameTypes = (n: Node): boolean => own !== null && String(pascalParameterTypes(n.signature)) === String(own);
+    const chosen = fitting.find(sameTypes) ?? (count === null ? fitting.find((n) => !needsArguments(n)) : fitting.find(exact)) ?? fitting[0]!;
+    context.rememberNode?.(chosen);
+    return { original: ref, targetNodeId: chosen.id, confidence: 0.9, resolvedBy: 'instance-method' };
+  }
+  return null;
+}
+
+/**
+ * Whether a routine is a class constructor or destructor (`class constructor
+ * Create;`), which only the runtime runs: no `inherited Create` reaches one,
+ * and an `inherited` written in one links nothing.
+ */
+function classInitializer(routine: Node, context: ResolutionContext): boolean {
+  if (routine.isStatic !== true) return false;
+  const keyword = routineKeyword(routine, context);
+  return keyword === 'constructor' || keyword === 'destructor';
+}
+
+/**
+ * The classes an `inherited` call made in a method of `cls` looks in, nearest
+ * first: the class it descends from, then that one's, as far as the project
+ * declares them where each class can see them — never an interface it
+ * implements, whose methods have no body. A helper's method looks in the
+ * helpers it descends from, then in the type it helps, then in that type's
+ * ancestors.
+ */
+function inheritedAncestry(cls: Node, context: ResolutionContext): Node[] {
+  const memo = memos(context).inheritedChains;
+  const hit = memo.get(cls.id);
+  if (hit) return hit;
+  const order: Node[] = [];
+  const seen = new Set<string>([cls.id]);
+  const add = (next: Node | null): Node | null => {
+    if (!next || next.kind !== 'class' || seen.has(next.id) || order.length >= MAX_HIERARCHY_DEPTH) return null;
+    seen.add(next.id);
+    order.push(next);
+    return next;
+  };
+  let c: Node | null = cls;
+  const helper = helperHead(cls);
+  if (helper) {
+    for (let h: Node | null = cls; h;) {
+      const parent: string | null | undefined = helperHead(h)?.parent;
+      h = add(parent ? visibleClassNamed(parent, h.filePath, context) : null);
+    }
+    c = add(visibleClassNamed(helper.helped, cls.filePath, context));
+  }
+  while (c) {
+    // A class's first supertype is the class it descends from; the others are interfaces.
+    const base: string | undefined = declaredSupertypes(c, context)[0];
+    c = add(base ? visibleClassNamed(base, c.filePath, context) : null);
+  }
+  memo.set(cls.id, order);
+  return order;
 }
 
 /**
@@ -195,12 +301,17 @@ export function matchPascalSystemCall(ref: UnresolvedRef, context: ResolutionCon
  * its class, its unit, the units it uses — links nothing: the name is the
  * RTL's or another library's, which the project doesn't hold (HeidiSQL's
  * `Max(a, b)` from `System.Math` reached `SynEditMiscProcs.Max`, a unit it
- * doesn't use; DUnit's `Check(…)` a test script's `TBase.Check`).
+ * doesn't use; DUnit's `Check(…)` a test script's `TBase.Check`). One its
+ * scope declares is what the scope declares first, whatever namesake the
+ * strategy chose: the routine, or the data holding one; nothing when that is
+ * a type (a typecast), other data, or a parameter or local of the caller.
  *
  * A call that landed on a routine reaches the overload its arguments fit
  * (pascalOverloadFor).
  */
-export function gatePascalCall(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function gatePascalCallReference(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  // An `inherited` call is settled where it is matched, overload included.
+  if (isPascalInheritedCallReference(ref)) return result;
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target) return result;
   const bare = isBareCall(ref, context);
@@ -221,9 +332,157 @@ export function gatePascalCall(result: ResolvedRef, ref: UnresolvedRef, context:
     const nested = gatePascalNestedTarget(result, ref, context);
     return nested && pascalOverloadFor(nested, ref, context);
   }
-  if (bare && isRoutine(target) && scopeKnown(ref.filePath!, context) &&
-      !declarationInScope(ref.referenceName.toLowerCase(), classOfCall(ref, context), ref, context)) return null;
+  // A helper's method is callable only where the helper is in scope: never
+  // from a unit that neither declares nor uses it (SynEdit's VCL
+  // `Canvas.FillRect(R)` is no FireMonkey canvas helper's).
+  if (isRoutine(target) && helperOwned(target, context) && !helperVisible(classOfRoutine(target, context)!, ref.filePath!, context)) return null;
+  if (bare && isRoutine(target)) {
+    const decl = declarationInScope(ref.referenceName.toLowerCase(), classOfCall(ref, context), ref, context);
+    if (!decl) return scopeKnown(ref.filePath!, context) ? null : pascalOverloadFor(result, ref, context);
+    // What the scope declares first is what the name means, whatever
+    // namesake the strategy chose: a routine; data that runs the routine it
+    // holds; never a type (`TFoo(X)` is a typecast) nor other data; and a
+    // parameter or local of the calling routine before any of them
+    // (DelphiMVCFramework's `Log('…')` on a `Log: TProc<string>`).
+    const declared = isRoutine(decl.node) ? decl.node : routineAlternative(decl.node, context) ?? decl.node;
+    if (sameRoutine(declared, target, context)) return pascalOverloadFor(result, ref, context);
+    if (!isNestedRoutine(declared, context) && declaredAsLocal(ref.referenceName.toLowerCase(), ref, context)) return null;
+    if (!isRoutine(declared) && !(DATA_KINDS.has(declared.kind) && isProceduralData(declared, context))) return null;
+    // Routines of one name in several units the code sees are one set of
+    // overloads (mORMot's `ConsoleWrite(Text, Color)` in mormot.core.os and
+    // `ConsoleWrite(Fmt, Args)` in mormot.core.text): the strategy's choice
+    // among them stands while the call's arguments fit it, else the one
+    // taking them exactly, else one they fit.
+    let chosen = declared;
+    if (isRoutine(declared) && !declared.qualifiedName.includes('::')) {
+      const overloads = pascalNamed(ref.referenceName.toLowerCase(), context).filter((n) =>
+        n.kind === 'function' && !n.qualifiedName.includes('::') && unitRoutineInScope(n, ref.filePath!, context));
+      if (overloads.some((n) => n.id === target.id) && fitsArguments(target, ref, context)) return pascalOverloadFor(result, ref, context);
+      const fitting = overloads.filter((n) => fitsArguments(n, ref, context));
+      chosen = fitting.find((n) => takesExactly(n, ref, context)) ?? fitting.find((n) => n.id === declared.id) ?? fitting[0] ?? declared;
+      if (sameRoutine(chosen, target, context)) return pascalOverloadFor(result, ref, context);
+    }
+    context.rememberNode?.(chosen);
+    return pascalOverloadFor({ ...result, targetNodeId: chosen.id, confidence: decl.confidence, resolvedBy: decl.resolvedBy }, ref, context);
+  }
   return pascalOverloadFor(result, ref, context);
+}
+
+/**
+ * Whether the routine making a call declares the called name as a parameter
+ * or a local of its own, or one of the routines it is nested in does, above
+ * the call (`procedure Show(Log: TProc<string>)`): not a routine's header
+ * (`function Max: Integer`), nor what a routine nested beside it declares.
+ */
+function declaredAsLocal(lower: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const lines = fileLines(ref.filePath!, context);
+  const from = routineHeaderAt(ref.filePath!, ref.line, context);
+  const name = escapeRegExp(lower);
+  const mentions = new RegExp(`\\b${name}\\b`, 'i');
+  const declares = new RegExp(
+    `(?<![.\\w])(?<!\\b(?:procedure|function|constructor|destructor|operator)\\s+(?:[\\w<>]+\\s*\\.\\s*)*)${name}(?:\\s*,\\s*&?[A-Za-z_]\\w*)*\\s*:(?!=)`, 'i');
+  const elsewhere = nestedRoutineSpans(ref.filePath!, context).filter(([start, end]) => ref.line < start || ref.line > end);
+  for (let i = Math.max(1, from); i <= ref.line && i <= lines.length; i++) {
+    const raw = lines[i - 1]!;
+    if (!mentions.test(raw) || elsewhere.some(([start, end]) => i >= start && i <= end)) continue;
+    if (declares.test(raw.replace(/\/\/.*$|\{[^}]*\}|\(\*.*?\*\)|'(?:[^']|'')*'/g, ' '))) return true;
+  }
+  return false;
+}
+
+/** Whether a unit's routine is one a file sees: its own unit's, or one a unit it uses declares in its interface. */
+function unitRoutineInScope(routine: Node, fromFile: string, context: ResolutionContext): boolean {
+  const unit = unitFilesOf(routine.filePath, context)[0]!;
+  if (ownUnitFiles(fromFile, context).includes(unit) || ownUnitFiles(fromFile, context).includes(routine.filePath)) return true;
+  return usedUnitFiles(fromFile, context).includes(unit) && exportedRoutine(routine, context);
+}
+
+/** Whether a call's argument count fits a routine's parameters; true when either can't be read. */
+function fitsArguments(routine: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const count = pascalCallArgumentCount(ref, context);
+  const range = pascalParameterRange(routine.signature);
+  return count === null || range === null || (count >= range[0] && count <= range[1]);
+}
+
+/** Whether a routine takes exactly a call's argument count, none of them left to a default. */
+function takesExactly(routine: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const count = pascalCallArgumentCount(ref, context);
+  const range = pascalParameterRange(routine.signature);
+  return count !== null && range !== null && range[0] === count && range[1] === count;
+}
+
+/**
+ * Whether two routine nodes are the same routine, or overloads of it: the
+ * same node, or of one qualified name (whatever its case) in one unit — a
+ * routine declared in a unit's file and implemented in one of its include
+ * files is two nodes (mORMot's `mormot.core.base.pas` and
+ * `mormot.core.base.asmx64.inc`).
+ */
+function sameRoutine(a: Node, b: Node, context: ResolutionContext): boolean {
+  if (a.id === b.id) return true;
+  if (!isRoutine(a) || !isRoutine(b) || a.qualifiedName.toLowerCase() !== b.qualifiedName.toLowerCase()) return false;
+  return a.filePath === b.filePath || unitFilesOf(a.filePath, context)[0] === unitFilesOf(b.filePath, context)[0];
+}
+
+/**
+ * A routine of a unit's declaration's name that its unit declares too: two
+ * declarations of one name in one unit are `{$ifdef}` alternatives, and the
+ * routine is the one with a body to read — mORMot's `MoveFast`, a variable
+ * holding `Move` or the asm procedure `mormot.core.base.asmx64.inc`
+ * implements, and `ToByte`, a type or an inline function.
+ */
+function routineAlternative(decl: Node, context: ResolutionContext): Node | null {
+  if (decl.qualifiedName.includes('::')) return null;
+  const unit = unitFilesOf(decl.filePath, context)[0];
+  return pascalNamed(decl.name.toLowerCase(), context).find((n) => n.kind === 'function' &&
+    n.qualifiedName.toLowerCase() === decl.qualifiedName.toLowerCase() && unitFilesOf(n.filePath, context)[0] === unit) ?? null;
+}
+
+/** Whether a member is a helper's (`TFooHelper = class helper for TFoo`). */
+function helperOwned(member: Node, context: ResolutionContext): boolean {
+  const owner = classOfRoutine(member, context);
+  return !!owner && helperHead(owner) !== null;
+}
+
+/**
+ * Whether a helper is in scope in a file: its unit is the file's or one it
+ * uses, or a helper in scope there descends from it.
+ */
+function helperVisible(helper: Node, fromFile: string, context: ResolutionContext): boolean {
+  const own = ownUnitFiles(fromFile, context);
+  const used = usedUnitFiles(fromFile, context);
+  const sees = (file: string): boolean => own.includes(file) || used.includes(file);
+  if (sees(helper.filePath)) return true;
+  for (const list of helpersByType(context).values()) {
+    for (const h of list) {
+      if (!sees(h.filePath)) continue;
+      for (let p: Node | null = h, depth = 0; p && depth < MAX_HIERARCHY_DEPTH; depth++) {
+        if (p.id === helper.id) return true;
+        const parent: string | null | undefined = helperHead(p)?.parent;
+        p = parent ? visibleClassNamed(parent, p.filePath, context) : null;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Of the overloads of a routine a call reached through its receiver's type
+ * (see matchPascalHelperCall), one taking exactly the call's argument count,
+ * none of them left to a default, before the one reached: memberOfValue
+ * takes an overload callable without arguments first, which suits a
+ * paren-less name. HeidiSQL's `Result.Add(Node)` is `Add(Value: TXmlNode)`,
+ * not `Add(NodeType: TXmlNodeType = ntElement)`.
+ */
+function overloadByArity(member: Node, ref: UnresolvedRef, context: ResolutionContext): Node {
+  const count = pascalCallArgumentCount(ref, context);
+  if (count === null) return member;
+  const exact = context.getNodesByQualifiedName(member.qualifiedName).find((n) => {
+    if (n.kind !== member.kind || n.language !== 'pascal' || n.filePath !== member.filePath) return false;
+    const range = pascalParameterRange(n.signature);
+    return range !== null && range[0] === count && range[1] === count;
+  });
+  return exact ?? member;
 }
 
 /**
@@ -345,9 +604,57 @@ function pascalCallArgumentCount(ref: UnresolvedRef, context: ResolutionContext)
  * default may be left out. [0, 0] for a routine with no parameter list.
  */
 function pascalParameterRange(signature: string | undefined): [number, number] | null {
+  const groups = pascalParameterGroups(signature);
+  if (!groups) return null;
+  let min = 0;
+  let max = 0;
+  for (const group of groups) {
+    const names = groupNames(group).length;
+    max += names;
+    const colon = group.indexOf(':');
+    if (colon < 0 || !group.slice(colon).includes('=')) min += names;
+  }
+  return [min, max];
+}
+
+/**
+ * The type of each of a Pascal routine's parameters, with how it is passed
+ * (`const integer`, `var tstrings`), from its signature
+ * (`(const A, B: Integer; var L: TStrings)`); [] for none, null when the
+ * signature can't be read.
+ */
+function pascalParameterTypes(signature: string | undefined): string[] | null {
+  const groups = pascalParameterGroups(signature);
+  if (!groups) return null;
+  const types: string[] = [];
+  for (const group of groups) {
+    const colon = group.indexOf(':');
+    const passed = /^\s*(?:\[[^\]]*\]\s*)*(const|constref|var|out)\b/i.exec(group)?.[1]?.toLowerCase() ?? '';
+    const type = colon < 0 ? '' : group.slice(colon + 1).replace(/=[\s\S]*$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    for (let k = groupNames(group).length; k > 0; k--) types.push(`${passed} ${type}`);
+  }
+  return types;
+}
+
+/** The names a parameter group declares (`const A, B: Integer` → A, B). */
+function groupNames(group: string): string[] {
+  const colon = group.indexOf(':');
+  return (colon < 0 ? group : group.slice(0, colon))
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\b(?:const|constref|var|out)\b/gi, ' ')
+    .split(',')
+    .filter((n) => n.trim());
+}
+
+/**
+ * A Pascal signature's parameter groups, the text between its parentheses
+ * split at the `;`s outside brackets and strings; [] when it has no
+ * parameter list, null when the list doesn't close.
+ */
+function pascalParameterGroups(signature: string | undefined): string[] | null {
   const text = signature ?? '';
   const open = text.indexOf('(');
-  if (open < 0) return [0, 0];
+  if (open < 0) return [];
   const groups: string[] = [];
   let depth = 0;
   let start = open + 1;
@@ -361,19 +668,7 @@ function pascalParameterRange(signature: string | undefined): [number, number] |
       depth--;
       if (depth === 0) {
         groups.push(text.slice(start, i));
-        let min = 0;
-        let max = 0;
-        for (const group of groups) {
-          const colon = group.indexOf(':');
-          const names = (colon < 0 ? group : group.slice(0, colon))
-            .replace(/\[[^\]]*\]/g, ' ')
-            .replace(/\b(?:const|constref|var|out)\b/gi, ' ')
-            .split(',')
-            .filter((n) => n.trim()).length;
-          max += names;
-          if (colon < 0 || !group.slice(colon).includes('=')) min += names;
-        }
-        return [min, max];
+        return groups;
       }
     } else if (c === ';' && depth === 1) {
       groups.push(text.slice(start, i));
@@ -467,40 +762,15 @@ function conditionDepthAfter(text: string, depth: number): number {
  * above the call names in the source text (`procedure TFoo.Bar;`), which holds
  * where the tree had errors and gave the code to the file, or to a routine
  * that swallowed the ones after it; else the reference's method's class. A
- * helper's method (`procedure TFooHelper.Bar;`) reaches the members of the
- * type it helps by name, as its own (see helpedType).
+ * helper's method (`procedure TFooHelper.Bar;`) is its helper's, whose
+ * ancestors include the type it helps (see ancestorsOf).
  */
 function classOfCall(ref: UnresolvedRef, context: ResolutionContext): Node | null {
   const qn = headerClassAt(ref.filePath!, ref.line, context);
-  const cls = qn ? classByQualifiedName(qn, ref.filePath!, context) ?? helpedType(qn, ref.filePath!, context) : null;
+  const cls = qn ? classByQualifiedName(qn, ref.filePath!, context) : null;
   if (cls) return cls;
   const routine = context.getNodeById?.(ref.fromNodeId);
   return routine?.kind === 'method' ? classOfRoutine(routine, context) : null;
-}
-
-/**
- * The class a helper the unit declares helps (`TFooHelper = class helper for
- * TFoo`, `record helper for`), whose members the helper's methods reach by
- * name: a helper is no class of the graph, so its methods' code is the
- * file's. Null for any other name.
- */
-function helpedType(qualifiedName: string, filePath: string, context: ResolutionContext): Node | null {
-  const memo = memos(context).helped;
-  const key = `${filePath}|${qualifiedName}`;
-  if (memo.has(key)) return memo.get(key)!;
-  let helped: Node | null = null;
-  const own = ownUnitFiles(filePath, context);
-  for (const alias of pascalNamed(qualifiedName.split('::').pop()!.toLowerCase(), context)) {
-    if (alias.kind !== 'type_alias' || !own.includes(alias.filePath)) continue;
-    const line = (fileLines(alias.filePath, context)[alias.startLine - 1] ?? '').replace(/\/\/.*$|\{[^}]*\}/g, ' ');
-    const type = /=\s*(?:class|record)\s+helper\s*(?:\([^)]*\)\s*)?for\s+&?([A-Za-z_][\w.]*)/i.exec(line)?.[1];
-    if (type) {
-      helped = classNamed(type, alias.filePath, context);
-      break;
-    }
-  }
-  memo.set(key, helped);
-  return helped;
 }
 
 /**
@@ -686,7 +956,7 @@ function routineNode(id: string, context: ResolutionContext): Node | null {
  * the units it uses. Undefined when that scope holds no routine of the name,
  * for the other strategies to resolve.
  */
-export function matchPascalNestedCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
+export function matchPascalNestedCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
   if (ref.language !== 'pascal' || ref.referenceKind !== 'calls' || !isBareCall(ref, context)) return undefined;
   const lower = ref.referenceName.toLowerCase();
   let found = nestedRoutineInScope(lower, ref, context);
@@ -732,7 +1002,7 @@ function declarationInScope(lower: string, cls: Node | null, ref: UnresolvedRef,
   const key = `${cls?.id ?? ''}|${ref.filePath}|${lower}`;
   if (memo.has(key)) return memo.get(key)!;
   let found: Found | null = null;
-  const member = cls ? memberInHierarchy(cls, lower, context) : null;
+  const member = cls ? memberOfSelf(cls, lower, ref.filePath!, context) : null;
   if (member) {
     found = { node: member, resolvedBy: 'instance-method', confidence: 0.9 };
   } else {
@@ -797,7 +1067,7 @@ function memberAtPath(path: string[], cls: Node | null, ref: UnresolvedRef, cont
   }
   for (let i = 0; i < rest.length && type; i++) {
     const lower = rest[i]!.toLowerCase();
-    const member = memberInHierarchy(type, lower, context);
+    const member = memberOfValue(type, lower, ref.filePath!, context);
     if (i === rest.length - 1) return member ? { node: member, unit: false } : null;
     if (classRef && (member ? routineKeyword(member, context) === 'constructor' : lower === 'create')) {
       classRef = false;
@@ -819,7 +1089,7 @@ function headOf(name: string, cls: Node | null, ref: UnresolvedRef, context: Res
   const lower = name.toLowerCase();
   if (lower === 'self') return cls ? { type: cls } : null;
   if (cls) {
-    const member = memberInHierarchy(cls, lower, context);
+    const member = memberOfSelf(cls, lower, ref.filePath!, context);
     if (member) return { type: typeOfMember(member, context) };
   }
   const decl = ownUnitDeclaration(ref.filePath!, lower, context) ??
@@ -898,7 +1168,7 @@ function withSubjectMember(lower: string, ref: UnresolvedRef, context: Resolutio
   for (let p = 0; p < subjects.length; p++) {
     const type = withSubjectType(subjects, p, cls, ref, context);
     if (!type) return null;
-    const member = memberInHierarchy(type, lower, context);
+    const member = memberOfValue(type, lower, ref.filePath!, context);
     if (member) return member;
     if (!hierarchyInProject(type, context)) return null;
   }
@@ -964,6 +1234,7 @@ function withOutlineOf(filePath: string, context: ResolutionContext): { statemen
 
 const CH_TAB = 9, CH_LF = 10, CH_CR = 13, CH_SPACE = 32, CH_QUOTE = 39, CH_LPAREN = 40, CH_RPAREN = 41, CH_STAR = 42;
 const CH_COMMA = 44, CH_DOT = 46, CH_SLASH = 47, CH_SEMI = 59, CH_AMP = 38, CH_LBRACKET = 91, CH_RBRACKET = 93, CH_LBRACE = 123;
+const CH_DOLLAR = 36;
 
 function isWordStart(c: number): boolean {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
@@ -1207,7 +1478,7 @@ function withSubjectType(subjects: Subject[], p: number, cls: Node | null, ref: 
     const outer = (lower: string): Node | null => {
       for (let q = p + 1; q < subjects.length; q++) {
         const around = withSubjectType(subjects, q, cls, ref, context);
-        const member = around && memberInHierarchy(around, lower, context);
+        const member = around && memberOfValue(around, lower, ref.filePath!, context);
         if (member) return member;
       }
       return null;
@@ -1301,7 +1572,7 @@ function typeOfLinks(
       type = typeOfText(local, ref.filePath!, head.indexed, context);
     } else {
       const decl = nestedRoutineInScope(lower, ref, context)?.node ??
-        (cls ? memberInHierarchy(cls, lower, context) : null) ?? ownUnitDeclaration(ref.filePath!, lower, context) ??
+        (cls ? memberOfSelf(cls, lower, ref.filePath!, context) : null) ?? ownUnitDeclaration(ref.filePath!, lower, context) ??
         usedUnitFiles(ref.filePath!, context).reduceRight<Node | undefined>(
           (hit, file) => hit ?? unitDeclaration(file, lower, context, ref.filePath!), undefined);
       const unitFile = decl ? null : unitFileNamed(lower, ref.filePath!, context);
@@ -1323,7 +1594,7 @@ function typeOfLinks(
   for (const link of rest) {
     if (!type) return null;
     const name = link.name.toLowerCase();
-    const member = memberInHierarchy(type, name, context);
+    const member = memberOfValue(type, name, ref.filePath!, context);
     // A constructor called on a class gives an instance of it: one the class
     // declares, or `Create`, which every class inherits.
     if (classRef && (member ? routineKeyword(member, context) === 'constructor' : name === 'create')) {
@@ -1475,9 +1746,9 @@ const IMPLICIT_ROOTS: ReadonlySet<string> = new Set(['tobject', 'tinterfacedobje
 /**
  * Whether the project declares a class's whole hierarchy, so a name its
  * classes don't declare isn't its member (save TObject's): no ancestor is
- * outside the project, and it is no helper, whose members include its
- * helped type's, nor an old-style object or an interface with an ancestor
- * of its own, whose ancestors aren't read.
+ * outside the project — for a helper, nor the type it helps — and it is no
+ * old-style object or interface with an ancestor of its own, whose
+ * ancestors aren't read.
  */
 function hierarchyInProject(cls: Node, context: ResolutionContext): boolean {
   const memo = memos(context).wholeHierarchies;
@@ -1485,9 +1756,16 @@ function hierarchyInProject(cls: Node, context: ResolutionContext): boolean {
   if (hit !== undefined) return hit;
   let whole = true;
   for (const c of ancestorsOf(cls, context)) {
+    if (helperHead(c)) {
+      if (supertypesOf(c, context).some((name) => !visibleClassNamed(name, c.filePath, context))) {
+        whole = false;
+        break;
+      }
+      continue;
+    }
     const head = fileLines(c.filePath, context).slice(c.startLine - 1, c.startLine + 1).join(' ').replace(/\{[^}]*\}|\/\/.*$/gm, ' ');
     const parentInterface = /=\s*(?:disp)?interface\s*\(\s*&?([A-Za-z_][\w.]*)/i.exec(head)?.[1]?.split('.').pop()!.toLowerCase();
-    if (/=\s*(?:packed\s+)?(?:class|record)\s+helper\b|=\s*(?:packed\s+)?object\s*\(/i.test(head) ||
+    if (/=\s*(?:packed\s+)?object\s*\(/i.test(head) ||
         (parentInterface !== undefined && !IMPLICIT_ROOTS.has(parentInterface))) {
       whole = false;
       break;
@@ -1514,6 +1792,7 @@ interface Memos {
   classOfRoutine: Map<string, Node | null>;
   classByQn: Map<string, Node | null>;
   ancestors: Map<string, Node[]>;
+  inheritedChains: Map<string, Node[]>;
   usedFiles: Map<string, string[]>;
   classByName: Map<string, Node | null>;
   unitsByName?: Map<string, string[]>;
@@ -1538,7 +1817,10 @@ interface Memos {
   subjectTypes: Map<string, Node | null>;
   nestedSpans: Map<string, Array<[number, number]>>;
   wholeHierarchies: Map<string, boolean>;
-  helped: Map<string, Node | null>;
+  helperMembers: Map<string, Node | null>;
+  helpers?: Map<string, Node[]>;
+  helperNames?: Set<string>;
+  interfaceNames: Map<string, Set<string> | null>;
   defaultProperties: Map<string, Node | null>;
   usesIncludes: Map<string, string[]>;
 }
@@ -1549,12 +1831,12 @@ function memos(context: ResolutionContext): Memos {
   if (!m) {
     m = {
       named: new Map(), inScope: new Map(), classOfRoutine: new Map(), classByQn: new Map(),
-      ancestors: new Map(), usedFiles: new Map(), classByName: new Map(), unitFiles: new Map(), hierarchy: new Map(),
+      ancestors: new Map(), inheritedChains: new Map(), usedFiles: new Map(), classByName: new Map(), unitFiles: new Map(), hierarchy: new Map(),
       memberTypes: new Map(), keywords: new Map(), procedural: new Map(), headerClasses: new Map(), outlines: new Map(),
       conditionDepths: new Map(), unitFileSets: new Map(), includes: new Map(), includers: new Map(), ownFiles: new Map(),
       nestedInScope: new Map(), routineNodes: new Map(), routineQns: new Map(), withOutlines: new Map(),
-      subjectTypes: new Map(), nestedSpans: new Map(), wholeHierarchies: new Map(), helped: new Map(),
-      defaultProperties: new Map(), usesIncludes: new Map(),
+      subjectTypes: new Map(), nestedSpans: new Map(), wholeHierarchies: new Map(), helperMembers: new Map(),
+      defaultProperties: new Map(), usesIncludes: new Map(), interfaceNames: new Map(),
     };
     MEMOS.set(context, m);
   }
@@ -1582,9 +1864,44 @@ function pascalNamed(lower: string, context: ResolutionContext): Node[] {
   return nodes;
 }
 
+/**
+ * The native kernel's history of a view (`nestedInScope`, `subjectTypes`: see
+ * `handOverPascal` in kernel-route.ts), adopted when a call of the view
+ * deferred and this module answers it: each key this context's memos don't
+ * hold yet takes the kernel's value, a node by its id through the context.
+ * An entry whose node the context does not give is left out: the reference then decides that
+ * key itself.
+ */
+function adoptPascalHistory(context: ResolutionContext, entries: [string, string, unknown][]): void {
+  const m = memos(context);
+  for (const [memo, key, value] of entries) {
+    if (memo === 'nested') {
+      if (m.nestedInScope.has(key)) continue;
+      if (value === null) {
+        m.nestedInScope.set(key, null);
+        continue;
+      }
+      const v = value as { id: string; resolvedBy: Found['resolvedBy']; confidence: number };
+      const node = context.getNodeById?.(v.id);
+      if (node) m.nestedInScope.set(key, { node, resolvedBy: v.resolvedBy, confidence: v.confidence });
+    } else if (memo === 'subject') {
+      if (m.subjectTypes.has(key)) continue;
+      if (value === null) {
+        m.subjectTypes.set(key, null);
+        continue;
+      }
+      const node = context.getNodeById?.(value as string);
+      if (node) m.subjectTypes.set(key, node);
+    }
+  }
+}
+addPascalHistoryAdopter(adoptPascalHistory);
+
 /** Drops this module's per-context memos (the resolver clears them between runs). */
 export function clearPascalScopeMemos(context: ResolutionContext): void {
   MEMOS.delete(context);
+  // The native kernel's port keeps the same memos for the same context object.
+  dropKernelPascalMemos(context);
 }
 
 /**
@@ -1631,7 +1948,11 @@ function classOfRoutine(routine: Node, context: ResolutionContext): Node | null 
   return cls;
 }
 
-/** A class and its ancestors the project declares, nearest first. */
+/**
+ * A class and its ancestors the project declares, nearest first. A helper's
+ * are the helper it descends from, then the type it helps and that type's,
+ * whose members its methods reach by name as their own.
+ */
 function ancestorsOf(cls: Node, context: ResolutionContext): Node[] {
   const memo = memos(context).ancestors;
   const hit = memo.get(cls.id);
@@ -1645,8 +1966,10 @@ function ancestorsOf(cls: Node, context: ResolutionContext): Node[] {
       if (seen.has(c.id)) continue;
       seen.add(c.id);
       order.push(c);
-      for (const name of declaredSupertypes(c, context)) {
-        const sup = classNamed(name, c.filePath, context);
+      // What a helper names is a class its unit sees (see visibleClassNamed).
+      const named = helperHead(c) ? visibleClassNamed : classNamed;
+      for (const name of supertypesOf(c, context)) {
+        const sup = named(name, c.filePath, context);
         if (sup) next.push(sup);
       }
     }
@@ -1654,6 +1977,216 @@ function ancestorsOf(cls: Node, context: ResolutionContext): Node[] {
   }
   memo.set(cls.id, order);
   return order;
+}
+
+/**
+ * The class a name means in a file, when the file's unit declares it or a
+ * unit it uses does: not the one class of that name anywhere in the project
+ * (classNamed's last resort), which an outside type sharing the name isn't.
+ */
+function visibleClassNamed(typeName: string, fromFile: string, context: ResolutionContext): Node | null {
+  const cls = classNamed(typeName, fromFile, context);
+  return cls && (ownUnitFiles(fromFile, context).includes(cls.filePath) || usedUnitFiles(fromFile, context).includes(cls.filePath))
+    ? cls : null;
+}
+
+/**
+ * What a helper's head says (`class helper(TBaseHelper) for TFoo`, kept as
+ * the helper's signature): the helper it descends from, and the type it
+ * helps. Null for any other class.
+ */
+function helperHead(cls: Node): { parent: string | null; helped: string } | null {
+  const m = /^(?:class|record)\s+helper\s*(?:\(\s*&?([A-Za-z_][\w.]*)\s*\))?\s*for\s+&?([A-Za-z_][\w.]*)/i.exec(cls.signature ?? '');
+  return m ? { parent: m[1] ?? null, helped: m[2]! } : null;
+}
+
+/** The names of the types a class's members come from after its own (see ancestorsOf). */
+function supertypesOf(cls: Node, context: ResolutionContext): string[] {
+  const helper = helperHead(cls);
+  if (!helper) return declaredSupertypes(cls, context);
+  return helper.parent ? [helper.parent, helper.helped] : [helper.helped];
+}
+
+/**
+ * The member a name reaches on a value of a type: one the helper in scope
+ * for the type adds (`TFooHelper = class helper for TFoo`, see
+ * nearestHelper), which hides one the type declares of that name — Delphi's
+ * documentation calls the helper's `MyFunc` for `X.MyFunc` where the class
+ * declares one too — else the type's own; then the same for each ancestor.
+ */
+function memberOfValue(type: Node, lower: string, fromFile: string, context: ResolutionContext): Node | null {
+  // A helper's own methods see its scope: its members, the helpers it
+  // descends from, then the type it helps (see ancestorsOf).
+  if (helperHead(type) || helpersByType(context).size === 0) return memberInHierarchy(type, lower, context);
+  const memo = memos(context).helperMembers;
+  const key = `value|${type.id}|${fromFile}|${lower}`;
+  if (memo.has(key)) return memo.get(key)!;
+  // Class by class from the type up, the helper in scope for each before the
+  // class itself: a class's own method comes before a helper for its ancestor
+  // (DWScript's `TdwsLLVMCodeGen(Self).TypeSymbolToLLVMType(…)`, inside the
+  // helper for `TdwsCodeGen` that declares it too, calls the class's).
+  let found: Node | null = null;
+  for (const c of ancestorsOf(type, context)) {
+    found = helperChainMember(nearestHelper(c, fromFile, context), lower, context) ?? ownMember(c, lower, context);
+    if (found) break;
+  }
+  memo.set(key, found);
+  return found;
+}
+
+/**
+ * The member a bare name reaches in a method of `cls` (an implicit `Self`):
+ * one the class or its ancestors declare, else one the helper in scope adds.
+ */
+function memberOfSelf(cls: Node, lower: string, fromFile: string, context: ResolutionContext): Node | null {
+  return memberInHierarchy(cls, lower, context) ??
+    (helperHead(cls) ? null : helperMember(cls, lower, fromFile, context));
+}
+
+/**
+ * A member the helper in scope adds to a type's values, the type's own
+ * aside: Delphi applies the nearest helper for a type that the code's unit
+ * declares or uses — its own unit's, else the unit it uses last — and a
+ * helper for an ancestor to its descendants.
+ */
+function helperMember(type: Node, lower: string, fromFile: string, context: ResolutionContext): Node | null {
+  if (helpersByType(context).size === 0) return null;
+  const memo = memos(context).helperMembers;
+  const key = `helper|${type.id}|${fromFile}|${lower}`;
+  if (memo.has(key)) return memo.get(key)!;
+  let found: Node | null = null;
+  for (const c of ancestorsOf(type, context)) {
+    found = helperChainMember(nearestHelper(c, fromFile, context), lower, context);
+    if (found) break;
+  }
+  memo.set(key, found);
+  return found;
+}
+
+/**
+ * The helper for a class that applies in a file: of those its unit declares
+ * or uses, its own unit's, else the one of the unit it uses last, the one
+ * declared last of them. Null when none does.
+ */
+function nearestHelper(cls: Node, fromFile: string, context: ResolutionContext): Node | null {
+  const helpers = helpersByType(context).get(cls.id);
+  if (!helpers) return null;
+  const own = ownUnitFiles(fromFile, context);
+  const used = usedUnitFiles(fromFile, context);
+  // How near a helper's unit is: its own unit's nearest, then the units used last.
+  const rank = (file: string): number => (own.includes(file) ? Infinity : used.indexOf(file));
+  return helpers.filter((h) => rank(h.filePath) >= 0)
+    .sort((a, b) => rank(b.filePath) - rank(a.filePath) || b.startLine - a.startLine)[0] ?? null;
+}
+
+/** A member a helper declares, or one of the helpers it descends from. */
+function helperChainMember(helper: Node | null, lower: string, context: ResolutionContext): Node | null {
+  for (let h = helper, depth = 0; h && depth < MAX_HIERARCHY_DEPTH; depth++) {
+    const member = ownMember(h, lower, context);
+    if (member) return member;
+    const parent: string | null | undefined = helperHead(h)?.parent;
+    h = parent ? visibleClassNamed(parent, h.filePath, context) : null;
+  }
+  return null;
+}
+
+/** A member a class declares itself; a parameterless overload before the others. */
+function ownMember(cls: Node, lower: string, context: ResolutionContext): Node | null {
+  const owner = cls.qualifiedName.toLowerCase();
+  const members = pascalNamed(lower, context).filter((n) => MEMBER_KINDS.has(n.kind) && n.filePath === cls.filePath && ownerOf(n) === owner);
+  return members.find((n) => !needsArguments(n)) ?? members[0] ?? null;
+}
+
+/**
+ * A Pascal call through a receiver (`R.Total(3)`, `DataGrid.TrySetFocus`) to
+ * a method of a name some helper declares (`TRecordHelper = class helper for
+ * TRecord`): a guess by name can't tell the helper's from its namesakes, a
+ * method of the type's own among them, so the receiver's type decides: the
+ * method the helper in scope for it adds, which hides one of the type's own
+ * of that name, else the type's own (see memberOfValue). HeidiSQL declares
+ * `TrySetFocus` in a helper for the VCL's `TWinControl` and in its virtual
+ * tree. Undefined for any other call, which the other strategies resolve as
+ * before: a name no helper declares, a receiver whose type isn't read, a
+ * method its type doesn't reach.
+ */
+export function matchPascalHelperCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
+  if (ref.language !== 'pascal' || ref.referenceKind !== 'calls') return undefined;
+  const dot = ref.referenceName.lastIndexOf('.');
+  if (dot <= 0) return undefined;
+  const method = ref.referenceName.slice(dot + 1).toLowerCase();
+  // Most names no helper declares: settled before the receiver is read.
+  if (!helperMemberNames(context).has(method)) return undefined;
+  const links = subjectLinks(ref.referenceName.slice(0, dot));
+  if (!links) return undefined;
+  const cls = classOfCall(ref, context);
+  // The receiver's first name may be a member of a `with` subject around the call.
+  const statements = withStatementsAt(ref, context);
+  const subjects: Subject[] = [];
+  for (const statement of statements) {
+    for (let k = statement.subjects.length - 1; k >= 0; k--) subjects.push({ statement, k });
+  }
+  const outer = (lower: string): Node | null => {
+    for (let p = 0; p < subjects.length; p++) {
+      const type = withSubjectType(subjects, p, cls, ref, context);
+      const member = type && memberOfValue(type, lower, ref.filePath!, context);
+      if (member) return member;
+    }
+    return null;
+  };
+  const type = typeOfLinks(links, cls, ref, context, outer);
+  if (!type) return undefined;
+  // A type a lone name gives is one the file sees, not the project namesake
+  // of an outside type (swagdoc's `System.JSON` `TJSONObject`, which
+  // JsonDataObjects' `TJsonObject` is not; see visibleClassNamed).
+  if (links.length === 1 && !(ownUnitFiles(ref.filePath!, context).includes(type.filePath) ||
+      usedUnitFiles(ref.filePath!, context).includes(type.filePath))) return undefined;
+  const reached = memberOfValue(type, method, ref.filePath!, context);
+  if (!reached || !isRoutine(reached)) return undefined;
+  const member = overloadByArity(reached, ref, context);
+  context.rememberNode?.(member);
+  return pascalOverloadFor({ original: ref, targetNodeId: member.id, confidence: 0.9, resolvedBy: 'instance-method' }, ref, context);
+}
+
+/** The names of the routines the project's helpers declare, lowercased, whatever type each helps. */
+function helperMemberNames(context: ResolutionContext): Set<string> {
+  const m = memos(context);
+  if (!m.helperNames) {
+    const names = new Set<string>();
+    for (const helper of context.iterateNodesByKind?.('class') ?? context.getNodesByKind('class')) {
+      if (helper.language !== 'pascal' || !helperHead(helper)) continue;
+      const owner = helper.qualifiedName.toLowerCase();
+      for (const n of context.getNodesInFile(helper.filePath)) {
+        if (isRoutine(n) && ownerOf(n) === owner) names.add(n.name.toLowerCase());
+      }
+    }
+    m.helperNames = names;
+  }
+  return m.helperNames;
+}
+
+/**
+ * The project's helpers by the id of the class each helps: a class the
+ * helper's unit declares or uses. A helper for a type outside the project
+ * helps none of the project's classes, though one shares its name
+ * (swagdoc's `class helper for TJsonObject`, under `uses System.JSON`, is
+ * not for JsonDataObjects' `TJsonObject`).
+ */
+function helpersByType(context: ResolutionContext): Map<string, Node[]> {
+  const m = memos(context);
+  if (!m.helpers) {
+    const helpers = new Map<string, Node[]>();
+    for (const n of context.iterateNodesByKind?.('class') ?? context.getNodesByKind('class')) {
+      if (n.language !== 'pascal') continue;
+      const head = helperHead(n);
+      const helped = head ? visibleClassNamed(head.helped, n.filePath, context) : null;
+      if (!helped) continue;
+      const list = helpers.get(helped.id);
+      if (list) list.push(n);
+      else helpers.set(helped.id, [n]);
+    }
+    m.helpers = helpers;
+  }
+  return m.helpers;
 }
 
 /** The qualified name of what declares a node (`TFoo::Bar` → `tfoo`), lowercased. */
@@ -1693,12 +2226,123 @@ function memberInHierarchy(cls: Node, lower: string, context: ResolutionContext)
  * member the code calls.
  */
 function unitDeclaration(filePath: string, lower: string, context: ResolutionContext, fromFile = filePath): Node | undefined {
+  // Another unit sees only the routines a unit's interface section declares.
+  const otherUnit = fromFile !== filePath && !ownUnitFiles(fromFile, context).includes(filePath);
   const decls = pascalNamed(lower, context).filter((n) =>
     n.filePath === filePath && UNIT_KINDS.has(n.kind) && (n.kind === 'enum_member' || !n.qualifiedName.includes('::')) &&
-    !(fromFile !== filePath && n.kind === 'function' && n.startColumn > unitRoutineColumn(filePath, context)));
+    !(fromFile !== filePath && n.kind === 'function' && n.startColumn > unitRoutineColumn(filePath, context)) &&
+    !(otherUnit && n.kind === 'function' && !exportedRoutine(n, context)));
   // A routine declared in the interface and defined in the implementation is
   // one name; of overloads, one called without arguments first.
   return decls.find((n) => !isRoutine(n)) ?? decls.find((n) => !needsArguments(n)) ?? decls[0];
+}
+
+/**
+ * Whether other units see a unit's routine: one its unit's interface section
+ * declares (`function Foo…` above `implementation`), whatever file implements
+ * it. One its implementation alone declares is the unit's own (mORMot's
+ * `IdemPChar` in `mormot.core.os.posix.inc`, which `mormot.core.os`'s
+ * implementation includes). A file without sections (a program, a script)
+ * hides nothing.
+ */
+function exportedRoutine(routine: Node, context: ResolutionContext): boolean {
+  const names = interfaceRoutineNames(unitFilesOf(routine.filePath, context)[0]!, context);
+  return names === null || names.has(routine.name.toLowerCase());
+}
+
+/**
+ * The names of the routines a unit file's interface section declares,
+ * lowercased, the include files it pulls in there too; null when it has no
+ * implementation section. Only code counts (a comment may start a line with
+ * "implementation"), and a `{$ifdef}` branch that starts the implementation
+ * starts it for that branch alone: mORMot's `mormot.lib.sspi.pas` is
+ * `{$ifdef OSPOSIX} implementation {$else} …its interface… implementation
+ * … {$endif}`. A name any branch declares there counts.
+ */
+function interfaceRoutineNames(unitFile: string, context: ResolutionContext): Set<string> | null {
+  const memo = memos(context).interfaceNames;
+  if (memo.has(unitFile)) return memo.get(unitFile)!;
+  const names = new Set<string>();
+  const sections = scanInterface(unitFile, true, names, context, 0);
+  const result = sections.implementation ? names : null;
+  memo.set(unitFile, result);
+  return result;
+}
+
+/**
+ * Adds the routine names a Pascal file declares while in an interface
+ * section to `names` (see interfaceRoutineNames), starting in one or not;
+ * whether it ends in one, and whether it starts an implementation.
+ */
+function scanInterface(filePath: string, inInterface: boolean, names: Set<string>, context: ResolutionContext, depth: number):
+    { inInterface: boolean; implementation: boolean } {
+  const text = fileLines(filePath, context).join('\n');
+  let implementation = false;
+  // Per open `{$if…}`: the section it opened in, whether a branch of it so
+  // far ended in the interface, and whether it has an `{$else}`.
+  const open: { from: boolean; anyInterface: boolean; hasElse: boolean }[] = [];
+  // After `procedure` or `function` in the interface, the next word is a
+  // routine's name, whatever comments and directives come between:
+  // mORMot's `{$ifdef OSLINUXANDROID} function {$endif} CpuThreads: cardinal;`.
+  let nameDue = false;
+  for (let i = 0; i < text.length;) {
+    const c = text.charCodeAt(i);
+    const end = triviaEnd(text, i);
+    if (end > i) {
+      if (c === CH_LBRACE && text.charCodeAt(i + 1) === CH_DOLLAR) {
+        const directive = text.slice(i, Math.min(end, i + 400));
+        const word = /^\{\$(\w+)/.exec(directive)?.[1]?.toLowerCase();
+        const top = open[open.length - 1];
+        if (word === 'if' || word === 'ifdef' || word === 'ifndef' || word === 'ifopt') {
+          open.push({ from: inInterface, anyInterface: false, hasElse: false });
+        } else if ((word === 'else' || word === 'elseif') && top) {
+          top.anyInterface ||= inInterface;
+          top.hasElse ||= word === 'else';
+          inInterface = top.from;
+        } else if ((word === 'endif' || word === 'ifend') && top) {
+          inInterface = top.anyInterface || inInterface || (!top.hasElse && top.from);
+          open.pop();
+        } else if (inInterface && depth < 3) {
+          const inc = /^\{\$(?:I|INCLUDE)\s+['"]?([^'"}\s*]+)/i.exec(directive);
+          if (inc) {
+            let name = inc[1]!.replace(/\\/g, '/');
+            name = name.slice(name.lastIndexOf('/') + 1).toLowerCase();
+            if (!name.includes('.')) name += '.inc';
+            const file = nearest(projectFiles(context).byName.get(name) ?? [], filePath);
+            if (file && file !== filePath) {
+              const after = scanInterface(file, inInterface, names, context, depth + 1);
+              inInterface = after.inInterface;
+              implementation ||= after.implementation;
+            }
+          }
+        }
+      }
+      i = end;
+      continue;
+    }
+    if (!isWordStart(c)) {
+      // Blanks and an identifier's `&` keep a name due; anything else ends it.
+      if (c !== CH_SPACE && c !== CH_TAB && c !== CH_LF && c !== CH_CR && c !== CH_AMP) nameDue = false;
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < text.length && isWordPart(text.charCodeAt(j))) j++;
+    const word = text.slice(i, j).toLowerCase();
+    if (nameDue) {
+      names.add(word);
+      nameDue = false;
+    } else if (word === 'implementation') {
+      inInterface = false;
+      implementation = true;
+      // Outside any `{$if…}`, the rest is the implementation.
+      if (open.length === 0) break;
+    } else if (inInterface && (word === 'procedure' || word === 'function')) {
+      nameDue = true;
+    }
+    i = j;
+  }
+  return { inInterface, implementation };
 }
 
 /**
@@ -2195,3 +2839,46 @@ function routineKeyword(routine: Node, context: ResolutionContext): string | nul
   memo.set(routine.id, keyword);
   return keyword;
 }
+
+// ---------------------------------------------------------------------------
+// The native kernel's port (codegraph-kernel/src/resolve/pascal_scope.rs)
+// ---------------------------------------------------------------------------
+// Each function above is the reference (the definition of correct); the
+// names the resolver calls are routed to the port, each behind a gate that is
+// exactly the function's own first refusals (its language, its kind, the
+// shape of its name), which check mode proves (docs/design/kernel-resolution.md).
+
+/** A bare name's shape (`isBareCall`'s first refusal). */
+const BARE_NAME = /^[A-Za-z_]\w*$/;
+
+export const isPascalParenlessRef = routedOnReference('isPascalParenlessRef',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'references', isPascalParenlessRefReference, false);
+export const matchPascalParenlessRef = routed('matchPascalParenlessRef',
+  (ref) => PARENLESS.test(ref.referenceName), matchPascalParenlessRefReference, null);
+export const isPascalSystemCall = routed('isPascalSystemCall',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'calls' && PASCAL_SYSTEM_NAMES.has(ref.referenceName.toLowerCase()),
+  isPascalSystemCallReference, false);
+export const matchPascalSystemCall = routed('matchPascalSystemCall', () => true, matchPascalSystemCallReference, null);
+export const isPascalInheritedCall = routedOnReference('isPascalInheritedCall',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'calls', isPascalInheritedCallReference, false);
+export const matchPascalInheritedCall = routed('matchPascalInheritedCall',
+  (ref) => INHERITED.test(ref.referenceName), matchPascalInheritedCallReference, null);
+export const matchPascalNestedCall = routed('matchPascalNestedCall',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'calls' && BARE_NAME.test(ref.referenceName),
+  matchPascalNestedCallReference, undefined);
+export const matchPascalHelperCall = routed('matchPascalHelperCall',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'calls' && ref.referenceName.lastIndexOf('.') > 0,
+  matchPascalHelperCallReference, undefined);
+
+/**
+ * `gatePascalCall`'s own first refusal that reads the reference alone (its
+ * first statement): an `inherited` call keeps the result it was handed. The
+ * gate form's (`routedGate`): the port answers Keep, Null or a Retarget, and
+ * its `rememberNode` calls ride as effects. The gate does not look at the
+ * result it is handed: the resolver returns before the gate when that result
+ * is null, so the gate is never handed one, and the route gate tests the
+ * reference alone.
+ */
+const mayGatePascalCall = (_resolved: ResolvedRef | null, ref: UnresolvedRef): boolean => !isPascalInheritedCallReference(ref);
+export const gatePascalCall = routedGate('gatePascalCall', mayGatePascalCall,
+  (resolved, ref, context) => gatePascalCallReference(resolved!, ref, context));

@@ -16,7 +16,9 @@ import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 
-// `EQV` in the condition is one of the shapes the bundled query grammar can't read.
+// A SQL Server `tempdb..sysobjects` table followed by a `#…#` string in the WHERE clause is one
+// of the shapes the bundled query grammar can't read (farcrycore's fixtree.cfm). (`EQV` in the
+// condition was another until tree-sitter-cfml 0.26.37 added the operator.)
 const dao = `<cfcomponent output="false">
 \t<cffunction name="getPages" access="public" returntype="query">
 \t\t<cfargument name="a" type="boolean" required="true">
@@ -24,8 +26,9 @@ const dao = `<cfcomponent output="false">
 \t\t<cfset var q = "">
 \t\t<cfquery name="q" datasource="#dsn#">
 \t\t\tSELECT <cfif arguments.a EQV arguments.b>COUNT(*)<cfelse>p.*</cfif>
-\t\t\tFROM pages p
-\t\t\tWHERE p.site = <cfqueryparam value="#getSiteId()#" cfsqltype="cf_sql_integer">
+\t\t\tFROM tempdb..sysobjects p
+\t\t\tWHERE type = 'u' and name = '#tableName#'
+\t\t\tAND p.site = <cfqueryparam value="#getSiteId()#" cfsqltype="cf_sql_integer">
 \t\t</cfquery>
 \t\t<cfreturn q>
 \t</cffunction>

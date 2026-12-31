@@ -44,11 +44,9 @@ import {
 import {
   atomicWriteFileSync,
   getMcpServerConfig,
-  jsonDeepEqual,
-  readJsonFile,
   stripMarkedSections,
-  writeJsonFile,
 } from './shared';
+import { hasCodegraphServer, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 import {
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
@@ -96,8 +94,7 @@ class CursorTarget implements AgentTarget {
 
   detect(loc: Location): DetectionResult {
     const mcpPath = mcpJsonPath(loc);
-    const config = readJsonFile(mcpPath);
-    const alreadyConfigured = !!config.mcpServers?.codegraph;
+    const alreadyConfigured = hasCodegraphServer(mcpPath, true);
     // "Installed" heuristic: does ~/.cursor exist (global) or has the
     // user opted into a project-local cursor config dir?
     const installed = loc === 'global'
@@ -130,17 +127,7 @@ class CursorTarget implements AgentTarget {
     const files: WriteResult['files'] = [];
 
     const mcpPath = mcpJsonPath(loc);
-    const config = readJsonFile(mcpPath);
-    if (config.mcpServers?.codegraph) {
-      delete config.mcpServers.codegraph;
-      if (Object.keys(config.mcpServers).length === 0) {
-        delete config.mcpServers;
-      }
-      writeJsonFile(mcpPath, config);
-      files.push({ path: mcpPath, action: 'removed' });
-    } else {
-      files.push({ path: mcpPath, action: 'not-found' });
-    }
+    files.push(removeStrictCodegraphServer(mcpPath));
 
     if (loc === 'local') {
       files.push(removeRulesEntry());
@@ -177,18 +164,9 @@ function buildCursorMcpConfig(loc: Location): { type: string; command: string; a
 
 function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   const file = mcpJsonPath(loc);
-  const existing = readJsonFile(file);
-  const before = existing.mcpServers?.codegraph;
-  const after = buildCursorMcpConfig(loc);
-
-  if (jsonDeepEqual(before, after)) {
-    return { path: file, action: 'unchanged' };
-  }
-  const action: 'created' | 'updated' = before ? 'updated' : (fs.existsSync(file) ? 'updated' : 'created');
-  if (!existing.mcpServers) existing.mcpServers = {};
-  existing.mcpServers.codegraph = after;
-  writeJsonFile(file, existing);
-  return { path: file, action };
+  const base = getMcpServerConfig();
+  return upsertStrictCodegraphServer(file, buildCursorMcpConfig(loc), (current) =>
+    (!Object.hasOwn(current, 'command') || current.command === base.command) ? { args: base.args } : {});
 }
 
 /**

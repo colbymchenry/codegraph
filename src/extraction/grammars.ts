@@ -11,6 +11,7 @@ import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import { Parser, Language as WasmLanguage } from 'web-tree-sitter';
 import { ExtractionError, Language } from '../types';
+import { isMissingPathError } from '../utils';
 
 export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'astro' | 'liquid' | 'razor' | 'yaml' | 'twig' | 'xml' | 'properties' | 'unknown'>;
 
@@ -267,6 +268,8 @@ const SHOPIFY_THEME_MARKERS = ['layout/theme.liquid', 'config/settings_schema.js
 
 /** The folders a Shopify theme is made of. */
 const SHOPIFY_THEME_FOLDERS = /^(assets|blocks|config|layout|locales|sections|snippets|templates)$/i;
+const SHOPIFY_JSON_FOLDERS = /^(templates|sections)$/i;
+const SHOPIFY_JSON_PATH = /(^|\/)(templates|sections)\/.+\.json$/i;
 
 /**
  * The root of the Shopify theme `filePath` is in: the directory holding the
@@ -290,6 +293,15 @@ export function shopifyThemeRoot(
   return undefined;
 }
 
+/** Whether a marker path leads to a regular file, following symlinks. */
+export function isShopifyThemeMarkerFile(fullPath: string): boolean {
+  try {
+    return fs.statSync(fullPath, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Shopify OS 2.0 JSON template (`templates/*.json`) or section group
  * (`sections/*.json`) — these reference sections by `"type"`, so the Liquid
@@ -303,11 +315,66 @@ export function shopifyThemeRoot(
  * root `filePath` is relative to; without one there is no theme to find.
  */
 export function isShopifyLiquidJson(filePath: string, rootDir?: string): boolean {
-  // Allow nested template dirs (`templates/customers/login.json`), not just
-  // top-level (`templates/product.json`).
-  if (rootDir === undefined || !/(^|\/)(templates|sections)\/.+\.json$/i.test(filePath)) return false;
-  const exists = (relativePath: string): boolean => fs.existsSync(path.join(rootDir, relativePath));
-  return shopifyThemeRoot(filePath, exists, /^(templates|sections)$/i) !== undefined;
+  if (rootDir === undefined || !SHOPIFY_JSON_PATH.test(filePath)) return false;
+  const isMarkerFile = (relativePath: string): boolean => isShopifyThemeMarkerFile(path.join(rootDir, relativePath));
+  return shopifyThemeRoot(filePath, isMarkerFile, SHOPIFY_JSON_FOLDERS) !== undefined;
+}
+
+export type ShopifyJsonClassification = 'theme' | 'outside-theme' | 'unknown' | 'denied';
+
+/** For one sync, share marker probes across all templates and section groups. */
+export function createShopifyJsonClassifier(rootDir: string) {
+  type MarkerStatus = 'present' | 'absent' | 'unknown' | 'denied';
+  const markers = new Map<string, MarkerStatus>();
+  function observeMarker(relativePath: string): MarkerStatus {
+    const cached = markers.get(relativePath);
+    if (cached !== undefined) return cached;
+    let observed: MarkerStatus;
+    try {
+      observed = fs.statSync(path.join(rootDir, relativePath), { throwIfNoEntry: false })?.isFile() ? 'present' : 'absent';
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'EACCES' || code === 'EPERM') observed = 'denied';
+      else observed = isMissingPathError(error) ? 'absent' : 'unknown';
+    }
+    markers.set(relativePath, observed);
+    return observed;
+  }
+
+  function classify(filePath: string): ShopifyJsonClassification | undefined {
+    if (!SHOPIFY_JSON_PATH.test(filePath)) return undefined;
+    let uncertain = false;
+    let denied = false;
+    const theme = shopifyThemeRoot(filePath, (marker) => {
+      const observed = observeMarker(marker);
+      if (observed === 'denied') denied = true;
+      if (observed === 'unknown') uncertain = true;
+      return observed === 'present';
+    }, SHOPIFY_JSON_FOLDERS);
+    if (theme !== undefined) return 'theme';
+    if (denied) return 'denied';
+    return uncertain ? 'unknown' : 'outside-theme';
+  }
+
+  function owner(filePath: string): { root: string | null } | { failure: 'denied' | 'unknown' } {
+    // Resolution considers all Shopify folders. A nearer unreadable marker
+    // leaves the owner in doubt even if a farther theme still makes this Liquid.
+    let failed: Array<{ dir: string; status: 'denied' | 'unknown' }> | undefined;
+    const root = shopifyThemeRoot(filePath, (marker) => {
+      const status = observeMarker(marker);
+      if (status === 'denied' || status === 'unknown') {
+        const dir = path.posix.dirname(path.posix.dirname(marker));
+        (failed ??= []).push({ dir: dir === '.' ? '' : dir, status });
+      }
+      return status === 'present';
+    });
+    // Another marker in the same theme confirms it despite a failed probe.
+    const uncertain = failed?.filter(({ dir }) => dir !== root);
+    if (uncertain?.length) return { failure: uncertain.some(({ status }) => status === 'denied') ? 'denied' : 'unknown' };
+    return { root: root ?? null };
+  }
+
+  return { classify, owner };
 }
 
 /**
@@ -387,6 +454,10 @@ export async function initGrammars(): Promise<void> {
  * parse identically and per-language routing stays graph-neutral:
  *   - tree-sitter/tree-sitter-typescript v0.23.2 (f975a62) → typescript + tsx
  *   - tree-sitter/tree-sitter-javascript v0.25.0 (44c892e) → javascript + jsx
+ *     (this release refuses a reserved word as a JSX name, `<div class="x">`
+ *     or `<this.props.as />`: the JavaScript extractor's preParse reads those
+ *     under a stand-in, languages/jsx-reserved-names.ts, #3498, and its test
+ *     fails when a later release reads them itself)
  *   - tree-sitter/tree-sitter-java v0.23.5 (94703d5) → java
  *   - tree-sitter/tree-sitter-python v0.23.6 (bffb65a) → python
  *   - tree-sitter/tree-sitter-go v0.23.4 (3c3775f) → go
@@ -410,9 +481,13 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // 2023-era tree-sitter-wasms build (ABI 14 → 15).
   'rust',
   // R7b (Ruby kernel port prep): tree-sitter-ruby v0.23.1 (71bd32f),
-  // parser.c/scanner.c sha-matched against the crates.io tarball. Replaces the
+  // parser.c sha-matched against the crates.io tarball. Replaces the
   // ^0.20.1 tree-sitter-wasms build. Content bump only — the tag's checked-in
-  // parser.c is still ABI 14 (predates the ABI-15 generator).
+  // parser.c is still ABI 14 (predates the ABI-15 generator). scanner.c is
+  // upstream's at ad907a69 (a heredoc word of 256 characters or more aborted
+  // 0.23.1's scanner; no release carries the fix yet), and the kernel compiles
+  // the same files (codegraph-kernel/grammars/ruby) — see
+  // docs/grammars/tree-sitter-ruby.md.
   'ruby',
   // R7b (PHP kernel port prep): tree-sitter-php v0.24.2 (5b5627f), the FULL
   // `php` grammar variant (HTML interleaving — php_only errors on leading
@@ -426,9 +501,10 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // closure). Built from the CRATE TARBALL's src/ (NOT a tag sha-match:
   // alex-pinkus keeps generated files off main), and the kernel compiles the
   // same tarball's src/ (codegraph-kernel/grammars/swift) — table identity by
-  // construction. Both carry docs/grammars/tree-sitter-swift.patch (the
-  // scanner's out-of-memory report uses stdio, which a wasm parser lacks) —
-  // see that doc's .md.
+  // construction. Both builds apply docs/grammars/tree-sitter-swift.patch
+  // for allocation failures, compiler directives, raw string delimiters and
+  // nested interpolation, and CRLF in string escapes and multiline regexes.
+  // See docs/grammars/tree-sitter-swift.md for the sources and build steps.
   'swift',
   // fwcd/tree-sitter-kotlin main@d6af96d2e23e (untagged; 0.3.8, the newest
   // tag, read a call named after a modifier keyword as a modifier, #3410),
@@ -596,14 +672,18 @@ export function getParser(language: Language): Parser | null {
  * `rootDir` is the project root `filePath` is relative to, as for
  * `isSourceFile`: a Shopify theme's JSON templates are Liquid only with it.
  */
-export function detectLanguage(filePath: string, source?: string, overrides?: Record<string, Language>, rootDir?: string): Language {
+export function detectLanguage(
+  filePath: string, source?: string, overrides?: Record<string, Language>, rootDir?: string,
+  /** Reuse the sync's confirmed marker observation when it already classified the path. */
+  shopifyLiquidJson?: boolean,
+): Language {
   // Play `conf/routes` has no grammar — route through the no-symbol path; the
   // Play framework resolver extracts route nodes from it.
   if (isPlayRoutesFile(filePath)) return 'yaml';
   const ext = filePath.substring(filePath.lastIndexOf('.')).toLowerCase();
   // A Shopify theme's OS 2.0 JSON templates / section groups → the Liquid
   // extractor (it links each section `"type"` to its `sections/<type>.liquid`).
-  if (isShopifyLiquidJson(filePath, rootDir)) return 'liquid';
+  if (shopifyLiquidJson ?? isShopifyLiquidJson(filePath, rootDir)) return 'liquid';
   // OTP `.app`/`.app.src` resource files — Erlang terms the grammar parses as
   // top-level expressions (last-dot ext `.src` is too generic for the map).
   if (isErlangAppFile(filePath)) return 'erlang';

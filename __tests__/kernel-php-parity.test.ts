@@ -287,14 +287,21 @@ require __DIR__ . "/f.php";
     expect(impl?.filePath).toBe('src/W.php');
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  // Until the kernel read trees with errors (policy Ascii, docs/design/kernel-error-trees.md)
+  // this file deferred to the wasm extractor. Its all-ASCII text is now read by the kernel at
+  // parity; the same text with a character outside ASCII still defers.
+  it('an all-ASCII file with parse errors is read by the kernel at parity; one outside ASCII defers', () => {
     const broken = '<?php\nfunction f( {\n  return }} 12 (\n';
+    assertParity('src/broken.php', broken, 1);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.php', broken, 'php')).toBeNull();
+    const viaKernel = tryKernelExtract('src/broken.php', broken, 'php');
+    const wide = '<?php\nfunction f( {\n  return }} "é" (\n';
+    expect(tryKernelExtract('src/broken-wide.php', wide, 'php')).toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/broken.php', broken, 'php');
     delete process.env.CODEGRAPH_KERNEL;
+    expect(viaKernel!.errors).toEqual(viaWasm.errors);
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
   });
 });

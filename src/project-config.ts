@@ -27,6 +27,7 @@ import * as path from 'path';
 import { Language } from './types';
 import { isLanguageSupported } from './extraction/grammars';
 import { logWarn } from './errors';
+import { readRegularFileSync, writeRegularFileSync } from './file-limits';
 
 /** Filename of the project-scoped config, resolved relative to the project root. */
 export const PROJECT_CONFIG_FILENAME = 'codegraph.json';
@@ -159,7 +160,7 @@ function normalizeExtKey(raw: string): string | null {
 function parseConfig(file: string): ParsedConfig {
   let raw: string;
   try {
-    raw = fs.readFileSync(file, 'utf-8');
+    raw = readRegularFileSync(file, 'utf-8');
   } catch {
     return EMPTY_CONFIG;
   }
@@ -472,7 +473,7 @@ export function addIncludeIgnoredPatterns(rootDir: string, patterns: string[]): 
   let config: Record<string, unknown> = {};
   let raw: string | null = null;
   try {
-    raw = fs.readFileSync(file, 'utf-8');
+    raw = readRegularFileSync(file, 'utf-8');
   } catch {
     raw = null; // missing file — create a fresh one below
   }
@@ -501,7 +502,7 @@ export function addIncludeIgnoredPatterns(rootDir: string, patterns: string[]): 
     added++;
   }
   config.includeIgnored = merged;
-  fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
+  writeRegularFileSync(file, JSON.stringify(config, null, 2) + '\n');
   clearProjectConfigCache();
   return added;
 }

@@ -254,18 +254,35 @@ const breakdownTable = (data) => ({
 export const PANELS = [
   {
     id: 'production-users',
-    title: 'Production users',
-    note: 'Distinct machines active in the range, excluding CI runners.',
+    title: 'Users',
+    note: 'Machines with CodeGraph installed for an AI agent, outside CI. A machine that only ever indexed, as a sandbox does, is not a user. Counted to four days back, once those days have arrived.',
     span: 3,
     kind: 'stat',
     source: summary,
-    stat: (d) => ({ value: compact(d.production_users), caption: `${number(d.active_machines)} including CI` }),
+    // Machines are counted for the windows the presets ask for; another range has no count.
+    stat: (d) =>
+      d.machines_window === null
+        ? { value: '—', caption: `Counted for the last ${d.counted_windows.join(', ')} days, not for this range` }
+        : d.users === null
+          ? { value: '—', caption: 'Users are not counted for this day yet' }
+          : d.returning_users === null
+            ? { value: compact(d.users), caption: `${number(d.production_users)} machines seen that day` }
+            : {
+                value: compact(d.users),
+                caption: `${d.machines_window.days} days to ${shortDay(d.machines_window.through)}: ${number(d.returning_users)} of them on two or more days. ${number(d.production_users)} machines seen in all`,
+              },
     table: (d) => ({
       columns: ['Measure', 'Machines'],
       rows: [
-        ['Production users', number(d.production_users)],
-        ['All active machines', number(d.active_machines)],
-        ['First seen in range', number(d.new_machines)],
+        ['Users', number(d.users)],
+        ['Users seen on two or more days', number(d.returning_users)],
+        ['Users seen on five or more days', number(d.regular_users)],
+        ['All machines outside CI', number(d.production_users)],
+        ['All machines seen on two or more days', number(d.returning_machines)],
+        ['Machines that reported from a container', number(d.container_machines)],
+        ['Seen on any day, CI included', number(d.active_machines)],
+        ['New users in range', number(d.new_users)],
+        ['Counted through', d.machines_window ? shortDay(d.machines_window.through) : '—'],
       ],
     }),
   },
@@ -276,12 +293,20 @@ export const PANELS = [
     span: 3,
     kind: 'stat',
     source: summary,
-    stat: (d) => ({ value: compact(d.installs), caption: `${number(d.new_machines)} from machines never seen before` }),
+    stat: (d) => ({
+      value: compact(d.installs),
+      caption:
+        d.new_users === null
+          ? `New users are counted from ${shortDay(d.new_users_from)}`
+          : d.new_users_from
+            ? `${number(d.new_users)} new users since ${shortDay(d.new_users_from)}`
+            : `${number(d.new_users)} new users`,
+    }),
     table: (d) => ({
       columns: ['Measure', 'Events'],
       rows: [
         ['Installs', number(d.installs)],
-        ['New machines', number(d.new_machines)],
+        ['New users', number(d.new_users)],
       ],
     }),
   },
@@ -324,7 +349,7 @@ export const PANELS = [
   {
     id: 'activation-funnel',
     title: 'Install to first use',
-    note: 'Machines first seen in the range that ran an index within 7 days.',
+    note: 'Machines that became users in the range, and ran an index within 7 days. The first 30 days of the records are left out: users already there cannot be told from new ones.',
     span: 4,
     kind: 'funnel',
     source: activation,
@@ -422,8 +447,8 @@ export const PANELS = [
   },
   {
     id: 'new-installs',
-    title: 'New installs over time',
-    note: 'Machines seen for the first time, by day.',
+    title: 'New users over time',
+    note: 'Machines that had CodeGraph installed for an AI agent for the first time, by day. The first 30 days of the records are a gap: users already there cannot be told from new ones.',
     span: 6,
     kind: 'chart',
     source: series('new_installs'),
@@ -444,8 +469,8 @@ export const PANELS = [
   },
   {
     id: 'daily-production-users',
-    title: 'Daily production users',
-    note: 'Distinct machines active each day, excluding CI runners.',
+    title: 'Daily users',
+    note: 'Users active each day, beside every machine outside CI. The last week is still filling in: a day is uploaded the next time the tool runs.',
     span: 6,
     kind: 'chart',
     source: series('production_users'),
@@ -469,12 +494,12 @@ export const PANELS = [
   {
     id: 'retention',
     title: 'Daily retention cohorts',
-    note: 'Machines first seen in the range, and the share still active k days later.',
+    note: 'Machines that became users in the range, and the share still active k days later. The first 30 days of the records are left out: users already there cannot be told from new ones.',
     span: 6,
     kind: 'chart',
     source: retention,
     empty: (d) => d.cohort === 0,
-    figure: (d) => `${compact(d.cohort)} machines in cohort`,
+    figure: (d) => `${compact(d.cohort)} users in cohort`,
     chart: (d) => lineChart(d, { unit: 'percent' }),
     table: (d) => ({
       columns: ['Day', 'Machines old enough', 'Still active', 'Rate'],

@@ -19,6 +19,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'events';
+import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -30,7 +31,7 @@ import {
   __setFsWatchForTests,
   type WatchOptions,
 } from '../src/sync/watcher';
-import CodeGraph from '../src/index';
+import CodeGraph, { getDatabasePath } from '../src/index';
 
 // Keep real filesystem operations, with writable exports for failure injection.
 vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
@@ -353,10 +354,16 @@ describe('FileWatcher', () => {
       watcher.stop();
     });
 
-    it('re-arms after lock contention and keeps the stale banner until a full catch-up (#1959)', async () => {
+    it.each<[string, Error]>([
+      ['lock contention', new LockUnavailableError()],
+      ['SQLite busy snapshot', Object.assign(new Error('database is locked'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 517, // SQLITE_BUSY_SNAPSHOT
+      })],
+    ])('re-arms after %s and keeps the stale banner until a full catch-up (#1959)', async (_label, error) => {
       let finishCatchUp!: () => void;
       const catchUp = new Promise<void>(resolve => { finishCatchUp = resolve; });
-      const syncFn = vi.fn().mockRejectedValue(new LockUnavailableError());
+      const syncFn = vi.fn().mockRejectedValue(error);
       const watcher = newWatcher(syncFn, { debounceMs: 25 });
       watcher.start();
       try {
@@ -384,6 +391,45 @@ describe('FileWatcher', () => {
       }
     });
 
+    it('re-arms after SQLite write contention and catches up on missed edits', async () => {
+      const graph = initGraph(testDir);
+      await graph.indexAll();
+      // Make sync resume an interrupted synthesis pass. It attempts a write
+      // before processing the files, so the original SQLite error reaches the watcher.
+      graph['queries'].setMetadata('synthesis_pending', '1');
+      graph['db'].getDb().pragma('busy_timeout = 0');
+      const writer = new DatabaseSync(getDatabasePath(testDir));
+      try {
+        writer.exec('BEGIN IMMEDIATE');
+        await expect(graph.sync()).rejects.toMatchObject({
+          code: 'ERR_SQLITE_ERROR',
+          errcode: 5, // SQLITE_BUSY
+        });
+
+        const onSyncError = vi.fn();
+        const onSyncComplete = vi.fn();
+        expect(graph.watch({ inertForTests: true, debounceMs: 25, onSyncError, onSyncComplete })).toBe(true);
+        fs.appendFileSync(path.join(testDir, 'src', 'index.ts'), '\nexport function blockedEdit() {}');
+        __emitWatchEventForTests(testDir, 'src/index.ts');
+        await waitFor(() => graph.isWatcherDegraded() && !graph.isWatching(), 8000);
+
+        writer.exec('ROLLBACK');
+        fs.writeFileSync(path.join(testDir, 'src', 'missed.ts'), 'export function missedEdit() {}');
+        expect(graph.rearmWatcherAfterLockContention()).toBe(true);
+        expect(graph.isWatcherDegraded()).toBe(true);
+        await waitFor(() => onSyncComplete.mock.calls.length > 0, 8000);
+
+        expect(onSyncError).not.toHaveBeenCalled();
+        expect(graph.isWatcherDegraded()).toBe(false);
+        expect(graph.isWatching()).toBe(true);
+        expect(graph.searchNodes('blockedEdit').some((r) => r.node.name === 'blockedEdit')).toBe(true);
+        expect(graph.searchNodes('missedEdit').some((r) => r.node.name === 'missedEdit')).toBe(true);
+      } finally {
+        graph.unwatch();
+        writer.close();
+      }
+    });
+
     it('throttles a failed re-arm across tool calls (#1959)', async () => {
       const syncFn = vi.fn().mockRejectedValue(new LockUnavailableError());
       const watcher = newWatcher(syncFn, { debounceMs: 25 });
@@ -402,11 +448,24 @@ describe('FileWatcher', () => {
   });
 
   describe('persistent sync-failure degradation (#1127)', () => {
-    it('disables auto-sync after a persistent non-lock sync failure, with bounded retries', async () => {
-      // A deterministic pipeline failure (broken extractor on a file, DB
-      // corruption, SQLITE_FULL, OOM) recurs every cycle. Unbounded it retried
-      // forever at the debounce cadence; it must now back off and degrade.
-      const syncFn = vi.fn().mockRejectedValue(new Error('extractor crashed on src/bad.ts'));
+    it.each<[string, Error]>([
+      ['extractor failure', new Error('extractor crashed on src/bad.ts')],
+      ['full SQLite database', Object.assign(new Error('database or disk is full'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 13, // SQLITE_FULL
+      })],
+      ['unknown SQLite result', Object.assign(new Error('database is locked'), {
+        code: 'ERR_SQLITE_ERROR',
+        errcode: 255,
+      })],
+      ['non-SQLite numeric error', Object.assign(new Error('database is locked'), {
+        code: 'EIO',
+        errcode: 517,
+      })],
+    ])('disables auto-sync after a persistent %s, with bounded retries', async (_label, error) => {
+      // A deterministic failure recurs every cycle, so retries must back off
+      // and stop after the budget is reached.
+      const syncFn = vi.fn().mockRejectedValue(error);
       const onSyncComplete = vi.fn();
       const onSyncError = vi.fn();
       const onDegraded = vi.fn();
@@ -430,7 +489,7 @@ describe('FileWatcher', () => {
       expect(onDegraded).toHaveBeenCalledTimes(1);
       expect(onDegraded).toHaveBeenCalledWith(expect.stringContaining('auto-sync disabled'));
       // The degrade reason carries the underlying error so the user can act.
-      expect(onDegraded).toHaveBeenCalledWith(expect.stringContaining('extractor crashed'));
+      expect(onDegraded).toHaveBeenCalledWith(expect.stringContaining(error.message));
       // Unlike a held lock, a generic failure IS surfaced per-attempt.
       expect(onSyncError.mock.calls.length).toBeGreaterThanOrEqual(6);
       expect(onSyncComplete).not.toHaveBeenCalled();

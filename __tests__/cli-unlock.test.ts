@@ -69,32 +69,46 @@ describe('codegraph unlock — daemon artifact recovery (#1553)', () => {
     expect(() => runCodegraph(['index', '--quiet', tempDir], tempDir)).not.toThrow();
   });
 
-  it('preserves artifacts when the recorded live daemon answers the socket hello', async () => {
+  it.each([
+    ['answers the socket hello', 0],
+    ['delays the socket hello past the timeout', 2_000],
+  ] as const)('preserves artifacts when the recorded live daemon %s', async (_name, delayMs) => {
     const pidPath = getDaemonPidPath(tempDir);
     const socketPath = getDaemonSocketPath(tempDir);
+    let accepted = false;
     const server = net.createServer((socket) => {
-      socket.end(JSON.stringify({
+      accepted = true;
+      const sendHello = () => socket.end(JSON.stringify({
         codegraph: CodeGraphPackageVersion,
         pid: process.pid,
         socketPath,
         protocol: 1,
       }) + '\n');
+      if (delayMs === 0) {
+        sendHello();
+        return;
+      }
+      const timer = setTimeout(sendHello, delayMs);
+      socket.once('close', () => clearTimeout(timer));
     });
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(socketPath, resolve);
     });
-    fs.writeFileSync(pidPath, JSON.stringify({
+    const lock = JSON.stringify({
       pid: process.pid,
       version: CodeGraphPackageVersion,
       socketPath,
       startedAt: Date.now(),
-    }));
+    });
+    fs.writeFileSync(pidPath, lock);
 
     try {
       const output = await runCodegraphAsync(['unlock', tempDir], tempDir);
       expect(output).toContain('No stale lock files found');
-      expect(fs.existsSync(pidPath)).toBe(true);
+      expect(accepted).toBe(true);
+      expect(fs.readFileSync(pidPath, 'utf8')).toBe(lock);
+      if (process.platform !== 'win32') expect(fs.lstatSync(socketPath).isSocket()).toBe(true);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

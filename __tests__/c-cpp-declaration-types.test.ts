@@ -40,7 +40,7 @@ const KERNEL_PATH = path.join(
 );
 const kernelAvailable = fs.existsSync(KERNEL_PATH) || process.env.CODEGRAPH_KERNEL_EXPECT === '1';
 
-const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS', 'CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT'] as const;
+const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
 
 /** `<kind> <qualifiedName>` for every symbol, file and imports aside. */
 function symbols(result: ExtractionResult): string[] {
@@ -172,9 +172,8 @@ describe('a type defined in a C/C++ declaration', () => {
     });
 
     it.each(backends)(`a file the parser misreads: C keeps the type, C++ needs balanced braces: %s${label}`, (backend) => {
-      // The kernel defers a file whose tree has errors to wasm; its
-      // error-extract hatch walks one anyway, and must agree.
-      process.env.CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT = '1';
+      // The kernel reads a file whose tree has errors itself (C always, C++
+      // when it is all ASCII), and must agree.
       const c = extract(backend, 'src/spt.c', eol('static struct { int argc; } SPT;\nint broken( { return 1; }\n'), 'c');
       expect(symbols(c)).toContain('struct SPT');
       // A C++ file with errors is walked in the scopes its braces open, so the

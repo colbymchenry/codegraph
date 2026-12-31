@@ -254,14 +254,33 @@ describe.skipIf(!kernelBuilt)('kernel C# extraction parity', () => {
     });
   }
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  it('an all-ASCII file with parse errors is read by the kernel at parity; one outside ASCII defers to the wasm extractor', () => {
+    // Policy Ascii (docs/design/kernel-error-trees.md): the kernel parses an all-ASCII text with
+    // an error again as UTF-16, the reference's own tree, and reads it; a text with a character
+    // outside ASCII still defers (the grammar's scanner asks the platform about characters).
+    const ordered = (r: ExtractionResult) => {
+      const s = (o: object): string => JSON.stringify(o, Object.keys(o).sort());
+      return {
+        nodes: r.nodes.map(({ updatedAt: _u, ...n }) => s(n)),
+        edges: r.edges.map(s),
+        refs: r.unresolvedReferences.map(s),
+        errors: r.errors.map(s),
+      };
+    };
     const broken = 'class F { void M( { return }} 12 (\n';
+    const wide = 'class F { void M( { return "é" }} 12 (\n';
+    expect(wide).not.toBe(broken);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/Broken.cs', broken, 'csharp')).toBeNull();
+    const viaKernel = tryKernelExtract('src/Broken.cs', broken, 'csharp');
+    expect(viaKernel, 'the kernel reads an all-ASCII broken file').not.toBeNull();
+    expect(tryKernelExtract('src/BrokenWide.cs', wide, 'csharp')).toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/Broken.cs', broken, 'csharp');
+    const wideViaWasm = extractFromSource('src/BrokenWide.cs', wide, 'csharp');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    expect(wideViaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    expect(ordered(viaKernel!)).toEqual(ordered(viaWasm));
   });
 });

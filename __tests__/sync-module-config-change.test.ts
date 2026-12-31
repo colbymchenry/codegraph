@@ -211,6 +211,85 @@ describe('a sync follows a module-config change (#2977)', () => {
     expect(stateOf(root, graph)).toEqual(full);
   }, 120_000);
 
+  it('tracks the inherited alias configs read by resolver workers', async () => {
+    const before: Files = {};
+    for (let i = 0; i < 4; i++) {
+      const dir = `packages/pkg${i}`;
+      before[`${dir}/package.json`] = JSON.stringify({ name: `pkg${i}` });
+      before[`${dir}/tsconfig.json`] = i === 0 ? JSON.stringify({ extends: './config/tsconfig.base.json' }) : tsconfig('lib1');
+      before[`${dir}/lib1/u.ts`] = `export function foo${i}() { return 1; }\n`;
+      before[`${dir}/second-lib/u.ts`] = `export function foo${i}() { return 2; }\n`;
+      before[`${dir}/c.ts`] = `import { foo${i} } from '@lib/u';\n` + Array.from({ length: 260 }, (_, j) =>
+        `export function caller${i}_${j}() { return foo${i}(); }\n`).join('');
+    }
+    const parent = 'packages/pkg0/config/tsconfig.base.json';
+    before[parent] = tsconfig('../lib1');
+    const serialRoot = tempRoot();
+    const pooledRoot = tempRoot();
+    write(serialRoot, before);
+    write(pooledRoot, before);
+
+    // The built engine can start the real resolver-worker.js threads.
+    const { default: BuiltGraph }: typeof import('../src/index') = require('../dist/index.js');
+    const { ResolverPool }: typeof import('../src/resolution/resolver-pool') = require('../dist/resolution/resolver-pool.js');
+    const resolveBatch = ResolverPool.prototype.resolveBatch;
+    const callerFile = 'packages/pkg0/c.ts';
+    let recycledAfterImport = false;
+    let resolvedCallAfterRecycle = false;
+    const batches = vi.spyOn(ResolverPool.prototype, 'resolveBatch').mockImplementation(async function (this: InstanceType<typeof ResolverPool>, refs) {
+      const result = await resolveBatch.call(this, refs);
+      for (const { original } of result.resolved) {
+        if (original.filePath !== callerFile) continue;
+        if (original.referenceKind === 'imports' && !recycledAfterImport) {
+          // This prerequisites batch has finished and the next is not queued.
+          await this.recycleWorkers();
+          recycledAfterImport = true;
+        }
+        if (original.referenceKind === 'calls' && recycledAfterImport) resolvedCallAfterRecycle = true;
+      }
+      return result;
+    });
+    // Fan out the small prerequisites batch as well as the calls, so the
+    // coordinator does not read these aliases while resolving the imports.
+    const worthParallel = vi.spyOn(ResolverPool, 'worthParallel').mockReturnValue(true);
+    try {
+      vi.stubEnv('CODEGRAPH_NO_PARALLEL_RESOLVE', '1');
+      const serial = await BuiltGraph.init(serialRoot, { index: true });
+      graphs.push(serial);
+      expect(batches).not.toHaveBeenCalled();
+
+      vi.stubEnv('CODEGRAPH_NO_PARALLEL_RESOLVE', '');
+      vi.stubEnv('CODEGRAPH_PARALLEL_RESOLVE_MIN', '0');
+      vi.stubEnv('CODEGRAPH_RESOLVE_WORKERS', '2');
+      const pooled = await BuiltGraph.init(pooledRoot, { index: true });
+      graphs.push(pooled);
+      expect(recycledAfterImport).toBe(true);
+      expect(resolvedCallAfterRecycle).toBe(true);
+      expect(callTargets(pooled, 'caller0_0')).toEqual(['packages/pkg0/lib1/u.ts::foo0']);
+
+      const snapshotKeys = (root: string): string[] => {
+        const db = DatabaseConnection.open(getDatabasePath(root));
+        try {
+          const stored = db.getDb().prepare("SELECT value FROM project_metadata WHERE key = 'module_config_snapshot'").get() as { value: string };
+          return Object.keys(JSON.parse(stored.value)).sort();
+        } finally {
+          db.close();
+        }
+      };
+      const serialKeys = snapshotKeys(serialRoot);
+      expect(serialKeys).toContain(parent);
+      expect.soft(snapshotKeys(pooledRoot)).toEqual(serialKeys);
+
+      write(pooledRoot, { [parent]: tsconfig('../second-lib') });
+      await pooled.sync();
+      expect(callTargets(pooled, 'caller0_0')).toEqual(['packages/pkg0/second-lib/u.ts::foo0']);
+    } finally {
+      worthParallel.mockRestore();
+      batches.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  }, 120_000);
+
   it('a go.mod module path renamed, with the imports written for it', async () => {
     const { root, graph, full } = await syncEdit(GO_BEFORE, {
       'go.mod': 'module example.com/other\n\ngo 1.22\n',

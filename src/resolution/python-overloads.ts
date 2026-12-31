@@ -18,12 +18,23 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef } from './types';
+import { nodesNamed } from './nodes-around';
+import { dropKernelSeamMemos, routedGate } from './kernel-route';
 
 /** Per context: a def's id → the id of the def a call to it runs, or null when that is the def itself. */
 const RUNS_INSTEAD = new WeakMap<ResolutionContext, Map<string, string | null>>();
+const EXACT_IMPLEMENTATIONS = new WeakMap<ResolutionContext, Set<string>>();
+const OVERLOAD_SOURCE = new WeakMap<ResolutionContext, Map<string, {
+  lines: string[];
+  spellings: ReturnType<typeof overloadSpellings>;
+}>>();
+
 
 export function clearPythonOverloadMemos(context: ResolutionContext): void {
   RUNS_INSTEAD.delete(context);
+  EXACT_IMPLEMENTATIONS.delete(context);
+  OVERLOAD_SOURCE.delete(context);
+  dropKernelSeamMemos(context, 2);
 }
 
 /** The modules whose `overload` marks a stub. */
@@ -36,7 +47,7 @@ const DECORATOR_REACH = 24;
  * `resolved`, moved to the implementation when its target is a Python
  * `@overload` stub that has one below it in its scope.
  */
-export function preferPythonImplementation(
+export function preferPythonImplementationReference(
   resolved: ResolvedRef | null,
   ref: { language: string },
   context: ResolutionContext,
@@ -53,16 +64,63 @@ export function preferPythonImplementation(
   return runs === null ? resolved : { ...resolved, targetNodeId: runs };
 }
 
+/**
+ * `preferPythonImplementationReference`, answered by the native kernel's port
+ * where it has one (codegraph-kernel/src/resolve/python_overloads.rs; the gate
+ * form of kernel-route.ts). The gate is its first refusal: a null result or
+ * a reference that is not Python.
+ */
+const routedPythonImplementation = routedGate(
+  'preferPythonImplementation',
+  (resolved, ref) => !!resolved && ref.language === 'python',
+  preferPythonImplementationReference,
+);
+
+export function preferPythonImplementation(
+  resolved: ResolvedRef | null,
+  ref: Parameters<typeof routedPythonImplementation>[1],
+  context: ResolutionContext,
+): ResolvedRef | null {
+  if (resolved && ref.language === 'python' && EXACT_IMPLEMENTATIONS.get(context)?.has(resolved.targetNodeId)) {
+    return resolved;
+  }
+  return routedPythonImplementation(resolved, ref, context);
+}
+
+/** Keep a sole definition or resolve the first stub using an already indexed scope. */
+export function pythonOverloadImplementationInScope(def: Node, scope: readonly Node[], context: ResolutionContext): string | null {
+  const implementation = scope.length === 1 ? def.id : implementationOf(def, context, scope);
+  if (implementation) {
+    // The post-pass can keep the sole definition or known implementation
+    // without scanning all definitions of this name to rediscover its scope.
+    let exact = EXACT_IMPLEMENTATIONS.get(context);
+    if (!exact) EXACT_IMPLEMENTATIONS.set(context, exact = new Set());
+    exact.add(implementation);
+  }
+  return implementation;
+}
+
 /** The implementation a stub stands for: the first `def` of its scope and name below it that is no stub. */
-function implementationOf(def: Node, context: ResolutionContext): string | null {
+function implementationOf(def: Node, context: ResolutionContext, scope?: readonly Node[]): string | null {
   if (def.language !== 'python' || (def.kind !== 'function' && def.kind !== 'method')) return null;
-  const named = context.getNodesInFileNamed?.(def.filePath, def.name) ??
-    context.getNodesInFile(def.filePath).filter((n) => n.name === def.name);
-  const scope = named.filter((n) => n.kind === def.kind && n.qualifiedName === def.qualifiedName);
+  if (!scope) {
+    const named = context.getNodesInFileNamed?.(def.filePath, def.name) ??
+      nodesNamed(context, def.filePath, def.name).filter((n) => n.name === def.name);
+    scope = named.filter((n) => n.kind === def.kind && n.qualifiedName === def.qualifiedName);
+  }
   // The one def of its name in its scope: the common case, decided without reading the file.
   if (scope.length < 2) return null;
-  const overload = overloadSpellings(def.filePath, context);
-  const lines = context.getFileLines?.(def.filePath) ?? context.readFile(def.filePath)?.split(/\r?\n/) ?? [];
+  let files = OVERLOAD_SOURCE.get(context);
+  if (!files) OVERLOAD_SOURCE.set(context, files = new Map());
+  let source = files.get(def.filePath);
+  if (!source) {
+    source = {
+      lines: context.getFileLines?.(def.filePath) ?? context.readFile(def.filePath)?.split(/\r?\n/) ?? [],
+      spellings: overloadSpellings(def.filePath, context),
+    };
+    files.set(def.filePath, source);
+  }
+  const { lines, spellings: overload } = source;
   if (!isOverloadStub(def, lines, overload)) return null;
   const below = scope.filter((n) => n.startLine > def.startLine).sort((a, b) => a.startLine - b.startLine);
   return below.find((n) => !isOverloadStub(n, lines, overload))?.id ?? null;

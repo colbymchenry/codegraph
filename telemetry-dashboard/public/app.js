@@ -414,12 +414,37 @@ function drawDataWarning() {
     ]);
   }
   if (meta?.rollup_behind) {
+    // What the cron's last run said, when it said anything: the reason is a
+    // sentence here, not a search through the worker's logs.
+    const why = meta.rollup_error
+      ? ` Its last run failed on ${shortDay(meta.rollup_error.at.slice(0, 10))}: ${meta.rollup_error.message}`
+      : ' Its last run reported no error, so look for runs that never started: the cron trigger and the logs of the worker at telemetry.getcodegraph.com.';
     lines.push([
       meta.latest_rollup_day
-        ? `The nightly rollup has not run since ${shortDay(meta.latest_rollup_day)}.`
-        : 'The nightly rollup has never run.',
-      ' Installs, indexing runs, tool calls and every breakdown stop there. Machine counts, new installs and retention are live.',
+        ? `Nothing has been counted since ${shortDay(meta.latest_rollup_day)}.`
+        : 'Nothing has been counted yet.',
+      ` Every number on this page stops there; the hourly rollup catches up by itself once it runs.${why}`,
     ]);
+  }
+
+  if (meta && !meta.rollup_behind) {
+    const left = meta.rollup_catching_up;
+    if (left) {
+      const parts = [];
+      if (left.days > 0) parts.push(`${left.days} ${left.days === 1 ? 'day is' : 'days are'} not counted yet`);
+      if (left.windows > 0) parts.push('the machine counts for the newest windows are not in yet');
+      if (left.cohorts) parts.push('older first-seen days are still being filled in');
+      lines.push([
+        'Still catching up.',
+        ` ${parts.join('; ')}. A day that is not counted yet shows as empty on the charts; the hourly rollup carries on by itself.`,
+      ]);
+    }
+    if (meta.rollup_error) {
+      lines.push([
+        `The last counting run failed on ${shortDay(meta.rollup_error.at.slice(0, 10))}.`,
+        ` ${meta.rollup_error.message} The next run, within the hour, tries again.`,
+      ]);
+    }
   }
 
   for (const [lead, rest] of lines) {

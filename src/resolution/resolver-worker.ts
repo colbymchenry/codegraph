@@ -25,6 +25,7 @@ import { SYNTH_PASSES } from './callback-synthesizer';
 import { createYielder } from './cooperative-yield';
 import { collectBeforeExit } from '../worker-teardown';
 import type { ProjectScans } from './project-scans';
+import { flushKernelRouteCounts } from './kernel-route';
 import type { UnresolvedReference } from '../types';
 
 if (!parentPort) {
@@ -37,7 +38,7 @@ let queries: QueryBuilder | null = null;
 let resolver: ReferenceResolver | null = null;
 
 type InMessage =
-  | { type: 'open'; dbPath: string; projectRoot: string; frameworks?: string[] }
+  | { type: 'open'; dbPath: string; projectRoot: string; frameworks?: string[]; useIndexedShopifyOwners?: boolean }
   | { type: 'scans'; scans: ProjectScans }
   | { type: 'recycle'; id: number }
   | { type: 'resolve'; id: number; refs: UnresolvedReference[] }
@@ -58,8 +59,11 @@ port.on('message', (msg: InMessage) => {
         db.pragma('cache_size = -32000');
         const tDb = Date.now();
         queries = new QueryBuilder(db);
+        resolver?.endKernelSession();
         resolver = new ReferenceResolver(msg.projectRoot, queries);
+        resolver.trackWorkerReadDenials();
         resolver.initialize(msg.frameworks);
+        if (msg.useIndexedShopifyOwners) resolver.useIndexedShopifyJsonOwners(true);
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] worker open: db=${tDb - tOpen}ms init=${Date.now() - tDb}ms`);
         port.postMessage({ type: 'ready' });
         break;
@@ -92,7 +96,7 @@ port.on('message', (msg: InMessage) => {
         const tRes = Date.now();
         const out = resolver.resolveListForAdmission(msg.refs);
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] worker resolve: ${msg.refs.length} refs in ${Date.now() - tRes}ms`);
-        port.postMessage({ type: 'result', id: msg.id, ...out });
+        port.postMessage({ type: 'result', id: msg.id, ...out, moduleConfigFiles: resolver.takeModuleConfigFiles() });
         break;
       }
       case 'synth': {
@@ -110,7 +114,10 @@ port.on('message', (msg: InMessage) => {
           const t0 = Date.now();
           try {
             const edges = await pass.run(q, r.getResolutionContext(), createYielder());
-            port.postMessage({ type: 'synth-result', id: msg.id, edges, ms: Date.now() - t0 });
+            port.postMessage({
+              type: 'synth-result', id: msg.id, edges, ms: Date.now() - t0,
+              moduleConfigFiles: r.takeModuleConfigFiles(),
+            });
           } catch (err) {
             port.postMessage({
               type: 'error',
@@ -124,6 +131,10 @@ port.on('message', (msg: InMessage) => {
       case 'close': {
         try {
           resolver?.dumpResolveProfile(`worker#${threadId}`);
+          // The native route's counts of this thread (CODEGRAPH_KERNEL_RESOLVE_STATS).
+          flushKernelRouteCounts();
+          // And what the native kernel kept for this thread's resolver, freed now.
+          resolver?.endKernelSession();
         } catch { /* diagnostics never block shutdown */ }
         try {
           db?.close();

@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText } from '../tree-sitter-helpers';
+import { getNodeText, initSignature, sliceUnits } from '../tree-sitter-helpers';
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 
 function unwrapVariableExpression(node: SyntaxNode): SyntaxNode {
@@ -154,7 +154,7 @@ function getFirstApplyArgument(node: SyntaxNode): SyntaxNode | null {
 /** Import node + unresolved `imports` ref for a static project path. */
 function emitFileImport(ctx: ExtractorContext, importPath: string, anchorNode: SyntaxNode, source: string): void {
   const impNode = ctx.createNode('import', importPath, anchorNode, {
-    signature: getNodeText(anchorNode, source).trim().slice(0, 100),
+    signature: sliceUnits(getNodeText(anchorNode, source).trim(), 100),
   });
 
   if (impNode && ctx.nodeStack.length > 0) {
@@ -212,9 +212,8 @@ export const nixExtractor: LanguageExtractor = {
           ctx.popScope();
         }
       } else {
-        const initValue = getNodeText(valueNode, source).slice(0, 100);
         ctx.createNode('variable', name, node, {
-          signature: initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined,
+          signature: initSignature(getNodeText(valueNode, source)),
           isExported: isReturnedAttrsetMember(node),
         });
 

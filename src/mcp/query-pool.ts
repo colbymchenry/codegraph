@@ -117,6 +117,10 @@ interface Job {
   retries: number;
   settled: boolean;
   enqueuedAt: number;
+  /** When a worker took the call; unset while it waits in the queue. */
+  startedAt?: number;
+  /** When the backstop answered the caller "busy" with the call unfinished. */
+  busyAt?: number;
   softTimer?: NodeJS.Timeout;
 }
 
@@ -139,6 +143,10 @@ export interface QueryPoolOptions {
   createWorker?: () => PoolWorker;
   /** How long destroy() waits on a worker still starting up (tests shorten it). Default 15s. */
   startSettleMs?: number;
+  /** A call that takes longer than this gets a log line saying where the time went. Default 10s. */
+  slowCallLogMs?: number;
+  /** Where those lines go (tests record them). Defaults to stderr, which the daemon keeps in daemon.log. */
+  log?: (line: string) => void;
 }
 
 /**
@@ -165,18 +173,35 @@ function resolveBusyTimeoutMs(): number {
   return Math.floor(n);
 }
 
-/** Success-shaped overload guidance (NEVER isError — see the abandonment rule). */
-function busyGuidance(waitedMs: number): ToolResult {
-  const secs = Math.max(1, Math.round(waitedMs / 1000));
+/**
+ * Success-shaped guidance for a call the backstop answered unfinished (NEVER
+ * isError — see the abandonment rule). It says which of two things happened,
+ * because they call for different fixes (#3286): the call never reached a
+ * worker, which is traffic, or a worker has been on it the whole time, which
+ * is a slow query. The second used to be reported as the first, "waited 45s
+ * in the queue", by a pool with every worker but one idle.
+ */
+function busyGuidance(waitedMs: number, ranMs?: number): ToolResult {
+  const secs = (ms: number): number => Math.max(1, Math.round(ms / 1000));
+  const lead = ranMs === undefined
+    ? `CodeGraph is busy serving other concurrent requests right now (this call waited ${secs(waitedMs)}s in the queue). ` +
+      `This is NOT an error and the index is fine — wait a few seconds and retry this exact call; it will return normally. `
+    : `CodeGraph is still working on this call: it has run for ${secs(ranMs)}s without finishing` +
+      (waitedMs >= 1000 ? `, after ${secs(waitedMs)}s waiting for a free worker` : '') + `. ` +
+      `This is NOT an error and the index is fine — a query can be this slow while the index is first read from disk ` +
+      `or a large sync is under way, and the same call is usually quick once that is over. ` +
+      `Wait a few seconds and retry this exact call. `;
   return {
-    content: [{
-      type: 'text',
-      text:
-        `CodeGraph is busy serving other concurrent requests right now (this call waited ${secs}s in the queue). ` +
-        `This is NOT an error and the index is fine — wait a few seconds and retry this exact call; it will return normally. ` +
-        `If you can't wait, use your built-in tools for just this one step.`,
-    }],
+    content: [{ type: 'text', text: lead + `If you can't wait, use your built-in tools for just this one step.` }],
   };
+}
+
+/** A call slower than this is worth a line in the log. */
+const DEFAULT_SLOW_CALL_LOG_MS = 10_000;
+
+/** Seconds to one decimal, for a log line. */
+function logSecs(ms: number): string {
+  return `${(Math.max(0, ms) / 1000).toFixed(1)}s`;
 }
 
 export class QueryPool {
@@ -204,6 +229,8 @@ export class QueryPool {
   private readonly idleShrinkMs: number;
   private readonly idleKeepBytes: number;
   private readonly retireTimeoutMs: number;
+  private readonly slowCallLogMs: number;
+  private readonly log: (line: string) => void;
   private readonly createWorker: () => PoolWorker;
   private readonly startSettleMs: number;
   private idleShrinkTimer?: NodeJS.Timeout;
@@ -216,6 +243,10 @@ export class QueryPool {
   // The worker that answered last, which is the one worth keeping: its caches
   // and its compiled code are what the next call would otherwise rebuild.
   private lastServer?: PoolWorker;
+  // Releases of a `projectPath` project in flight (releaseRoot): the workers
+  // that have not said 'released' yet, and what to call once none is left.
+  private releases = new Map<number, { waiting: Set<PoolWorker>; done: () => void }>();
+  private nextReleaseId = 1;
 
   constructor(opts: QueryPoolOptions) {
     this.root = opts.root;
@@ -227,6 +258,8 @@ export class QueryPool {
     this.retireTimeoutMs = opts.retireTimeoutMs ?? RETIRE_TIMEOUT_MS;
     this.createWorker = opts.createWorker ?? (() => new Worker(WORKER_FILE, { workerData: { root: this.root } }));
     this.startSettleMs = opts.startSettleMs ?? WORKER_START_SETTLE_MS;
+    this.slowCallLogMs = opts.slowCallLogMs ?? DEFAULT_SLOW_CALL_LOG_MS;
+    this.log = opts.log ?? ((line) => { process.stderr.write(`[CodeGraph MCP] ${line}\n`); });
     this.spawnOne(); // one eager warm worker, ready for the first call
   }
 
@@ -279,14 +312,65 @@ export class QueryPool {
     const settled = new Promise<void>((resolve) => { settle = resolve; });
     this.starts.set(w, { settled, settle });
     w.on('message', (m) => this.onMessage(w, (m ?? {}) as WorkerMessage));
-    w.on('error', () => { this.startSettled(w); this.onWorkerGone(w); });
-    w.on('exit', (code) => { this.startSettled(w); this.retired(w); if (code !== 0) this.onWorkerGone(w); });
+    w.on('error', () => { this.startSettled(w); this.releaseAnswered(w); this.onWorkerGone(w); });
+    w.on('exit', (code) => { this.startSettled(w); this.releaseAnswered(w); this.retired(w); if (code !== 0) this.onWorkerGone(w); });
+  }
+
+  /**
+   * Have every worker close its connection to the `projectPath` project at
+   * `root`, and resolve once each has said so (or has gone, or `timeoutMs` has
+   * passed). The main thread releases a project only after this, so a worker
+   * never holds one the main thread let go of: when `codegraph index` rebuilds
+   * it, one handle left open makes its delete of the database fail on Windows.
+   * Workers retiring meanwhile are waited for too. The default project is not
+   * this: the engine stops the whole pool for a rebuild of that one.
+   */
+  releaseRoot(root: string, timeoutMs = 10_000): Promise<void> {
+    if (this.destroyed) return Promise.resolve();
+    const retiring = Promise.all([...this.retiring.values()].map((retirement) => retirement.gone)).then(() => undefined);
+    const waiting = new Set(this.workers);
+    if (waiting.size === 0) return retiring;
+    const id = this.nextReleaseId++;
+    const answered = new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.releases.has(id)) return;
+        this.releases.delete(id);
+        this.log(`A query worker did not close ${root} within ${timeoutMs}ms; going on without it.`);
+        resolve();
+      }, timeoutMs);
+      timer.unref?.();
+      this.releases.set(id, { waiting, done: () => { clearTimeout(timer); resolve(); } });
+    });
+    for (const w of [...waiting]) {
+      try {
+        w.postMessage({ type: 'release', id, root });
+      } catch {
+        this.releaseAnswered(w, id); // already gone
+      }
+    }
+    return Promise.all([answered, retiring]).then(() => undefined);
+  }
+
+  /** Worker `w` answered release `id` (or, with no id, went away and answers none). */
+  private releaseAnswered(w: PoolWorker, id?: number): void {
+    for (const [releaseId, release] of this.releases) {
+      if (id !== undefined && releaseId !== id) continue;
+      release.waiting.delete(w);
+      if (release.waiting.size === 0) {
+        this.releases.delete(releaseId);
+        release.done();
+      }
+    }
   }
 
   private onMessage(w: PoolWorker, m: WorkerMessage): void {
     // Before the retired-worker check: destroy() waits on this for a worker
     // it has already let go of.
     if (m?.type === 'ready') this.startSettled(w);
+    if (m?.type === 'released') {
+      this.releaseAnswered(w, m.id);
+      return;
+    }
     if (!m || !this.workers.has(w)) return; // ignore late messages from retired workers
     if (m.type === 'ready') {
       if (!this.pendingWorkers.delete(w)) return; // already handled this handshake
@@ -306,6 +390,7 @@ export class QueryPool {
       this.idle.push(w);
       this.servedSinceShrink = true;
       this.lastServer = w;
+      if (job) this.noteFinished(job);
       if (job) this.settle(job, m.result ?? busyGuidance(0));
       this.drain();
       this.armIdleShrink();
@@ -419,6 +504,7 @@ export class QueryPool {
     if (job) {
       if (job.retries < this.maxRetries && this.healthy) {
         job.retries++;
+        job.startedAt = undefined; // waiting again, for the worker that replaces this one
         this.queue.unshift(job); // head of line — retry promptly
       } else {
         this.settle(job, { isError: true, content: [{ type: 'text', text: 'codegraph worker crashed; please retry the call.' }] });
@@ -446,6 +532,7 @@ export class QueryPool {
       if (!job || job.settled) break;
       const w = this.idle.pop()!;
       this.inflight.set(w, job);
+      job.startedAt = Date.now();
       w.postMessage({ type: 'call', id: job.id, toolName: job.toolName, args: job.args });
     }
   }
@@ -469,12 +556,52 @@ export class QueryPool {
       // busy (we can't cancel synchronous CPU), but the CLIENT gets a prompt,
       // success-shaped "retry" instead of a hard timeout.
       job.softTimer = setTimeout(() => {
-        if (!job.settled) this.settle(job, busyGuidance(Date.now() - job.enqueuedAt));
+        if (!job.settled) this.answerBusy(job);
       }, this.softTimeoutMs);
       job.softTimer.unref?.();
       this.queue.push(job);
       this.drain();
     });
+  }
+
+  /**
+   * The backstop: answer a caller whose call is not done, and say in the log
+   * which it was, a call no worker had reached or one a worker is still on.
+   * The tool's name only, never its arguments: a query can be the user's code.
+   */
+  private answerBusy(job: Job): void {
+    const now = Date.now();
+    job.busyAt = now;
+    if (job.startedAt === undefined) {
+      this.log(
+        `${job.toolName} was answered "busy" after ${logSecs(now - job.enqueuedAt)} in the queue: no worker was free ` +
+        `(${this.inflight.size} of ${this.workers.size} running a call, ${this.queue.filter((queued) => !queued.settled).length} waiting).`,
+      );
+      this.settle(job, busyGuidance(now - job.enqueuedAt));
+      return;
+    }
+    this.log(
+      `${job.toolName} was answered "busy" after ${logSecs(now - job.enqueuedAt)}: it waited ${logSecs(job.startedAt - job.enqueuedAt)} ` +
+      `for a worker and has been running for ${logSecs(now - job.startedAt)}. The worker stays on it until it finishes.`,
+    );
+    this.settle(job, busyGuidance(job.startedAt - job.enqueuedAt, now - job.startedAt));
+  }
+
+  /** A worker has finished `job`: log it when it was slow, or when its caller had stopped waiting. */
+  private noteFinished(job: Job): void {
+    const now = Date.now();
+    const started = job.startedAt ?? now;
+    if (job.busyAt !== undefined) {
+      this.log(
+        `${job.toolName} finished after running ${logSecs(now - started)}; its caller had been answered "busy" ` +
+        `${logSecs(now - job.busyAt)} earlier.`,
+      );
+    } else if (!job.settled && now - job.enqueuedAt >= this.slowCallLogMs) {
+      this.log(
+        `Slow call: ${job.toolName} took ${logSecs(now - job.enqueuedAt)} ` +
+        `(waited ${logSecs(started - job.enqueuedAt)} for a worker, ran ${logSecs(now - started)}).`,
+      );
+    }
   }
 
   /**
@@ -534,6 +661,9 @@ export class QueryPool {
     }
     this.inflight.clear();
     this.queue = [];
+    // Every worker is ending, and with it every connection a release waits on.
+    for (const release of this.releases.values()) release.done();
+    this.releases.clear();
     await Promise.all([
       ...ws.map((w) => this.terminateStarted(w)),
       ...[...this.retiring.values()].map((retirement) => retirement.gone),

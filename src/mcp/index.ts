@@ -53,10 +53,13 @@ import { connectWithHello, DAEMON_HELLO_TIMEOUT_MS, runLocalHandshakeProxy } fro
 import { CodeGraphPackageJsonPath, CodeGraphPackageVersion } from './version';
 import {
   readWriterLock,
+  isWriterLockStale,
   assertNoRebuild,
+  isRebuildRunning,
   releaseWriterLock,
-  tryAcquireWriterLock,
+  acquireWriterLockForDirect,
   writerLockHeldMessage,
+  WriterLockTakenError,
 } from './writer-lock';
 import {
   canProbeDaemonIdentity,
@@ -113,17 +116,20 @@ const HANDOVER_CANDIDATE_WAIT_MS = 5_000;
  * Say so on stderr: otherwise a session that quietly stopped syncing looks
  * the same as a healthy one in the logs.
  */
-function readOnlyFallback(holder: string): MCPEngine {
+function readOnlyFallback(root: string, holder: string): MCPEngine {
   process.stderr.write(`[CodeGraph MCP] Serving reads in-process without auto-sync: ${holder}.\n`);
-  return new MCPEngine({ readOnly: true });
+  // Its read handle would keep `codegraph index` from replacing the database
+  // on Windows, so it steps aside for a rebuild like a writing fallback.
+  return new MCPEngine({ readOnly: true, rebuildHandover: { root } });
 }
 
 /**
- * Create an in-process fallback only when it cannot conflict with a live
- * legacy daemon. Plain-PID locks cannot prove daemon identity, but they still
- * prove that a process owns the legacy writer slot.
+ * Why an in-process fallback must only read, or null when it may write. Throws
+ * when there can be no fallback at all: a rebuild is running, or a live legacy
+ * daemon holds the project. Plain-PID locks cannot prove daemon identity, but
+ * they still prove that a process owns the legacy writer slot.
  */
-function makeFallbackEngine(root: string): MCPEngine {
+function readOnlyFallbackReason(root: string): string | null {
   assertNoRebuild(root);
   let existing: ReturnType<typeof decodeLockInfo> = null;
   try {
@@ -144,13 +150,13 @@ function makeFallbackEngine(root: string): MCPEngine {
     );
   }
   const writer = readWriterLock(root);
-  if (writer && writer.pid > 0 && isProcessAlive(writer.pid)) {
+  if (writer && !isWriterLockStale(writer)) {
     // Another process owns updates. A fallback may still serve read-only WAL
     // queries without claiming a second writer or starting a watcher (#1963).
-    return readOnlyFallback(`writer lock held by PID ${writer.pid} (${writer.mode} mode)`);
+    return `writer lock held by PID ${writer.pid} (${writer.mode} mode)`;
   }
   if (existing && isProcessAlive(existing.pid)) {
-    return readOnlyFallback(`live daemon PID ${existing.pid} holds the project lock`);
+    return `live daemon PID ${existing.pid} holds the project lock`;
   }
   // This session's own install was upgraded or removed underneath it (#2335):
   // its code no longer loads whole, so as the project's writer it would only
@@ -158,9 +164,32 @@ function makeFallbackEngine(root: string): MCPEngine {
   // for the same reason, which is how it got here.
   if (CodeGraphPackageVersion !== '0.0.0-unknown' &&
       installChangedReason(CodeGraphPackageJsonPath, CodeGraphPackageVersion) !== null) {
-    return readOnlyFallback('this session\'s CodeGraph install was upgraded or removed; restart the session to use the current one');
+    return 'this session\'s CodeGraph install was upgraded or removed; restart the session to use the current one';
   }
-  return new MCPEngine({ writerLockRoot: root, queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX });
+  return null;
+}
+
+/** Whether an in-process fallback made now would write. */
+function fallbackCanWrite(root: string): boolean {
+  try { return readOnlyFallbackReason(root) === null; } catch { return false; }
+}
+
+/** Create an in-process fallback only when it cannot conflict with a live legacy daemon. */
+function makeFallbackEngine(root: string): MCPEngine {
+  const reason = readOnlyFallbackReason(root);
+  if (reason !== null) return readOnlyFallback(root, reason);
+  // The MCP host's own process, which `codegraph index` must not stop: it steps
+  // aside for the rebuild and comes back after it.
+  try {
+    return new MCPEngine({
+      writerLockRoot: root, queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX, rebuildHandover: { root },
+    });
+  } catch (err) {
+    // Another session claimed the slot since it was found free, as happens when
+    // several are asked at the same moment. That one writes; this one reads.
+    if (!(err instanceof WriterLockTakenError)) throw err;
+    return readOnlyFallback(root, readOnlyFallbackReason(root) ?? 'another process has just claimed the writer lock');
+  }
 }
 
 /**
@@ -591,15 +620,19 @@ export class MCPServer {
     // #1740: refuse a second direct writer on an initialized project. Daemon
     // mode multiplexes clients; direct mode is single-writer-per-project.
     const writerRoot = resolveDaemonRoot(this.projectPath);
-    if (writerRoot) {
-      assertNoRebuild(writerRoot);
-      const writer = tryAcquireWriterLock(writerRoot, 'direct');
-      if (writer.kind === 'taken') {
+    // While the project is being indexed the slot is the indexer's: start
+    // without it, and the engine answers with that guidance until the index is
+    // done, then opens the project and takes the slot itself. A second server
+    // started meanwhile stays too, reading until the slot is free: leaving once
+    // the index is done would take its tools from a session under way.
+    if (writerRoot && !isRebuildRunning(writerRoot)) {
+      const writer = await acquireWriterLockForDirect(writerRoot);
+      if (writer.kind === 'taken' && !isRebuildRunning(writerRoot)) {
         const msg = writerLockHeldMessage(writer.existing, writer.pidPath);
         process.stderr.write(`[CodeGraph MCP] ${msg}\n`);
         process.exit(1);
       }
-      this.writerLockRoot = writerRoot;
+      if (writer.kind === 'acquired') this.writerLockRoot = writerRoot;
     }
 
     this.engine = new MCPEngine({
@@ -610,6 +643,11 @@ export class MCPServer {
       // a client that only lists the tools, which is what most sessions in a
       // folder with no index do, never needs one (#3250).
       onWorkBegins: () => this.armLivenessWatchdog(),
+      // This process is the MCP host's own: `codegraph index` cannot stop it as
+      // it stops the shared daemon, so it steps aside for the rebuild (closing
+      // the index, releasing the writer lock if it was taken above) and comes
+      // back after.
+      rebuildHandover: { root: writerRoot },
     });
     const transport = new StdioTransport({ exitOnClose: false, onClose: () => { void this.stop(); } });
     this.session = new MCPSession(transport, this.engine, {
@@ -797,7 +835,7 @@ export class MCPServer {
         if (older === 'stopped') releaseWriterLock(root);
       }
     };
-    await runLocalHandshakeProxy({ getDaemonSocket, makeEngine: () => makeFallbackEngine(root), root });
+    await runLocalHandshakeProxy({ getDaemonSocket, makeEngine: () => makeFallbackEngine(root), canWrite: () => fallbackCanWrite(root), root });
   }
 
   /** Standard SIGINT/SIGTERM handlers that route to our `stop()` (direct mode). */

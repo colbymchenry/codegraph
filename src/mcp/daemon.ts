@@ -51,6 +51,7 @@ import {
   decodeLockInfo,
   encodeLockInfo,
   getDaemonPidPath,
+  getDaemonBindCandidates,
   getDaemonSocketCandidates,
   getDaemonSocketPath,
 } from './daemon-paths';
@@ -358,7 +359,19 @@ export class Daemon {
     // `listen` closure clears a stale socket (left by a SIGKILL'd previous daemon)
     // before each attempt — safe because we hold the lockfile, so no live daemon
     // owns it; without it `listen` would wedge on EADDRINUSE.
-    const candidates = getDaemonSocketCandidates(this.projectRoot);
+    //
+    // The in-project path is left out when other users can write to its folder
+    // (#3417): the prompt hook refuses a socket there, so the daemon binds
+    // where the hook accepts one. A socket an earlier daemon left in the
+    // project is cleared all the same, so nobody connecting tries it first.
+    const candidates = getDaemonBindCandidates(this.projectRoot);
+    const every = getDaemonSocketCandidates(this.projectRoot);
+    if (candidates.length < every.length) {
+      try { fs.unlinkSync(every[0]!); } catch { /* not-exists is fine */ }
+      process.stderr.write(
+        `[CodeGraph daemon] Other users can write to ${path.dirname(every[0]!)}; binding ${candidates[0]!} instead.\n`
+      );
+    }
     const listen = (socketPath: string): Promise<net.Server> =>
       new Promise<net.Server>((resolve, reject) => {
         if (process.platform !== 'win32') {

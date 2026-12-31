@@ -11,11 +11,19 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import type { ReferenceResolver } from '../src/resolution';
+import { matchMethodCall } from '../src/resolution/name-matcher';
 
 let root = '';
 let cg: CodeGraph;
 
 const FILES: Record<string, string> = {
+  'owners.php': `<?php
+class A { public static function Run() {} }
+class B { public static function run() {} }
+class C {}
+function caller() {}
+`,
   // The issue's repro.
   'lib.php': `<?php
 class PriceConverter
@@ -123,6 +131,20 @@ function callees(caller: string): string[] {
 }
 
 describe('PHP method names are matched without regard to case (#3297)', () => {
+  it('stops at a missing owner and resolves each mixed-case call to its own class', () => {
+    const context = (cg as unknown as { resolver: ReferenceResolver }).resolver.getResolutionContext();
+    const nodes = cg.getNodesInFile('owners.php');
+    const id = (qn: string) => nodes.find((n) => n.qualifiedName === qn)!.id;
+    const target = (referenceName: string) => matchMethodCall({
+      fromNodeId: id('caller'), referenceName, referenceKind: 'calls',
+      filePath: 'owners.php', language: 'php', line: 5, column: 20,
+    }, context)?.targetNodeId;
+
+    expect(target('C::RUN')).toBeUndefined();
+    expect(target('A::rUn')).toBe(id('A::Run'));
+    expect(target('B::RuN')).toBe(id('B::run'));
+  });
+
   it("the issue's repro: all four functions call the methods", () => {
     expect(callees('exact_case')).toEqual(['PriceConverter::calcBasePrice', 'PriceConverter::getRate']);
     expect(callees('static_other_case')).toEqual(['PriceConverter::calcBasePrice']);

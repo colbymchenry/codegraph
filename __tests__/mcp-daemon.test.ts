@@ -363,9 +363,9 @@ describe('Shared MCP daemon (issue #411)', () => {
     const firstRepeat = await waitFor(() => findResponse(first.stdout, 3), 10000);
     const secondInitial = await waitFor(() => findResponse(second.stdout, 2), 10000);
 
-    expect(responseText(firstInitial)).toMatch(/index predates the running extraction engine/i);
-    expect(responseText(firstRepeat)).not.toMatch(/index predates/i);
-    expect(responseText(secondInitial)).toMatch(/index predates the running extraction engine/i);
+    expect(responseText(firstInitial)).toMatch(/index is out of date/i);
+    expect(responseText(firstRepeat)).not.toMatch(/index is out of date/i);
+    expect(responseText(secondInitial)).toMatch(/index is out of date/i);
     expect(countListeningLines(realRoot)).toBe(1);
   }, 45000);
 
@@ -398,7 +398,7 @@ describe('Shared MCP daemon (issue #411)', () => {
       params: { name: 'codegraph_search', arguments: { query: 'alpha' } },
     });
     const throughDaemon = await waitFor(() => findResponse(server.stdout, 2), 10000);
-    expect(throughDaemon.result.content[0].text).toMatch(/index predates/i);
+    expect(throughDaemon.result.content[0].text).toMatch(/index is out of date/i);
 
     process.kill(daemonPid, 'SIGTERM');
     expect(await waitProcessExit(daemonPid, 8000)).toBe(true);
@@ -412,7 +412,7 @@ describe('Shared MCP daemon (issue #411)', () => {
       params: { name: 'codegraph_search', arguments: { query: 'alpha' } },
     });
     const afterFailover = await waitFor(() => findResponse(server.stdout, 3), 10000);
-    expect(afterFailover.result.content[0].text).not.toMatch(/index predates/i);
+    expect(afterFailover.result.content[0].text).not.toMatch(/index is out of date/i);
 
     sendMessage(server.child, {
       jsonrpc: '2.0', id: 4, method: 'tools/call',
@@ -422,7 +422,7 @@ describe('Shared MCP daemon (issue #411)', () => {
       },
     });
     const otherProject = await waitFor(() => findResponse(server.stdout, 4), 10000);
-    expect(otherProject.result.content[0].text).toMatch(/index predates/i);
+    expect(otherProject.result.content[0].text).toMatch(/index is out of date/i);
     expect(otherProject.result.content[0].text).toContain('CodeGraph v0.2.0');
   }, 45000);
 
