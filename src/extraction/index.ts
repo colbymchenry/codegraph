@@ -5123,9 +5123,8 @@ export class ExtractionOrchestrator {
    * ignored file, so the git fast path below saw no edit, addition or deletion
    * among them (#3086). The test is sync's own: an included file on disk is a
    * candidate when the index doesn't hold it or holds another size or mtime,
-   * and an indexed file `include` covers is one when it's gone. So status
-   * calls pending exactly what a sync would pick up, and the caller's hash
-   * check decides as for any other candidate.
+   * and an indexed file `include` covers is one when its path no longer holds
+   * a file. The caller checks the current contents and scope of each candidate.
    */
   private includedFileChanges(): string[] {
     const include = loadIncludeMatcher(this.rootDir);
@@ -5146,7 +5145,8 @@ export class ExtractionOrchestrator {
       }
     }
     for (const filePath of this.queries.getAllFilePaths()) {
-      if (!onDisk.has(filePath) && include.ignores(filePath) && !fs.existsSync(path.join(this.rootDir, filePath))) out.push(filePath);
+      if (onDisk.has(filePath) || !include.ignores(filePath)) continue;
+      if (probeSyncFile(path.join(this.rootDir, filePath)) === 'absent') out.push(filePath);
     }
     return out;
   }
