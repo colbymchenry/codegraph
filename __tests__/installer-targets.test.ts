@@ -2484,6 +2484,93 @@ describe('Installer — removing configs that only contain CodeGraph', () => {
   );
 });
 
+describe('Installer — removing CodeGraph-only strict JSON configs', () => {
+  const dirs = useTmpDirs('strict-json-uninstall');
+  const original = '{"mcpServers":{"codegraph":{"command":"codegraph"}}}\n';
+
+  for (const [label, id, location, configPath] of [
+    ['Copilot CLI', 'copilot-cli', 'global', () => path.join(dirs.home(), '.copilot', 'mcp-config.json')],
+    ['Claude legacy local', 'claude', 'local', () => path.join(dirs.cwd(), '.claude.json')],
+  ] as const) {
+    const target = getTarget(id)!;
+    const seed = () => {
+      const file = configPath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, original);
+      return file;
+    };
+
+    it(`${label}: reports the retained config when unlink is denied and still sweeps Cursor`, () => {
+      const file = seed();
+      const cursor = getTarget('cursor')!;
+      const [cursorConfig] = cursor.describePaths(location);
+      cursor.install(location, { autoAllow: false });
+      const unlink = denyUnlink(file);
+      try {
+        const reports = uninstallTargets([target, cursor], location);
+
+        expect(unlink).toHaveBeenCalledWith(file);
+        expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+        expect(reports[0]).toMatchObject({ removedPaths: [], notes: [expect.stringContaining(file)] });
+        expect(reports[0]!.notes[0]).toContain('permissions');
+        expect(reports[1]).toMatchObject({ status: 'removed', removedPaths: [cursorConfig], notes: [] });
+        expect(cursor.detect(location).alreadyConfigured).toBe(false);
+        expect(uninstallSummary(reports, location, false)).toBe(
+          `Removed CodeGraph from 1 agent: Cursor. Restart it to apply. CodeGraph is still in the config of ${target.displayName}, see above.`,
+        );
+      } finally {
+        unlink.mockRestore();
+      }
+    });
+
+    it(`${label}: treats an already deleted config as absent`, () => {
+      const file = seed();
+      const unlink = removeBeforeUnlink(file);
+      try {
+        const result = target.uninstall(location);
+
+        expect(unlink).toHaveBeenCalledWith(file);
+        expect(fs.existsSync(file)).toBe(false);
+        const configResult = result.files.find(({ path }) => path === file);
+        expect(configResult?.action).toBe(id === 'copilot-cli' ? 'not-found' : undefined);
+      } finally {
+        unlink.mockRestore();
+      }
+    });
+
+    it(`${label}: reports successful deletion`, () => {
+      const file = seed();
+
+      const reports = uninstallTargets([target], location);
+
+      expect(fs.existsSync(file)).toBe(false);
+      expect(reports[0]).toMatchObject({ status: 'removed', removedPaths: [file], notes: [] });
+    });
+  }
+
+  it('Claude keeps successful edits to the active config when legacy deletion is denied', () => {
+    const claude = getTarget('claude')!;
+    const legacy = path.join(dirs.cwd(), '.claude.json');
+    const active = path.join(dirs.cwd(), '.mcp.json');
+    fs.writeFileSync(legacy, original);
+    fs.writeFileSync(active, '{"mcpServers":{"codegraph":{"command":"codegraph"},"other":{"command":"other"}},"setting":true}\n');
+    const unlink = denyUnlink(legacy);
+    try {
+      const reports = uninstallTargets([claude], 'local');
+
+      expect(fs.readFileSync(legacy, 'utf-8')).toBe(original);
+      expect(JSON.parse(fs.readFileSync(active, 'utf-8'))).toEqual({ mcpServers: { other: { command: 'other' } }, setting: true });
+      expect(reports[0]).toMatchObject({
+        status: 'removed', removedPaths: [active], notes: [expect.stringContaining(legacy)],
+      });
+      expect(uninstallSummary(reports, 'local', false))
+        .toBe(`CodeGraph is still in the config of ${claude.displayName}, see above.`);
+    } finally {
+      unlink.mockRestore();
+    }
+  });
+});
+
 describe('Installer — uninstallTargets sweep (codegraph uninstall)', () => {
   let tmpHome: string;
   let tmpCwd: string;
