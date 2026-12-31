@@ -2241,6 +2241,15 @@ export function scanDirectory(
   onProgress?: (current: number, file: string) => void,
   isSource = isSourceFile,
 ): string[] {
+  return scanDirectoryWithAccess(rootDir, onProgress, isSource);
+}
+
+function scanDirectoryWithAccess(
+  rootDir: string,
+  onProgress?: (current: number, file: string) => void,
+  isSource = isSourceFile,
+  denials?: ScanAccessDenials,
+): string[] {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
@@ -2260,7 +2269,7 @@ export function scanDirectory(
   }
 
   // Fallback: walk filesystem for non-git projects
-  return scanDirectoryWalk(rootDir, onProgress, undefined, isSource);
+  return scanDirectoryWalk(rootDir, onProgress, undefined, isSource, denials);
 }
 
 /**
@@ -5226,15 +5235,24 @@ export class ExtractionOrchestrator {
         trackedMap.get(filePath)?.language === 'liquid' &&
         probeSyncFile(path.join(this.rootDir, filePath)) !== 'absent';
     };
-    const currentFiles = new Set(scanDirectory(this.rootDir, undefined, isSource));
+    const scanDenials = new ScanAccessDenials(new Set());
+    const currentFiles = new Set(scanDirectoryWithAccess(this.rootDir, undefined, isSource, scanDenials));
 
     const added: string[] = [];
     const modified: string[] = [];
     const removed: string[] = [];
 
-    // Find removed files
+    // As in sync, check an omitted indexed path directly only if a scan denial
+    // covers it. Current ignore and exclude rules still decide eligibility.
+    let overrides: Record<string, Language> | undefined;
+    const checkOmittedSource = (filePath: string): boolean => {
+      const fullPath = lexicalPathWithinRoot(this.rootDir, filePath);
+      return !!fullPath
+        && isSource(filePath, overrides ??= loadExtensionOverrides(this.rootDir))
+        && probeSyncFile(fullPath) !== 'absent';
+    };
     for (const tracked of trackedFiles) {
-      if (!currentFiles.has(tracked.path)) {
+      if (!currentFiles.has(tracked.path) && !scanDenials.retains(tracked.path, checkOmittedSource)) {
         removed.push(tracked.path);
       }
     }
