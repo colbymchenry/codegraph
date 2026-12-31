@@ -1,6 +1,6 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, initSignature, sliceUnits } from '../tree-sitter-helpers';
-import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
+import { emitFileImport, getNodeText, initSignature } from '../tree-sitter-helpers';
+import type { LanguageExtractor } from '../tree-sitter-types';
 
 function unwrapVariableExpression(node: SyntaxNode): SyntaxNode {
   if (node.type !== 'variable_expression') return node;
@@ -149,26 +149,6 @@ function getFirstApplyArgument(node: SyntaxNode): SyntaxNode | null {
     break;
   }
   return inner.childForFieldName('argument') || inner.namedChild(1);
-}
-
-/** Import node + unresolved `imports` ref for a static project path. */
-function emitFileImport(ctx: ExtractorContext, importPath: string, anchorNode: SyntaxNode, source: string): void {
-  const impNode = ctx.createNode('import', importPath, anchorNode, {
-    signature: sliceUnits(getNodeText(anchorNode, source).trim(), 100),
-  });
-
-  if (impNode && ctx.nodeStack.length > 0) {
-    const fromNodeId = ctx.nodeStack[ctx.nodeStack.length - 1];
-    if (fromNodeId) {
-      ctx.addUnresolvedReference({
-        fromNodeId,
-        referenceName: importPath,
-        referenceKind: 'imports',
-        line: anchorNode.startPosition.row + 1,
-        column: anchorNode.startPosition.column,
-      });
-    }
-  }
 }
 
 export const nixExtractor: LanguageExtractor = {

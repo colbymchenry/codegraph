@@ -12,6 +12,7 @@ export { aliasMayName } from './resolution/const-alias-synthesizer';
 export { ESM_IMPORT_LANGUAGES } from './resolution/import-resolver';
 export {
   createImportReader,
+  reopenBashCallsThroughSources,
   reopenNameMatchedImports,
   reopenReferencesThroughAddedFiles,
   reopenReferencesThroughBarrels,

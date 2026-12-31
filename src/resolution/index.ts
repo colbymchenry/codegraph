@@ -52,6 +52,7 @@ import { isShopifyThemeMarkerFile } from '../extraction/grammars';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
+import { clearBashCallMemos, matchBashRef } from './bash-calls';
 import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
@@ -932,6 +933,7 @@ export class ReferenceResolver {
       clearImportResolverMemos(this.context);
       clearNameMatcherMemos(this.context);
       clearRubyConstantPathMemos(this.context);
+      clearBashCallMemos(this.context);
       clearCppMacroVisibility(this.context);
       clearSwiftTypeVisibility(this.context);
       clearDartLibraryMemos(this.context);
@@ -2305,6 +2307,11 @@ export class ReferenceResolver {
     if ((ref.language === 'cpp' || ref.language === 'c') && existenceName.startsWith('::')) {
       existenceName = existenceName.slice(2);
     }
+    // A Bash `source` path is that exact file, and a command word is a function
+    // of its own script or a script it sources — never a guess elsewhere.
+    const bash = matchBashRef(ref, this.context);
+    if (bash !== undefined) return bash;
+
     const tPre = this.profileStages ? process.hrtime.bigint() : 0n;
     const preFilterPass =
       isNixPathImportRef(ref) ||
@@ -2532,11 +2539,11 @@ export class ReferenceResolver {
         if (!target || target.filePath !== ref.filePath) {
           nameResult = null;
         }
-      } else if (target && target.language === 'nix') {
+      } else if (target && (target.language === 'nix' || target.language === 'bash')) {
         // The reverse direction is just as impossible: no other language can
-        // symbolically call into a .nix binding (interop is eval/CLI, never a
-        // linkable symbol) — without this, a Python script's `split()` lands
-        // on some module's `split = ...` binding as a low-confidence match.
+        // symbolically call into a .nix binding or a shell function (interop is
+        // eval/CLI, never a linkable symbol) — without this, a Python script's
+        // `split()` or `build_all()` lands on a namesake binding or function.
         nameResult = null;
       }
     }

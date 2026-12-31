@@ -341,6 +341,26 @@ export function reopenNameMatchedImports(
   return reopened + reopenEdgeList(queries, queries.getResolutionEdgesInto(members).filter((e) => bindings.has(e.sourceFilePath) && stays(e)));
 }
 
+/**
+ * A Bash call means a function of its script or of one the script sources,
+ * transitively (see ./bash-calls), so a `source` line added or removed moves
+ * the calls of every script upstream of it, none of which changed. Re-open, for
+ * the sync's sweep, the calls (resolved or failed) of `changed` and of every
+ * script that sources one of them. Call after the failed-ref retry, so an added
+ * script's importers reach it through the import edges it made. Returns the
+ * number of references re-opened.
+ */
+export function reopenBashCallsThroughSources(queries: QueryBuilder, changed: readonly string[]): number {
+  const scripts = new Set(changed);
+  // A Set's iteration reaches what is added while it runs.
+  for (const file of scripts) {
+    for (const i of queries.getImportsInto(`file:${file}`, file)) if (i.language === 'bash') scripts.add(i.filePath);
+  }
+  const files = [...scripts];
+  return reopenEdgeList(queries, queries.getCallEdgesFromFiles(files)) +
+    queries.reopenFailedReferences(queries.getFailedCallReferenceIds(files));
+}
+
 /** The languages a barrel a lazy route reads through is written in: the ES-module family. */
 const BARREL_LANGUAGES = new Set<Language>(['typescript', 'tsx', 'javascript', 'jsx']);
 

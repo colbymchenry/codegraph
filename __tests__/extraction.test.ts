@@ -10,6 +10,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { execFileSync } from 'child_process';
 import { CodeGraph } from '../src';
+import { ToolHandler } from '../src/mcp/tools';
 import { extractFromSource, scanDirectory, scanDirectoryAsync, buildDefaultIgnore, discoverEmbeddedRepoRoots, buildScopeIgnore, type ScanSkipStats } from '../src/extraction';
 import { detectLanguage, isLanguageSupported, getSupportedLanguages, initGrammars, loadAllGrammars, isSourceFile, shopifyThemeRoot } from '../src/extraction/grammars';
 import { stripCppTemplateArgs, blankCppExportMacros, blankCppInlineMacros, blankMetalAttributes, blankCudaConstructs, blankCppAnnotationMacroCalls, blankCppApiPrefixMacros, blankCppInlineAnnotationMacros, blankCLeadingAttrMacros, recoverMangledCppName } from '../src/extraction/languages/c-cpp';
@@ -222,6 +223,13 @@ describe('Language Detection', () => {
     expect(isSourceFile('default.nix')).toBe(true);
   });
 
+  it('should detect Bash files', () => {
+    expect(detectLanguage('deploy.sh')).toBe('bash');
+    expect(detectLanguage('scripts/helpers.bash')).toBe('bash');
+    expect(isSourceFile('deploy.sh')).toBe(true);
+    expect(isSourceFile('scripts/helpers.bash')).toBe(true);
+  });
+
   it('should detect a .h whose only C++ signal is an export-macro class as cpp', () => {
     // Lean Unreal-Engine style header: the class is annotated with an export
     // macro and carries no explicit `public:`/`virtual`/`namespace`/`template`,
@@ -324,6 +332,7 @@ describe('Language Support', () => {
     expect(languages).toContain('dart');
     expect(languages).toContain('solidity');
     expect(languages).toContain('nix');
+    expect(languages).toContain('bash');
   });
 });
 
@@ -463,6 +472,701 @@ in
     expect(node('package')?.isExported).toBe(true);
     expect(node('privateNested')?.isExported).toBe(false);
     expect(node('licenses')?.isExported).toBe(true);
+  });
+});
+
+describe('Bash Extraction', () => {
+  let dir: string;
+  let cg: CodeGraph | undefined;
+
+  beforeEach(() => {
+    dir = createTempDir();
+  });
+
+  afterEach(() => {
+    cg?.destroy();
+    cg = undefined;
+    cleanupTempDir(dir);
+  });
+
+  it('should extract nested Bash functions with containment', async () => {
+    fs.writeFileSync(path.join(dir, 'nested.sh'), [
+      'outer() {',
+      '  inner() {',
+      '    echo "inner"',
+      '  }',
+      '  function deep_helper {',
+      '    echo "deep"',
+      '  }',
+      '  inner',
+      '}',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const nodes = cg.getNodesInFile('nested.sh');
+    const fns = nodes.filter((n) => n.kind === 'function');
+    const outer = fns.find((n) => n.name === 'outer')!;
+    const inner = fns.find((n) => n.name === 'inner');
+    const deep = fns.find((n) => n.name === 'deep_helper');
+
+    expect(inner).toBeDefined();
+    expect(deep).toBeDefined();
+    expect(cg.getOutgoingEdges(outer.id).some((e) => e.kind === 'contains' && e.target === inner!.id)).toBe(true);
+    expect(cg.getOutgoingEdges(outer.id).some((e) => e.kind === 'contains' && e.target === deep!.id)).toBe(true);
+    expect(cg.getCallees(outer.id).map((c) => c.node.name)).toContain('inner');
+  });
+
+  it('should index the valid prefix of a broken Bash script and still index other files', async () => {
+    fs.writeFileSync(path.join(dir, 'broken.sh'), [
+      'good_func() {',
+      '  echo "still extracted"',
+      '}',
+      'if [ "$x" = ; then',
+      '  for do done ;; ((((',
+      'bad_func() { echo nope',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'valid.sh'), 'valid_func() {\n  echo "ok"\n}\n');
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+
+    const brokenFns = cg.getNodesInFile('broken.sh').filter((n) => n.kind === 'function').map((n) => n.name);
+    expect(brokenFns).toContain('good_func');
+    const validFns = cg.getNodesInFile('valid.sh').filter((n) => n.kind === 'function').map((n) => n.name);
+    expect(validFns).toEqual(['valid_func']);
+    expect(cg.getNodesByKind('file').map((n) => n.filePath).sort()).toEqual(['broken.sh', 'valid.sh']);
+  });
+
+  it('should index a Bash script with case statements without a parse error', async () => {
+    fs.writeFileSync(path.join(dir, 'case.sh'), [
+      'pick() {',
+      '  case "$1" in',
+      '    a) echo a ;;',
+      '    *) echo other ;;',
+      '  esac',
+      '}',
+      'pick a',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+
+    const fns = cg.getNodesInFile('case.sh').filter((n) => n.kind === 'function');
+    expect(fns.map((n) => n.name)).toEqual(['pick']);
+  });
+
+  it('should index functions, calls and sources inside and after a case statement', async () => {
+    fs.writeFileSync(path.join(dir, 'lib.sh'), 'lib_fn() { :; }\n');
+    fs.writeFileSync(
+      path.join(dir, 'main.sh'),
+      [
+        'one() { :; }',
+        'two() { :; }',
+        'pick() {',
+        '  case "$1" in',
+        '    a|b) one ;;',
+        '    *) source ./lib.sh; X=1 two "$1" ;;',
+        '  esac',
+        '  lib_fn',
+        '}',
+        'case "$2" in',
+        '  x) inner() { one; } ;;',
+        'esac',
+        'after() { two; }',
+      ].join('\n')
+    );
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const nodes = cg.getNodesInFile('main.sh');
+    const callees = (name: string) =>
+      cg
+        .getCallees(nodes.find((n) => n.name === name)!.id)
+        .filter((c) => c.node.kind === 'function')
+        .map((c) => c.node.name)
+        .sort();
+
+    expect(callees('pick')).toEqual(['lib_fn', 'one', 'two']);
+    expect(callees('inner')).toEqual(['one']);
+    expect(callees('after')).toEqual(['two']);
+    expect(nodes.filter((n) => n.kind === 'import').map((n) => n.name)).toEqual(['./lib.sh']);
+    expect(nodes.filter((n) => n.kind === 'variable')).toEqual([]);
+  });
+
+  it('should extract all three Bash function declaration forms', () => {
+    const code = `
+deploy_service() {
+  echo "deploying $1"
+}
+
+function build_image {
+  echo "building"
+}
+
+function deploy_all() {
+  echo "deploying all"
+}
+`;
+
+    const result = extractFromSource('deploy.sh', code);
+    const functions = result.nodes.filter((n) => n.kind === 'function');
+
+    expect(functions.map((n) => n.name)).toEqual(['deploy_service', 'build_image', 'deploy_all']);
+    expect(functions.every((n) => n.language === 'bash')).toBe(true);
+  });
+
+  it('should index .sh and .bash files with default config and expose their functions', async () => {
+    fs.writeFileSync(path.join(dir, 'deploy.sh'), 'deploy_service() {\n  echo "deploy"\n}\n');
+    fs.writeFileSync(path.join(dir, 'helpers.bash'), 'function build_image {\n  echo "build"\n}\n');
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+
+    const shFunctions = cg.getNodesInFile('deploy.sh').filter((n) => n.kind === 'function');
+    const bashFunctions = cg.getNodesInFile('helpers.bash').filter((n) => n.kind === 'function');
+
+    expect(shFunctions.map((n) => n.name)).toEqual(['deploy_service']);
+    expect(shFunctions[0]?.language).toBe('bash');
+    expect(bashFunctions.map((n) => n.name)).toEqual(['build_image']);
+    expect(bashFunctions[0]?.language).toBe('bash');
+  });
+
+  it('should emit static Bash source/dot imports and ignore dynamic paths', () => {
+    const code = `
+source ./lib.sh
+. ./common.sh
+source "../shared/base.sh"
+. './scripts/helpers.bash'
+source "$VAR/lib.sh"
+source $VAR/lib.sh
+source "\${DIR}/lib.sh"
+source "$(pwd)/lib.sh"
+source ./lib-\${SUFFIX}.sh
+source lib.sh
+. /absolute/path.sh
+source ~/x.sh
+source ./*.sh
+source ./a\\ b.sh
+source "a\\$b.sh"
+source \`pwd\`/lib.sh
+source "./my lib.sh"
+`;
+
+    const result = extractFromSource('scripts/deploy.sh', code);
+    const imports = result.nodes.filter((n) => n.kind === 'import').map((n) => n.name);
+    const importRefs = result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'imports')
+      .map((r) => r.referenceName);
+
+    const expected = ['./lib.sh', './common.sh', '../shared/base.sh', './scripts/helpers.bash', 'lib.sh', './my lib.sh'];
+    expect(imports).toEqual(expected);
+    expect(importRefs).toEqual(expected);
+  });
+
+  it('should resolve static Bash source and dot imports to indexed file nodes', async () => {
+    fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'lib', 'common.sh'), 'common_fn() { echo common; }\n');
+    fs.writeFileSync(path.join(dir, 'scripts', 'helpers.bash'), 'helper_fn() { echo helper; }\n');
+    fs.writeFileSync(path.join(dir, 'scripts', 'extra.sh'), 'extra_fn() { echo extra; }\n');
+    fs.writeFileSync(path.join(dir, 'deploy.sh'), 'source ./lib/common.sh\n. ./scripts/helpers.bash\n');
+    fs.writeFileSync(
+      path.join(dir, 'scripts', 'deploy.sh'),
+      'source ../lib/common.sh\n. ./helpers.bash\nsource ./extra\n'
+    );
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const importedFilePaths = (fromFile: string): string[] => {
+      const fileNodes = cg!.getNodesByKind('file');
+      const source = fileNodes.find((n) => n.filePath === fromFile);
+      expect(source, `${fromFile} file node`).toBeDefined();
+      return cg!
+        .getOutgoingEdges(source!.id)
+        .filter((edge) => edge.kind === 'imports')
+        .map((edge) => fileNodes.find((n) => n.id === edge.target)?.filePath)
+        .filter((filePath): filePath is string => Boolean(filePath))
+        .sort();
+    };
+
+    expect(importedFilePaths('deploy.sh')).toEqual(['lib/common.sh', 'scripts/helpers.bash']);
+    // `source ./extra` names no file: extra.sh is not guessed.
+    expect(importedFilePaths('scripts/deploy.sh')).toEqual(['lib/common.sh', 'scripts/helpers.bash']);
+  });
+
+  it('should not resolve dynamic, missing or out-of-project Bash sources', async () => {
+    const outsideDir = createTempDir();
+    try {
+      fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'lib', 'real.sh'), 'real_fn() { echo real; }\n');
+      fs.writeFileSync(path.join(outsideDir, 'outside.sh'), 'outside_fn() { echo outside; }\n');
+      const outsideName = path.basename(outsideDir);
+      fs.writeFileSync(
+        path.join(dir, 'deploy.sh'),
+        [
+          'source "$VAR/lib.sh"',
+          'source $VAR/lib.sh',
+          'source "./lib/${NAME}.sh"',
+          'source ./lib/missing.sh',
+          `source ../${outsideName}/outside.sh`,
+          '. /absolute/path.sh',
+        ].join('\n')
+      );
+
+      cg = CodeGraph.initSync(dir);
+      await cg.indexAll();
+      cg.resolveReferences();
+
+      const fileNodes = cg.getNodesByKind('file');
+      const source = fileNodes.find((n) => n.filePath === 'deploy.sh');
+      expect(source, 'deploy.sh file node').toBeDefined();
+      const importEdges = cg
+        .getOutgoingEdges(source!.id)
+        .filter((edge) => edge.kind === 'imports');
+
+      expect(importEdges).toEqual([]);
+    } finally {
+      cleanupTempDir(outsideDir);
+    }
+  });
+
+  it('should extract top-level assignments as variables', async () => {
+    fs.writeFileSync(path.join(dir, 'vars.sh'), [
+      'PROJECT_ROOT=/opt/app',
+      'LOG_LEVEL=${LOG_LEVEL:-info}',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+
+    const variables = cg.getNodesInFile('vars.sh').filter((n) => n.kind === 'variable');
+    expect(variables.map((n) => n.name)).toEqual(['PROJECT_ROOT', 'LOG_LEVEL']);
+    expect(variables.every((n) => n.language === 'bash')).toBe(true);
+    expect(variables.every((n) => !n.isExported)).toBe(true);
+  });
+
+  it('should extract readonly declarations as constants', async () => {
+    fs.writeFileSync(path.join(dir, 'constants.sh'), 'readonly MAX_RETRIES=3\n');
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+
+    const constants = cg.getNodesInFile('constants.sh').filter((n) => n.kind === 'constant');
+    expect(constants.map((n) => n.name)).toEqual(['MAX_RETRIES']);
+    expect(constants[0]?.isExported).toBe(false);
+  });
+
+  it('should extract declare -r declarations as constants', async () => {
+    fs.writeFileSync(path.join(dir, 'cached.sh'), 'declare -r CACHE_DIR="/var/cache/deploy"\n');
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+
+    const constants = cg.getNodesInFile('cached.sh').filter((n) => n.kind === 'constant');
+    expect(constants.map((n) => n.name)).toEqual(['CACHE_DIR']);
+    expect(constants[0]?.isExported).toBe(false);
+  });
+
+  it('should mark exported assignments as exported', async () => {
+    fs.writeFileSync(path.join(dir, 'exports.sh'), [
+      'export BASE_IMAGE="alpine:3.20"',
+      'export PLAIN=value',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+
+    const nodes = cg.getNodesInFile('exports.sh').filter((n) => n.kind === 'variable' || n.kind === 'constant');
+    expect(nodes.map((n) => n.name)).toEqual(['BASE_IMAGE', 'PLAIN']);
+    expect(nodes.every((n) => n.isExported === true)).toBe(true);
+  });
+
+  it('should not extract local assignments inside functions', async () => {
+    fs.writeFileSync(path.join(dir, 'locals.sh'), [
+      'setup() {',
+      '  local tmp=/tmp/work',
+      '  counter=1',
+      '}',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+
+    const globals = cg.getNodesInFile('locals.sh').filter((n) => n.kind === 'variable' || n.kind === 'constant');
+    expect(globals).toEqual([]);
+    expect(cg.getNodesInFile('locals.sh').filter((n) => n.kind === 'function').map((n) => n.name)).toEqual(['setup']);
+  });
+
+  it('should produce a calls edge for a same-file Bash function call', async () => {
+    fs.writeFileSync(path.join(dir, 'deploy.sh'), [
+      'deploy_service() {',
+      '  run_health_check "$1"',
+      '}',
+      'run_health_check() {',
+      '  echo "checking $1"',
+      '}',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const fns = cg.getNodesInFile('deploy.sh').filter((n) => n.kind === 'function');
+    const deploy = fns.find((n) => n.name === 'deploy_service')!;
+    const health = fns.find((n) => n.name === 'run_health_check')!;
+
+    expect(cg.getCallees(deploy.id).map((c) => c.node.name)).toEqual(['run_health_check']);
+    expect(cg.getCallers(health.id).map((c) => c.node.name)).toEqual(['deploy_service']);
+    expect(cg.getOutgoingEdges(deploy.id).some((e) => e.kind === 'calls' && e.target === health.id)).toBe(true);
+  });
+
+  it('should link a Bash call to a function defined in a sourced script', async () => {
+    fs.writeFileSync(path.join(dir, 'lib.sh'), [
+      'say_hello() {',
+      '  echo "hello $1"',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'deploy.sh'), [
+      'source ./lib.sh',
+      'deploy_service() {',
+      '  say_hello "world"',
+      '}',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const deploy = cg.getNodesInFile('deploy.sh').find((n) => n.name === 'deploy_service')!;
+    const libFn = cg.getNodesInFile('lib.sh').find((n) => n.name === 'say_hello')!;
+
+    const callees = cg.getCallees(deploy.id);
+    expect(callees.map((c) => c.node.name)).toEqual(['say_hello']);
+    expect(callees[0]!.node.filePath).toBe('lib.sh');
+    expect(cg.getCallers(libFn.id).map((c) => c.node.name)).toEqual(['deploy_service']);
+    expect([...cg.getImpactRadius(libFn.id).nodes.values()].map((n) => n.name)).toContain('deploy_service');
+  });
+
+  it('should resolve a Bash call to the sourced definition when two scripts define the name', async () => {
+    fs.writeFileSync(path.join(dir, 'lib_a.sh'), 'deploy() { echo "a"; }\n');
+    fs.writeFileSync(path.join(dir, 'lib_b.sh'), 'deploy() { echo "b"; }\n');
+    fs.writeFileSync(path.join(dir, 'main.sh'), [
+      'source ./lib_a.sh',
+      'run() {',
+      '  deploy',
+      '}',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const run = cg.getNodesInFile('main.sh').find((n) => n.name === 'run')!;
+    const sourced = cg.getNodesInFile('lib_a.sh').find((n) => n.name === 'deploy')!;
+    const other = cg.getNodesInFile('lib_b.sh').find((n) => n.name === 'deploy')!;
+
+    const callees = cg.getCallees(run.id);
+    expect(callees.map((c) => c.node.filePath)).toEqual(['lib_a.sh']);
+    expect(callees[0]!.node.id).toBe(sourced.id);
+    expect(cg.getCallers(sourced.id).map((c) => c.node.name)).toEqual(['run']);
+    expect(cg.getCallers(other.id)).toEqual([]);
+  });
+
+  it('should not produce calls edges for external Bash commands', async () => {
+    fs.writeFileSync(path.join(dir, 'deploy.sh'), [
+      'deploy_service() {',
+      '  ls -la',
+      '  grep password /etc/passwd',
+      '  git status',
+      '  not_a_project_command "x"',
+      '  "$DYNAMIC_CMD" arg',
+      '}',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const deploy = cg.getNodesInFile('deploy.sh').find((n) => n.name === 'deploy_service')!;
+    expect(cg.getOutgoingEdges(deploy.id).filter((e) => e.kind === 'calls')).toEqual([]);
+  });
+
+  it('should not link Bash calls and other languages by name', async () => {
+    fs.writeFileSync(path.join(dir, 'deploy.sh'), [
+      'build_all() {',
+      '  py_helper',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'app.py'), [
+      'def py_helper():',
+      '    return 1',
+      'def main():',
+      '    build_all()',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const buildAll = cg.getNodesInFile('deploy.sh').find((n) => n.name === 'build_all')!;
+    const main = cg.getNodesInFile('app.py').find((n) => n.name === 'main')!;
+
+    expect(cg.getCallees(main.id)).toEqual([]);
+    expect(cg.getCallers(buildAll.id)).toEqual([]);
+    expect(cg.getOutgoingEdges(buildAll.id).filter((e) => e.kind === 'calls')).toEqual([]);
+  });
+
+  it('should resolve Bash calls through transitive source chains', async () => {
+    fs.writeFileSync(path.join(dir, 'c.sh'), 'leaf() { echo leaf; }\n');
+    fs.writeFileSync(path.join(dir, 'b.sh'), [
+      'source ./c.sh',
+      'middle() {',
+      '  leaf',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'a.sh'), [
+      'source ./b.sh',
+      'entry() {',
+      '  middle',
+      '  leaf',
+      '}',
+    ].join('\n'));
+
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+
+    const entry = cg.getNodesInFile('a.sh').find((n) => n.name === 'entry')!;
+    const middle = cg.getNodesInFile('b.sh').find((n) => n.name === 'middle')!;
+
+    expect(cg.getCallees(entry.id).map((c) => `${c.node.filePath}:${c.node.name}`).sort()).toEqual([
+      'b.sh:middle',
+      'c.sh:leaf',
+    ]);
+    expect(cg.getCallees(middle.id).map((c) => `${c.node.filePath}:${c.node.name}`)).toEqual(['c.sh:leaf']);
+  });
+
+  async function indexScripts(files: Record<string, string[]>): Promise<CodeGraph> {
+    for (const [file, lines] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), lines.join('\n'));
+    }
+    cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    cg.resolveReferences();
+    return cg;
+  }
+
+  const calleesOf = (graph: CodeGraph, file: string, name: string): string[] => {
+    const node = graph.getNodesInFile(file).find((n) => n.name === name || (n.kind === 'file' && name === file))!;
+    return graph
+      .getCallees(node.id)
+      .filter((c) => c.node.kind === 'function')
+      .map((c) => `${c.node.filePath}:${c.node.name}:${c.node.startLine}`)
+      .sort();
+  };
+
+  const valuesIn = (code: string) =>
+    extractFromSource('v.sh', code)
+      .nodes.filter((n) => n.kind === 'variable' || n.kind === 'constant')
+      .map((n) => `${n.kind} ${n.name}${n.isExported ? ' exported' : ''}`);
+
+  it("should prefer the script's own, last definition of a redefined Bash function", async () => {
+    const graph = await indexScripts({
+      'lib.sh': ['log() { :; }', 'log() { :; }', 'warn() { :; }'],
+      'other.sh': ['warn() { :; }', 'only() { :; }'],
+      'twice.sh': ['only_twice() { :; }', 'only_twice() { :; }'],
+      'main.sh': [
+        'source ./lib.sh',
+        'source ./other.sh',
+        'source ./twice.sh',
+        'if true; then',
+        '  pick() { :; }',
+        'else',
+        '  pick() { :; }',
+        'fi',
+        'only() { :; }',
+        'run() { pick; only; log; warn; only_twice; }',
+      ],
+    });
+
+    // `warn` is in two sourced scripts, so it stays unlinked.
+    expect(calleesOf(graph, 'main.sh', 'run')).toEqual([
+      'lib.sh:log:2',
+      'main.sh:only:9',
+      'main.sh:pick:7',
+      'twice.sh:only_twice:2',
+    ]);
+  });
+
+  it('should not emit variables for command environment prefixes or array elements', () => {
+    expect(valuesIn('LC_ALL=C sort file\nX=1 \\\n  env\nFOO=bar\nM[key]=v\nARR+=(x)\n')).toEqual([
+      'variable FOO',
+      'variable ARR',
+    ]);
+    // With no command of their own, even where the grammar reads one from the next line.
+    expect(valuesIn('A=1 B=2\n')).toEqual(['variable A', 'variable B']);
+    expect(valuesIn('A=1 B=2\nmain\n')).toEqual(['variable A', 'variable B']);
+  });
+
+  it('should not link a sourced path by guessing an extension or another file', async () => {
+    const graph = await indexScripts({
+      'extra.sh': ['extra_fn() { :; }'],
+      'sub/lib.sh': ['far() { :; }'],
+      'main.sh': ['source ./extra', 'source lib.sh', 'run() { extra_fn; far; }'],
+    });
+
+    const main = graph.getNodesByKind('file').find((n) => n.filePath === 'main.sh')!;
+    expect(graph.getOutgoingEdges(main.id).filter((e) => e.kind === 'imports')).toEqual([]);
+    expect(calleesOf(graph, 'main.sh', 'run')).toEqual([]);
+  });
+
+  it('should link relative Bash sources written without ./ or with spaces', async () => {
+    const graph = await indexScripts({
+      'scripts/lib/common.sh': ['common_fn() { :; }'],
+      'scripts/lib.sh': ['lib_fn() { :; }'],
+      'scripts/my lib.sh': ['spaced_fn() { :; }'],
+      'scripts/main.sh': [
+        'source lib/common.sh',
+        '. lib.sh',
+        'source "./my lib.sh"',
+        'run() { common_fn; lib_fn; spaced_fn; }',
+      ],
+    });
+
+    expect(calleesOf(graph, 'scripts/main.sh', 'run')).toEqual([
+      'scripts/lib.sh:lib_fn:1',
+      'scripts/lib/common.sh:common_fn:1',
+      'scripts/my lib.sh:spaced_fn:1',
+    ]);
+  });
+
+  it('should not take the shebang as a Bash function docstring', () => {
+    const docOf = (code: string) =>
+      extractFromSource('s.sh', code).nodes.find((n) => n.kind === 'function')!.docstring;
+
+    expect(docOf('#!/usr/bin/env bash\nf() { :; }\n')).toBeUndefined();
+    expect(docOf('#!/bin/bash\n# Deploys.\nf() { :; }\n')).toBe('Deploys.');
+    expect(docOf('#!/bin/bash\n\n# Deploys.\nf() { :; }\n')).toBe('Deploys.');
+  });
+
+  it('should read typeset, declare flags and bare export/readonly names', () => {
+    expect(
+      valuesIn(
+        [
+          'typeset -r A=1',
+          'typeset -x B=1',
+          'declare -rx C=1',
+          'declare -r -x D=1',
+          'readonly E=1',
+          'export -n F=1',
+          'G=1',
+          'export G',
+          'H=1',
+          'readonly H',
+          'I=1',
+          'export -f I',
+        ].join('\n')
+      )
+    ).toEqual([
+      'constant A',
+      'variable B exported',
+      'constant C exported',
+      'constant D exported',
+      'constant E',
+      'variable F',
+      'variable G exported',
+      'constant H',
+      'variable I',
+    ]);
+  });
+
+  it('should apply a bare export/readonly to assignments that come after it', () => {
+    expect(valuesIn(['export A', 'A=1', 'readonly B', 'B=1', 'f() { :; }', 'declare -x C', 'C=1'].join('\n'))).toEqual([
+      'variable A exported',
+      'constant B',
+      'variable C exported',
+    ]);
+  });
+
+  it('should see calls in a function\'s trailing redirect', async () => {
+    const graph = await indexScripts({
+      'redir.sh': ['from_main() { echo log; }', 'redir() { :; } > "$(from_main)"'],
+    });
+    expect(calleesOf(graph, 'redir.sh', 'redir')).toEqual(['redir.sh:from_main:1']);
+  });
+
+  const writeScript = (file: string, lines: string[]) => fs.writeFileSync(path.join(dir, file), lines.join('\n') + '\n');
+  const chain = (bSources: boolean): Record<string, string[]> => ({
+    'a.sh': ['source ./b.sh', 'entry() { leaf; }'],
+    'b.sh': bSources ? ['source ./c.sh', 'mid() { :; }'] : ['mid() { :; }'],
+    'c.sh': ['leaf() { :; }'],
+  });
+
+  it('should link a transitive Bash call after a sync adds a source line mid-chain', async () => {
+    const graph = await indexScripts(chain(false));
+    expect(calleesOf(graph, 'a.sh', 'entry')).toEqual([]);
+    writeScript('b.sh', chain(true)['b.sh']!);
+    await graph.sync();
+    expect(calleesOf(graph, 'a.sh', 'entry')).toEqual(['c.sh:leaf:1']);
+  });
+
+  it('should drop a transitive Bash call after a sync removes a source line mid-chain', async () => {
+    const graph = await indexScripts(chain(true));
+    expect(calleesOf(graph, 'a.sh', 'entry')).toEqual(['c.sh:leaf:1']);
+    writeScript('b.sh', chain(false)['b.sh']!);
+    await graph.sync();
+    expect(calleesOf(graph, 'a.sh', 'entry')).toEqual([]);
+  });
+
+  it('should follow a sync that adds or removes a whole script mid-chain', async () => {
+    const files = chain(true);
+    const { 'b.sh': mid, ...rest } = files;
+    const graph = await indexScripts(rest);
+    writeScript('b.sh', mid!);
+    await graph.sync();
+    expect(calleesOf(graph, 'a.sh', 'entry')).toEqual(['c.sh:leaf:1']);
+    fs.rmSync(path.join(dir, 'b.sh'));
+    await graph.sync();
+    expect(calleesOf(graph, 'a.sh', 'entry')).toEqual([]);
+  });
+
+  it('should see quoted command names and substitutions in a dynamic source as calls', async () => {
+    const graph = await indexScripts({
+      'main.sh': [
+        'dot_fn() { :; }',
+        'double() { "dot_fn"; }',
+        "single() { 'dot_fn' arg; }",
+        'dynamic() { source "$(dot_fn)"; }',
+      ],
+    });
+
+    for (const caller of ['double', 'single', 'dynamic']) {
+      expect(calleesOf(graph, 'main.sh', caller), caller).toEqual(['main.sh:dot_fn:1']);
+    }
+  });
+
+  it('should answer codegraph_explore with the Bash call path across a sourced file', async () => {
+    const graph = await indexScripts({
+      'lib.sh': ['push_image() { :; }', 'build_image() {', '  push_image', '}'],
+      'deploy.sh': ['source ./lib.sh', 'deploy_service() {', '  build_image', '}'],
+    });
+
+    const result = await new ToolHandler(graph).execute('codegraph_explore', {
+      query: 'deploy_service push_image',
+    });
+    const text = result.content?.[0]?.text ?? '';
+
+    expect(text).toContain('**Flow (call path among the symbols you queried)**');
+    const flow = text.slice(text.indexOf('**Flow'), text.indexOf('**Exploration'));
+    expect(flow).toMatch(/deploy_service[\s\S]*build_image[\s\S]*push_image/);
   });
 });
 

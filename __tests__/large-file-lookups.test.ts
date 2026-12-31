@@ -30,7 +30,7 @@ import { describe, it, expect } from 'vitest';
 import { enclosingFn, enclosingValue, firstIndexOfEach, lineAt } from '../src/resolution/synth-utils';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from '../src/resolution/import-lookup';
 import { nodesAroundLine, nodesAroundLineIn, nodesNamed, nodesNamedIn, nodesNamedLower, nodesUnder } from '../src/resolution/nodes-around';
-import { childrenOf, namedChildrenOf } from '../src/extraction/tree-sitter-helpers';
+import { childrenOf, getPrecedingDocstring, namedChildrenOf } from '../src/extraction/tree-sitter-helpers';
 import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { maxOf, minOf, pushAll } from '../src/utils';
 import type { ImportMapping, ResolutionContext } from '../src/resolution/types';
@@ -423,6 +423,69 @@ describe('a list too long to spread into a call', () => {
     for (const values of [[3, -1, 7], [-5], [2, NaN, 9], [Infinity, 1], []]) {
       expect(maxOf(values)).toBe(Math.max(...values));
       expect(minOf(values)).toBe(Math.min(...values));
+    }
+  });
+});
+
+describe('the comments above a declaration', () => {
+  async function parse(language: 'javascript' | 'python', source: string) {
+    await initGrammars();
+    await loadGrammarsForLanguages([language]);
+    return getParser(language)!.parse(source)!;
+  }
+
+  /** The walk back with previousNamedSibling that reading the parent's children once replaced. */
+  function walkedBack(node: Parameters<typeof getPrecedingDocstring>[0], stepOver: string[]): string | undefined {
+    const found: string[] = [];
+    let anchor = node;
+    const wrappers = ['export_statement', 'lexical_declaration', 'variable_declarator', 'decorated_definition'];
+    while (anchor.parent && wrappers.includes(anchor.parent.type)) anchor = anchor.parent;
+    for (let s = anchor.previousNamedSibling; s; s = s.previousNamedSibling) {
+      if (s.type === 'comment') found.unshift(s.text.replace(/^(\/\/|#)\s?/, ''));
+      else if (!stepOver.includes(s.type)) break;
+    }
+    return found.length ? found.join('\n').trim() : undefined;
+  }
+
+  const SOURCES: Array<['javascript' | 'python', string]> = [
+    ['javascript', '// file\n\nconst a = 1; // trails\n// one\n// two\nfunction f() {}\nfunction bare() {}\n// three\nexport function g() {}\nclass C {\n  // m\n  m() {}\n  n() {}\n}\n'],
+    ['python', '# one\nx = 1\n# two\n# three\ndef f():\n    pass\ndef bare():\n    pass\nclass C:\n    y = 2\n    # m\n    def m(self):\n        pass\n'],
+  ];
+
+  for (const [language, source] of SOURCES) {
+    it(`are what walking back sibling by sibling found (${language})`, async () => {
+      const tree = await parse(language, source);
+      try {
+        for (const stepOver of [[], ['lexical_declaration', 'expression_statement']]) {
+          let documented = 0;
+          const visit = (node: Parameters<typeof childrenOf>[0]): void => {
+            const got = getPrecedingDocstring(node, source, stepOver);
+            expect(got, `${node.type} on line ${node.startPosition.row + 1}`).toBe(walkedBack(node, stepOver));
+            if (got) documented++;
+            for (const c of namedChildrenOf(node)) visit(c);
+          };
+          visit(tree.rootNode);
+          expect(documented).toBeGreaterThan(3);
+        }
+      } finally {
+        tree.delete();
+      }
+    });
+  }
+
+  it('are read in time proportional to their number', async () => {
+    const run = Array.from({ length: 16000 }, (_, i) => `// line ${i}`).join('\n');
+    const source = `${run}\nfunction last() {}\n`;
+    const tree = await parse('javascript', source);
+    try {
+      const last = tree.rootNode.namedChildren.at(-1)!;
+      const started = Date.now();
+      const docstring = getPrecedingDocstring(last, source)!;
+      // Several seconds when each step back rescans the parent's children.
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect(docstring.split('\n')).toEqual(Array.from({ length: 16000 }, (_, i) => `line ${i}`));
+    } finally {
+      tree.delete();
     }
   });
 });

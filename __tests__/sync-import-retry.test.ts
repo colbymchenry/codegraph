@@ -162,6 +162,13 @@ const CASES: Case[] = [
     expected: ['file foo.nix', 'file bar/default.nix'],
   },
   {
+    name: 'Bash',
+    initial: { 'main.sh': 'source ./lib.sh\n. common.sh\nsource utils/log.sh\n' },
+    added: { 'lib.sh': 'a() { :; }\n', 'common.sh': 'b() { :; }\n', 'utils/log.sh': 'c() { :; }\n' },
+    from: 'main.sh',
+    expected: ['file lib.sh', 'file common.sh', 'file utils/log.sh'],
+  },
+  {
     name: 'R',
     initial: { 'main.R': 'source("utils.R")\nsource("R/helpers.R")\nrun <- function() 1\n' },
     added: { 'utils.R': 'u <- function() 1\n', 'R/helpers.R': 'h <- function() 2\n' },

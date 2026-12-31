@@ -8,6 +8,7 @@
 import { Node as SyntaxNode } from 'web-tree-sitter';
 import * as crypto from 'crypto';
 import { NodeKind } from '../types';
+import type { ExtractorContext } from './tree-sitter-types';
 
 /**
  * Generate a unique node ID
@@ -211,6 +212,45 @@ export function namedArgCount(argsNode: SyntaxNode | null | undefined): number {
   return argsNode.namedChildren.filter((c) => c.type !== 'comment').length;
 }
 
+/** A parent's named children and where each node sits among them, per syntax tree. */
+interface NamedSiblings {
+  children: SyntaxNode[];
+  indexById: Map<number, number>;
+}
+// Keyed by the tree object, so it lives as long as the parse it describes.
+const NAMED_CHILDREN_CACHE = new WeakMap<object, Map<number, NamedSiblings>>();
+
+function namedSiblingsOf(node: SyntaxNode): NamedSiblings | null {
+  const parent = node.parent;
+  if (!parent) return null;
+  let byParent = NAMED_CHILDREN_CACHE.get(parent.tree);
+  if (!byParent) {
+    byParent = new Map();
+    NAMED_CHILDREN_CACHE.set(parent.tree, byParent);
+  }
+  let entry = byParent.get(parent.id);
+  if (!entry) {
+    const children = parent.namedChildren;
+    const indexById = new Map<number, number>();
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child) indexById.set(child.id, i);
+    }
+    entry = { children, indexById };
+    byParent.set(parent.id, entry);
+  }
+  return entry;
+}
+
+function isCommentNode(node: SyntaxNode): boolean {
+  return (
+    node.type === 'comment' ||
+    node.type === 'line_comment' ||
+    node.type === 'block_comment' ||
+    node.type === 'documentation_comment'
+  );
+}
+
 /**
  * Get the docstring/comment preceding a node
  *
@@ -253,23 +293,23 @@ export function getPrecedingDocstring(
     anchor = anchor.parent;
   }
 
-  let sibling = anchor.previousNamedSibling;
+  // Read the parent's named children once rather than stepping back with
+  // previousNamedSibling, which rescans the parent's children for every step
+  // (the square of a long comment run).
   const comments: SyntaxNode[] = [];
-
-  while (sibling) {
-    if (
-      sibling.type === 'comment' ||
-      sibling.type === 'line_comment' ||
-      sibling.type === 'block_comment' ||
-      sibling.type === 'documentation_comment'
-    ) {
-      comments.unshift(sibling);
-      sibling = sibling.previousNamedSibling;
-    } else if (stepOver.includes(sibling.type)) {
-      sibling = sibling.previousNamedSibling;
-    } else {
-      break;
+  const siblings = namedSiblingsOf(anchor);
+  const at = siblings?.indexById.get(anchor.id);
+  if (siblings && at !== undefined) {
+    for (let i = at - 1; i >= 0; i--) {
+      const sibling = siblings.children[i];
+      if (!sibling) continue;
+      if (isCommentNode(sibling)) {
+        comments.push(sibling);
+      } else if (!stepOver.includes(sibling.type)) {
+        break;
+      }
     }
+    comments.reverse();
   }
 
   let first = 0;
@@ -326,4 +366,24 @@ function followsCodeOnItsLine(node: SyntaxNode, source: string): boolean {
   let i = node.startIndex;
   while (i > 0 && (source[i - 1] === ' ' || source[i - 1] === '\t')) i--;
   return i > 0 && source[i - 1] !== '\n' && source[i - 1] !== '\r';
+}
+
+/** Import node + unresolved `imports` ref for a file named by a static path (Nix `import`, Bash `source`). */
+export function emitFileImport(ctx: ExtractorContext, importPath: string, anchorNode: SyntaxNode, source: string): void {
+  const impNode = ctx.createNode('import', importPath, anchorNode, {
+    signature: sliceUnits(getNodeText(anchorNode, source).trim(), 100),
+  });
+
+  if (impNode && ctx.nodeStack.length > 0) {
+    const fromNodeId = ctx.nodeStack[ctx.nodeStack.length - 1];
+    if (fromNodeId) {
+      ctx.addUnresolvedReference({
+        fromNodeId,
+        referenceName: importPath,
+        referenceKind: 'imports',
+        line: anchorNode.startPosition.row + 1,
+        column: anchorNode.startPosition.column,
+      });
+    }
+  }
 }

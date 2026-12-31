@@ -15,6 +15,7 @@ import * as os from 'os';
 import CodeGraph from '../src/index';
 import { ToolHandler, getExploreOutputBudget } from '../src/mcp/tools';
 import { oneSymbolQueryName } from '../src/mcp/explore-one-symbol';
+import { collectReferenceSites } from '../src/graph/symbol-references';
 
 interface Project { dir: string; cg: CodeGraph }
 
@@ -602,4 +603,34 @@ describe('a line that names an attribute spelled like the definition', () => {
     expect(listed(cc, 'Called by').map((l) => /`src\/use\.cpp:(\d+)`/.exec(l)?.[1])).toEqual(['6', '9']);
     expect(listed(cc, 'Used by')).toEqual([]);
   }, 120_000);
+});
+
+describe('the lines a shell function is used on', () => {
+  let p: Project;
+  beforeAll(async () => {
+    p = await project('cg-one-symbol-sh-', {
+      'run.sh': [
+        'fn() { :; }',
+        'run() {',
+        '  fn',
+        '  trap fn EXIT',
+        '  echo "${#v}" $# a#b; trap fn INT',
+        '  echo "$(trap "x" fn)"',
+        "  echo \\# don\\'t; trap fn HUP",
+        '  echo "`trap fn TERM`"',
+        '  echo "fn"',
+        "  echo 'a\\' 'fn'",
+        '  : # fn',
+        '}',
+      ].join('\n'),
+    });
+  });
+  afterAll(() => destroy(p));
+
+  it('reads code, not comments or strings', () => {
+    const def = p.cg.getNodesByName('fn')[0]!;
+    const lines = fs.readFileSync(path.join(p.dir, 'run.sh'), 'utf8').split('\n');
+    const { sites } = collectReferenceSites(p.cg, def, { readLines: () => lines, unlinkedLimit: 0, maxScannedFiles: 0 });
+    expect(sites.map((s) => s.line).sort((a, b) => a - b)).toEqual([3, 4, 5, 6, 7, 8]);
+  });
 });

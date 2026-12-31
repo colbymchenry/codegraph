@@ -607,5 +607,29 @@
       "files": "~3390",
       "question": "How does programs.git.enable produce the final git config file in the user's home directory? Trace the flow from the git program module to the home-files machinery that links generated files into place."
     }
+  ],
+  "Bash": [
+    {
+      "name": "bats-core",
+      "repo": "https://github.com/bats-core/bats-core",
+      "size": "Small",
+      "files": "~54",
+      "question": "How does Bats load a library through bats_load_library_safe and resolve its path to bats_internal_load?"
+    },
+    {
+      "name": "nvm",
+      "repo": "https://github.com/nvm-sh/nvm",
+      "size": "Small",
+      "files": "~8",
+      "question": "How does nvm_remote_version resolve a remote version through nvm_remote_versions, nvm_ls_remote and nvm_download down to nvm_echo?"
+    },
+    {
+      "name": "bash-it",
+      "repo": "https://github.com/Bash-it/bash-it",
+      "size": "Medium",
+      "files": "~337",
+      "note": "No Large (>~1500 files) Bash-dominant repo has been validated.",
+      "question": "How does bash-it build its prompt from set_bash_prompt through build_prompt and prompt_segment to the ansi color helpers?"
+    }
   ]
 }

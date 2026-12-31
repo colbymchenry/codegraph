@@ -344,4 +344,15 @@ describe('a large file indexes in the time its size asks for, beyond the kernel\
     expect(into(named('src-tauri/src/main.rs', 'cmd7'), 'calls')).toEqual(['calls from use']);
     expect(into(named('src-tauri/src/main.rs', 'cmd8'), 'calls')).toEqual(['calls from before', 'calls from use']);
   });
+
+  it('a Bash script that exports one name over and over: every assignment is marked, in the time of one pass', async () => {
+    const n = 40_000;
+    expect(await index({
+      'env.sh': `#!/usr/bin/env bash\nexport EARLY\nEARLY=1\n${each(n, () => 'PATH=/x:1\nexport PATH\nreadonly PATH\n')}`,
+    })).toBeLessThan(ALLOWED_MS / 4);
+    const values = cg!.getNodesInFile('env.sh').filter((node) => node.name === 'PATH');
+    expect(values).toHaveLength(n);
+    expect(values.every((node) => node.kind === 'constant' && node.isExported)).toBe(true);
+    expect(named('env.sh', 'EARLY', 'variable').isExported).toBe(true);
+  });
 });
