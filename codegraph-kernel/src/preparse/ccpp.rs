@@ -937,45 +937,82 @@ fn caps_call_at<T: Unit>(v: &[T], p: usize) -> Option<(usize, usize)> {
     is(v, o, b'(').then_some((s, o))
 }
 
-/// The end of the argument list that opens at `open` (`(`): the scan of
-/// `blankCppAnnotationMacroCalls`, which steps over a quoted run (`"` or
-/// `'` to the same quote, a `\` taking the unit after it, possibly past the
-/// end) and counts parentheses; `None` when it never closes.
-fn balanced_call_end<T: Unit>(v: &[T], open: usize) -> Option<usize> {
-    let n = v.len();
-    let mut i = open;
-    let mut depth = 0i64;
-    while i < n {
-        let c = v[i].u();
-        if c == 0x22 || c == 0x27 {
-            i += 1;
-            while i < n && v[i].u() != c {
-                if v[i].u() == 0x5C {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if c == 0x28 {
-            depth += 1;
-        } else if c == 0x29 {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i + 1);
-            }
-        }
-        i += 1;
-    }
-    None
+/// Argument-list ends at ascending openers. Once direct scans have read a
+/// file's worth of units, compute each suffix's first close at depth one.
+/// Nested groups and quoted runs advance to their own end, and zero denotes
+/// an unclosed suffix. Starting at each opener preserves quote handling even
+/// when an earlier candidate would have skipped over that opener in a quote.
+pub struct MacroCallEnds<const SKIP_QUOTES: bool> {
+    remaining: usize,
+    ends: Vec<usize>,
 }
 
-/// The same scan as [`balanced_call_end`], for C++'s
-/// `blankCppInlineAnnotationMacros`, whose argument scan is the same loop
-/// (added for C++; C's passes are unchanged).
-pub fn balanced_call_end_at<T: Unit>(v: &[T], open: usize) -> Option<usize> {
-    balanced_call_end(v, open)
+impl<const SKIP_QUOTES: bool> MacroCallEnds<SKIP_QUOTES> {
+    pub fn new(len: usize) -> Self {
+        Self { remaining: len, ends: Vec::new() }
+    }
+
+    pub fn after<T: Unit>(&mut self, v: &[T], open: usize) -> Option<usize> {
+        if self.ends.is_empty() && self.remaining == 0 {
+            self.ends = vec![0; v.len() + 1];
+            // For each kind of quote, keep the end when its body starts at
+            // the next unit, or two units ahead when a backslash skips one.
+            let mut quote_end = [0; 2];
+            let mut quote_end_after_escape = [0; 2];
+            for i in (open + 1..v.len()).rev() {
+                let previous_quote_end = quote_end;
+                let next_end = self.ends[i + 1];
+                self.ends[i] = match v[i].u() {
+                    0x28 => self.ends[next_end],
+                    0x29 => i + 1,
+                    0x22 if SKIP_QUOTES => {
+                        let end = self.ends[quote_end[0]];
+                        quote_end[0] = i + 1;
+                        end
+                    }
+                    0x27 if SKIP_QUOTES => {
+                        let end = self.ends[quote_end[1]];
+                        quote_end[1] = i + 1;
+                        end
+                    }
+                    0x5C if SKIP_QUOTES => {
+                        quote_end = quote_end_after_escape;
+                        next_end
+                    }
+                    _ => next_end,
+                };
+                quote_end_after_escape = previous_quote_end;
+            }
+        }
+        if !self.ends.is_empty() {
+            let end = self.ends[open + 1];
+            return (end != 0).then_some(end);
+        }
+
+        let mut i = open + 1;
+        let mut depth = 1;
+        while i < v.len() {
+            match v[i].u() {
+                quote @ (0x22 | 0x27) if SKIP_QUOTES => {
+                    i += 1;
+                    while i < v.len() && v[i].u() != quote {
+                        i += if v[i].u() == 0x5C { 2 } else { 1 };
+                    }
+                }
+                0x28 => depth += 1,
+                0x29 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        self.remaining = self.remaining.saturating_sub(i - open);
+        (i < v.len()).then_some(i + 1)
+    }
 }
 
 /// `blankCppAnnotationMacroCalls(source, { keepCReturnTypes })` on the
@@ -1002,12 +1039,13 @@ pub fn blank_cpp_annotation_macro_calls<T: Unit>(v: &mut Vec<T>, keep_c_return_t
 
 fn annotation_call_spans<T: Unit>(v: &[T], keep_c_return_types: bool) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
+    let mut ends = MacroCallEnds::<true>::new(v.len());
     let mut p = 0;
     loop {
         let mut next_from = p;
         if let Some((name, open)) = caps_call_at(v, p) {
             next_from = open + 1;
-            if let Some(end) = balanced_call_end(v, open) {
+            if let Some(end) = ends.after(v, open) {
                 let j = skip_space(v, end);
                 let after = at(v, j);
                 let decl = matches!(after, 0x41..=0x5A | 0x61..=0x7A | 0x5F | 0x7E | 0x23);

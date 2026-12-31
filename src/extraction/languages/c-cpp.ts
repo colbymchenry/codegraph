@@ -1368,6 +1368,67 @@ export function maskCppRawStrings(source: string): { source: string; restore: (b
 }
 
 /**
+ * A call scanner starts just after its own opener, even inside a quote that
+ * an earlier candidate would skip. After a file's worth of direct scans,
+ * compute each suffix's first closing parenthesis at depth one. A nested
+ * opener jumps past its own close, and a quote jumps past its matching quote.
+ * Zero marks a suffix that never closes.
+ */
+function macroCallEnds(source: string, skipQuotes: boolean): (open: number) => number {
+  let remaining = source.length;
+  let ends: Uint32Array | undefined;
+  return (open) => {
+    if (!ends && remaining <= 0) {
+      ends = new Uint32Array(source.length + 1);
+      let doubleEnd = 0;
+      let singleEnd = 0;
+      let doubleEndAfterEscape = 0;
+      let singleEndAfterEscape = 0;
+      for (let i = source.length - 1; i > open; i--) {
+        const previousDoubleEnd = doubleEnd;
+        const previousSingleEnd = singleEnd;
+        let end = ends[i + 1]!;
+        const c = source[i];
+        if (c === '(') end = ends[end]!;
+        else if (c === ')') end = i + 1;
+        else if (skipQuotes) {
+          if (c === '"') {
+            end = ends[doubleEnd]!;
+            doubleEnd = i + 1;
+          } else if (c === "'") {
+            end = ends[singleEnd]!;
+            singleEnd = i + 1;
+          } else if (c === '\\') {
+            doubleEnd = doubleEndAfterEscape;
+            singleEnd = singleEndAfterEscape;
+          }
+        }
+        ends[i] = end;
+        doubleEndAfterEscape = previousDoubleEnd;
+        singleEndAfterEscape = previousSingleEnd;
+      }
+    }
+    if (ends) return ends[open + 1]!;
+
+    let depth = 1;
+    let i = open + 1;
+    for (; i < source.length; i++) {
+      const c = source[i];
+      if (skipQuotes && (c === '"' || c === "'")) {
+        i++;
+        while (i < source.length && source[i] !== c) {
+          if (source[i] === '\\') i++;
+          i++;
+        }
+      } else if (c === '(') depth++;
+      else if (c === ')' && --depth === 0) break;
+    }
+    remaining -= i - open;
+    return i < source.length ? i + 1 : 0;
+  };
+}
+
+/**
  * Blank annotation-style macro invocations that decorate a declaration but carry
  * NO terminating semicolon — the pervasive Unreal-Engine reflection markup
  * (`UPROPERTY(...)`, `UFUNCTION(...)`, `UCLASS(...)`, `GENERATED_BODY()`,
@@ -1416,33 +1477,15 @@ export function blankCppAnnotationMacroCalls(source: string, options: { keepCRet
   if (!/^[ \t]*[A-Z][A-Z0-9_]{2,}\s*\(/m.test(source)) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
+  const callEnd = macroCallEnds(source, true);
   let chars: string[] | null = null;
   const re = /^([ \t]*)([A-Z][A-Z0-9_]{2,})(\s*)\(/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
     const macroStart = m.index + (m[1] ?? '').length; // skip leading indent
     const open = m.index + m[0].length - 1; // index of the opening '('
-    let i = open;
-    let depth = 0;
-    let end = -1;
-    for (; i < source.length; i++) {
-      const c = source[i];
-      if (c === '"' || c === "'") {
-        const quote = c;
-        i++;
-        while (i < source.length && source[i] !== quote) {
-          if (source[i] === '\\') i++;
-          i++;
-        }
-        continue;
-      }
-      if (c === '(') depth++;
-      else if (c === ')') {
-        depth--;
-        if (depth === 0) { end = i + 1; break; }
-      }
-    }
-    if (end < 0) continue;
+    const end = callEnd(open);
+    if (end === 0) continue;
     let j = end;
     while (j < source.length && /\s/.test(source[j] as string)) j++;
     const after = source[j];
@@ -1763,31 +1806,13 @@ export function blankCppInlineAnnotationMacros(source: string): string {
   if (!/\b(?:UMETA|UPARAM|UE_DEPRECATED)/.test(source)) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
+  const callEnd = macroCallEnds(source, true);
   let chars: string[] | null = null;
   const re = new RegExp(CPP_INLINE_ANNOTATION_RE.source, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
-    let i = m.index + m[0].length - 1; // index of the opening '('
-    let depth = 0;
-    let end = -1;
-    for (; i < source.length; i++) {
-      const c = source[i];
-      if (c === '"' || c === "'") {
-        const quote = c;
-        i++;
-        while (i < source.length && source[i] !== quote) {
-          if (source[i] === '\\') i++;
-          i++;
-        }
-        continue;
-      }
-      if (c === '(') depth++;
-      else if (c === ')') {
-        depth--;
-        if (depth === 0) { end = i + 1; break; }
-      }
-    }
-    if (end < 0) continue;
+    const end = callEnd(m.index + m[0].length - 1);
+    if (end === 0) continue;
     chars ??= source.split('');
     for (let k = m.index; k < end; k++) {
       if (chars[k] !== '\n' && chars[k] !== '\r') chars[k] = ' ';
@@ -2925,20 +2950,15 @@ export function blankCDesignatedMacroArgs(source: string): string {
   if (source.indexOf('=') === -1) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
+  const callEnd = macroCallEnds(source, false);
   let out: string[] | null = null;
   const re = /^[ \t]*([A-Z_][A-Z0-9_]*)\s*\(/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source))) {
     const open = m.index + m[0].length - 1;
-    let depth = 1;
-    let i = open + 1;
-    for (; i < source.length && depth > 0; i++) {
-      const c = source[i];
-      if (c === '(') depth++;
-      else if (c === ')') depth--;
-    }
-    if (depth !== 0) continue;
-    const close = i - 1;
+    const end = callEnd(open);
+    if (end === 0) continue;
+    const close = end - 1;
     const args = source.slice(open + 1, close);
     // A designator at argument depth: `.name =` or `[index] =`.
     if (!/(^|[,{(\s])(\.[A-Za-z_]\w*|\[[^\]]+\])\s*=[^=]/.test(args)) continue;

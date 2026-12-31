@@ -139,9 +139,13 @@ import { renameReservedJsxNames } from '../src/extraction/languages/jsx-reserved
 import { commonJsRequireRefs } from '../src/extraction/commonjs-requires';
 import { kernelMintsCppMacroMethods, kernelMintedCppMacroMethods } from '../src/extraction/kernel';
 import { cppMacroMethodsReference } from './cpp-macro-methods-reference';
-import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { appendCppMacroMethods } from '../src/extraction/languages/cpp-macro-methods';
 import { pushAll } from '../src/utils';
+import {
+  blankCDesignatedMacroArgs,
+  blankCppAnnotationMacroCalls,
+  blankCppInlineAnnotationMacros,
+} from '../src/extraction/languages/c-cpp';
 
 const KERNEL_PATH = path.join(
   __dirname,
@@ -459,6 +463,76 @@ describe.each([['LF', '\n'], ['CRLF', '\r\n']])('multiline CUDA and Metal annota
     const raw = 'auto r = R"(x)";' + eol;
     expect.soft(hook('cpp', file, text)).toBe(want);
     expect(hook('cpp', file, text + raw)).toBe(want + raw);
+  });
+});
+
+describe.each([['ASCII', ''], ['wide', '/* λ😀 */\r\n']])('unclosed macro calls in %s text', (_, prefix) => {
+  const cases = [
+    {
+      name: 'blank_cpp_annotation_macro_calls',
+      run: blankCppAnnotationMacroCalls,
+      header: prefix,
+      unclosed: 'FOO(\r\n',
+      inner: String.raw`  BAR("a\" ) (", "two\\", ')', nested(1)` + '\r\n) int value;\r\n',
+      tail: ' int value;\r\n',
+      blanked: (text: string) => '  ' + text.slice(2).replace(/[^\r\n]/g, ' '),
+    },
+    {
+      name: 'blank_cpp_inline_annotation_macros',
+      run: blankCppInlineAnnotationMacros,
+      header: prefix,
+      unclosed: 'UPARAM(\r\n',
+      inner: String.raw`UMETA("a\" ) (", "two\\", ')', nested(1)` + '\r\n) int value;\r\n',
+      tail: ' int value;\r\n',
+      blanked: (text: string) => text.replace(/[^\r\n]/g, ' '),
+    },
+    {
+      name: 'blank_c_designated_macro_args',
+      run: blankCDesignatedMacroArgs,
+      header: prefix + 'int x = 1;\r\n',
+      unclosed: 'FOO(\r\n',
+      inner: 'BAR(.member = "(", nested(1),\r\n .other = 2\r\n));\r\n',
+      tail: ');\r\n',
+      blanked: (text: string) => 'BAR(' + text.slice(4).replace(/[^\n]/g, ' '),
+    },
+  ];
+
+  describe.each(cases)('$name', ({ name, run, header, unclosed, inner, tail, blanked }) => {
+    const raw = 'const char *raw = R"x(\r\nFOO(()\r\nUPARAM(()\r\n)x";\r\n';
+    const outer = header + unclosed.repeat(4) + raw;
+    const expected = outer + blanked(inner.slice(0, -tail.length)) + tail;
+    const nested = outer + inner;
+    const checkGrowth = (preprocess: (source: string) => unknown, time?: (source: string) => number) => {
+      const measure = (count: number) => {
+        const source = header + unclosed.repeat(count);
+        expect(preprocess(source)).toBe(source);
+        if (time) return time(source);
+        return Math.min(...[1, 2, 3].map(() => {
+          const start = performance.now();
+          preprocess(source);
+          return performance.now() - start;
+        }));
+      };
+      const small = measure(1500);
+      const large = measure(12000);
+      expect(large, `${small.toFixed(2)} ms at 1500 calls, ${large.toFixed(2)} ms at 12000`).toBeLessThan(Math.max(20, small * 24));
+    };
+
+    it('keeps the unmatched opener and rewrites the balanced inner call in TypeScript', () => {
+      expect(run(nested)).toBe(expected);
+    });
+
+    it.skipIf(!kernelBuilt)('keeps the unmatched opener and rewrites the balanced inner call in the kernel', () => {
+      expect(step(name, nested)).toBe(expected);
+    });
+
+    it('scales with the number of unmatched calls in TypeScript', () => checkGrowth(run), 10000);
+    it.skipIf(!kernelBuilt)('scales with the number of unmatched calls in the kernel', () => {
+      checkGrowth(
+        (source) => step(name, source),
+        (source) => getKernel()!.debugPreParseStepTime!(name, source, '', 3),
+      );
+    }, 10000);
   });
 });
 
