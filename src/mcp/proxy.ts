@@ -430,13 +430,13 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         writeClient({ jsonrpc: '2.0', id, error: { code: ErrorCodes.InvalidParams, message: TOOL_ARGUMENTS_NOT_OBJECT } });
         return;
       }
+      const classification = classifyRequest(msg.params);
+      if ('error' in classification) {
+        writeClient({ jsonrpc: '2.0', id, error: classification.error });
+        return;
+      }
+      const modernRequest = classification.kind === 'modern' ? classification : null;
       try {
-        const classification = classifyRequest(msg.params);
-        if ('error' in classification) {
-          writeClient({ jsonrpc: '2.0', id, error: classification.error });
-          return;
-        }
-        const modernRequest = classification.kind === 'modern' ? classification : null;
         const local = await ensureEngine();
         // Resolve the client's URI only if we actually serve a call locally.
         // It affects the warning alone. The fallback engine stays on deps.root.
@@ -455,7 +455,8 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         // Expected and brief: guidance, never a JSON-RPC error, which an agent
         // reads as the toolset being broken (#1325).
         if (err instanceof RebuildInProgressError) {
-          writeClient({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: err.message }] } });
+          const result = { content: [{ type: 'text', text: err.message }] };
+          writeClient({ jsonrpc: '2.0', id, result: modernRequest ? formatStatelessResult(result) : result });
           return;
         }
         writeClient({ jsonrpc: '2.0', id, error: { code: -32603, message: err instanceof Error ? err.message : String(err) } });
