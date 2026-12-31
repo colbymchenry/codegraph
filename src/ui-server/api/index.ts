@@ -62,9 +62,12 @@ import { buildDeadCode } from './deadcode';
 import { buildFlow } from './flow';
 import { buildTrails, removeTrail, saveTrail, type TrailsOptions } from './trails';
 import { EventHub } from './events';
+import { buildMultiRepoList, buildSingleRepoList } from './repos';
+import { discoverRepos, resolveRepoByName } from '../../repos-dir';
 
 export { GraphSession } from './session';
 export { ApiError } from './respond';
+export type { WireRepo, WireRepos } from './repos';
 export * from './wire';
 export type {
   WireEntryPoints,
@@ -160,6 +163,10 @@ export interface GraphApiOptions {
   readOnly?: boolean;
   /** The sentence shown in place of Save. Defaults to a generic one. */
   readOnlyReason?: string;
+  /** Parent directory containing multiple indexed repositories (`--repos-dir`). */
+  reposDir?: string;
+  /** Default repository name when `reposDir` is set and `?repo=` is omitted. */
+  defaultRepo?: string;
 }
 
 /** What `GET /api` answers: the endpoint list, for anyone poking at it by hand. */
@@ -173,6 +180,7 @@ const API_INDEX = {
   readOnly: false,
   writes: ['POST /api/trails', 'DELETE /api/trails/<id>'],
   endpoints: [
+    { path: '/api/repos', description: 'Available indexed repositories when serving a repos directory.', params: ['repo'] },
     { path: '/api/stats', description: 'Index state, graph counts, detected frameworks.' },
     { path: '/api/search', description: 'Ranked symbol search.', params: ['q', 'limit'] },
     {
@@ -240,10 +248,6 @@ const API_INDEX = {
 };
 
 export function createGraphApi(options: GraphApiOptions): GraphApi {
-  const session = new GraphSession(options.projectRoot);
-  // Watches nothing until a browser subscribes, and stops again when the last
-  // one goes away — mounting the API costs no watch descriptors.
-  const events = new EventHub(options.projectRoot, session);
   const trails: TrailsOptions = {
     readOnly: options.readOnly === true,
     readOnlyReason:
@@ -252,50 +256,117 @@ export function createGraphApi(options: GraphApiOptions): GraphApi {
         : null,
   };
 
+  interface RepoEntry {
+    root: string;
+    session: GraphSession;
+    events: EventHub;
+  }
+
+  const singleEntry: RepoEntry | null = options.reposDir
+    ? null
+    : (() => {
+        const session = new GraphSession(options.projectRoot);
+        return {
+          root: options.projectRoot,
+          session,
+          events: new EventHub(options.projectRoot, session),
+        };
+      })();
+
+  const repoEntries = new Map<string, RepoEntry>();
+
+  const resolveActive = (query: URLSearchParams): RepoEntry => {
+    if (singleEntry) return singleEntry;
+    const reposDir = options.reposDir!;
+    const requested = query.get('repo');
+    let match = requested ? resolveRepoByName(reposDir, requested) : null;
+    if (requested && !match) {
+      throw notFound(`Unknown repository: ${requested}`);
+    }
+    if (!match && options.defaultRepo) {
+      match = resolveRepoByName(reposDir, options.defaultRepo);
+    }
+    if (!match) {
+      match = discoverRepos(reposDir)[0] ?? null;
+    }
+    if (!match) {
+      throw new ApiError(
+        'no-index',
+        `No indexed repositories found in ${reposDir}.`,
+        'Waiting for repositories to be indexed, or run "codegraph init" in a repository under that directory.'
+      );
+    }
+    let entry = repoEntries.get(match.name);
+    if (!entry) {
+      const session = new GraphSession(match.root);
+      entry = {
+        root: match.root,
+        session,
+        events: new EventHub(match.root, session),
+      };
+      repoEntries.set(match.name, entry);
+    }
+    return entry;
+  };
+
   // Async because `/api/source` highlights: everything else answers straight
   // out of SQLite and resolves on the same tick.
   const handler: UiApiHandler = async (req, res, ctx) => {
     const route = normalize(ctx.pathname);
     try {
+      if (ctx.method === 'GET' || ctx.method === 'HEAD') {
+        if (route === '/api') {
+          return ok(res, API_INDEX, ctx.method);
+        }
+        if (route === '/api/repos') {
+          const payload = options.reposDir
+            ? buildMultiRepoList(options.reposDir, ctx.query.get('repo'), options.defaultRepo)
+            : buildSingleRepoList(options.projectRoot);
+          return ok(res, payload, ctx.method);
+        }
+      }
+
+      const active = resolveActive(ctx.query);
+      const activeCtx: UiRequestContext =
+        active.root === ctx.projectRoot ? ctx : { ...ctx, projectRoot: active.root };
+
       // Writes first: they are the only requests that carry a body, and
       // routing them beside the readers would put a `case` that mutates in a
       // switch every other arm of which is a query.
       if (ctx.method === 'POST' || ctx.method === 'DELETE') {
-        return await dispatchWrite(route, req, res, ctx, session, trails);
+        return await dispatchWrite(route, req, res, activeCtx, active.session, trails);
       }
       switch (route) {
-        case '/api':
-          return ok(res, API_INDEX, ctx.method);
         case '/api/stats':
-          return ok(res, buildStats(session.acquire(), ctx.projectRoot), ctx.method);
+          return ok(res, buildStats(active.session.acquire(), activeCtx.projectRoot), activeCtx.method);
         case '/api/search':
-          return ok(res, buildSearch(session.acquire(), ctx.query), ctx.method);
+          return ok(res, buildSearch(active.session.acquire(), activeCtx.query), activeCtx.method);
         case '/api/routes':
-          return ok(res, buildRoutes(session.acquire(), ctx.query), ctx.method);
+          return ok(res, buildRoutes(active.session.acquire(), activeCtx.query), activeCtx.method);
         case '/api/map':
-          return ok(res, buildMap(session.acquire(), ctx.projectRoot, ctx.query), ctx.method);
+          return ok(res, buildMap(active.session.acquire(), activeCtx.projectRoot, activeCtx.query), activeCtx.method);
         case '/api/screens':
-          return ok(res, await buildScreens(session.acquire(), ctx.projectRoot), ctx.method);
+          return ok(res, await buildScreens(active.session.acquire(), activeCtx.projectRoot), activeCtx.method);
         case '/api/steps':
-          return ok(res, await buildSteps(session.acquire(), ctx.projectRoot, ctx.query), ctx.method);
+          return ok(res, await buildSteps(active.session.acquire(), activeCtx.projectRoot, activeCtx.query), activeCtx.method);
         case '/api/deadcode':
-          return ok(res, buildDeadCode(session.acquire(), ctx.projectRoot, ctx.query), ctx.method);
+          return ok(res, buildDeadCode(active.session.acquire(), activeCtx.projectRoot, activeCtx.query), activeCtx.method);
         case '/api/entrypoints':
-          return ok(res, buildEntryPoints(session.acquire(), ctx.query), ctx.method);
+          return ok(res, buildEntryPoints(active.session.acquire(), activeCtx.query), activeCtx.method);
         case '/api/trails':
-          return ok(res, buildTrails(session.acquire(), ctx.projectRoot, trails), ctx.method);
+          return ok(res, buildTrails(active.session.acquire(), activeCtx.projectRoot, trails), activeCtx.method);
         case '/api/nodes':
-          return ok(res, buildNodeRefs(session.acquire(), ctx.query), ctx.method);
+          return ok(res, buildNodeRefs(active.session.acquire(), activeCtx.query), activeCtx.method);
         case '/api/source':
-          return ok(res, await buildSource(session.acquire(), ctx.projectRoot, ctx.query), ctx.method);
+          return ok(res, await buildSource(active.session.acquire(), activeCtx.projectRoot, activeCtx.query), activeCtx.method);
         case '/api/flow':
-          return ok(res, await buildFlow(session.acquire(), ctx.projectRoot, ctx.query), ctx.method);
+          return ok(res, await buildFlow(active.session.acquire(), activeCtx.projectRoot, activeCtx.query), activeCtx.method);
         case '/api/events':
           // Streams instead of answering: it writes its own headers and keeps
           // the socket open, so it never goes through `ok()`.
-          return events.subscribe(req, res, ctx.method);
+          return active.events.subscribe(req, res, activeCtx.method);
         default:
-          return await dispatchPathRoutes(route, res, ctx, session);
+          return await dispatchPathRoutes(route, res, activeCtx, active.session);
       }
     } catch (err) {
       // A refusal from the read chokepoint is a 403 with the reason attached —
@@ -313,8 +384,16 @@ export function createGraphApi(options: GraphApiOptions): GraphApi {
     close: () => {
       // Streams first: a client still attached would hold the socket open
       // against the server's own close.
-      events.close();
-      session.close();
+      if (singleEntry) {
+        singleEntry.events.close();
+        singleEntry.session.close();
+        return;
+      }
+      for (const entry of repoEntries.values()) {
+        entry.events.close();
+        entry.session.close();
+      }
+      repoEntries.clear();
     },
   };
 }

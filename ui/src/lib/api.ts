@@ -28,6 +28,7 @@ import type {
   WireStats,
   WireSymbolPayload,
   WireTrails,
+  WireRepos,
 } from './wire';
 import type { SaveTrailRequest, StepsRequest } from './adapter';
 
@@ -47,6 +48,10 @@ export type {
   SourceRequest,
   StepsRequest,
 } from './adapter';
+
+export function fetchRepos(signal?: AbortSignal): Promise<WireRepos | null> {
+  return getGraphAdapter().repos?.(signal) ?? Promise.resolve(null);
+}
 
 export function fetchStats(signal?: AbortSignal): Promise<WireStats> {
   return getGraphAdapter().stats(signal);

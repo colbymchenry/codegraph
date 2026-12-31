@@ -286,6 +286,25 @@ export const live = {
     return unsupported;
   },
   start,
+  /** Close the current live stream and reconnect against the current adapter. */
+  restart(): void {
+    const closer = close;
+    close = null;
+    closer?.();
+    if (retry !== null) {
+      clearTimeout(retry);
+      retry = null;
+    }
+    connected = false;
+    stopped = false;
+    degraded = null;
+    watching = null;
+    attempts = 0;
+    unsupported = false;
+    deferredIndex = false;
+    deferredDisk = false;
+    if (started) open();
+  },
 
   /**
    * Move a counter from outside.

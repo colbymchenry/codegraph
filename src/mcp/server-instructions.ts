@@ -117,6 +117,12 @@ default project — but the tools are available and work **per project**:
   there (a new index is picked up live, no restart).
 `;
 
+export const SERVER_INSTRUCTIONS_MULTI_REPO = `${SERVER_INSTRUCTIONS_NO_ROOT_INDEX}
+- On this multi-repo server, call \`codegraph_list_repos\` to see all indexed
+  repositories, then pass \`repo: "<name>"\` (or your local checkout/worktree
+  path as \`projectPath\` — it maps automatically) to \`codegraph_explore\`.
+`;
+
 /**
  * The sentence an OpenCode client gets under the instructions' title (#1267):
  * why every tool name starts with the server's key, and what changes when the

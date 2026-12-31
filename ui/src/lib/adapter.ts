@@ -44,6 +44,7 @@ import type {
   WireStats,
   WireSymbolPayload,
   WireTrails,
+  WireRepos,
 } from './wire';
 
 /* ---------------------------------------------------------------- errors -- */
@@ -205,6 +206,8 @@ export interface StepsRequest {
  * are optional for exactly that reason.
  */
 export interface GraphAdapter {
+  /** Available indexed repositories when the viewer serves a multi-repo directory. */
+  repos?(signal?: AbortSignal): Promise<WireRepos>;
   /** The index's own facts: counts, thresholds, the blast scale. */
   stats(signal?: AbortSignal): Promise<WireStats>;
   search(query: string, opts?: SearchRequest, signal?: AbortSignal): Promise<WireSearch>;
@@ -271,6 +274,8 @@ export interface HttpAdapterOptions {
    * `api/stats`, so it survives being mounted under a sub-path.
    */
   baseUrl?: string;
+  /** Repository name to scope API requests to when serving multiple repos. */
+  repo?: string | null;
   /** Injectable for tests and for a host that wraps `fetch` with auth. */
   fetch?: typeof globalThis.fetch;
 }
@@ -306,13 +311,20 @@ export const WRITE_HEADER = 'X-CodeGraph-UI';
  */
 export function createHttpAdapter(options: HttpAdapterOptions = {}): GraphAdapter {
   const base = options.baseUrl ?? '';
+  const repo = options.repo?.trim() || null;
   const doFetch = options.fetch ?? ((...args: Parameters<typeof globalThis.fetch>) =>
     globalThis.fetch(...args));
+
+  function withRepo(path: string): string {
+    if (!repo) return path;
+    const sep = path.includes('?') ? '&' : '?';
+    return `${path}${sep}repo=${encodeURIComponent(repo)}`;
+  }
 
   async function call<T>(path: string, init: RequestInit, signal?: AbortSignal): Promise<T> {
     let response: Response;
     try {
-      response = await doFetch(`${base}${path}`, { ...init, signal });
+      response = await doFetch(`${base}${withRepo(path)}`, { ...init, signal });
     } catch (cause) {
       if (signal?.aborted) throw cause;
       throw new ApiFailure(
@@ -355,6 +367,8 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): GraphAdapte
   }
 
   return {
+    repos: (signal) => getJson<WireRepos>('api/repos', signal),
+
     stats: (signal) => getJson<WireStats>('api/stats', signal),
 
     search(text, opts = {}, signal) {
@@ -452,7 +466,7 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): GraphAdapte
 
     events(handlers) {
       if (typeof EventSource === 'undefined') return () => {};
-      const stream = new EventSource(`${base}api/events`);
+      const stream = new EventSource(`${base}${withRepo('api/events')}`);
       stream.addEventListener('hello', (event) => handlers.hello(parse(event)));
       stream.addEventListener('changed', (event) => handlers.changed(parse(event)));
       stream.addEventListener('index', (event) => handlers.index(parse(event)));

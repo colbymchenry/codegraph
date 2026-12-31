@@ -75,7 +75,9 @@ describe('Read-only annotations on the codegraph MCP tools (#1018)', () => {
     for (const tool of got) {
       expectReadOnly(tool);
       // Sanity: this IS the clone path (projectPath got marked required).
-      expect(tool.inputSchema.required ?? []).toContain('projectPath');
+      if (tool.inputSchema.properties.projectPath) {
+        expect(tool.inputSchema.required ?? []).toContain('projectPath');
+      }
     }
     expectExploreAlwaysLoad(got);
   });

@@ -17,7 +17,8 @@ import { JsonRpcRequest, JsonRpcNotification, JsonRpcTransport, ErrorCodes } fro
 import { MCPEngine } from './engine';
 import { NOT_STARTED, tools, type ToolDefinition } from './tools';
 import { PROMPT_EXPLORE_BUSY, PROMPT_EXPLORE_METHOD } from './prompt-explore';
-import { SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS_NO_ROOT_INDEX, openCodeInstructions } from './server-instructions';
+import { SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS_NO_ROOT_INDEX, SERVER_INSTRUCTIONS_MULTI_REPO, openCodeInstructions } from './server-instructions';
+import { getConfiguredReposDir } from '../repos-dir';
 import { isOpenCodeClient, withOpenCodeToolNames } from './opencode-tool-names';
 import { CodeGraphPackageVersion } from './version';
 import { resolveServerRoot } from '../directory';
@@ -338,13 +339,18 @@ export class MCPSession {
     // A root in a sensitive folder resolves to null here as in the engine, so
     // that session gets the no-default-project variant too.
     const indexed = resolveServerRoot(explicitPath ?? process.cwd()).root !== null;
+    const baseInstructions = indexed
+      ? SERVER_INSTRUCTIONS
+      : getConfiguredReposDir()
+        ? SERVER_INSTRUCTIONS_MULTI_REPO
+        : SERVER_INSTRUCTIONS_NO_ROOT_INDEX;
 
     // Respond to the handshake BEFORE doing any heavy init — see issue #172.
     this.transport.sendResult(request.id, {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
       serverInfo: SERVER_INFO,
-      instructions: instructionsForClient(indexed ? SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS_NO_ROOT_INDEX, this.clientInfo?.name),
+      instructions: instructionsForClient(baseInstructions, this.clientInfo?.name),
     });
 
     if (explicitPath) {
