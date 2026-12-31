@@ -47,11 +47,13 @@ export interface DetectionResult {
  *
  * `unchanged` means we touched the file but its contents were already
  * what we'd write — used for byte-identical idempotent re-runs.
+ * `remove-failed` means a marked instructions block was found but its
+ * file could not be unlinked.
  */
 export interface WriteResult {
   files: Array<{
     path: string;
-    action: 'created' | 'updated' | 'unchanged' | 'removed' | 'not-found' | 'kept';
+    action: 'created' | 'updated' | 'unchanged' | 'removed' | 'not-found' | 'kept' | 'remove-failed';
   }>;
   /**
    * Optional one-line notes the orchestrator surfaces verbatim — e.g.

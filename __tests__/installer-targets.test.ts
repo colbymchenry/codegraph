@@ -51,6 +51,24 @@ function mkTmpDir(label: string): string {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `cg-targets-${label}-`)));
 }
 
+function denyUnlink(file: string) {
+  const unlink = fs.unlinkSync;
+  return vi.spyOn(fs, 'unlinkSync').mockImplementation((candidate) => {
+    if (candidate === file) {
+      throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+    }
+    unlink(candidate);
+  });
+}
+
+function removeBeforeUnlink(file: string) {
+  const unlink = fs.unlinkSync;
+  return vi.spyOn(fs, 'unlinkSync').mockImplementation((candidate) => {
+    if (candidate === file) unlink(file);
+    unlink(candidate);
+  });
+}
+
 describe('standalone installer Windows shell guidance (#1294)', () => {
   const command = 'irm https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.ps1 | iex';
   const source = fs.readFileSync(path.join(__dirname, '..', 'install.sh'), 'utf8');
@@ -2380,6 +2398,45 @@ describe('Installer — uninstallTargets sweep (codegraph uninstall)', () => {
     }
   });
 
+  it('reports partial uninstall when marked instructions cleanup is denied', () => {
+    const qwen = getTarget('qwen')!;
+    const [config, instructions] = qwen.describePaths('global');
+    qwen.install('global', { autoAllow: false });
+    const original = fs.readFileSync(instructions!, 'utf-8');
+    const unlink = denyUnlink(instructions!);
+    try {
+      const reports = uninstallTargets([qwen], 'global');
+
+      expect(unlink).toHaveBeenCalledWith(instructions);
+      expect(fs.readFileSync(instructions!, 'utf-8')).toBe(original);
+      expect(qwen.detect('global').alreadyConfigured).toBe(false);
+      expect(reports[0]!.removedPaths).toEqual([config]);
+      expect(reports[0]!.notes).toEqual([expect.stringContaining(instructions)]);
+      expect(uninstallSummary(reports, 'global', false))
+        .toBe(`CodeGraph is still in the config of ${qwen.displayName}, see above.`);
+    } finally {
+      unlink.mockRestore();
+    }
+  });
+
+  it('reports only its own changes when marked instructions cleanup races another removal', () => {
+    const qwen = getTarget('qwen')!;
+    const [config, instructions] = qwen.describePaths('global');
+    qwen.install('global', { autoAllow: false });
+    const unlink = removeBeforeUnlink(instructions!);
+    try {
+      const reports = uninstallTargets([qwen], 'global');
+
+      expect(unlink).toHaveBeenCalledWith(instructions);
+      expect(fs.existsSync(instructions!)).toBe(false);
+      expect(qwen.detect('global').alreadyConfigured).toBe(false);
+      expect(reports[0]).toMatchObject({ removedPaths: [config], notes: [] });
+      expect(uninstallSummary(reports, 'global', false)).toContain(`Removed CodeGraph from 1 agent: ${qwen.displayName}.`);
+    } finally {
+      unlink.mockRestore();
+    }
+  });
+
   it('reports removed only for agents that were actually configured', () => {
     // Install on Claude only; the rest stay untouched.
     getTarget('claude')!.install('global', { autoAllow: true });
@@ -4060,6 +4117,88 @@ describe('Installer targets — opencode XDG config path (#535)', () => {
 
     expect(fs.readFileSync(path.join(legacyDir(), 'opencode.json'), 'utf-8')).not.toContain('codegraph');
     expect(result.files.some((f) => f.action === 'removed' && inLegacyDir(f.path))).toBe(true);
+  });
+
+  it('reports partial OpenCode setup when legacy marked instructions cleanup is denied', () => {
+    const opencode = getTarget('opencode')!;
+    const agents = path.join(legacyDir(), 'AGENTS.md');
+    const original = LEGACY_BLOCK + '\n';
+    fs.mkdirSync(legacyDir(), { recursive: true });
+    fs.writeFileSync(agents, original);
+    const unlink = denyUnlink(agents);
+    let failure: unknown;
+    try {
+      opencode.install('global', { autoAllow: false });
+    } catch (error) {
+      failure = error;
+    } finally {
+      unlink.mockRestore();
+    }
+
+    expect(fs.readFileSync(agents, 'utf-8')).toBe(original);
+    expect(opencode.detect('global').alreadyConfigured).toBe(true);
+    expect(failure).toBeInstanceOf(ConfigNotEditableError);
+    expect(failure).toMatchObject({
+      message: expect.stringContaining(agents),
+      changedFiles: opencode.describePaths('global').map((file) => ({ path: file, action: 'created' })),
+    });
+  });
+
+  it('reports leftover files when legacy marked instructions cleanup is denied on OpenCode uninstall', () => {
+    const opencode = getTarget('opencode')!;
+    const agents = path.join(legacyDir(), 'AGENTS.md');
+    const original = LEGACY_BLOCK + '\n';
+    fs.mkdirSync(legacyDir(), { recursive: true });
+    fs.writeFileSync(agents, original);
+    const unlink = denyUnlink(agents);
+    try {
+      const reports = uninstallTargets([opencode], 'global');
+
+      expect(unlink).toHaveBeenCalledWith(agents);
+      expect(fs.readFileSync(agents, 'utf-8')).toBe(original);
+      expect(reports[0]!.removedPaths).toEqual([]);
+      expect(reports[0]!.notes).toEqual([expect.stringContaining(agents)]);
+      expect(uninstallSummary(reports, 'global', false))
+        .toBe(`CodeGraph is still in the config of ${opencode.displayName}, see above.`);
+    } finally {
+      unlink.mockRestore();
+    }
+  });
+
+  it('completes OpenCode setup when legacy marked instructions cleanup races another removal', () => {
+    const opencode = getTarget('opencode')!;
+    const agents = path.join(legacyDir(), 'AGENTS.md');
+    fs.mkdirSync(legacyDir(), { recursive: true });
+    fs.writeFileSync(agents, LEGACY_BLOCK + '\n');
+    const unlink = removeBeforeUnlink(agents);
+    try {
+      const result = opencode.install('global', { autoAllow: false });
+
+      expect(unlink).toHaveBeenCalledWith(agents);
+      expect(fs.existsSync(agents)).toBe(false);
+      expect(opencode.detect('global').alreadyConfigured).toBe(true);
+      expect(result.files).toEqual(opencode.describePaths('global').map((file) => ({ path: file, action: 'created' })));
+    } finally {
+      unlink.mockRestore();
+    }
+  });
+
+  it('reports nothing removed on OpenCode uninstall when legacy marked instructions cleanup races another removal', () => {
+    const opencode = getTarget('opencode')!;
+    const agents = path.join(legacyDir(), 'AGENTS.md');
+    fs.mkdirSync(legacyDir(), { recursive: true });
+    fs.writeFileSync(agents, LEGACY_BLOCK + '\n');
+    const unlink = removeBeforeUnlink(agents);
+    try {
+      const reports = uninstallTargets([opencode], 'global');
+
+      expect(unlink).toHaveBeenCalledWith(agents);
+      expect(fs.existsSync(agents)).toBe(false);
+      expect(reports[0]).toMatchObject({ removedPaths: [], notes: [] });
+      expect(uninstallSummary(reports, 'global', false)).toContain('nothing to remove');
+    } finally {
+      unlink.mockRestore();
+    }
   });
 
   it.runIf(FILE_SYMLINKS).each([false, true])('keeps aliased OpenCode server and instructions installed (existing: %s)', (existing) => {

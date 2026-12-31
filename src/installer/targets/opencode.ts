@@ -410,7 +410,12 @@ function cleanupLegacyWindowsState(
   const agents = path.join(dir, 'AGENTS.md');
   if (!sameConfigDestination(activeAgents, agents)) {
     const action = removeMarkedSection(agents, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    if (action === 'removed') files.push({ path: agents, action });
+    if (action === 'remove-failed' && !removing) {
+      throw new ConfigNotEditableError(
+        `Could not remove CodeGraph instructions from ${agents}. Remove the CodeGraph section there or check permissions and retry \`codegraph install\`.`,
+      );
+    }
+    if (action === 'removed' || action === 'remove-failed') files.push({ path: agents, action });
   }
 }
 
