@@ -266,7 +266,13 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     }
     let result: WriteResult;
     try {
-      result = target.install(location, { autoAllow, promptHook });
+      result = target.install(location, {
+        autoAllow,
+        promptHook,
+        reportCompletedChanges(files) {
+          for (const file of files) logInstalledFile(target.displayName, file);
+        },
+      });
     } catch (err) {
       // One agent's config that can't be edited must not cost the others their
       // install. Any other failure still ends the run.

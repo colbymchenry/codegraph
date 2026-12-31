@@ -76,6 +76,8 @@ export interface InstallOptions {
    * Targets without a prompt-hook concept ignore it.
    */
   promptHook?: boolean;
+  /** Report files already changed when installation stops on an unexpected error. */
+  reportCompletedChanges?: (files: WriteResult['files']) => void;
 }
 
 export interface AgentTarget {
