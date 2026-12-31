@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- If refreshing Claude Code fails partway through, `codegraph install --refresh` now lists the files already changed.
 - `codegraph uninit` now tells you when to try again even if a folder in the path is named `retry`.
 - MCP sessions can keep the index up to date when the shared daemon is unavailable and an unrelated process has reused the previous writer’s process ID.
 - A client waiting for a starting writer can now retry promptly if the writer exits and its process number is reused.
