@@ -610,6 +610,56 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(fs.existsSync(steering)).toBe(false);
   });
 
+  it('Kiro uninstall reports failed steering cleanup alongside MCP removal', () => {
+    const kiro = getTarget('kiro')!;
+    const mcp = path.join(tmpHome, '.kiro', 'settings', 'mcp.json');
+    const steering = path.join(tmpHome, '.kiro', 'steering', 'codegraph.md');
+    kiro.install('global', { autoAllow: true });
+    fs.mkdirSync(path.dirname(steering), { recursive: true });
+    fs.writeFileSync(steering, LEGACY_BLOCK);
+
+    const unlink = fs.unlinkSync;
+    const spy = vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+      if (file === steering) {
+        throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+      }
+      unlink(file);
+    });
+    try {
+      const reports = uninstallTargets([kiro], 'global');
+      expect(fs.readFileSync(steering, 'utf-8')).toBe(LEGACY_BLOCK);
+      expect(JSON.parse(fs.readFileSync(mcp, 'utf-8')).mcpServers?.codegraph).toBeUndefined();
+      expect(reports[0]!.removedPaths).toEqual([mcp]);
+      expect(reports[0]!.notes).toEqual([expect.stringContaining(steering)]);
+      expect(uninstallSummary(reports, 'global', false)).toContain('still in the config of Kiro');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each(['install', 'uninstall'] as const)('Kiro %s tolerates a steering file concurrently removed', (operation) => {
+    const kiro = getTarget('kiro')!;
+    const steering = path.join(tmpHome, '.kiro', 'steering', 'codegraph.md');
+    fs.mkdirSync(path.dirname(steering), { recursive: true });
+    fs.writeFileSync(steering, LEGACY_BLOCK);
+
+    const unlink = fs.unlinkSync;
+    const spy = vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+      if (file === steering) unlink(file); // Another process removed it first.
+      unlink(file);
+    });
+    try {
+      const result = operation === 'install'
+        ? kiro.install('global', { autoAllow: true })
+        : kiro.uninstall('global');
+      const action = result.files.find((file) => file.path === steering)?.action;
+      expect(action).toBe(operation === 'install' ? undefined : 'not-found');
+      expect(fs.existsSync(steering)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('kiro: uninstall removes our steering doc but leaves a sibling (product.md) untouched', () => {
     const kiro = getTarget('kiro')!;
     const sibling = path.join(tmpHome, '.kiro', 'steering', 'product.md');
@@ -5627,6 +5677,44 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
       expect(r.stdout.split('\n').filter((line) => line.includes(legacy))).toEqual([
         expect.stringContaining(`Claude Code: Updated ${legacy}`),
       ]);
+    });
+
+    it.each([false, true])('reports Kiro steering cleanup failure (MCP already configured: %s)', (alreadyConfigured) => {
+      const args = ['install', '--yes', '--location', 'local', '--target', 'kiro'];
+      if (alreadyConfigured) {
+        const initial = run(...args);
+        expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+      }
+      const mcp = path.join(dirs.cwd(), '.kiro', 'settings', 'mcp.json');
+      const steering = path.join(dirs.cwd(), '.kiro', 'steering', 'codegraph.md');
+      fs.mkdirSync(path.dirname(steering), { recursive: true });
+      fs.writeFileSync(steering, LEGACY_BLOCK);
+
+      const preload = path.join(dirs.home(), 'deny-steering-unlink.cjs');
+      fs.writeFileSync(preload, `
+        const fs = require('node:fs');
+        const unlink = fs.unlinkSync;
+        fs.unlinkSync = file => {
+          if (file === ${JSON.stringify(steering)}) {
+            throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+          }
+          return unlink(file);
+        };
+      `);
+      const result = runWithNodeArgs([...WASM_RUNTIME_FLAGS, '--require', preload], args);
+
+      expect(fs.readFileSync(steering, 'utf-8')).toBe(LEGACY_BLOCK);
+      expect(JSON.parse(fs.readFileSync(mcp, 'utf-8')).mcpServers.codegraph).toBeDefined();
+      expect(result.stdout).not.toContain(`Kiro: Removed ${steering}`);
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stdout).toContain(steering);
+      if (alreadyConfigured) {
+        expect(result.stdout).toContain('Left alone: Kiro.');
+        expect(result.stdout).not.toContain('Kiro: partially set up');
+      } else {
+        expect(result.stdout).toContain(`Kiro: Created ${mcp}`);
+        expect(result.stdout).toContain('Kiro: partially set up');
+      }
     });
 
     it('reports partial setup when the MCP entry was written before settings were refused', () => {

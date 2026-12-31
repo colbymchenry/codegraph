@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Kiro setup and removal now tell you when an old steering file could not be deleted.
 - If refreshing Claude Code fails partway through, `codegraph install --refresh` now lists the files already changed.
 - `codegraph uninit` now tells you when to try again even if a folder in the path is named `retry`.
 - MCP sessions can keep the index up to date when the shared daemon is unavailable and an unrelated process has reused the previous writer’s process ID.

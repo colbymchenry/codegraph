@@ -4,12 +4,9 @@
  *   - MCP server entry to `~/.kiro/settings/mcp.json` (global) or
  *     `./.kiro/settings/mcp.json` (local). Standard `mcpServers.codegraph`
  *     shape, same as Claude / Cursor / Gemini.
- *   - Instructions to `~/.kiro/steering/codegraph.md` (global) or
- *     `./.kiro/steering/codegraph.md` (local). Kiro's "steering" system
- *     loads every `*.md` file in the steering dir as agent context, so
- *     a dedicated `codegraph.md` is the natural surface — we own the
- *     whole file outright (no marker-based merging needed) and delete
- *     it on uninstall.
+ * Install and uninstall also remove the legacy steering file at
+ * `~/.kiro/steering/codegraph.md` (global) or
+ * `./.kiro/steering/codegraph.md` (local).
  *
  * No permissions concept — Kiro gates tool invocations through its own
  * UI prompts rather than an external allowlist. `autoAllow` is silently
@@ -33,9 +30,7 @@ import {
   Location,
   WriteResult,
 } from './types';
-import {
-  getMcpServerConfig,
-} from './shared';
+import { ConfigNotEditableError, getMcpServerConfig } from './shared';
 import { hasCodegraphServer, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 
 function configDir(loc: Location): string {
@@ -69,15 +64,23 @@ class KiroTarget implements AgentTarget {
   }
 
   install(loc: Location, _opts: InstallOptions): WriteResult {
-    const files: WriteResult['files'] = [];
-    files.push(writeMcpEntry(loc));
+    const mcpChange = writeMcpEntry(loc);
+    const files: WriteResult['files'] = [mcpChange];
 
     // The steering doc is no longer written — the codegraph usage
     // guidance ships in the MCP server's `initialize` response (issue
     // #529). Delete a `codegraph.md` a previous install created so an
     // upgrade self-heals.
-    const steeringCleanup = removeSteeringEntry(loc);
-    if (steeringCleanup.action === 'removed') files.push(steeringCleanup);
+    try {
+      const steeringCleanup = removeSteeringEntry(steeringPath(loc));
+      if (steeringCleanup.action === 'removed') files.push(steeringCleanup);
+    } catch (error) {
+      if (error instanceof ConfigNotEditableError &&
+          (mcpChange.action === 'created' || mcpChange.action === 'updated')) {
+        error.changedFiles = [mcpChange];
+      }
+      throw error;
+    }
 
     return {
       files,
@@ -94,13 +97,15 @@ class KiroTarget implements AgentTarget {
   }
 
   uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
-
-    const file = mcpJsonPath(loc);
-    files.push(removeStrictCodegraphServer(file));
-
-    files.push(removeSteeringEntry(loc));
-
+    const files: WriteResult['files'] = [removeStrictCodegraphServer(mcpJsonPath(loc))];
+    const steering = steeringPath(loc);
+    try {
+      files.push(removeSteeringEntry(steering));
+    } catch (error) {
+      if (!(error instanceof ConfigNotEditableError)) throw error;
+      files.push({ path: steering, action: 'kept' });
+      return { files, notes: [error.message] };
+    }
     return { files };
   }
 
@@ -127,11 +132,18 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
  * a clean delete. Used by both install (self-heal on upgrade — see
  * issue #529) and uninstall.
  */
-function removeSteeringEntry(loc: Location): WriteResult['files'][number] {
-  const file = steeringPath(loc);
-  if (!fs.existsSync(file)) return { path: file, action: 'not-found' };
-  try { fs.unlinkSync(file); } catch { /* ignore */ }
-  return { path: file, action: 'removed' };
+function removeSteeringEntry(file: string): WriteResult['files'][number] {
+  try {
+    // Follow links for the existence check, as before, so dangling links stay untouched.
+    if (!fs.statSync(file, { throwIfNoEntry: false })) return { path: file, action: 'not-found' };
+    fs.unlinkSync(file);
+    return { path: file, action: 'removed' };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { path: file, action: 'not-found' };
+    const reason = code ?? (error instanceof Error ? error.message : String(error));
+    throw new ConfigNotEditableError(`Could not remove legacy steering file ${file} (${reason}).`);
+  }
 }
 
 export const kiroTarget: AgentTarget = new KiroTarget();
