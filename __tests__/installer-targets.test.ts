@@ -143,6 +143,17 @@ const LEGACY_BLOCK = [
   '<!-- CODEGRAPH_END -->',
 ].join('\n');
 
+// The frontmatter a previous install wrote ahead of the marked block.
+// `removeRulesEntry` recognizes it to decide whether the leftover .mdc
+// is ours-to-delete or carries user content worth keeping.
+const CURSOR_MDC_FRONTMATTER = [
+  '---',
+  'description: CodeGraph MCP usage guide — when to use which tool',
+  'alwaysApply: true',
+  '---',
+  '',
+].join('\n');
+
 /** The block target `id` writes: OpenCode's names the tool the way OpenCode lists it (#1267). */
 function blockFor(id: string): string {
   return id === 'opencode' ? OPENCODE_INSTRUCTIONS_BLOCK : CODEGRAPH_INSTRUCTIONS_BLOCK;
@@ -3724,20 +3735,9 @@ describe('Installer — Cursor rules file cleanup on uninstall', () => {
 
   const rulesFile = () => path.join(process.cwd(), '.cursor', 'rules', 'codegraph.mdc');
 
-  // The frontmatter a previous install wrote ahead of the marked block.
-  // `removeRulesEntry` recognizes it to decide whether the leftover .mdc
-  // is ours-to-delete or carries user content worth keeping.
-  const MDC_FRONTMATTER = [
-    '---',
-    'description: CodeGraph MCP usage guide — when to use which tool',
-    'alwaysApply: true',
-    '---',
-    '',
-  ].join('\n');
-
   function plantLegacyRulesFile(extra = ''): void {
     fs.mkdirSync(path.dirname(rulesFile()), { recursive: true });
-    fs.writeFileSync(rulesFile(), MDC_FRONTMATTER + LEGACY_BLOCK + '\n' + extra);
+    fs.writeFileSync(rulesFile(), CURSOR_MDC_FRONTMATTER + LEGACY_BLOCK + '\n' + extra);
   }
 
   it('uninstall deletes a leftover codegraph.mdc entirely (no orphaned frontmatter left behind)', () => {
@@ -3773,12 +3773,12 @@ describe('Installer — Cursor rules file cleanup on uninstall', () => {
   it('a stray start marker above the block never takes the user\'s rules with it (#2506)', () => {
     fs.mkdirSync(path.dirname(rulesFile()), { recursive: true });
     const userRules = `${CODEGRAPH_SECTION_START}\n## My own rule\nkeep me\n`;
-    fs.writeFileSync(rulesFile(), `${MDC_FRONTMATTER}${userRules}\n${LEGACY_BLOCK}\n`);
+    fs.writeFileSync(rulesFile(), `${CURSOR_MDC_FRONTMATTER}${userRules}\n${LEGACY_BLOCK}\n`);
 
     cursor.uninstall('local');
 
     expect(fs.existsSync(rulesFile())).toBe(true);
-    expect(fs.readFileSync(rulesFile(), 'utf-8')).toBe(`${MDC_FRONTMATTER}${userRules}`);
+    expect(fs.readFileSync(rulesFile(), 'utf-8')).toBe(`${CURSOR_MDC_FRONTMATTER}${userRules}`);
   });
 });
 
@@ -5556,6 +5556,60 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
     expect(fs.readFileSync(opencode, 'utf-8')).toBe('{ "mcp": {');
     expect(r.stdout).toContain('No agent was set up. Left alone: VS Code (Copilot Chat), opencode.');
     expect(r.status, r.stdout + r.stderr).toBe(1);
+  });
+
+  describe.each(['install', 'uninstall'] as const)('Cursor %s rules cleanup', (operation) => {
+    it.each([
+      ['frontmatter only', CURSOR_MDC_FRONTMATTER],
+      ['a marked block', `${LEGACY_BLOCK}\n`],
+      ['frontmatter and a marked block', `${CURSOR_MDC_FRONTMATTER}${LEGACY_BLOCK}\n`],
+    ])('reports denied deletion of %s and the completed MCP edit', (_form, content) => {
+      const cursorDir = path.join(dirs.cwd(), '.cursor');
+      const mcp = path.join(cursorDir, 'mcp.json');
+      const rules = path.join(cursorDir, 'rules', 'codegraph.mdc');
+      const flags = ['--yes', '--location', 'local', '--target', 'cursor'];
+      if (operation === 'uninstall') {
+        const initial = run('install', ...flags);
+        expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+        expect(JSON.parse(fs.readFileSync(mcp, 'utf-8')).mcpServers.codegraph).toBeDefined();
+      }
+      fs.mkdirSync(path.dirname(rules), { recursive: true });
+      fs.writeFileSync(rules, content);
+
+      const preload = path.join(dirs.home(), 'deny-cursor-rules-unlink.cjs');
+      fs.writeFileSync(preload, `
+        const fs = require('node:fs');
+        const unlink = fs.unlinkSync;
+        fs.unlinkSync = file => {
+          if (file === ${JSON.stringify(rules)}) {
+            throw Object.assign(new Error('Fixture denied Cursor rules deletion'), { code: 'EACCES' });
+          }
+          return unlink(file);
+        };
+      `);
+      const result = runWithNodeArgs([...WASM_RUNTIME_FLAGS, '--require', preload], [operation, ...flags]);
+
+      expect(fs.readFileSync(rules, 'utf-8')).toBe(content);
+      expect(result.stdout).not.toContain(`Cursor: Removed ${rules}`);
+      expect(result.stdout).not.toContain(`Cursor: removed ${rules}`);
+      if (operation === 'install') {
+        const config = JSON.parse(fs.readFileSync(mcp, 'utf-8'));
+        expect(config.mcpServers.codegraph.args).toEqual(['serve', '--mcp', '--path', dirs.cwd()]);
+        expect(result.stdout).toContain(`Cursor: Created ${mcp}`);
+        expect(result.stdout).not.toMatch(/Done!|Installed for Cursor/);
+        expect(result.status, result.stdout + result.stderr).toBe(1);
+        expect(result.stdout).toContain('Partially set up: Cursor.');
+      } else {
+        expect(JSON.parse(fs.readFileSync(mcp, 'utf-8'))).toEqual({});
+        expect(result.stdout).toContain(`Cursor: removed ${mcp}`);
+        expect(result.stdout).not.toContain('Removed CodeGraph from 1 agent: Cursor');
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain('CodeGraph is still in the config of Cursor');
+      }
+      expect(result.stdout).toContain(`Could not remove the legacy Cursor rules file ${rules}`);
+      expect(result.stdout).toContain('Fixture denied Cursor rules deletion');
+      expect(result.stdout).toContain(`codegraph ${operation}`);
+    });
   });
 
   describe('Installer reports completed writes on partial setup', () => {

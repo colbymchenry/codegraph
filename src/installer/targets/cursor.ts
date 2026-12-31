@@ -43,6 +43,7 @@ import {
 } from './types';
 import {
   atomicWriteFileSync,
+  ConfigNotEditableError,
   getMcpServerConfig,
   installWithFileTracking,
   stripMarkedSections,
@@ -113,7 +114,7 @@ class CursorTarget implements AgentTarget {
       // the single source of truth (issue #529). Strip a rules file a
       // previous install created so an upgrade self-heals.
       if (loc === 'local') {
-        const rulesCleanup = removeRulesEntry();
+        const rulesCleanup = removeRulesEntry(rulesPath(), 'install');
         if (rulesCleanup.action === 'removed') files.push(rulesCleanup);
       }
 
@@ -128,7 +129,14 @@ class CursorTarget implements AgentTarget {
     files.push(removeStrictCodegraphServer(mcpPath));
 
     if (loc === 'local') {
-      files.push(removeRulesEntry());
+      const file = rulesPath();
+      try {
+        files.push(removeRulesEntry(file, 'uninstall'));
+      } catch (err) {
+        if (!(err instanceof ConfigNotEditableError)) throw err;
+        files.push({ path: file, action: 'kept' });
+        return { files, notes: [err.message] };
+      }
     }
 
     return { files };
@@ -182,8 +190,7 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
  * remains, delete the whole file. Only when the user has added their
  * own content outside our markers do we keep the file (minus our block).
  */
-function removeRulesEntry(): WriteResult['files'][number] {
-  const file = rulesPath();
+function removeRulesEntry(file: string, operation: 'install' | 'uninstall'): WriteResult['files'][number] {
   if (!fs.existsSync(file)) return { path: file, action: 'not-found' };
 
   let content: string;
@@ -201,23 +208,38 @@ function removeRulesEntry(): WriteResult['files'][number] {
   const remainder = stripMarkedSections(content, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
   if (remainder !== null) {
     const rest = remainder.trim();
-    if (rest === '' || rest === ourFrontmatter) {
-      try { fs.unlinkSync(file); } catch { /* ignore */ }
-    } else {
-      atomicWriteFileSync(file, remainder);
-    }
+    if (rest === '' || rest === ourFrontmatter) return unlinkRulesFile(file, operation);
+    atomicWriteFileSync(file, remainder);
     return { path: file, action: 'removed' };
   }
 
   // No block, but the file is still our pristine frontmatter-only file
   // — it's ours, so remove it.
   if (content.trim() === ourFrontmatter) {
-    try { fs.unlinkSync(file); } catch { /* ignore */ }
-    return { path: file, action: 'removed' };
+    return unlinkRulesFile(file, operation);
   }
 
   // Foreign content we don't recognize — leave it alone.
   return { path: file, action: 'not-found' };
+}
+
+function unlinkRulesFile(file: string, operation: 'install' | 'uninstall'): WriteResult['files'][number] {
+  try {
+    fs.unlinkSync(file);
+  } catch (err) {
+    if (!(err instanceof Error)) throw err;
+    const { code } = err as NodeJS.ErrnoException;
+    if (code === 'ENOENT') return { path: file, action: 'not-found' };
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS' && code !== 'EBUSY') throw err;
+
+    const failure = new ConfigNotEditableError(
+      `Could not remove the legacy Cursor rules file ${file} (${err.message}). ` +
+      `Make sure the file can be deleted, then run \`codegraph ${operation} --location local --target cursor\` again.`,
+    );
+    failure.cause = err;
+    throw failure;
+  }
+  return { path: file, action: 'removed' };
 }
 
 export const cursorTarget: AgentTarget = new CursorTarget();
