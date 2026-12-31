@@ -1193,6 +1193,8 @@ export class CfmlExtractor {
     );
     for (const node of result.nodes) {
       if (node.kind === 'file') continue;
+      if (node.startLine === 1) node.startColumn += startColumn;
+      if (node.endLine === 1) node.endColumn += startColumn;
       node.startLine += startLine;
       node.endLine += startLine;
       node.language = this.language;

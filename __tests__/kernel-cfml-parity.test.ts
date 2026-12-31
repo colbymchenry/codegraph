@@ -426,6 +426,33 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     });
   });
 
+  it.each(['\n', '\r\n'])('inline <cfscript> declarations use file columns with %j line breaks', (newline) => {
+    const lines = [
+      '<cfscript>function outer() { getId(); }</cfscript>',
+      '<p>😀</p><cfscript>  function spanning() {',
+      '  }',
+      '    function later() {}',
+      '</cfscript><cfscript>function kept() {} x = "oops;',
+      '</cfscript>',
+    ];
+    const source = lines.join(newline);
+    const file = 'inline.cfm';
+    process.env.CODEGRAPH_KERNEL_LANGS = 'cfml';
+    delete process.env.CODEGRAPH_KERNEL;
+    const result = tryKernelExtract(file, source, 'cfml', 'cfml');
+    expect(result).not.toBeNull();
+    process.env.CODEGRAPH_KERNEL = '0';
+    expect(canon(result!)).toEqual(canon(extractFromSource(file, source)));
+    expect(result!.nodes.filter((n) => n.kind === 'function').map((n) =>
+      [n.name, n.startLine, n.startColumn, n.endLine, n.endColumn]
+    )).toEqual([
+      ['outer', 1, 10, 1, lines[0].indexOf('</cfscript>')],
+      ['spanning', 2, lines[1].indexOf('function'), 3, 3],
+      ['later', 4, 4, 4, lines[3].length],
+      ['kept', 5, lines[4].indexOf('function'), 5, lines[4].indexOf('}') + 1],
+    ]);
+  });
+
   it.each(['\n', '\r\n'])('inline <cfscript> calls keep their columns after an overrun with %j', (eol) => {
     // The quote in the paragraph makes the tag parser read through the first close.
     const line = '😀<cfscript>callSafe(); x="oops;</cfscript><p>he"re</p><cfscript>callEnd();</cfscript></cffunction>';

@@ -24,6 +24,15 @@ let cg: CodeGraph;
 beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cfml-scope-'));
   const files: Record<string, string> = {
+    'inline.cfm': '<cfscript>function outer() { getId(); }</cfscript>',
+    'blocks.cfm': [
+      '<p>😀</p><cfscript>  function first() {}</cfscript><cfscript>function second() {',
+      '  getId();',
+      '  }',
+      '    function later() {}',
+      '</cfscript>',
+    ].join('\r\n'),
+    'recovered.cfm': '<p>😀</p>\n  <cfscript>function kept() {} x = "oops;\n</cfscript>',
     'system/core/DateTimeHelper.cfc': `component {
   function now() {
     return createObject( "java", "java.time.LocalDateTime" ).now();
@@ -69,6 +78,33 @@ beforeAll(async () => {
 afterAll(() => {
   cg?.close();
   if (root) fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('inline <cfscript> declarations', () => {
+  it('indexes both ends of a function in file columns', () => {
+    const outer = cg.getNodesInFile('inline.cfm').find((n) => n.name === 'outer');
+    expect(outer).toMatchObject({ startLine: 1, startColumn: 10, endLine: 1, endColumn: 39 });
+  });
+
+  it('uses each block’s UTF-16 offset only for endpoints on its opening line', () => {
+    const nodes = cg.getNodesInFile('blocks.cfm');
+    const firstTag = '<p>😀</p><cfscript>  ';
+    const first = firstTag + 'function first() {}';
+    expect(nodes.find((n) => n.name === 'first')).toMatchObject({
+      startLine: 1, startColumn: firstTag.length, endLine: 1, endColumn: first.length,
+    });
+    expect(nodes.find((n) => n.name === 'second')).toMatchObject({
+      startLine: 1, startColumn: (first + '</cfscript><cfscript>').length, endLine: 3, endColumn: 3,
+    });
+    expect(nodes.find((n) => n.name === 'later')).toMatchObject({
+      startLine: 4, startColumn: 4, endLine: 4, endColumn: 23,
+    });
+  });
+
+  it('uses the original start of a block recovered after an unterminated string', () => {
+    const kept = cg.getNodesInFile('recovered.cfm').find((n) => n.name === 'kept');
+    expect(kept).toMatchObject({ startLine: 2, startColumn: 12, endLine: 2, endColumn: 30 });
+  });
 });
 
 describe('inline <cfquery> calls', () => {
