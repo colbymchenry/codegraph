@@ -338,10 +338,20 @@ struct MethodContext<'t> {
     scope: Option<Node<'t>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeredocWalkScope {
+    File,
+    Class,
+    Method,
+    Header,
+    Omitted,
+}
+
 #[derive(Clone, Copy)]
 struct HeredocSite<'t> {
     node: Node<'t>,
     context: MethodContext<'t>,
+    walk: HeredocWalkScope,
     outside_method: bool,
     receiver: Option<Receiver<'t>>,
     // The indexed declaration whose default the call walk skips.
@@ -350,11 +360,20 @@ struct HeredocSite<'t> {
     hidden_singleton: Option<usize>,
 }
 
+struct RelocatedDefault<'t> {
+    body: Node<'t>,
+    walk_calls: bool,
+}
+
 #[derive(Default)]
 struct Heredocs<'t> {
+    active: bool,
     openers: HashMap<usize, usize>,
     receiver_bodies: HashMap<usize, Vec<Node<'t>>>,
-    relocated_default_openers: HashMap<usize, Vec<Node<'t>>>,
+    relocated_defaults: HashMap<usize, Vec<RelocatedDefault<'t>>>,
+    // A scoped body is skipped at its original position. Its flag says whether
+    // visiting its children there would activate the file-wide heredoc walk.
+    scoped_bodies: HashMap<usize, bool>,
     bodies_by_opener: HashMap<usize, Node<'t>>,
     relocated_bodies: HashSet<usize>,
     singleton_value_children: HashMap<usize, Vec<Node<'t>>>,
@@ -1104,10 +1123,11 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
 }
 
 /// Match Ruby's FIFO openers, with interpolation heredocs queued inside their parent body.
-fn ruby_heredocs(root: Node<'_>) -> Heredocs<'_> {
+fn ruby_heredocs<'t>(root: Node<'t>, src: &str) -> Heredocs<'t> {
+    use HeredocWalkScope::{Class, File, Header, Method, Omitted};
     let mut heredocs = Heredocs::default();
     let mut pending = vec![Some((HeredocSite {
-        node: root, context: MethodContext::default(), outside_method: true, receiver: None,
+        node: root, context: MethodContext::default(), walk: File, outside_method: true, receiver: None,
         skipped_default: None,
         hidden_singleton: None,
     }, None))];
@@ -1118,7 +1138,7 @@ fn ruby_heredocs(root: Node<'_>) -> Heredocs<'_> {
             continue;
         };
         let HeredocSite {
-            node, mut context, mut outside_method, receiver, skipped_default, mut hidden_singleton,
+            node, mut context, mut walk, mut outside_method, receiver, skipped_default, mut hidden_singleton,
         } = site;
         let (level, values_only) = levels.last_mut().unwrap();
         let mut values_only = *values_only;
@@ -1155,14 +1175,20 @@ fn ruby_heredocs(root: Node<'_>) -> Heredocs<'_> {
                         // The value walk reads ordinary headers. Follow the opener whenever
                         // a nested singleton separates it from its body, including receivers.
                         let landing = site.context;
-                        let moved_default = opener.skipped_default.filter(|_| {
-                            opener.context.outer == landing.outer && opener.context.singleton_part != landing.singleton_part
+                        // Cross-method recovery needs a real owner and a visited destination
+                        // declaration. An ordinary header is eligible for value reads only.
+                        let landing_walk = if landing.scope.is_some() { Method } else { Header };
+                        let moved_default = opener.skipped_default.filter(|owner| {
+                            (opener.context.outer == landing.outer && opener.context.singleton_part != landing.singleton_part)
+                                || (opener.walk == Header && site.walk == landing_walk
+                                    && landing.outer.is_some() && node.start_byte() >= owner.end_byte())
                         });
                         if let Some(owner) = moved_default {
                             context = opener.context;
-                            // Recover a call only if the body was on the original call walk.
+                            // A body landing in another header moves only its reads.
+                            let defaults = heredocs.relocated_defaults.entry(owner.id()).or_default();
+                            defaults.push(RelocatedDefault { body: node, walk_calls: landing.scope.is_some() });
                             if landing.scope.is_some() {
-                                heredocs.relocated_default_openers.entry(owner.id()).or_default().push(opener.node);
                                 context.scope = Some(owner);
                             } else {
                                 values_only = true;
@@ -1173,6 +1199,9 @@ fn ruby_heredocs(root: Node<'_>) -> Heredocs<'_> {
                         }) {
                             heredocs.bodies_by_opener.insert(opener.node.id(), node);
                             heredocs.relocated_bodies.insert(node.id());
+                            if !values_only && walk != Omitted && matches!(opener.walk, Method | Header) {
+                                walk = Method;
+                            }
                         } else if hidden_singleton != site.hidden_singleton {
                             // Moving across a hidden singleton only changes singleton readers.
                             heredocs.singleton_value_children.insert(opener.node.id(), children.clone());
@@ -1183,6 +1212,9 @@ fn ruby_heredocs(root: Node<'_>) -> Heredocs<'_> {
                     if outside_method {
                         heredocs.singleton_value_children.insert(node.id(), Vec::new());
                     }
+                }
+                if values_only {
+                    walk = Omitted;
                 }
                 levels.push((VecDeque::new(), values_only));
                 pending.push(None);
@@ -1212,6 +1244,20 @@ fn ruby_heredocs(root: Node<'_>) -> Heredocs<'_> {
         };
         let starts_scope = singleton || method || kind == "class";
         let inherited = if starts_scope { None } else { receiver };
+        // Match the declaration dispatcher's subtree skips. Inside a method it
+        // is the call walker instead, which traverses assignments and modules.
+        let dispatches = matches!(walk, File | Class);
+        let class_like = kind == "class" || (dispatches && kind == "module");
+        let class_body = if class_like { node.child_by_field_name("body") } else { None };
+        let name = if singleton || method { node.child_by_field_name("name") } else { None };
+        let skipped_assignment = kind == "assignment" && (walk == File || (walk == Class &&
+            node.child_by_field_name("left").or_else(|| children.first().copied())
+                .is_some_and(|left| left.kind() == "constant")));
+        let skipped_mixin = dispatches && kind == "call" && node.child_by_field_name("receiver").is_none()
+            && node.child_by_field_name("method").is_some_and(|name| {
+                matches!(src.get(name.byte_range()), Some("include" | "extend" | "prepend"))
+            }) && (node.child_by_field_name("arguments").is_some()
+                || children.iter().any(|child| child.kind() == "argument_list"));
         pending.extend(children.into_iter().rev().map(|child| {
             let enters_scope = Some(child) == body || (walks_parameters && Some(child) == parameters);
             let mut child_context = if enters_scope { inside } else { header };
@@ -1226,9 +1272,31 @@ fn ruby_heredocs(root: Node<'_>) -> Heredocs<'_> {
                 inherited
             };
             let hidden_part = singleton && !visible && !is_receiver;
+            let child_walk = if walk == Omitted || ((starts_scope || kind == "module") && walk == Header)
+                || skipped_assignment || skipped_mixin
+            {
+                Omitted
+            } else if singleton || method {
+                if name.is_none_or(|name| name.is_missing()) {
+                    Omitted
+                } else if enters_scope || walks_parameters {
+                    Method
+                } else {
+                    Header
+                }
+            } else if class_like {
+                match class_body {
+                    Some(body) if body == child => Class,
+                    None if kind == "class" => Class,
+                    _ => Omitted,
+                }
+            } else {
+                walk
+            };
             Some((HeredocSite {
                 node: child,
                 context: child_context,
+                walk: child_walk,
                 // A method receiver evaluates in the surrounding scope.
                 outside_method: if visible && starts_scope && !is_receiver {
                     kind == "class"
@@ -1545,7 +1613,7 @@ impl<'t> Walker<'t> {
     fn visit_node(&mut self, node: Node<'t>) {
         stack_guard!();
         let kind = node.kind();
-        if kind == "heredoc_body" && self.is_relocated_heredoc(node) {
+        if kind == "heredoc_body" && self.skip_heredoc_body(node) {
             return;
         }
         // Language hook FIRST (tree-sitter.ts:943) — a handled subtree is
@@ -1627,7 +1695,7 @@ impl<'t> Walker<'t> {
     ) {
         stack_guard!();
         let kind = node.kind();
-        if kind == "heredoc_body" && (self.moved_heredocs.contains(&node.id()) || self.is_relocated_heredoc(node)) {
+        if kind == "heredoc_body" && (self.moved_heredocs.contains(&node.id()) || self.skip_heredoc_body(node)) {
             return;
         }
         let mut local_parameters;
@@ -1706,25 +1774,62 @@ impl<'t> Walker<'t> {
         }
     }
 
+    fn active_heredocs(&self) -> Option<&Heredocs<'t>> {
+        self.heredocs.as_ref().filter(|h| h.active)
+    }
+
     fn get_heredocs(&mut self) -> &mut Heredocs<'t> {
+        let heredocs = self.cached_heredocs();
+        heredocs.active = true;
+        heredocs
+    }
+
+    fn cached_heredocs(&mut self) -> &mut Heredocs<'t> {
         self.heredocs.get_or_insert_with(|| {
-            if self.src.contains("<<") { ruby_heredocs(self.root) } else { Heredocs::default() }
+            if self.src.contains("<<") { ruby_heredocs(self.root, self.src) } else { Heredocs::default() }
         })
     }
 
-    fn visit_relocated_defaults(&mut self, node: Node<'t>) {
+    fn visit_relocated_defaults(&mut self, node: Node<'t>, empty_class_method: bool) {
         if node.child_by_field_name("parameters").is_none() {
             return;
         }
-        if let Some(openers) = self.get_heredocs().relocated_default_openers.remove(&node.id()) {
-            for opener in openers {
-                self.visit_function_body(opener);
+        // Empty class methods never started the file-wide heredoc walk. Claim
+        // only their own bodies, leaving unrelated hidden openers untouched.
+        let heredocs = if empty_class_method { self.cached_heredocs() } else { self.get_heredocs() };
+        let Some(defaults) = heredocs.relocated_defaults.remove(&node.id()) else { return };
+        let scoped = !heredocs.active;
+        for RelocatedDefault { body, walk_calls } in defaults {
+            if walk_calls {
+                for child in body.named_children(&mut body.walk()) {
+                    self.visit_function_body(child);
+                }
+            }
+            if scoped {
+                // A nested consumer can activate the walk. Defer that effect until
+                // we reach this body, so earlier siblings keep their original calls.
+                let heredocs = self.cached_heredocs();
+                let activate = std::mem::take(&mut heredocs.active);
+                heredocs.scoped_bodies.insert(body.id(), activate);
             }
         }
     }
 
+    fn skip_heredoc_body(&mut self, node: Node) -> bool {
+        let Some(heredocs) = self.heredocs.as_mut() else { return false };
+        if heredocs.active {
+            return heredocs.relocated_bodies.contains(&node.id());
+        }
+        let Some(&activate) = heredocs.scoped_bodies.get(&node.id()) else { return false };
+        heredocs.active = activate;
+        true
+    }
+
     fn is_relocated_heredoc(&self, node: Node) -> bool {
-        self.heredocs.as_ref().is_some_and(|heredocs| heredocs.relocated_bodies.contains(&node.id()))
+        self.heredocs.as_ref().is_some_and(|heredocs| {
+            if heredocs.active { heredocs.relocated_bodies.contains(&node.id()) }
+            else { heredocs.scoped_bodies.contains_key(&node.id()) }
+        })
     }
 
     fn singleton_parts(&mut self, node: Node<'t>) -> SingletonParts<'t> {
@@ -1788,7 +1893,7 @@ impl<'t> Walker<'t> {
         }
         // A nested method can end before its default heredoc, even without a body.
         if singleton_defaults.is_empty() {
-            self.visit_relocated_defaults(node);
+            self.visit_relocated_defaults(node, false);
         }
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_function_body(body);
@@ -1807,8 +1912,9 @@ impl<'t> Walker<'t> {
         };
         let Some(row) = self.create_node("method", &name, node, extra) else { return };
         self.stack.push(Scope { row, kind: "method", name });
-        if let Some(body) = node.child_by_field_name("body") {
-            self.visit_relocated_defaults(node);
+        let body = node.child_by_field_name("body");
+        self.visit_relocated_defaults(node, body.is_none());
+        if let Some(body) = body {
             self.visit_function_body(body);
         }
         self.stack.pop();
@@ -2274,7 +2380,7 @@ impl<'t> Walker<'t> {
                     if self.moved_heredocs.contains(&n.id()) {
                         continue;
                     }
-                    if let Some(children) = self.heredocs.as_ref().and_then(|h| h.singleton_value_children.get(&n.id())) {
+                    if let Some(children) = self.active_heredocs().and_then(|h| h.singleton_value_children.get(&n.id())) {
                         stack.extend_from_slice(children);
                         continue;
                     }
@@ -2323,7 +2429,7 @@ impl<'t> Walker<'t> {
                 }
                 let expression = if kind == "heredoc_beginning" {
                     self.heredocs.as_ref().and_then(|heredocs| heredocs.bodies_by_opener.get(&n.id()))
-                        .copied().unwrap_or(n)
+                        .copied().filter(|body| self.is_relocated_heredoc(*body)).unwrap_or(n)
                 } else {
                     n
                 };
