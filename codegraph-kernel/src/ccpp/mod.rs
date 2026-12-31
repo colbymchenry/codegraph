@@ -94,7 +94,7 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use crate::tree::{Node, Parser};
@@ -426,6 +426,10 @@ pub struct Walker<'t> {
     /// declaration is walked in C, and in C++ unless the tree has errors and
     /// its braces don't balance (no brace scopes).
     walk_declared_types: bool,
+    root: Node<'t>,
+    first_single_arg_macro: Cell<Option<(usize, Option<&'t str>)>>,
+    /// Recovered one-argument macro names, built on the second ambiguous function.
+    single_arg_macro_names: OnceLock<HashMap<usize, &'t str>>,
     /// What `visibility_of` found for each parent it was asked about, by the parent's id.
     visibility_seen: RefCell<HashMap<usize, Option<u8>>>,
 }
@@ -479,6 +483,9 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         class_scopes: NestedIntervals::new(),
         class_scope_rows: HashSet::new(),
         walk_declared_types,
+        root: tree.root_node(),
+        first_single_arg_macro: Cell::new(None),
+        single_arg_macro_names: OnceLock::new(),
         visibility_seen: RefCell::new(HashMap::new()),
     };
 
@@ -879,11 +886,89 @@ impl<'t> Walker<'t> {
     /// recoverSingleArgMacroDefinedName: only a local macro definition proves
     /// that its argument is the function name, in either parser shape (#1373).
     fn recover_single_arg_macro_defined_name(&self, node: Node) -> Option<String> {
+        if let Some(names) = self.single_arg_macro_names.get() {
+            return names.get(&node.id()).map(|name| name.to_string());
+        }
+        let (macro_node, argument) = Self::single_arg_macro_call(node)?;
+        if let Some((first_id, first_name)) = self.first_single_arg_macro.get() {
+            if first_id == node.id() {
+                return first_name.map(str::to_string);
+            }
+            return self.single_arg_macro_names
+                .get_or_init(|| self.index_single_arg_macro_names())
+                .get(&node.id()).map(|name| name.to_string());
+        }
+
+        // Both grammars read the #define token with optional spaces or tabs after '#'.
+        if !self.src.split('#').skip(1)
+            .any(|after_hash| after_hash.trim_start_matches([' ', '\t']).starts_with("define"))
+        {
+            self.single_arg_macro_names.get_or_init(HashMap::new);
+            return None;
+        }
+        let name = self.single_arg_macro_definition_before(node, self.text(macro_node))
+            .filter(|definition| self.defines_single_arg_macro_name(*definition).is_some())
+            .map(|_| self.text(argument));
+        self.first_single_arg_macro.set(Some((node.id(), name)));
+        name.map(str::to_string)
+    }
+
+    /// The first call reads preceding siblings in its enclosing scopes and skips their subtrees.
+    fn single_arg_macro_definition_before(&self, node: Node, macro_name: &str) -> Option<Node<'t>> {
+        let start = node.start_byte();
+        let end = node.end_byte();
+        let mut cursor = self.root.walk();
+        let mut definition = None;
+        'scopes: while cursor.goto_first_child() {
+            loop {
+                let sibling = cursor.node();
+                if sibling.end_byte() >= end {
+                    if sibling.id() == node.id() {
+                        return definition;
+                    }
+                    if sibling.start_byte() > start {
+                        break 'scopes;
+                    }
+                    let kind = sibling.kind();
+                    if kind == "preproc_else" || kind.starts_with("preproc_elif") {
+                        definition = None;
+                    }
+                    continue 'scopes;
+                }
+                if sibling.is_named() {
+                    let kind = sibling.kind();
+                    if kind.starts_with("preproc_if") {
+                        definition = None;
+                    } else if matches!(kind, "preproc_function_def" | "preproc_def" | "preproc_call")
+                        && self.single_arg_macro_directive_name(sibling, kind) == Some(macro_name)
+                    {
+                        definition = (kind == "preproc_function_def").then_some(sibling);
+                    }
+                }
+                if !cursor.goto_next_sibling() {
+                    break 'scopes;
+                }
+            }
+        }
+        None
+    }
+
+    fn single_arg_macro_directive_name(&self, node: Node, kind: &str) -> Option<&'t str> {
+        if kind != "preproc_call" {
+            return node.child_by_field_name("name").map(|n| self.text(n));
+        }
+        if node.child_by_field_name("directive").map(|n| self.text(n)) != Some("#undef") {
+            return None;
+        }
+        node.child_by_field_name("argument").map(|n| util::js_trim(self.text(n)))
+    }
+
+    fn single_arg_macro_call<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, Node<'tree>)> {
         if node.kind() != "function_definition" {
             return None;
         }
         let declarator = node.child_by_field_name("declarator")?;
-        let (macro_node, argument) = if declarator.kind() == "parenthesized_declarator"
+        if declarator.kind() == "parenthesized_declarator"
             && declarator.named_child_count() == 1
         {
             let m = node.child_by_field_name("type")?;
@@ -891,7 +976,7 @@ impl<'t> Walker<'t> {
             if m.kind() != "type_identifier" || a.kind() != "identifier" {
                 return None;
             }
-            (m, a)
+            Some((m, a))
         } else if declarator.kind() == "function_declarator"
             && node.child_by_field_name("type").is_none()
         {
@@ -907,51 +992,114 @@ impl<'t> Walker<'t> {
             if a.kind() != "type_identifier" {
                 return None;
             }
-            (m, a)
+            Some((m, a))
         } else {
-            return None;
-        };
-        let macro_name = self.text(macro_node);
-        let mut scope = Some(node);
-        while let Some(current) = scope {
-            if current.kind() == "preproc_else" || current.kind().starts_with("preproc_elif") {
-                return None;
-            }
-            let mut previous = current.prev_named_sibling();
-            while let Some(prev) = previous {
-                previous = prev.prev_named_sibling();
-                if prev.kind().starts_with("preproc_if") {
-                    return None;
-                }
-                if prev.kind() == "preproc_call"
-                    && prev.child_by_field_name("directive").map(|n| self.text(n)) == Some("#undef")
-                    && prev.child_by_field_name("argument").map(|n| util::js_trim(self.text(n))) == Some(macro_name)
-                {
-                    return None;
-                }
-                if !matches!(prev.kind(), "preproc_function_def" | "preproc_def")
-                    || prev.child_by_field_name("name").map(|n| self.text(n)) != Some(macro_name)
-                {
-                    continue;
-                }
-                let params = prev.child_by_field_name("parameters")?;
-                let param = params.named_child(0)?;
-                let value = prev.child_by_field_name("value")?;
-                if params.named_child_count() != 1 || param.kind() != "identifier" {
-                    return None;
-                }
-                let replacement = self.text(value).replace("\\\r\n", " ").replace("\\\n", " ");
-                let captures = single_arg_macro_replacement_re().captures(util::js_trim(&replacement))?;
-                if replacement.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|s| s == "typedef")
-                    || captures.get(1)?.as_str() != self.text(param)
-                {
-                    return None;
-                }
-                return Some(self.text(argument).to_string());
-            }
-            scope = current.parent();
+            None
         }
-        None
+    }
+
+    fn defines_single_arg_macro_name(&self, node: Node) -> Option<()> {
+        let params = node.child_by_field_name("parameters")?;
+        let param = params.named_child(0)?;
+        let value = node.child_by_field_name("value")?;
+        if params.named_child_count() != 1 || param.kind() != "identifier" {
+            return None;
+        }
+        let replacement = self.text(value).replace("\\\r\n", " ").replace("\\\n", " ");
+        let captures = single_arg_macro_replacement_re().captures(util::js_trim(&replacement))?;
+        if replacement.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|s| s == "typedef")
+            || captures.get(1)?.as_str() != self.text(param)
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    /// As in singleArgMacroNames, each conditional barrier starts a new epoch.
+    /// A scope's writes are undone on exit so they cannot reach other scopes.
+    fn index_single_arg_macro_names(&self) -> HashMap<usize, &'t str> {
+        #[derive(Clone, Copy)]
+        struct Binding<'t> {
+            epoch: usize,
+            definition: Node<'t>,
+            valid: Option<bool>,
+        }
+
+        #[derive(Default)]
+        struct MacroScope<'t> {
+            epoch: usize,
+            saved: HashMap<&'t str, Option<Binding<'t>>>,
+        }
+
+        let mut names = HashMap::new();
+        let mut cursor = self.root.walk();
+        if !cursor.goto_first_child() {
+            return names;
+        }
+        let mut scopes = vec![MacroScope::default()];
+        let mut bindings: HashMap<&str, Binding<'t>> = HashMap::new();
+        let mut next_epoch = 0;
+        let mut leaving = false;
+        while let Some(scope) = scopes.last_mut() {
+            let child = cursor.node();
+            if child.is_named() {
+                let kind = child.kind();
+                if !leaving {
+                    if !bindings.is_empty() && kind == "function_definition" {
+                        if let Some((macro_node, argument)) = Self::single_arg_macro_call(child) {
+                            if let Some(binding) = bindings.get_mut(self.text(macro_node)) {
+                                let definition = binding.definition;
+                                if binding.epoch == scope.epoch
+                                    && *binding.valid.get_or_insert_with(|| {
+                                        self.defines_single_arg_macro_name(definition).is_some()
+                                    })
+                                {
+                                    names.insert(child.id(), self.text(argument));
+                                }
+                            }
+                        }
+                    }
+                    if cursor.goto_first_child() {
+                        let epoch = if kind == "preproc_else" || kind.starts_with("preproc_elif") {
+                            next_epoch += 1;
+                            next_epoch
+                        } else {
+                            scope.epoch
+                        };
+                        scopes.push(MacroScope { epoch, ..MacroScope::default() });
+                        continue;
+                    }
+                }
+
+                // A directive or conditional affects the siblings after it.
+                if kind.starts_with("preproc_if") {
+                    next_epoch += 1;
+                    scope.epoch = next_epoch;
+                } else if matches!(kind, "preproc_function_def" | "preproc_def" | "preproc_call") {
+                    if let Some(name) = self.single_arg_macro_directive_name(child, kind) {
+                        scope.saved.entry(name).or_insert_with(|| bindings.get(name).copied());
+                        if kind == "preproc_function_def" {
+                            bindings.insert(name, Binding { epoch: scope.epoch, definition: child, valid: None });
+                        } else {
+                            bindings.remove(name);
+                        }
+                    }
+                }
+            }
+
+            leaving = !cursor.goto_next_sibling();
+            if leaving {
+                for (name, previous) in scopes.pop().unwrap().saved {
+                    if let Some(previous) = previous {
+                        bindings.insert(name, previous);
+                    } else {
+                        bindings.remove(name);
+                    }
+                }
+                cursor.goto_parent();
+            }
+        }
+        names
     }
 
     /// recoverCppMacroDefinedName (languages/c-cpp.ts:49).

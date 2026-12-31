@@ -25,9 +25,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { Node as SyntaxNode, TreeCursor } from 'web-tree-sitter';
 import CodeGraph from '../src/index';
 import { LONGEST_NAME_RUN, MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../src/file-limits';
 import { cExtractor, cppExtractor } from '../src/extraction/languages/c-cpp';
+import { getParser, loadGrammarsForLanguages } from '../src/extraction/grammars';
+import { tryKernelExtract } from '../src/extraction/kernel';
+import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { cobolExtractor } from '../src/extraction/languages/cobol';
 import type { Node } from '../src/types';
 
@@ -198,6 +202,149 @@ describe('a large file indexes in the time its size asks for', () => {
       expect(rewritten.match(/PLAIN_/g), file).toBeNull();
       expect(rewritten.match(/FOO_X\d+/g)!.length, file).toBe(declared(text));
     }
+  });
+
+  it('C functions with no written return type do bounded work looking for macro definitions', async () => {
+    await loadGrammarsForLanguages(['c']);
+    const count = 500;
+    const source = Array.from({ length: count }, (_, i) => `f${i}(void) { return 0; }\n`).join('');
+    const sibling = Object.getOwnPropertyDescriptor(SyntaxNode.prototype, 'previousNamedSibling')!;
+    let visits = 0;
+    Object.defineProperty(SyntaxNode.prototype, 'previousNamedSibling', {
+      ...sibling,
+      get(this: SyntaxNode) {
+        const previous = sibling.get!.call(this);
+        if (previous) visits++;
+        return previous;
+      },
+    });
+    try {
+      const result = new TreeSitterExtractor('src/implicit.c', source, 'c').extract();
+      expect(result.nodes.filter((node) => node.kind === 'function').map((node) => node.startLine))
+        .toEqual(Array.from({ length: count }, (_, i) => i + 1));
+      expect(visits).toBeLessThan(8 * count);
+    } finally {
+      Object.defineProperty(SyntaxNode.prototype, 'previousNamedSibling', sibling);
+    }
+  });
+
+  it('C and C++ recover single-argument macros through the nearest visible definition', async () => {
+    await loadGrammarsForLanguages(['c', 'cpp']);
+    const fixture = [
+      'Make(tooEarly) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(first) { return 0; }',
+      '#undef Other',
+      'Make(afterOtherUndef) { return 0; }',
+      '#undef Make',
+      'Make(afterUndef) { return 0; }',
+      '#define Make(name) int name(void)',
+      '#define Make(name) int name ## suffix(void)',
+      'Make(pasted) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(redefined) { return 0; }',
+      '#define Make replacement',
+      'Make(objectLike) { return 0; }',
+      '#define Make(name, unused) int name(void)',
+      'Make(twoParameters) { return 0; }',
+      '#define Make(name) int other(void)',
+      'Make(wrongParameter) { return 0; }',
+      '#define Make(name) typedef int name(void)',
+      'Make(typedefName) { return 0; }',
+      '#define Make(name) static \\',
+      '  int name(void)',
+      'Make(multiline) { return 0; }',
+      'Make(int typedArgument) { return 0; }',
+      '#if FIRST',
+      'Make(inFirstBranch) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(afterFirstBranchDefine) { return 0; }',
+      '#elif OTHER',
+      'Make(inElif) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(afterElifDefine) { return 0; }',
+      '#else',
+      'Make(inElse) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(afterElseDefine) { return 0; }',
+      '#endif',
+      'Make(afterBranch) { return 0; }',
+      '#define Make(name) int name(void)',
+      'Make(afterBranchDefine) { return 0; }',
+      '',
+    ];
+    const recovered = new Set([
+      'first', 'afterOtherUndef', 'redefined', 'multiline', 'inFirstBranch',
+      'afterFirstBranchDefine', 'afterElifDefine', 'afterElseDefine', 'afterBranchDefine',
+    ]);
+    for (const language of ['c', 'cpp'] as const) {
+      const file = `src/macros.${language}`;
+      const expected = fixture.flatMap((line, i) => {
+        const name = /^Make\(([^)]+)\)/.exec(line)?.[1];
+        if (!name || (language === 'c' && name === 'int typedArgument')) return [];
+        return [[i + 1, recovered.has(name) ? name : language === 'c' ? `(${name})` : 'Make']];
+      });
+      for (const ending of ['\n', '\r\n']) {
+        const source = fixture.join(ending);
+        const wasm = new TreeSitterExtractor(file, source, language).extract();
+        const native = tryKernelExtract(file, source, language);
+        for (const result of native ? [wasm, native] : [wasm]) {
+          const names = result.nodes.filter((node) => node.kind === 'function')
+            .map((node) => [node.startLine, node.name]);
+          expect(names, file).toEqual(expected);
+        }
+      }
+    }
+  });
+
+  it('one ambiguous C function skips the bodies of preceding ordinary functions', async () => {
+    await loadGrammarsForLanguages(['c']);
+    const source = '#include "fixture.h"\n#define Make(name) int name(void)\n' +
+      Array.from({ length: 500 }, (_, i) => `int f${i}(void) { return 0; }\n`).join('') +
+      'Make(recovered) { return 0; }\n';
+    const tree = getParser('c')!.parse(source)!;
+    const descend = vi.spyOn(TreeCursor.prototype, 'gotoFirstChild');
+    try {
+      expect(cExtractor.resolveName!(tree.rootNode.lastNamedChild!, source)).toBe('recovered');
+      expect(descend.mock.calls.length).toBeLessThan(16);
+    } finally {
+      descend.mockRestore();
+      tree.delete();
+    }
+  });
+
+  it('a C file with 8,000 implicit definitions and a local naming macro stays within its indexing budget', async () => {
+    const count = 8_000;
+    const functions = Array.from({ length: count }, (_, i) => `f${i}`);
+    const implicit = functions.map((name) => `${name}(void) { return 0; }\n`).join('');
+    const typed = functions.map((name) => `int ${name}(void) { return 0; }\n`).join('');
+    // A replacement the file never calls should not be tested for naming a function.
+    const header = `#define Unused(name) int${' '.repeat(50_000)}?\n#define Make(name) int name(void)\n`;
+    const tail = 'Make(recovered) { return 0; }\n';
+    await loadGrammarsForLanguages(['c']);
+    const lookup = SyntaxNode.prototype.childForFieldName;
+    let unusedReplacementReads = 0;
+    const fields = vi.spyOn(SyntaxNode.prototype, 'childForFieldName').mockImplementation(function (this: SyntaxNode, field) {
+      if (field === 'value' && this.startPosition.row === 0 && this.type === 'preproc_function_def') {
+        unusedReplacementReads++;
+        return null;
+      }
+      return lookup.call(this, field);
+    });
+    try {
+      const probe = new TreeSitterExtractor('src/implicit.c', header + 'f0(void) { return 0; }\n' + tail, 'c').extract();
+      expect(probe.nodes.find((node) => node.name === 'recovered')?.kind).toBe('function');
+      expect(unusedReplacementReads).toBe(0);
+    } finally {
+      fields.mockRestore();
+    }
+    expect(await index({ 'src/implicit.c': header + implicit + tail, 'src/typed.c': typed })).toBeLessThan(10_000);
+    const typedNodes = inFile('src/typed.c', 'function').sort((a, b) => a.startLine - b.startLine);
+    expect(typedNodes.map((node) => [node.startLine, node.name])).toEqual(functions.map((name, i) => [i + 1, name]));
+    const indexed = inFile('src/implicit.c', 'function');
+    expect(indexed.map((node) => node.startLine).sort((a, b) => a - b))
+      .toEqual(Array.from({ length: count + 1 }, (_, i) => i + 3));
+    expect(named('src/implicit.c', 'recovered').startLine).toBe(count + 3);
   });
 
   it('C and C++ files with CRLF line endings, a comment at the end of the line above each macro and each #ifdef', async () => {
