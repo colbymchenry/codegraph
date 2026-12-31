@@ -424,7 +424,7 @@ describe('a dotted name that only a test mock spells', () => {
     const text = await explore(p!, 'res.send');
     expect(text).toContain('lib/response.js');
     expect(text).toContain('res.send = function send(body) {');
-    expect(text).not.toMatch(/defined at `test\/router\.js:\d+`; no references outside tests/);
+    expect(text).not.toMatch(/defined at `test\/router\.js:\d+`/);
   });
 
   it('still answers a dotted name that really is defined only in tests as that one symbol', async () => {
