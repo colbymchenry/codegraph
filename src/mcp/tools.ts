@@ -35,7 +35,7 @@ import {
   type WorktreeIndexMismatch,
 } from '../sync/worktree';
 import type { PendingFile } from '../sync';
-import type { Node, Edge, SearchResult, Subgraph, NodeKind, Language } from '../types';
+import type { Node, Edge, SearchResult, Subgraph, NodeKind, Language, FileRecord } from '../types';
 import { isTestFile, isTestPath, normalizeNameToken, splitAtCjkSwitches, isQueryNameToken } from '../search/query-utils';
 import { groupDefinitions, isQualifiedSymbol, lastQualifierPart, matchesSymbol, qualifiedSymbolMatches } from '../graph/symbol-lookup';
 import { goPackageReaderFor } from '../graph/go-package';
@@ -52,6 +52,7 @@ import {
   statSync,
 } from 'fs';
 import { clamp, validatePathWithinRoot, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
+import { isPlayRoutesFile } from '../extraction/grammars';
 import { guardLabel, guardsForFileSync, siteKey, supportsBranchGuards, warmBranchGuardGrammars } from '../graph/branch-guards';
 import { findDynamicBoundaries, type BoundarySite } from '../graph/dynamic-boundary-report';
 import { countImplementers } from '../graph/type-hierarchy';
@@ -166,7 +167,7 @@ function wslSharedIndexGuidance(err: WslSharedIndexError): string {
  */
 export { PathRefusalError } from '../errors';
 import { PathRefusalError } from '../errors';
-import { containedSourceDrift, fileDrift, sourceContentHash } from '../graph/file-drift';
+import { containedSourceDrift, fileDrift, sourceContentHash, type DriftIndex } from '../graph/file-drift';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText } from '../file-limits';
 import { resolve as resolvePath, relative as relativePath, dirname } from 'path';
 
@@ -3208,14 +3209,14 @@ export class ToolHandler {
    * Returns the kind of change when indexed line ranges are untrustworthy.
    * Missing files and failed checks are handled by the existing read paths.
    */
-  private fileStaleOnDisk(cg: CodeGraph, relPath: string, content?: string, digest?: string): StaleFile | false {
+  private fileStaleOnDisk(cg: DriftIndex, relPath: string, content?: string, digest?: string): StaleFile | false {
     const drift = content === undefined
       ? fileDrift(cg, relPath)
       : containedSourceDrift(cg, relPath, content, digest);
     return staleFileStatus(drift);
   }
 
-  private isFileStaleOnDisk(cg: CodeGraph, relPath: string, content?: string, digest?: string): boolean {
+  private isFileStaleOnDisk(cg: DriftIndex, relPath: string, content?: string, digest?: string): boolean {
     return this.fileStaleOnDisk(cg, relPath, content, digest) !== false;
   }
 
@@ -8624,6 +8625,22 @@ export class ToolHandler {
     }
     if (!defs) return null;
 
+    // Share indexed file metadata with the drift check. The indexed language
+    // includes extension overrides. Play routes use the YAML extraction path
+    // but contain route declarations.
+    const indexedFiles = new Map<string, FileRecord | null>();
+    const getFile = (filePath: string): FileRecord | null => {
+      const held = indexedFiles.get(filePath);
+      if (held !== undefined) return held;
+      const file = cg.getFile(filePath);
+      indexedFiles.set(filePath, file);
+      return file;
+    };
+    const index = { getProjectRoot: () => projectRoot, getFile };
+    const configLeafFiles = new Set(defs.filter(isConfigLeafNode).map((def) => def.filePath));
+    const isConfigFile = (filePath: string): boolean => configLeafFiles.has(filePath)
+      || (CONFIG_LEAF_LANGUAGES.has(getFile(filePath)?.language ?? '') && !isPlayRoutesFile(filePath));
+
     // Each file read once, and only trusted when it still matches the index:
     // a changed file's indexed line numbers can point at other code (#1474).
     type Source = { fingerprint: string; lines: string[] };
@@ -8631,6 +8648,8 @@ export class ToolHandler {
     const readFile = (filePath: string) => {
       const held = read.get(filePath);
       if (held !== undefined) return held;
+      // The same reader supplies definition bodies and reference excerpts.
+      if (isConfigFile(filePath)) return null;
       let entry: Source | null = null;
       try {
         const abs = validatePathWithinRoot(projectRoot, filePath);
@@ -8639,7 +8658,7 @@ export class ToolHandler {
         if (abs && statSync(abs).size <= MAX_SOURCE_FILE_SIZE_BYTES) {
           const content = readFileSync(abs, 'utf-8');
           const digest = sourceContentHash(content);
-          if (!this.isFileStaleOnDisk(cg, filePath, content, digest)) {
+          if (!this.isFileStaleOnDisk(index, filePath, content, digest)) {
             entry = { fingerprint: fileFingerprint(content, digest), lines: content.split(/\r?\n/) };
           }
         }
@@ -8660,7 +8679,14 @@ export class ToolHandler {
         // A definition is the answer, so it may take half the tier's ceiling,
         // never less than the per-file cap the general path gives a file.
         bodyChars: Math.max(budget.maxCharsPerFile, Math.floor(budget.maxOutputChars / 2)),
-        readLines: (filePath) => readFile(filePath)?.lines ?? null,
+        // Reference edges can outlive their file record. Without the indexed
+        // language, keep the site location and withhold its source excerpt.
+        readLines: (filePath) => {
+          if (configLeafFiles.has(filePath) || !getFile(filePath)) return null;
+          return readFile(filePath)?.lines ?? null;
+        },
+        readDefinitionLines: (filePath) => readFile(filePath)?.lines ?? null,
+        isConfigFile,
         isTest,
         synthNote: (edge) => this.synthEdgeNote(edge),
         elidedNote: elidedBodyNote,
