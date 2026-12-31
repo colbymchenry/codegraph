@@ -18,6 +18,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { readRegularFileSync } from '../file-limits';
 import { getCodeGraphDir } from '../directory';
+import { UninitRetryError } from '../errors';
 import { FileLock, linkLockFile, releaseOwnedFileSync } from '../utils';
 import { processBirthDomain, readProcessBirth } from './process-birth';
 
@@ -632,7 +633,7 @@ export function releaseWriterLock(projectRoot: string, lockName: 'writer.pid' | 
 export function holdIndexForRemoval(indexDir: string): () => void {
   const rebuild = acquireSlot(path.join(indexDir, 'rebuild.pid'), 'uninit');
   if (rebuild.kind === 'taken') {
-    throw new Error('The CodeGraph index is already in use. Retry after the other command finishes.');
+    throw new UninitRetryError('The CodeGraph index is already in use. Retry after the other command finishes.');
   }
   const release = () => releaseSlot(rebuild.pidPath, rebuild.info);
   try {
@@ -647,7 +648,7 @@ export function holdIndexForRemoval(indexDir: string): () => void {
       holder = null;
     }
     if (holder && writerOwner(holder) !== 'stale') {
-      throw new Error(`CodeGraph writer PID ${holder.pid} is still running. Close it and retry.`);
+      throw new UninitRetryError(`CodeGraph writer PID ${holder.pid} is still running. Close it and retry.`);
     }
     return release;
   } catch (error) {

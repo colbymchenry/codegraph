@@ -119,8 +119,15 @@ async function searched(name = 'projectEntry') {
   expect(hits.some(hit => hit.node.name === name), result.out).toBe(true);
 }
 
+// Ignore the echoed fixture path when checking the CLI's instructions.
+function instructions(output: string) {
+  const normalizedRoot = root.replaceAll('\\', '/');
+  const escapedRoot = normalizedRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return output.replaceAll('\\', '/').replace(new RegExp(escapedRoot, process.platform === 'win32' ? 'gi' : 'g'), '<project>');
+}
+
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-uninit-rebuild-')));
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-uninit-retry-rebuild-')));
   project = path.join(root, 'project');
   signals = path.join(root, 'signals');
   fs.mkdirSync(project);
@@ -185,7 +192,7 @@ it.each([
 
   expect.soft(result.status, result.out).toBe(1);
   expect.soft(result.out).toMatch(/could not verify.*CodeGraph index/i);
-  expect.soft(result.out).not.toMatch(/retry/i);
+  expect.soft(instructions(result.out), result.out).not.toMatch(/retry/i);
   expect(fs.readFileSync(parentDatabase)).toEqual(parentBefore);
   expect(fs.existsSync(directory)).toBe(true);
   expect(snapshot()).toEqual(before);
@@ -214,7 +221,7 @@ it('preserves an index whose schema changes in place before the removal claim', 
 
   expect.soft(result.status, result.out).toBe(1);
   expect.soft(result.out).toMatch(/could not verify.*CodeGraph index/i);
-  expect.soft(result.out).not.toMatch(/retry/i);
+  expect.soft(instructions(result.out), result.out).not.toMatch(/retry/i);
   expect(fs.readFileSync(database)).toEqual(before);
   expect(fs.readFileSync(notes, 'utf8')).toBe('keep these notes');
   expect(readSlot('rebuild.pid')).toBeUndefined();
@@ -246,8 +253,8 @@ it.each(['init', 'index', 'index before the removal claim'] as const)(
     const built = await finish(builder);
 
     expect(result.status, result.out).toBe(1);
-    expect(result.out).toMatch(/retry/i);
-    expect(result.out.match(/\bretry\b/gi)).toHaveLength(1);
+    expect(instructions(result.out), result.out).toMatch(/retry/i);
+    expect(instructions(result.out).match(/\bretry\b/gi), result.out).toHaveLength(1);
     expect(after).toEqual({ indexes: dropped, lease, writable: false });
     if (race) expect(seen('writer-after-claim')).toBe(false);
     expect(built.status, built.out).toBe(0);
@@ -297,7 +304,8 @@ it.runIf(process.platform !== 'win32').each([
     expect(fs.existsSync(dir), result.out).toBe(false);
   } else {
     expect(result.status, result.out).toBe(1);
-    expect(result.out).toMatch(/retry/i);
+    expect(instructions(result.out), result.out).toMatch(/retry/i);
+    expect(instructions(result.out).match(/\bretry\b/gi), result.out).toHaveLength(1);
     expect(fs.lstatSync(path.join(dir, name)).isFIFO()).toBe(true);
     expect(edgeIndexes()?.length).toBeGreaterThan(1);
   }
@@ -390,8 +398,8 @@ it.each(['direct', 'fallback'] as const)(
     }
     const result = await finish(uninit);
     expect(result.status, result.out).toBe(1);
-    expect(result.out).toMatch(/retry/i);
-    expect(result.out.match(/\bretry\b/gi)).toHaveLength(1);
+    expect(instructions(result.out), result.out).toMatch(/retry/i);
+    expect(instructions(result.out).match(/\bretry\b/gi), result.out).toHaveLength(1);
     expect(seen('writable')).toBe(false);
     expect(readSlot('rebuild.pid')).toBeUndefined();
     expect(JSON.parse(readSlot('writer.pid')!)).toMatchObject({ mode, pid: server.cli.pid });
@@ -549,7 +557,7 @@ it('holds the removal slot through cleanup and preserves an init before the fina
   const removed = await finish(uninit);
   expect(removed.status, removed.out).toBe(1);
   expect(removed.out).toMatch(/index was removed/i);
-  expect(removed.out).not.toMatch(/retry/i);
+  expect(instructions(removed.out), removed.out).not.toMatch(/retry/i);
   const replacementSlot = readSlot('rebuild.pid');
   expect(JSON.parse(replacementSlot!).pid).toBe(replacement.cli.pid);
   release('bulk');
@@ -583,7 +591,7 @@ it('releases the removal lease when the database cannot be deleted and permits a
   expect(committedValue()).toBe('keep this committed row');
   const result = await finish(start(project, force, 'busy'));
   expect(result.status, result.out).toBe(1);
-  expect(result.out).toMatch(/retry/i);
+  expect(instructions(result.out), result.out).toMatch(/retry/i);
   expect(committedValue()).toBe('keep this committed row');
   expect(readSlot('rebuild.pid')).toBeUndefined();
   expect(edgeIndexes()?.length).toBeGreaterThan(1);
@@ -619,7 +627,7 @@ it('reports that the child index is already removed when a file arrives during f
   const result = await finish(uninit);
   expect(result.status, result.out).toBe(1);
   expect(result.out).toMatch(/index was removed/i);
-  expect(result.out).not.toMatch(/retry/i);
+  expect(instructions(result.out), result.out).not.toMatch(/retry/i);
   expect(fs.existsSync(path.join(dir, 'codegraph.db'))).toBe(false);
   expect(fs.readFileSync(lateFile, 'utf8')).toBe('new file');
   expect(fs.existsSync(path.join(indexDir(parent), 'codegraph.db'))).toBe(true);
@@ -658,7 +666,8 @@ for (const name of ['Rebuild.PID', 'Writer.PID', 'CodeGraph.LOCK']) {
 
     const result = await finish(start(project, force));
     expect(result.status, result.out).toBe(1);
-    expect(result.out).toMatch(/retry/i);
+    expect(instructions(result.out), result.out).toMatch(/retry/i);
+    expect(instructions(result.out).match(/\bretry\b/gi), result.out).toHaveLength(1);
     expect(fs.readFileSync(file, 'utf8')).toBe(lease);
     expect(edgeIndexes()?.length).toBeGreaterThan(1);
   });

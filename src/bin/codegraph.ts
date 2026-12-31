@@ -53,7 +53,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphRemovalSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
-import { FileLockTakenError, LockUnavailableError } from '../errors';
+import { FileLockTakenError, LockUnavailableError, UninitRetryError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { isWslWindowsDrive } from '../sync/watch-policy';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
@@ -320,7 +320,7 @@ function uninitStat(file: string, allowNonDirectory = false): fs.BigIntStats | u
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || (allowNonDirectory && code === 'ENOTDIR')) return;
-    throw new Error(`Could not inspect ${file}. Check access and retry.`, { cause: err });
+    throw new UninitRetryError(`Could not inspect ${file}. Check access and retry.`, { cause: err });
   }
 }
 
@@ -350,17 +350,17 @@ function findUninitTarget(startPath: string, stopPath = path.parse(startPath).ro
         // directory. Both can still point the schema probe at the same DB.
         entry = fs.lstatSync(indexDir, { bigint: true, throwIfNoEntry: false });
       } catch (err) {
-        throw new Error(`Could not inspect ${indexDir}. Check access and retry.`, { cause: err });
+        throw new UninitRetryError(`Could not inspect ${indexDir}. Check access and retry.`, { cause: err });
       }
       if (!project?.isDirectory() || !entry || (!entry.isSymbolicLink() && !entry.isDirectory())) {
-        throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+        throw new UninitRetryError('The CodeGraph index selected for removal changed. Retry from the intended project root.');
       }
 
       const database = path.join(indexDir, 'codegraph.db');
       const stat = uninitStat(database);
       if (stat) {
         const schema = inspectCodeGraphRemovalSchema(database, stat);
-        if (schema === 'unknown') throw new Error(`Could not inspect ${database}. Check access and retry.`);
+        if (schema === 'unknown') throw new UninitRetryError(`Could not inspect ${database}. Check access and retry.`);
         if (schema === 'unverified') {
           throw new UninitVerificationError(`Could not verify ${database} as a CodeGraph index. Removal cancelled.`);
         }
@@ -374,9 +374,9 @@ function findUninitTarget(startPath: string, stopPath = path.parse(startPath).ro
             } catch (err) {
               const code = (err as NodeJS.ErrnoException).code;
               if (code === 'ENOENT' || code === 'ENOTDIR') continue;
-              throw new Error(`Could not inspect ${marker}. Check access and retry.`, { cause: err });
+              throw new UninitRetryError(`Could not inspect ${marker}. Check access and retry.`, { cause: err });
             }
-            throw new Error(
+            throw new UninitRetryError(
               `An index build may be in progress in ${path.dirname(descendantDir)}. ` +
               'Retry when it finishes or run uninit from the intended project root.'
             );
@@ -403,7 +403,7 @@ function assertUninitTarget(startPath: string, target: UninitTarget): void {
     current.projectIdentity !== target.projectIdentity ||
     current.entryIdentity !== target.entryIdentity || current.entryIsLink !== target.entryIsLink ||
     current.directoryIdentity !== target.directoryIdentity || current.databaseIdentity !== target.databaseIdentity) {
-    throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+    throw new UninitRetryError('The CodeGraph index selected for removal changed. Retry from the intended project root.');
   }
 }
 
@@ -416,7 +416,7 @@ async function removeUninitTarget(startPath: string, target: UninitTarget): Prom
   const directory = fs.realpathSync(target.indexDir);
   const stat = fs.statSync(directory, { bigint: true });
   if (uninitFileIdentity(stat) !== target.directoryIdentity) {
-    throw new Error('The CodeGraph index selected for removal changed. Retry from the intended project root.');
+    throw new UninitRetryError('The CodeGraph index selected for removal changed. Retry from the intended project root.');
   }
 
   const databaseName = 'codegraph.db';
@@ -1213,9 +1213,8 @@ program
       try {
         await removeUninitTarget(startPath, target);
       } catch (err) {
-        if (err instanceof UninitCleanupError || err instanceof UninitVerificationError) throw err;
+        if (err instanceof UninitCleanupError || err instanceof UninitVerificationError || err instanceof UninitRetryError) throw err;
         const reason = err instanceof Error ? err.message : String(err);
-        if (/\bretry\b/i.test(reason)) throw err;
         throw new Error(`${reason} Retry after any other CodeGraph process finishes.`);
       }
 

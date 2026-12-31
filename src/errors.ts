@@ -228,6 +228,9 @@ export function setLogger(logger: Logger): void {
 /** An existing file lock prevented acquisition. Filesystem errors propagate separately. */
 export class FileLockTakenError extends Error {}
 
+/** An index removal check already supplied specific retry instructions. */
+export class UninitRetryError extends Error {}
+
 /**
  * Thrown by a `syncFn` to signal that the underlying sync couldn't acquire
  * the cross-process write lock (#449). The watcher treats this as "no
