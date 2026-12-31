@@ -1,4 +1,4 @@
-type QueryMask = 'direct' | 'batch' | 'comments';
+type QueryMask = 'direct' | 'direct-legacy' | 'batch' | 'batch-legacy' | 'comments';
 
 interface Span {
   start: number;
@@ -39,27 +39,37 @@ export function maskCfmlQueryCommentHashes(
   bounds?: readonly { start: number; end: number }[],
 ): string {
   if (!/\bqueryExecute\b/i.test(source) || !source.includes('#')) return source;
-  const parts: string[] = [];
-  let cursor = 0;
-  const mask = (text: string, offset: number) => {
-    if (!text.includes('#')) return;
-    for (const mark of scanInterpolationRanges(text, undefined, bounds ? 'batch' : 'direct')) {
-      parts.push(source.slice(cursor, offset + mark.start), ' ');
-      cursor = offset + mark.end;
+  const mask = (mode: QueryMask) => {
+    const parts: string[] = [];
+    let cursor = 0;
+    const maskSite = (text: string, offset: number) => {
+      if (!text.includes('#')) return true;
+      const ranges = scanInterpolationRanges(text, undefined, mode);
+      let next = ranges.next();
+      while (!next.done) {
+        parts.push(source.slice(cursor, offset + next.value.start), ' ');
+        cursor = offset + next.value.end;
+        next = ranges.next();
+      }
+      return next.value;
+    };
+    if (!bounds) {
+      if (!maskSite(source, 0)) return;
+    } else {
+      // A broken site must not pair quotes with its sibling. The batch has
+      // one entry per line, so scan only the first line's range for each site.
+      let previous = -1;
+      for (const { start, end } of bounds) {
+        if (start === previous) continue;
+        previous = start;
+        if (!maskSite(source.slice(start, end), start)) return;
+      }
     }
+    return cursor ? parts.join('') + source.slice(cursor) : source;
   };
-  if (!bounds) mask(source, 0);
-  else {
-    // A broken site must not pair quotes with its sibling. The batch has
-    // one entry per line, so scan only the first line's range for each site.
-    let previous = -1;
-    for (const { start, end } of bounds) {
-      if (start === previous) continue;
-      previous = start;
-      mask(source.slice(start, end), start);
-    }
-  }
-  return cursor ? parts.join('') + source.slice(cursor) : source;
+  // An ambiguous boundary can change how the grammar reads other queries.
+  // Discard every tentative mask and replay once from the original text.
+  return (bounds ? mask('batch') ?? mask('batch-legacy') : mask('direct') ?? mask('direct-legacy')) ?? source;
 }
 
 /** The expression ranges inside an opaque CFML query or tag-name token. */
@@ -107,10 +117,13 @@ function* scanInterpolationRanges(
   splitAt?: { unjoined: ReadonlySet<number>; quoted: ReadonlySet<number> },
   tagStarts?: readonly number[],
   queryTextQuote?: string,
-): Generator<Span> {
-  const queryStart = /\bqueryExecute[ \t\r\n]*\([ \t\r\n]*['"]/iy;
+): Generator<Span, boolean> {
+  const queryStart = /\bqueryExecute[ \t\r\n]*\([ \t\r\n]*['"]?/iy;
   const callee = /[$\w.\u0080-\uffff]+/y;
+  const checkBoundaries = maskScript === 'direct' || maskScript === 'batch';
+  let awaitingSql = false;
   let queryQuote: string | undefined;
+  let queryHasLeadingComment = false;
   let queryOffset = 0;
   let queryBody = 0;
   let batchSplit = false;
@@ -218,9 +231,20 @@ function* scanInterpolationRanges(
     }
     const script = maskScript && !queryQuote && !context;
     const member = afterDot;
-    if (script && !commentDepth && !/\s/.test(text.charAt(i)) && !text.startsWith('<!---', i) &&
+    if (script && !commentDepth && !text.startsWith('<!---', i) &&
         !text.startsWith('//', i) && !text.startsWith('/*', i)) {
-      afterDot = character === '.';
+      if (!/\s/.test(text.charAt(i))) afterDot = character === '.';
+      // The existing comment paths skip leading trivia. Only the first
+      // argument token can open the SQL literal.
+      if (awaitingSql && !/[ \t\r\n]/.test(text.charAt(i))) {
+        awaitingSql = false;
+        if (character === "'" || character === '"') {
+          queryQuote = character;
+          queryHasLeadingComment = true;
+          queryBody = i + 1;
+          continue;
+        }
+      }
     }
     if (character === '#' && (commentDepth || context === '//' || context === '/*')) commentHash = i;
     if (queryQuote && (character === '#' || character === "'" || character === '"')) {
@@ -268,8 +292,11 @@ function* scanInterpolationRanges(
       if (queryStart.test(text)) {
         queryOffset = i;
         i = queryStart.lastIndex - 1;
-        queryQuote = text[i];
-        queryBody = i + 1;
+        if (text[i] === "'" || text[i] === '"') {
+          queryQuote = text[i];
+          queryHasLeadingComment = false;
+          queryBody = i + 1;
+        } else awaitingSql = checkBoundaries;
       }
     } else if (queryQuote && !context && character === queryQuote) {
       if (text[i + 1] === character) i++;
@@ -281,13 +308,13 @@ function* scanInterpolationRanges(
         // If the lexer already reaches this closing quote, preserve argument
         // quotes so their contents still parse as strings during recovery.
         const commentsSuffice = commentMarks !== pending && closesAt(text, queryBody, i, commentMarks);
-        if (!commentsSuffice && (pending.length || batchSplit) && maskScript !== 'comments' &&
-            !closesAt(text, queryBody, i, pending)) {
-          // A damaged literal without a confirmed boundary can reach a
-          // sibling. Keep the remainder of this batch site intact.
-          if (batchSplit) break;
+        if (!commentsSuffice && (pending.length || batchSplit || checkBoundaries) &&
+            maskScript !== 'comments' && !closesAt(text, queryBody, i, pending)) {
+          // Leave the query open so the caller can discard tentative masks
+          // after speculative interpolation recovery has settled.
+          if (checkBoundaries || batchSplit) break;
           // Restore the original direct comment mask for this closed literal.
-          if (maskScript === 'direct') {
+          if (maskScript === 'direct-legacy') {
             for (const mark of scanInterpolationRanges(text.slice(queryOffset, i + 1), undefined, 'comments')) {
               committed.push({ ...mark, start: mark.start + queryOffset, end: mark.end + queryOffset });
             }
@@ -298,6 +325,7 @@ function* scanInterpolationRanges(
         pending.length = 0;
         batchSplit = false;
         queryQuote = undefined;
+        queryHasLeadingComment = false;
       }
     } else if (!context && splitOperand && (character === "'" || character === '"') && character === recoveryQuote) {
       if (text[i + 1] === character) i++;
@@ -370,6 +398,9 @@ function* scanInterpolationRanges(
             lastOperand = i;
             let next = i + 1;
             while (next < text.length && /[ \t\r\n]/.test(text.charAt(next))) next++;
+            // A fresh hash after an unclosed group can be SQL. Leave the
+            // query open for legacy replay when leading trivia enabled it.
+            if (queryHasLeadingComment && !balanced && text[next] === '#') break;
             if (next === text.length || text[next] === queryQuote || ',#)]}'.includes(text.charAt(next))) {
               groups.length = 0;
               continue;
@@ -432,7 +463,8 @@ function* scanInterpolationRanges(
         // A comma can separate arguments of the nested call, never two
         // top-level operands inside the same pair of hashes. In a batch,
         // confirm this literal's close before masking its siblings.
-        batchSplit = maskScript === 'batch';
+        if (queryHasLeadingComment) break;
+        batchSplit = maskScript === 'batch-legacy';
         splitOperand = true;
         // Keep this split if replay would expose a comment's hash in the operand as SQL.
         if (commentHash >= open.start && groups[0]) retry?.unjoined.delete(groups[0].open.start);
@@ -458,6 +490,9 @@ function* scanInterpolationRanges(
     // Discard speculative spans and comment masks together. Split every
     // unmatched outer opener in one rescan, never once per broken group.
     if (queryComments) queryComments.length = 0;
-    yield* scanInterpolationRanges(text, queryComments, maskScript, splitFirst, retry, tagStarts, queryTextQuote);
-  } else yield* maskScript ? committed : pending;
+    return yield* scanInterpolationRanges(text, queryComments, maskScript, splitFirst, retry, tagStarts, queryTextQuote);
+  }
+  if (checkBoundaries && queryQuote) return false;
+  yield* maskScript ? committed : pending;
+  return true;
 }
