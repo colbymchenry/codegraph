@@ -15,6 +15,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import { extractFromSource } from '../src/extraction';
+import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 
 let root = '';
 let cg: CodeGraph;
@@ -110,5 +112,41 @@ describe('CFML calls reached by name alone', () => {
       .map((e) => cg.getNode(e.target)!.qualifiedName)
       .sort();
     expect(targets).toEqual(['Base::getSetting', 'UserService::list']);
+  });
+});
+
+describe('inline <cfscript> calls', () => {
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['cfml', 'cfscript']);
+  });
+
+  it.each(['\n', '\r\n'])('keeps file columns and call owners with %j line endings', (eol) => {
+    const lines = [
+      '<cffunction name="render">',
+      '  😀<cfscript> var x = loadData("🌻"); showData(x);</cfscript> <cfscript>function nested() { beginWork();',
+      '    finishWork(); }</cfscript>',
+      '</cffunction>',
+    ];
+    const result = extractFromSource('page.cfm', lines.join(eol));
+    expect(result.errors).toEqual([]);
+    const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls');
+    expect(calls.map((r) => [
+      r.referenceName, r.line, r.column, result.nodes.find((n) => n.id === r.fromNodeId)?.name,
+    ])).toEqual([
+      ['loadData', 2, lines[1]!.indexOf('loadData'), 'render'],
+      ['showData', 2, lines[1]!.indexOf('showData'), 'render'],
+      ['beginWork', 2, lines[1]!.indexOf('beginWork'), 'nested'],
+      ['finishWork', 3, lines[2]!.indexOf('finishWork'), 'nested'],
+    ]);
+  });
+
+  it('keeps the original column when an unterminated string forces a reparse', () => {
+    const source = '<p>😀</p><cfscript>  prepare(); x = "oops;</cfscript>';
+    const result = extractFromSource('broken.cfm', source);
+    expect(result.errors.map((e) => e.code)).toContain('partial_parse');
+    expect(result.unresolvedReferences).toContainEqual(expect.objectContaining({
+      referenceName: 'prepare', line: 1, column: source.indexOf('prepare'),
+    }));
   });
 });
