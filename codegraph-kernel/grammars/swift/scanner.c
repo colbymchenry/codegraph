@@ -789,6 +789,8 @@ static enum ParseDirective eat_whitespace(
             if (semi_is_valid) {
                 ws_directive = STOP_PARSING_TOKEN_FOUND;
                 lexer->advance(lexer, false);
+                // Whitespace may already have marked the token's end.
+                lexer->mark_end(lexer);
             }
 
             break;

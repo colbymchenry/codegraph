@@ -36,6 +36,9 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
    A shorter run after a slash stays in the pattern. The external scanner can emit
    the existing _oneline_regex_literal token. CodeGraph's own change.
 
+8. Mark the end of an explicit semicolon after consuming it. This updates the
+   end previously marked while skipping whitespace. CodeGraph's own change.
+
 --- a/src/scanner.c
 +++ b/src/scanner.c
 @@ -4,7 +4,7 @@
@@ -144,7 +147,15 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
  }
 
  static void advance(TSLexer *lexer) {
-@@ -924,6 +933,11 @@
+@@ -779,5 +788,7 @@
+         if (lookahead == ';') {
+             if (semi_is_valid) {
+                 ws_directive = STOP_PARSING_TOKEN_FOUND;
+                 lexer->advance(lexer, false);
++                // Whitespace may already have marked the token's end.
++                lexer->mark_end(lexer);
+             }
+@@ -924,6 +935,11 @@
              if (expected_char == '\0') {
                  full_match = dir_idx;
                  lexer->mark_end(lexer);
@@ -156,7 +167,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
              }
 
              if (expected_char != lexer->lookahead) {
-@@ -955,17 +969,50 @@
+@@ -955,17 +971,50 @@
      return DIRECTIVE_SYMBOLS[full_match];
  }
 
@@ -210,7 +221,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
          while (lexer->lookahead == '#') {
              hash_count += 1;
              advance(lexer);
-@@ -981,17 +1028,12 @@
+@@ -981,17 +1030,12 @@
              lexer->mark_end(lexer);
              *symbol_result = find_possible_compiler_directive(lexer);
              return true;
@@ -231,7 +242,7 @@ src/grammar.json. src/parser.c is generated from the patched src/grammar.json
      }
 
      // We're in a state where anything other than `hash_count` hash symbols in a row should be eaten
-@@ -1031,14 +1073,21 @@
+@@ -1031,14 +1075,21 @@
          if (current_hash_count == hash_count) {
              if (last_char == '\\' && lexer->lookahead == '(') {
                  // Interpolation case! Don't consume those chars; they get saved for grammar.js.
