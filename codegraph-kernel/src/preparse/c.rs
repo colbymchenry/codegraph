@@ -455,6 +455,7 @@ pub fn blank_c_designated_macro_args<T: Unit>(v: &mut Vec<T>) -> bool {
     with_raw_strings_masked(v, |v, _| {
         let mut ends = MacroCallEnds::<false>::new(v.len());
         let mut spans = Vec::new();
+        let mut designator_miss_end = 0;
         let mut p = 0;
         loop {
             let mut next_from = p;
@@ -465,9 +466,15 @@ pub fn blank_c_designated_macro_args<T: Unit>(v: &mut Vec<T>) -> bool {
                     next_from = o + 1;
                     if let Some(end) = ends.after(v, o) {
                         let close = end - 1;
-                        if holds_designator(v, o + 1, close) && is(v, skip_space(v, close + 1), b';') {
-                            spans.push((o + 1, close));
-                            next_from = close;
+                        // A nested call starts after '(' (an allowed designator
+                        // boundary) and closes earlier, so the parent's miss covers it.
+                        if close > designator_miss_end && is(v, skip_space(v, end), b';') {
+                            if holds_designator(v, o + 1, close) {
+                                spans.push((o + 1, close));
+                                next_from = close;
+                            } else {
+                                designator_miss_end = close;
+                            }
                         }
                     }
                 }
