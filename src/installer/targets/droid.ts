@@ -19,7 +19,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { AgentTarget, DetectionResult, InstallOptions, Location, WriteResult } from './types';
 import { hasCodegraphServer, removeCodegraphServer, upsertCodegraphServer } from './json-config';
-import { getMcpServerConfig, removeInstructionsEntry, upsertInstructionsEntry } from './shared';
+import { getMcpServerConfig, installWithFileTracking, removeInstructionsEntry, upsertInstructionsEntry } from './shared';
 
 function configDir(loc: Location): string {
   return path.join(loc === 'global' ? os.homedir() : process.cwd(), '.factory');
@@ -51,13 +51,13 @@ class DroidTarget implements AgentTarget {
     };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const files = [
-      upsertCodegraphServer(mcpJsonPath(loc), getMcpServerConfig()),
-      upsertInstructionsEntry(instructionsPath(loc)),
-    ];
-    if (loc === 'global') return { files };
-    return { files, notes: [`Droid shares ${mcpJsonPath('local')} with your team: it is meant to be committed.`] };
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return installWithFileTracking(opts, (files) => {
+      files.push(upsertCodegraphServer(mcpJsonPath(loc), getMcpServerConfig()));
+      files.push(upsertInstructionsEntry(instructionsPath(loc)));
+      if (loc === 'global') return undefined;
+      return [`Droid shares ${mcpJsonPath('local')} with your team: it is meant to be committed.`];
+    });
   }
 
   uninstall(loc: Location): WriteResult {

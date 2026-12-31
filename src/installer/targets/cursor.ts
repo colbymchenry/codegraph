@@ -44,6 +44,7 @@ import {
 import {
   atomicWriteFileSync,
   getMcpServerConfig,
+  installWithFileTracking,
   stripMarkedSections,
 } from './shared';
 import { hasCodegraphServer, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
@@ -103,24 +104,21 @@ class CursorTarget implements AgentTarget {
     return { installed, alreadyConfigured, configPath: mcpPath };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const files: WriteResult['files'] = [];
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return installWithFileTracking(opts, (files) => {
+      files.push(writeMcpEntry(loc));
 
-    files.push(writeMcpEntry(loc));
+      // We no longer write `.cursor/rules/codegraph.mdc` — the codegraph
+      // usage guidance ships in the MCP server's `initialize` response,
+      // the single source of truth (issue #529). Strip a rules file a
+      // previous install created so an upgrade self-heals.
+      if (loc === 'local') {
+        const rulesCleanup = removeRulesEntry();
+        if (rulesCleanup.action === 'removed') files.push(rulesCleanup);
+      }
 
-    // We no longer write `.cursor/rules/codegraph.mdc` — the codegraph
-    // usage guidance ships in the MCP server's `initialize` response,
-    // the single source of truth (issue #529). Strip a rules file a
-    // previous install created so an upgrade self-heals.
-    if (loc === 'local') {
-      const rulesCleanup = removeRulesEntry();
-      if (rulesCleanup.action === 'removed') files.push(rulesCleanup);
-    }
-
-    return {
-      files,
-      notes: ['Restart Cursor for MCP changes to take effect.'],
-    };
+      return ['Restart Cursor for MCP changes to take effect.'];
+    });
   }
 
   uninstall(loc: Location): WriteResult {

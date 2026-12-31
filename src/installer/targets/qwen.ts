@@ -31,6 +31,7 @@ import {
 import {
   configDirFromEnv,
   getStdioServerConfig,
+  installWithFileTracking,
   removeInstructionsEntry,
   upsertInstructionsEntry,
 } from './shared';
@@ -90,15 +91,15 @@ class QwenTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    const settings = upsertCodegraphServer(
-      settingsJsonPath(loc),
-      getStdioServerConfig(),
-      opts.autoAllow ? addAllowRule : undefined,
-    );
-    return {
-      files: [settings, upsertInstructionsEntry(instructionsPath(loc))],
-      notes: ['Restart any running Qwen Code session to pick up the MCP server.'],
-    };
+    return installWithFileTracking(opts, (files) => {
+      files.push(upsertCodegraphServer(
+        settingsJsonPath(loc),
+        getStdioServerConfig(),
+        opts.autoAllow ? addAllowRule : undefined,
+      ));
+      files.push(upsertInstructionsEntry(instructionsPath(loc)));
+      return ['Restart any running Qwen Code session to pick up the MCP server.'];
+    });
   }
 
   uninstall(loc: Location): WriteResult {

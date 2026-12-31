@@ -44,6 +44,7 @@ import {
 } from './types';
 import {
   getMcpServerConfig,
+  installWithFileTracking,
   isPromptHookCommand,
   PROMPT_HOOK_FORMS,
   removeFileUnlessLinked,
@@ -122,32 +123,33 @@ class CodexTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    const files: WriteResult['files'] = [];
-    const notes: string[] = [];
+    return installWithFileTracking(opts, (files) => {
+      const notes: string[] = [];
 
-    const mcp = writeTomlTable(tomlConfigPath(loc), TOML_HEADER, buildCodegraphBlock());
-    files.push(mcp.file);
-    if (mcp.note) notes.push(mcp.note);
+      const mcp = writeTomlTable(tomlConfigPath(loc), TOML_HEADER, buildCodegraphBlock());
+      files.push(mcp.file);
+      if (mcp.note) notes.push(mcp.note);
 
-    // AGENTS.md gets the short marker-fenced CodeGraph block (#704):
-    // subagents and non-MCP harnesses read AGENTS.md but never the MCP
-    // initialize instructions. Upsert self-heals a stale pre-#529 block.
-    files.push(upsertInstructionsEntry(instructionsPath(loc)));
+      // AGENTS.md gets the short marker-fenced CodeGraph block (#704):
+      // subagents and non-MCP harnesses read AGENTS.md but never the MCP
+      // initialize instructions. Upsert self-heals a stale pre-#529 block.
+      files.push(upsertInstructionsEntry(instructionsPath(loc)));
 
-    // The front-load prompt hook (#3335): `true` writes it, `false` takes out
-    // one an earlier install wrote so that opting out round-trips, and
-    // `undefined` (a refresh) leaves whatever is there.
-    if (opts.promptHook === true) {
-      const hook = writePromptHookEntry(loc);
-      if (hook.file) files.push(hook.file);
-      if (hook.note) notes.push(hook.note);
-    } else if (opts.promptHook === false) {
-      const removed = removePromptHookEntry(loc);
-      if (removed.action === 'removed') files.push(removed);
-    }
+      // The front-load prompt hook (#3335): `true` writes it, `false` takes out
+      // one an earlier install wrote so that opting out round-trips, and
+      // `undefined` (a refresh) leaves whatever is there.
+      if (opts.promptHook === true) {
+        const hook = writePromptHookEntry(loc);
+        if (hook.file) files.push(hook.file);
+        if (hook.note) notes.push(hook.note);
+      } else if (opts.promptHook === false) {
+        const removed = removePromptHookEntry(loc);
+        if (removed.action === 'removed') files.push(removed);
+      }
 
-    if (loc === 'local') notes.push(trustNote());
-    return notes.length > 0 ? { files, notes } : { files };
+      if (loc === 'local') notes.push(trustNote());
+      return notes.length > 0 ? notes : undefined;
+    });
   }
 
   uninstall(loc: Location): WriteResult {

@@ -25,6 +25,7 @@ import { hasCodegraphServer, removeCodegraphServer, upsertCodegraphServer } from
 import {
   configDirFromEnv,
   getStdioServerConfig,
+  installWithFileTracking,
   removeInstructionsEntry,
   upsertInstructionsEntry,
 } from './shared';
@@ -61,16 +62,14 @@ class KimiTarget implements AgentTarget {
     };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const notes = ['Start a new Kimi Code session: a server added mid-session only joins later ones.'];
-    if (loc === 'local') notes.push(`Kimi Code runs ${mcpJsonPath('local')} only in a trusted folder: trust this folder when Kimi Code asks.`);
-    return {
-      files: [
-        upsertCodegraphServer(mcpJsonPath(loc), getStdioServerConfig()),
-        upsertInstructionsEntry(instructionsPath(loc)),
-      ],
-      notes,
-    };
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return installWithFileTracking(opts, (files) => {
+      const notes = ['Start a new Kimi Code session: a server added mid-session only joins later ones.'];
+      if (loc === 'local') notes.push(`Kimi Code runs ${mcpJsonPath('local')} only in a trusted folder: trust this folder when Kimi Code asks.`);
+      files.push(upsertCodegraphServer(mcpJsonPath(loc), getStdioServerConfig()));
+      files.push(upsertInstructionsEntry(instructionsPath(loc)));
+      return notes;
+    });
   }
 
   uninstall(loc: Location): WriteResult {

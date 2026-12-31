@@ -39,6 +39,7 @@ import {
   atomicWriteFileSync,
   configDirFromEnv,
   getMcpServerConfig,
+  installWithFileTracking,
   joinText,
   removeFileUnlessLinked,
   removeInstructionsEntry,
@@ -289,14 +290,18 @@ class DshTarget implements AgentTarget {
     };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
+  install(loc: Location, opts: InstallOptions): WriteResult {
     if (loc !== 'global') {
       return { files: [], notes: ['DeepSeek Harness keeps its config in $DSH_HOME; re-run with --location=global.'] };
     }
-    const patch = writePatch();
-    const notes = ['Start a new dsh session to pick up the MCP server, after a restart if dsh-hmr is off.'];
-    if (patch.note) notes.unshift(patch.note);
-    return { files: [patch.file, upsertInstructionsEntry(instructionsPath())], notes };
+    return installWithFileTracking(opts, (files) => {
+      const patch = writePatch();
+      files.push(patch.file);
+      const notes = ['Start a new dsh session to pick up the MCP server, after a restart if dsh-hmr is off.'];
+      if (patch.note) notes.unshift(patch.note);
+      files.push(upsertInstructionsEntry(instructionsPath()));
+      return notes;
+    });
   }
 
   uninstall(loc: Location): WriteResult {
