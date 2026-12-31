@@ -59,6 +59,8 @@ export function describeSynthesizedHop(edge: Edge | null | undefined): Synthesiz
     }
     case 'event-emitter':
       return hop(`event ${quoted(m.event, 'an event')}`);
+    case 'qt-signal-channel':
+      return hop(`Qt signal ${quoted(m.signal, 'a signal')}`);
     case 'tauri-command':
       return hop(`Tauri command ${quoted(m.command, 'a command')}`, " — the frontend's invoke onto its Rust handler");
     case 'tauri-event': {

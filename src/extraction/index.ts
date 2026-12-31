@@ -1168,7 +1168,9 @@ export function preloadLanguagesForFiles(
   rootDir?: string,
   shopifyLiquidJson?: (filePath: string) => boolean | undefined,
 ): Language[] {
-  const languages = [...new Set(files.map((f) => detectLanguage(f, undefined, overrides, rootDir, shopifyLiquidJson?.(f))))];
+  const languages = [...new Set(files.map((f) =>
+    detectLanguage(f, undefined, overrides, rootDir, shopifyLiquidJson?.(f))
+  ))];
   // A Flow-typed `.js` is read with the TSX grammar (see detectLanguage).
   if ((languages.includes('javascript') || languages.includes('jsx')) && !languages.includes('tsx')) languages.push('tsx');
   if (languages.includes('c')) {

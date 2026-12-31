@@ -42,6 +42,8 @@ import { AstroExtractor } from './astro-extractor';
 import { DfmExtractor } from './dfm-extractor';
 import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
+import { QmlExtractor } from './qml-extractor';
+import { QmldirExtractor } from './qmldir-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
 import { cfmlQueryExpressions, maskCfmlQueryCommentHashes } from './cfml-interpolation';
@@ -1117,12 +1119,14 @@ export class TreeSitterExtractor {
   private sourceAsWritten: string | null = null;
   // Memoized reExportAsWritten verdict (per-extractor = per-file).
   private reExportsAsWritten: boolean | null = null;
+  // Lets an embedding extractor read the finished tree before it is freed.
+  private onTree: ((root: SyntaxNode) => void) | undefined;
 
   constructor(
     filePath: string,
     source: string,
     language?: Language,
-    options?: { sourceIsPreParsed?: boolean; sourceAsWritten?: string }
+    options?: { sourceIsPreParsed?: boolean; sourceAsWritten?: string; onTree?: (root: SyntaxNode) => void }
   ) {
     this.filePath = filePath;
     this.source = source;
@@ -1130,6 +1134,7 @@ export class TreeSitterExtractor {
     this.extractor = EXTRACTORS[this.language] || null;
     this.fnRefSpec = FN_REF_SPECS[this.language];
     this.sourceIsPreParsed = options?.sourceIsPreParsed === true;
+    this.onTree = options?.onTree;
     if (options?.sourceAsWritten !== undefined && options.sourceAsWritten !== source) {
       this.sourceAsWritten = options.sourceAsWritten;
     }
@@ -1331,6 +1336,7 @@ export class TreeSitterExtractor {
         fileNode.objectMembers = { names: this.fileMemberList.names.join(' '), lines: this.fileMemberList.lines.join(' ') };
       }
       this.flushPascalReads();
+      this.onTree?.(this.tree.rootNode);
 
       if (packageNodeId) this.nodeStack.pop();
       this.nodeStack.pop();
@@ -11333,6 +11339,10 @@ export function extractFromSource(
     // A Vue component: read whole by the native kernel where it routes, and
     // by the VueExtractor otherwise, the reference and the fallback.
     result = tryKernelExtract(filePath, source, 'vue') ?? new VueExtractor(filePath, source).extract();
+  } else if (detectedLanguage === 'qml') {
+    result = new QmlExtractor(filePath, source).extract();
+  } else if (fileExtension === '.qmldir' || path.basename(filePath).toLowerCase() === 'qmldir') {
+    result = new QmldirExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'astro') {
     // An Astro component: read whole by the native kernel where it routes,
     // and by the AstroExtractor (frontmatter + template delegation) otherwise,

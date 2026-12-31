@@ -102,6 +102,7 @@ import {
   namedSymbolAnchors,
   type NamedSymbolAnchors,
   oneSymbolDefinitions,
+  oneSymbolQueryHasFlow,
   oneSymbolQueryName,
   renderOneSymbolAnswer,
   type OneSymbolAnswer,
@@ -8624,6 +8625,7 @@ export class ToolHandler {
       return null;
     }
     if (!defs) return null;
+    if (oneSymbolQueryHasFlow(cg, matchQuery, name)) return null;
 
     // Share indexed file metadata with the drift check. The indexed language
     // includes extension overrides. Play routes use the YAML extraction path
