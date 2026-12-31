@@ -2353,6 +2353,137 @@ describe('Installer — Hermes never writes platform_toolsets and keeps the user
   });
 });
 
+describe('Installer — removing configs that only contain CodeGraph', () => {
+  const dirs = useTmpDirs('empty-config-uninstall');
+
+  for (const [label, id, configIndex] of [
+    ['Codex TOML', 'codex', 0],
+    ['Factory Droid JSON', 'droid', 0],
+    ['Codex hooks JSON', 'codex', 2],
+    ['DeepSeek Harness patch', 'dsh', 0],
+  ] as const) {
+    const target = getTarget(id)!;
+    const seed = () => {
+      const result = target.install('global', { autoAllow: false, promptHook: configIndex === 2 });
+      const file = target.describePaths('global')[configIndex]!;
+      const otherPaths = result.files.map(({ path }) => path).filter((candidate) => candidate !== file);
+      return { file, otherPaths };
+    };
+
+    it(`${label}: reports refusal and keeps successful removals`, () => {
+      const { file, otherPaths } = seed();
+      const original = fs.readFileSync(file, 'utf-8');
+      const unlink = denyUnlink(file);
+      try {
+        const reports = uninstallTargets([target], 'global');
+
+        expect(unlink).toHaveBeenCalledWith(file);
+        expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+        expect(reports[0]!.removedPaths).toEqual(otherPaths);
+        expect(reports[0]!.notes).toEqual([expect.stringContaining(file)]);
+        expect(reports[0]!.notes[0]).toContain('permissions');
+        expect(otherPaths.every((candidate) => !fs.existsSync(candidate))).toBe(true);
+        expect(uninstallSummary(reports, 'global', false))
+          .toBe(`CodeGraph is still in the config of ${target.displayName}, see above.`);
+      } finally {
+        unlink.mockRestore();
+      }
+    });
+
+    it(`${label}: does not count a config removed by another process`, () => {
+      const { file, otherPaths } = seed();
+      for (const other of otherPaths) fs.unlinkSync(other);
+      const unlink = removeBeforeUnlink(file);
+      try {
+        const reports = uninstallTargets([target], 'global');
+
+        expect(unlink).toHaveBeenCalledWith(file);
+        expect(fs.existsSync(file)).toBe(false);
+        expect(reports[0]).toMatchObject({ status: 'not-configured', removedPaths: [], notes: [] });
+        expect(uninstallSummary(reports, 'global', false)).toContain('nothing to remove');
+      } finally {
+        unlink.mockRestore();
+      }
+    });
+
+    it(`${label}: counts successful deletion`, () => {
+      const { file, otherPaths } = seed();
+      for (const other of otherPaths) fs.unlinkSync(other);
+
+      const reports = uninstallTargets([target], 'global');
+
+      expect(fs.existsSync(file)).toBe(false);
+      expect(reports[0]).toMatchObject({ status: 'removed', removedPaths: [file], notes: [] });
+      expect(uninstallSummary(reports, 'global', false)).toContain(`Removed CodeGraph from 1 agent: ${target.displayName}.`);
+    });
+  }
+
+  it('reports a refused Codex prompt hook removal when opting out on install', () => {
+    const target = getTarget('codex')!;
+    const hooks = target.describePaths('global')[2]!;
+    target.install('global', { autoAllow: false, promptHook: true });
+    const original = fs.readFileSync(hooks, 'utf-8');
+    const unlink = denyUnlink(hooks);
+    try {
+      const result = target.install('global', { autoAllow: false, promptHook: false });
+
+      expect(unlink).toHaveBeenCalledWith(hooks);
+      expect(fs.readFileSync(hooks, 'utf-8')).toBe(original);
+      expect(result.files.some(({ path }) => path === hooks)).toBe(false);
+      expect(result.notes).toEqual([expect.stringContaining(hooks)]);
+    } finally {
+      unlink.mockRestore();
+    }
+  });
+
+  it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0).each(['codex', 'droid'] as const)(
+    '%s CLI names the config left in a read-only directory',
+    (id) => {
+      const target = getTarget(id)!;
+      const paths = target.describePaths('local');
+      const file = paths[0]!;
+      const instructions = paths[1]!;
+      const dir = path.dirname(file);
+      fs.mkdirSync(dir, { recursive: true });
+      const original = id === 'codex' ? '[mcp_servers.codegraph]\ncommand = "codegraph"\n'
+        : '{"mcpServers":{"codegraph":{"command":"codegraph"}}}\n';
+      fs.writeFileSync(file, original);
+      fs.writeFileSync(instructions, `${CODEGRAPH_INSTRUCTIONS_BLOCK}\n`);
+
+      fs.chmodSync(dir, 0o555);
+      const run = () => spawnSync(process.execPath, [
+        path.resolve(__dirname, '../dist/bin/codegraph.js'), 'uninstall', '--yes', '--location', 'local', '--target', id,
+      ], {
+        cwd: dirs.cwd(),
+        encoding: 'utf-8',
+        env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', NO_COLOR: '1' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 120_000,
+      });
+      let result;
+      try {
+        result = run();
+      } finally {
+        fs.chmodSync(dir, 0o755);
+      }
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+      expect(result.stdout).toContain(`Could not remove CodeGraph from ${file}`);
+      expect(result.stdout).toContain(`CodeGraph is still in the config of ${target.displayName}, see above.`);
+      expect(result.stdout).not.toContain(`removed ${file}`);
+      expect(result.stdout).toContain(`${target.displayName}: removed ${instructions}`);
+      expect(fs.existsSync(instructions)).toBe(false);
+
+      fs.unlinkSync(file);
+      const absent = run();
+      expect(absent.status, absent.stdout + absent.stderr).toBe(0);
+      expect(absent.stdout).toContain('CodeGraph was not configured in any local agent');
+      expect(absent.stdout).not.toContain('Could not remove CodeGraph');
+    },
+  );
+});
+
 describe('Installer — uninstallTargets sweep (codegraph uninstall)', () => {
   let tmpHome: string;
   let tmpCwd: string;
