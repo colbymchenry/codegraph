@@ -10,7 +10,9 @@
 //! characters as UTF-16 units past ASCII are there).
 
 use crate::textutil as util;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use tree_sitter::Parser;
+use crate::tree::{Node, Tree};
 
 /// Intervals that nest properly, added in order of their opening offset.
 pub struct NestedIntervals<T: Clone> {
@@ -71,7 +73,19 @@ impl<T: Clone> NestedIntervals<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CastComparison {
+    operator: usize,
+    condition_open: usize,
+    condition_end: usize,
+    class_open: usize,
+    namespace_open: usize,
+}
+
 pub struct BraceScopes {
+    cast_comparisons: Vec<CastComparison>,
+    /// Ranges skipped by the recovery scan, including directive continuations.
+    directives: Vec<std::ops::Range<usize>>,
     closes: HashMap<usize, usize>,
     namespaces: NestedIntervals<String>,
     /// The named namespaces with a close, `(brace, close, name)`, sorted by
@@ -270,12 +284,79 @@ struct Branch {
     after_first: Option<Vec<usize>>,
 }
 
+const MAX_CAST_COMPARISONS: usize = 8;
+// Each lexical scope lookup can walk the full nesting depth.
+const MAX_SCOPE_CHECKS: usize = 256;
+
+// Port of castComparisonAt: accept only a complete comparison of two builtin
+// functional casts, where the grammar cannot legitimately read a template.
+fn cast_comparison_at(s: &[u8], from: usize) -> Option<(usize, usize, usize)> {
+    fn blanks(s: &[u8], mut i: usize) -> usize {
+        while i < s.len() && (is_blank(s[i]) || s[i] == b'\n') {
+            i += 1;
+        }
+        i
+    }
+
+    fn cast_end(s: &[u8], from: usize) -> Option<usize> {
+        let start = blanks(s, from);
+        let end = word_end(s, start)?;
+        if !matches!(&s[start..end], b"bool" | b"char" |
+            b"double" | b"float" | b"int" | b"long" | b"short" | b"signed" | b"unsigned" | b"wchar_t") {
+            return None;
+        }
+        let open = blanks(s, end);
+        if at(s, open) != b'(' {
+            return None;
+        }
+        let mut depth = 1;
+        for i in open + 1..s.len() {
+            let c = s[i];
+            if matches!(c, b'"' | b'\'' | b'#' | b'\\') || (c == b'/' && matches!(at(s, i + 1), b'/' | b'*')) {
+                return None;
+            }
+            if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+        }
+        None
+    }
+
+    let s = &s[..s.len().min(from + 2048)];
+    let mut condition = blanks(s, from);
+    if word_end(s, condition).is_some_and(|end| &s[condition..end] == b"constexpr") {
+        condition = blanks(s, condition + 9);
+    }
+    if at(s, condition) != b'(' {
+        return None;
+    }
+    let operator = blanks(s, cast_end(s, condition + 1)?);
+    if at(s, operator) != b'<' {
+        return None;
+    }
+    let right = cast_end(s, operator + 1)?;
+    let close = blanks(s, right);
+    (at(s, close) == b')').then_some((operator, condition, close + 1))
+}
+
 /// scanCppBraceScopes: `src` as the parser saw it (after preParse). None when
 /// the braces don't balance.
 pub fn scan(src: &str) -> Option<BraceScopes> {
+    scan_for_extraction(src, false)
+}
+
+pub fn scan_for_extraction(src: &str, find_cast_comparisons: bool) -> Option<BraceScopes> {
     let s = src.as_bytes();
     let n = s.len();
     let mut closes: HashMap<usize, usize> = HashMap::new();
+    let mut cast_comparisons = Vec::new();
+    let mut directives = Vec::new();
+    let mut cast_comparison_attempts = 0;
     let mut open: Vec<usize> = Vec::new();
     let mut branches: Vec<Branch> = Vec::new();
     let mut namespace_at: Vec<(usize, String)> = Vec::new();
@@ -335,6 +416,9 @@ pub fn scan(src: &str) -> Option<BraceScopes> {
                 } else {
                     j += 1;
                 }
+            }
+            if find_cast_comparisons {
+                directives.push(i..j);
             }
             match directive {
                 b"if" | b"ifdef" | b"ifndef" => branches.push(Branch { at_if: open.clone(), after_first: None }),
@@ -401,6 +485,25 @@ pub fn scan(src: &str) -> Option<BraceScopes> {
             let end = word_end(s, i).unwrap_or(i + 1);
             word_start = i;
             word_end_at = Some(end);
+            if find_cast_comparisons && cast_comparison_attempts <= MAX_CAST_COMPARISONS &&
+                open.len() >= 2 && &s[i..end] == b"if" {
+                if let Some((operator, condition_open, condition_end)) = cast_comparison_at(s, end) {
+                    cast_comparison_attempts += 1;
+                    if cast_comparison_attempts <= MAX_CAST_COMPARISONS {
+                        if let Some(level) = open.iter().position(|brace| namespace_braces.binary_search(brace).is_err()) {
+                            if level + 1 < open.len() {
+                                cast_comparisons.push(CastComparison {
+                                    operator,
+                                    condition_open,
+                                    condition_end,
+                                    class_open: open[level],
+                                    namespace_open: level.checked_sub(1).map_or(0, |parent| open[parent]),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             if &s[i..end] == b"namespace" {
                 if let Some(head) = namespace_head(src, end) {
                     pending_namespace = Some(head);
@@ -440,5 +543,327 @@ pub fn scan(src: &str) -> Option<BraceScopes> {
             named_namespaces.push((brace, close, name));
         }
     }
-    Some(BraceScopes { closes, namespaces, named_namespaces, namespace_braces })
+    if cast_comparison_attempts > MAX_CAST_COMPARISONS {
+        cast_comparisons.clear();
+    }
+    Some(BraceScopes { closes, namespaces, named_namespaces, namespace_braces, cast_comparisons, directives })
+}
+
+type SyntaxKey = (&'static str, usize, usize);
+
+struct RecoveredDefinition {
+    key: SyntaxKey,
+    body_open: usize,
+    class_like: bool,
+    clean: bool,
+    at_declaration_level: bool,
+}
+
+struct RecoveryVariable {
+    declaration_start: usize,
+    end: usize,
+    initialized: bool,
+    clean: bool,
+}
+
+struct RecoveryReference {
+    owner: Option<usize>,
+    damaged_call: bool,
+}
+
+#[derive(Default)]
+struct RecoverySyntax {
+    definitions: Vec<RecoveredDefinition>,
+    variables: HashMap<usize, RecoveryVariable>,
+    references: HashMap<SyntaxKey, RecoveryReference>,
+    non_call_starts: HashSet<usize>,
+    headers: HashSet<SyntaxKey>,
+    typedef_declarators: HashSet<(usize, SyntaxKey)>,
+    other_names: HashMap<usize, usize>,
+    comparisons: HashSet<usize>,
+    conditions: HashSet<usize>,
+}
+
+// The graph walker visits function bodies differently from declarations.
+// A skipped subtree cannot prove that an original call survives the retry.
+#[derive(Clone, Copy, PartialEq)]
+enum Visit { File, Member, Function, Skip }
+
+fn recovery_syntax(
+    root: Node<'_>, source: &str, scopes: &BraceScopes, operators: &HashSet<usize>, condition_ends: &HashMap<usize, usize>,
+    target: Option<(usize, usize)>,
+) -> Option<RecoverySyntax> {
+    let mut syntax = RecoverySyntax::default();
+    let mut pending = vec![(root, None, false, true, Visit::File)];
+    let mut visits = 0;
+    while let Some((node, mut owner, inside_body, declaration_path, visit)) = pending.pop() {
+        if visits & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return None;
+        }
+        visits += 1;
+        let kind = node.kind();
+        let is_fn = kind == "function_definition";
+        let class_like = matches!(kind, "class_specifier" | "struct_specifier" | "union_specifier");
+        let definition = is_fn || class_like || kind == "enum_specifier";
+        let body = if definition { node.child_by_field_name("body") } else { None };
+        if definition {
+            owner = None;
+            let start = node.start_byte();
+            let matched = body.filter(|b| scopes.close_of(b.start_byte()).is_some_and(|end| end + 1 == b.end_byte()));
+            // A clean sibling must not vouch for a damaged definition elsewhere.
+            // An initializer can be parsed as a function whose body belongs to
+            // a lambda or to a method of the next class.
+            if let Some((class_open, class_close)) = target {
+                if (is_fn || body.is_some()) && (node.has_error() || (body.is_some() && matched.is_none())) &&
+                    !(class_like && matched.is_some_and(|b| b.start_byte() == class_open)) &&
+                    // A damaged method still needs a parameter list and a matched body.
+                    // A bare field identifier here can be the keyword of a nested type.
+                    !(start > class_open && node.end_byte() <= class_close &&
+                        (!is_fn || (matched.is_some() && node.child_by_field_name("declarator")
+                            .is_some_and(|d| d.kind() == "function_declarator")))) {
+                    return None;
+                }
+            }
+            if let Some(body) = matched.filter(|_| visit != Visit::Skip) {
+                syntax.definitions.push(RecoveredDefinition {
+                    key: (kind, start, body.end_byte()),
+                    body_open: body.start_byte(),
+                    class_like,
+                    clean: !node.has_error(),
+                    at_declaration_level: !inside_body,
+                });
+                if is_fn {
+                    owner = Some(start);
+                    if let Some((class_open, _)) = target.filter(|_| !node.has_error()) {
+                        if let Some(decl) = node.child_by_field_name("declarator") {
+                            // In `API struct Child final {}`, the error can land on `API struct`.
+                            // The bare name left as a "function" is a field inside the class
+                            // or an identifier after it. Neither has a parameter list.
+                            if start > class_open && matches!(decl.kind(), "field_identifier" | "identifier") {
+                                return None;
+                            }
+                            // A damaged tree can mistake a real function header for a call.
+                            if decl.kind() == "function_declarator" {
+                                syntax.headers.insert(("call_expression", decl.start_byte(), decl.end_byte()));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if matches!(kind, "call_expression" | "new_expression") && visit != Visit::Skip {
+            // The walker still emits references with errors in operator names or
+            // macro arguments. A call and an instantiation are distinct sites.
+            syntax.references.insert((kind, node.start_byte(), node.end_byte()), RecoveryReference {
+                owner,
+                damaged_call: kind == "call_expression" && node.has_error(),
+            });
+        } else if target.is_some() && matches!(
+            kind, "return_statement" | "template_declaration" | "gnu_asm_expression" | "noexcept"
+        ) && !node.has_error() {
+            // These constructs start with a keyword that cannot be a callee.
+            // A damaged tree can, for example, parse `return f()` as `return::f()`.
+            syntax.non_call_starts.insert(node.start_byte());
+        } else if target.is_some() && declaration_path &&
+            matches!(kind, "namespace_definition" | "concept_definition" | "alias_declaration") && !node.has_error() {
+            if let Some(name) = node.child_by_field_name("name") {
+                syntax.other_names.insert(name.start_byte(), name.end_byte());
+            }
+        } else if kind == "binary_expression" && !node.has_error() {
+            if let Some(op) = node.child_by_field_name("operator") {
+                if operators.contains(&op.start_byte()) {
+                    syntax.comparisons.insert(op.start_byte());
+                }
+            }
+        }
+        if kind == "condition_clause" &&
+            condition_ends.get(&node.start_byte()).is_some_and(|&end| end == node.end_byte()) &&
+            node.parent().is_some_and(|parent| parent.kind() == "if_statement") {
+            syntax.conditions.insert(node.start_byte());
+        }
+        let inside_body = inside_body || is_fn || matches!(kind, "compound_statement" | "condition_clause" | "initializer_list");
+        // Method dispatch consumes these prototypes without walking default arguments.
+        // Ordinary fields still expose their initializer calls.
+        let visit_declaration = matches!(visit, Visit::Member | Visit::File);
+        let method_declaration = visit_declaration &&
+            ((kind == "field_declaration" && super::Walker::is_cpp_pure_virtual_method_decl(node, source)) ||
+             (kind == "declaration" && super::Walker::is_cpp_constructor_declaration(node, source)));
+        let file_declaration = visit == Visit::File && kind == "declaration";
+        let alias = if visit_declaration && kind == "type_definition" {
+            node.child_by_field_name("declarator")
+        } else {
+            None
+        };
+        let defined_type = if file_declaration || alias.is_some() {
+            node.child_by_field_name("type").filter(|t| super::is_class_like_definition(*t))
+        } else {
+            None
+        };
+        // A damaged typedef can promote a call in an array bound to an alias,
+        // renaming a struct, union or enum, or adding a bogus alias for a class.
+        // Require the original tree to confirm each damaged retry declarator.
+        if let (Some(alias), Some(ty)) = (alias, defined_type) {
+            if target.is_none() || node.has_error() {
+                syntax.typedef_declarators.insert((ty.start_byte(), (alias.kind(), alias.start_byte(), alias.end_byte())));
+            }
+        }
+        // extract_type_alias visits only the body of a struct, union or enum
+        // defined in a typedef. Calls in sibling declarators are skipped.
+        let type_only = file_declaration || (alias.is_some() && defined_type.is_some_and(|t| t.kind() != "class_specifier"));
+        let declaration = file_declaration && declaration_path;
+        let declaration_clean = declaration && !node.has_error();
+        // These containers pass declarations to the walker without adding a graph owner.
+        let declaration_path = declaration_path && matches!(
+            kind,
+            "translation_unit" | "ERROR" | "namespace_definition" | "declaration_list" |
+            "template_declaration" | "linkage_specification" | "export_declaration" |
+            "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef" | "preproc_else"
+        );
+        for child in node.named_children(&mut node.walk()) {
+            if declaration {
+                let initialized = target.is_some() && child.kind() == "init_declarator";
+                // The identifier can survive errors in the initializer or declaration.
+                let identifier = if initialized { child.child_by_field_name("declarator") } else { Some(child) };
+                if let Some(identifier) = identifier.filter(|n| n.kind() == "identifier" && !n.is_missing() && !n.has_error()) {
+                    syntax.variables.insert(identifier.start_byte(), RecoveryVariable {
+                        declaration_start: node.start_byte(),
+                        end: identifier.end_byte(),
+                        initialized,
+                        clean: declaration_clean,
+                    });
+                }
+            }
+            let child_visit = if visit == Visit::Skip || method_declaration ||
+                matches!(kind, "enumerator" | "preproc_function_def") ||
+                (type_only && defined_type.map(|t| t.id()) != Some(child.id())) ||
+                (definition && body.map(|b| b.id()) != Some(child.id())) {
+                Visit::Skip
+            } else if is_fn {
+                Visit::Function
+            } else if definition {
+                Visit::Member
+            } else {
+                visit
+            };
+            pending.push((child, owner, inside_body, declaration_path, child_visit));
+        }
+    }
+    Some(syntax)
+}
+
+fn namespace_scope_at(intervals: &NestedIntervals<Option<usize>>, offset: usize) -> Option<usize> {
+    let enclosing = intervals.at(offset);
+    enclosing.iter().all(Option::is_some).then(|| enclosing.last().copied().flatten().unwrap_or(0))
+}
+
+/// Mirror recoverCppCastComparison. The parser sees a one-byte stand-in;
+/// the walker still reads the original source and uses its original offsets.
+pub fn recover_cast_comparison(
+    parser: &mut Parser, root: Node<'_>, source: &str, scopes: &BraceScopes,
+) -> Option<(Tree, HashSet<usize>)> {
+    if scopes.cast_comparisons.is_empty() || crate::parse_budget::deadline_reached() {
+        return None;
+    }
+    let operators = scopes.cast_comparisons.iter().map(|cmp| cmp.operator).collect();
+    let condition_ends = scopes.cast_comparisons.iter().map(|cmp| (cmp.condition_open, cmp.condition_end)).collect();
+    let original = recovery_syntax(root, source, scopes, &operators, &condition_ends, None)?;
+    let mut candidates = scopes.cast_comparisons.iter().filter(|cmp| !original.comparisons.contains(&cmp.operator));
+    let &CastComparison { operator, condition_open, class_open, namespace_open, .. } = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let class_close = scopes.close_of(class_open)?;
+    let mut corrected = source.to_owned();
+    corrected.replace_range(operator..operator + 1, "+");
+    let retry = crate::tree::reparse_utf16(parser, &corrected).ok()?;
+    let recovered = recovery_syntax(
+        retry.root_node(), source, scopes, &operators, &condition_ends, Some((class_open, class_close)),
+    )?;
+    if !recovered.conditions.contains(&condition_open) ||
+        !recovered.definitions.iter().any(|d| d.class_like && d.body_open == class_open) {
+        return None;
+    }
+    let known: HashSet<_> = original.definitions.iter().filter(|d| d.at_declaration_level).map(|d| d.key).collect();
+    let clean: HashSet<_> = recovered.definitions.iter().filter(|d| d.clean).map(|d| d.key).collect();
+    if original.definitions.iter().any(|d| d.clean && !clean.contains(&d.key)) ||
+        !recovered.typedef_declarators.is_subset(&original.typedef_declarators) {
+        return None;
+    }
+    let mut intervals = NestedIntervals::new();
+    let mut bodies: Vec<_> = scopes.closes.iter().collect();
+    bodies.sort_unstable_by_key(|&(&open, _)| open);
+    for (&open, &close) in bodies {
+        let namespace = scopes.namespace_braces.binary_search(&open).ok().map(|_| open);
+        intervals.add(open, close, namespace);
+    }
+    // References may acquire a recovered function owner, but a call in a
+    // skipped initializer cannot count as retained. A directive's replacement
+    // list may have been parsed as code in the damaged tree.
+    let mut scope_checks = 0;
+    for (index, (key, reference)) in original.references.iter().enumerate() {
+        if index & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return None;
+        }
+        let next = recovered.references.get(key);
+        if next.is_some_and(|r| r.owner == reference.owner) {
+            continue;
+        }
+        scope_checks += 1;
+        if reference.owner.is_some() || scope_checks > MAX_SCOPE_CHECKS {
+            return None;
+        }
+        let (_, start, _) = *key;
+        // A damaged callee alone is insufficient: conversion operators can
+        // have one too. Require positive evidence at the original site.
+        if next.is_none() && reference.damaged_call &&
+            (recovered.non_call_starts.contains(&start) || recovered.headers.contains(key)) {
+            continue;
+        }
+        if scopes.directives.iter().any(|r| r.contains(&start)) {
+            continue;
+        }
+        if namespace_scope_at(&intervals, start).is_some() || (next.is_none() && !recovered.headers.contains(key)) {
+            return None;
+        }
+    }
+    let adds_definition = recovered.definitions.iter().any(|d| {
+        let (_, start, _) = d.key;
+        if !d.clean || !d.at_declaration_level || start <= class_close || known.contains(&d.key) {
+            return false;
+        }
+        scope_checks += 1;
+        scope_checks <= MAX_SCOPE_CHECKS && namespace_scope_at(&intervals, start) == Some(namespace_open)
+    });
+    if !adds_definition {
+        return None;
+    }
+    // The original walker emits direct identifiers even in declarations
+    // with errors. Confirm each name in the retry using its original span.
+    // A missing identifier in a damaged declaration is safe only when
+    // a clean retry confirms the exact name of a non-variable construct.
+    let mut preserved_variables = HashSet::new();
+    for (index, (&start, original_variable)) in original.variables.iter().enumerate() {
+        if index & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return None;
+        }
+        let Some(variable) = recovered.variables.get(&start).filter(|v| v.end == original_variable.end) else {
+            if original_variable.clean || recovered.other_names.get(&start) != Some(&original_variable.end) {
+                return None;
+            }
+            continue;
+        };
+        // Splitting off a preceding typedef moves the declaration start,
+        // but a clean retry still confirms the exact identifier.
+        if variable.declaration_start != original_variable.declaration_start && !variable.clean {
+            return None;
+        }
+        if variable.initialized {
+            scope_checks += 1;
+            if scope_checks > MAX_SCOPE_CHECKS {
+                return None;
+            }
+            namespace_scope_at(&intervals, start)?;
+            preserved_variables.insert(start);
+        }
+    }
+    (!crate::parse_budget::deadline_reached()).then_some((retry, preserved_variables))
 }

@@ -134,6 +134,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - CFML declarations that start on the same line as an opening `<cfscript>` tag now show the correct start and end columns.
 - CFML calls on the same line as an opening `<cfscript>` tag now point to the correct column in the file.
 - Swift scripts no longer trigger a false syntax warning when spaces, tabs or block comments precede a semicolon.
+- CodeGraph can now recover functions and their calls after a C++ class when the parser mistakes a comparison between casts for template syntax.
 - The TypeScript fallback reader no longer loses calls and later declarations in deeply nested arrow functions assigned to variables.
 - The TypeScript fallback reader now retains calls and later declarations when parameter defaults contain deeply nested functions.
 - The fallback reader indexes deeply nested TypeScript and TSX declarations faster by reusing export checks.

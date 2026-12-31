@@ -420,6 +420,7 @@ pub struct Walker<'t> {
     /// open (visit_in_brace_scope): the scan, and the class-like nodes
     /// extracted so far by their bodies' braces.
     brace_scopes: Option<BraceScopes>,
+    preserved_variables: HashSet<usize>,
     class_scopes: NestedIntervals<Scope>,
     class_scope_rows: HashSet<u32>,
     /// walkDeclaredTypes (tree-sitter.ts): a class-like type defined in a
@@ -451,13 +452,23 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     // Ascii, so a C++ file with an error and a character outside ASCII
     // still defers). C parses every file once, as UTF-16 only
     // (tree::first_parse_for).
-    let tree = crate::tree::parse(&mut parser, source, language)?;
+    let mut tree = crate::tree::parse(&mut parser, source, language)?;
 
-    let brace_scopes = if variant == Variant::Cpp && tree.root_node().has_error() {
-        brace_scopes::scan(source)
+    let mut brace_scopes = if variant == Variant::Cpp && tree.root_node().has_error() {
+        brace_scopes::scan_for_extraction(source, !crate::parse_budget::deadline_reached())
     } else {
         None
     };
+    let mut preserved_variables = HashSet::new();
+    if let Some(scopes) = &brace_scopes {
+        if let Some((retry, variables)) = brace_scopes::recover_cast_comparison(&mut parser, tree.root_node(), source, scopes) {
+            tree = retry;
+            preserved_variables = variables;
+            if !tree.root_node().has_error() && preserved_variables.is_empty() {
+                brace_scopes = None;
+            }
+        }
+    }
     let walk_declared_types =
         variant == Variant::C || !tree.root_node().has_error() || brace_scopes.is_some();
     let mut w = Walker {
@@ -480,6 +491,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
         brace_scopes,
+        preserved_variables,
         class_scopes: NestedIntervals::new(),
         class_scope_rows: HashSet::new(),
         walk_declared_types,
@@ -1257,7 +1269,7 @@ impl<'t> Walker<'t> {
     /// to a `function_declarator`, with the pure-virtual `= 0` as a DIRECT
     /// `number_literal` "0" child (default-arg `= 0` lives inside
     /// `parameter_declaration` and must not match).
-    fn is_cpp_pure_virtual_method_decl(&self, node: Node<'_>) -> bool {
+    fn is_cpp_pure_virtual_method_decl(node: Node<'_>, src: &str) -> bool {
         if node.kind() != "field_declaration" {
             return false;
         }
@@ -1276,9 +1288,12 @@ impl<'t> Walker<'t> {
         if declarator.kind() != "function_declarator" {
             return false;
         }
-        (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .any(|c| c.kind() == "number_literal" && self.text(c) == "0")
+        for child in node.named_children(&mut node.walk()) {
+            if child.kind() == "number_literal" && &src[child.byte_range()] == "0" {
+                return true;
+            }
+        }
+        false
     }
 
 
@@ -1406,7 +1421,7 @@ impl<'t> Walker<'t> {
 
         self.maybe_capture_fn_refs(node);
 
-        if self.is_cpp_constructor_declaration(node) {
+        if self.variant == Variant::Cpp && Self::is_cpp_constructor_declaration(node, self.src) {
             self.extract_method(node);
             skip_children = true;
         } else if kind == "function_definition" {
@@ -1463,7 +1478,7 @@ impl<'t> Walker<'t> {
             skip_children = true;
         } else if self.variant == Variant::Cpp
             && kind == "field_declaration"
-            && self.is_cpp_pure_virtual_method_decl(node)
+            && Self::is_cpp_pure_virtual_method_decl(node, self.src)
         {
             // Pure-virtual methods have no `function_definition` body — mint the
             // method node so calls through the abstract base and cpp-override
@@ -1558,7 +1573,7 @@ impl<'t> Walker<'t> {
             docstring: preceding_docstring(node, self.src),
             signature: self.constructor_signature(node),
             visibility: if self.variant == Variant::Cpp { self.visibility_of(node) } else { None },
-            is_abstract: if self.variant == Variant::Cpp && self.is_cpp_pure_virtual_method_decl(node) {
+            is_abstract: if self.variant == Variant::Cpp && Self::is_cpp_pure_virtual_method_decl(node, self.src) {
                 Some(true)
             } else {
                 None
@@ -1851,9 +1866,16 @@ impl<'t> Walker<'t> {
                 );
             }
         } else {
-            // Generic fallback: direct identifier children only (`int x;`
-            // extracts; `int x = 5;` nests in an init_declarator and does not).
-            for child in node.named_children(&mut node.walk()) {
+            // The generic fallback reads direct identifiers. Also retain a
+            // previously indexed name that an accepted retry put in an initializer.
+            for mut child in node.named_children(&mut node.walk()) {
+                if child.kind() == "init_declarator" && !self.preserved_variables.is_empty() {
+                    if let Some(identifier) = child.child_by_field_name("declarator") {
+                        if self.preserved_variables.contains(&identifier.start_byte()) {
+                            child = identifier;
+                        }
+                    }
+                }
                 if child.kind() != "identifier" {
                     continue;
                 }
@@ -2079,15 +2101,15 @@ impl<'t> Walker<'t> {
         }
     }
 
-    fn is_cpp_constructor_declaration(&self, node: Node<'t>) -> bool {
-        if self.variant != Variant::Cpp || node.kind() != "declaration" || node.child_by_field_name("type").is_some() {
+    fn is_cpp_constructor_declaration(node: Node<'_>, src: &str) -> bool {
+        if node.kind() != "declaration" || node.child_by_field_name("type").is_some() {
             return false;
         }
         let Some(owner) = node.parent().and_then(|p| p.parent()) else { return false };
         if !matches!(owner.kind(), "class_specifier" | "struct_specifier" | "union_specifier") { return false; }
         let Some(decl) = node.child_by_field_name("declarator") else { return false };
-        decl.kind() == "function_declarator" && decl.child_by_field_name("declarator").map(|n| self.text(n))
-            == owner.child_by_field_name("name").map(|n| self.text(n))
+        decl.kind() == "function_declarator" && decl.child_by_field_name("declarator").map(|n| &src[n.byte_range()])
+            == owner.child_by_field_name("name").map(|n| &src[n.byte_range()])
     }
 
     /// cppExtractor.getSignature (languages/c-cpp.ts): a C++ constructor
@@ -2096,7 +2118,8 @@ impl<'t> Walker<'t> {
     /// by arity (#1839); a trailing semicolon marks a prototype. Macro-shaped definitions whose real name was
     /// recovered from an argument are excluded.
     fn constructor_signature(&self, node: Node<'t>) -> Option<String> {
-        if self.variant != Variant::Cpp || (node.kind() != "function_definition" && !self.is_cpp_constructor_declaration(node)) {
+        if self.variant != Variant::Cpp ||
+            (node.kind() != "function_definition" && !Self::is_cpp_constructor_declaration(node, self.src)) {
             return None;
         }
         // `if (recoverCppMacroDefinedName(…)) return undefined`: a name, never empty (it holds a lowercase letter).
