@@ -58,17 +58,20 @@ function outerReductions(source: string) {
   }
 }
 
-it('does bounded outer grammar work for a query full of nested interpolations', () => {
+it.each([
+  ['by itself', '', 0],
+  ['before a malformed sibling', " queryExecute/**/('SELECT #oops(/* # */'); keep();", 1],
+] as const)('does bounded outer grammar work for nested SQL %s', (_label, suffix, extraReferences) => {
   vi.stubEnv('CODEGRAPH_KERNEL', '0');
   const rows = 32;
   const padding = ' '.repeat(130);
   const query = (atom: string) =>
-    component(`    queryExecute("select ${(atom.padEnd(ATOM.length) + padding).repeat(rows)}");`);
+    component(`    queryExecute("select ${(atom.padEnd(ATOM.length) + padding).repeat(rows)}");${suffix}`);
   const control = outerReductions(query('#simple()#'));
   const nested = outerReductions(query(ATOM));
 
-  expect(control.references).toBe(rows);
-  expect(nested.references).toBe(rows * 6);
+  expect(control.references).toBe(rows + extraReferences);
+  expect(nested.references).toBe(rows * 6 + extraReferences);
   // A query_text token covers the whole literal. Keep its outer parse near
   // the work of a same-size SQL literal with simple interpolations.
   expect(nested.count).toBeLessThanOrEqual(3 * control.count);
@@ -93,6 +96,19 @@ function opacityPlan(source: string) {
   maskCfmlQueryCommentHashes(source, undefined, queries);
   return queries;
 }
+
+it('retains the valid sibling range when the original callee spacing recovers', () => {
+  const interpolation = "#f('#x()#')#";
+  const source = `queryExecute("${interpolation}"); queryExecute// \r\n\u2060('#oops()');`;
+  const start = source.indexOf(interpolation);
+  const end = start + interpolation.length;
+  expect(opacityPlan(source)).toEqual([{ start, end, interpolations: [{ start, end }] }]);
+});
+
+it('discards the valid sibling range when legacy recovery is required', () => {
+  const source = `queryExecute("#f('#x()#')#"); queryExecute('#oops()');`;
+  expect(opacityPlan(source)).toEqual([]);
+});
 
 const precedenceCases = [
   {

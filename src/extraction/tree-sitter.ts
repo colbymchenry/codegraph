@@ -4,7 +4,7 @@
  * Handles parsing source code and extracting structural information.
  */
 
-import { Node as SyntaxNode, Tree } from 'web-tree-sitter';
+import { Node as SyntaxNode, Tree, type Parser } from 'web-tree-sitter';
 import * as path from 'path';
 import {
   Language,
@@ -47,7 +47,8 @@ import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
 import {
-  cfmlQueryExpressions, maskCfmlQueryCommentHashes, opaqueCfmlQuerySource, type CfmlOpaqueQuery,
+  applyCfmlQueryMasks, cfmlQueryExpressions, mergeCfmlQueryMasks, opaqueCfmlQuerySource, planCfmlQueryMasks,
+  type CfmlOpaqueQuery, type CfmlQueryDispute,
 } from './cfml-interpolation';
 import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
@@ -1448,22 +1449,11 @@ export class TreeSitterExtractor {
         this.source = preParsed;
         parsed = preParsed;
       }
-      const opaqueQueries: CfmlOpaqueQuery[] | undefined =
-        this.language === 'cfscript' && !this.cfmlQueryBounds ? [] : undefined;
-      if (this.language === 'cfscript') {
-        parsed = maskCfmlQueryCommentHashes(parsed, this.cfmlQueryBounds, opaqueQueries);
-      }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
       const rubyDeadline = this.language === 'ruby' ? Date.now() + budgetMs : 0;
-      if (opaqueQueries?.length) {
-        const deadline = Date.now() + budgetMs;
-        const opaque = opaqueCfmlQuerySource(parsed, opaqueQueries);
-        this.tree = parseBeforeDeadline(parser, opaque, deadline);
-        if (this.tree && !matchesCfmlQueryText(this.tree.rootNode, opaqueQueries)) {
-          this.tree.delete();
-          this.tree = Date.now() < deadline ? parseBeforeDeadline(parser, parsed, deadline) : null;
-        }
+      if (this.language === 'cfscript') {
+        this.tree = parseCfmlQueryMasks(parser, parsed, Date.now() + budgetMs, this.cfmlQueryBounds);
       } else {
         this.tree = rubyDeadline
           ? parseBeforeDeadline(parser, parsed, rubyDeadline)
@@ -11659,6 +11649,185 @@ export class TreeSitterExtractor {
   }
 }
 
+
+interface CfmlQueryBoundaryWitness {
+  damagedExpression?: string;
+  literals?: string;
+  binding?: string;
+}
+
+/** Match both literals using the parser's own ranges. A clean binding can
+ * still establish the earlier quote when recovery leaves no later literal owner. */
+function cfmlEarlierQueryBoundaries(
+  root: SyntaxNode, source: string, disputes: readonly CfmlQueryDispute[], allowRecoveredBindings = false,
+): Map<CfmlQueryDispute, CfmlQueryBoundaryWitness> {
+  const result = new Map<CfmlQueryDispute, CfmlQueryBoundaryWitness>();
+  const cursor = root.walk();
+  const parents: SyntaxNode[] = [];
+  let index = 0;
+  let first: { boundary: string; owner: SyntaxNode } | undefined;
+  try {
+    for (;;) {
+      const node = cursor.currentNode;
+      const start = node.startIndex;
+      const end = node.endIndex;
+      while (disputes[index] && disputes[index]!.end <= start) {
+        index++;
+        first = undefined;
+      }
+      const dispute = disputes[index];
+      if (!dispute) return result;
+      if (end >= dispute.start && (allowRecoveredBindings || !node.isError)) {
+        const parent = parents[parents.length - 1];
+        if (allowRecoveredBindings && !dispute.requiresOriginalBoundary && first &&
+            parent?.id === first.owner.id && !parent.hasError &&
+            (parent.type === 'query_expression' || parent.type === 'arguments') &&
+            parent.endIndex < dispute.end && start > dispute.earlyClose && end > start &&
+            node.isNamed && !node.isExtra && !node.hasError && !result.has(dispute)) {
+          result.set(dispute, { binding: `${first.boundary}/${node.type}:${start}:${end}` });
+        }
+        // Even when neither call survives recovery, the parser can retain both
+        // SQL tokens under ERROR. Require exact first quotes and a distinct later token.
+        const recoveredSql = allowRecoveredBindings && node.type === 'query_text' && parent?.isError &&
+          ((start === dispute.start + 1 && end === dispute.earlyClose) ||
+            (first?.owner.hasError && (first.owner.isError || first.owner.endIndex < start)));
+        const sql = recoveredSql || (node.type === 'query_text' && parent?.type === 'query_expression');
+        // An unfinished argument can leave damage across the early quote.
+        // If recovery accepts that quote inside a string, the damage can
+        // instead reach the proposed closing quote from a later expression.
+        // Protect either boundary before masking the whole range as SQL.
+        if (allowRecoveredBindings && node.hasError && start > dispute.start && end > dispute.earlyClose &&
+            (start <= dispute.earlyClose ||
+              (start < dispute.end - 1 && end >= dispute.end - 1 && !result.has(dispute)))) {
+          result.set(dispute, { damagedExpression: `${node.type}:${start}:${end}` });
+        }
+        if ((sql || node.type === 'string') && parent && !node.hasError) {
+          // The grammar owns both the query_text and its surrounding quotes.
+          const open = sql ? start - 1 : start;
+          // A query_text under ERROR can extend to EOF. Check the disputed closing
+          // quote inside that token, not the parser's recovery endpoint.
+          const close = recoveredSql ? Math.min(end, dispute.end - 1) : sql ? end : end - 1;
+          const quote = source[open];
+          if ((quote === '"' || quote === "'") && source[close] === quote) {
+            const boundary = `${open}:${close}:${parent.type}:${parent.startIndex}:${parent.endIndex}`;
+            if (open === dispute.start && close === dispute.earlyClose &&
+                (!parent.hasError || (sql && allowRecoveredBindings))) {
+              first = { boundary, owner: parent };
+            }
+            if (first && (recoveredSql || !parent.hasError) && open > dispute.earlyClose && close >= dispute.end - 1) {
+              // A recovered query can still own its intact first literal.
+              // Require a separate, intact later literal to corroborate that reading.
+              const needsSeparateOwner = dispute.requiresOriginalBoundary || first.owner.hasError;
+              if (!needsSeparateOwner || first.owner.endIndex <= open || (first.owner.isError && recoveredSql)) {
+                result.set(dispute, { ...result.get(dispute), literals: `${first.boundary}/${boundary}` });
+                index++;
+                first = undefined;
+              }
+            }
+          }
+        }
+        if (cursor.gotoFirstChild()) {
+          parents.push(node);
+          continue;
+        }
+      }
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) return result;
+        parents.pop();
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+}
+
+function parseCfmlQueryMasks(
+  parser: Parser, source: string, deadline: number, bounds?: readonly CfmlQuerySpan[],
+): Tree | null {
+  const parse = (masked: string, opaque: readonly CfmlOpaqueQuery[]) => {
+    if (!opaque.length) return parseBeforeDeadline(parser, masked, deadline);
+    const tree = parseBeforeDeadline(parser, opaqueCfmlQuerySource(masked, opaque), deadline);
+    if (!tree || matchesCfmlQueryText(tree.rootNode, opaque)) return tree;
+    tree.delete();
+    return Date.now() < deadline ? parseBeforeDeadline(parser, masked, deadline) : null;
+  };
+  let plan = planCfmlQueryMasks(source, bounds);
+  if (!plan.disputes.length) return parse(applyCfmlQueryMasks(source, plan.marks), plan.opaque);
+
+  const baseline = planCfmlQueryMasks(source, bounds, !bounds, false);
+  const original = applyCfmlQueryMasks(source, baseline.marks);
+  const earlier = parse(original, baseline.opaque);
+  if (!earlier) return null;
+  let trial: Tree | null = null;
+  let keepEarlier = false;
+  try {
+    const allowRecoveredBindings = earlier.rootNode.hasError;
+    const witnesses = cfmlEarlierQueryBoundaries(earlier.rootNode, source, plan.disputes, allowRecoveredBindings);
+    const unresolved = plan.disputes.filter(dispute =>
+      !dispute.unproved && !dispute.requiresOriginalBoundary && !witnesses.has(dispute));
+    // The grammar can prefer a valid-looking long ordinary string over the
+    // early query token. Neutralize only the early bodies in one trial to
+    // see whether their unchanged surroundings also support a clean split.
+    const projection: CfmlOpaqueQuery[] = [];
+    for (const { start, earlyClose } of unresolved) {
+      const hash = source.slice(start + 1, earlyClose).indexOf('#');
+      if (hash !== -1) projection.push({
+        start: start + 1, end: earlyClose, interpolations: [{ start: start + 1 + hash, end: earlyClose }],
+      });
+    }
+    let alternate: Map<CfmlQueryDispute, CfmlQueryBoundaryWitness> | undefined;
+    if (projection.length) {
+      const projected = Date.now() < deadline
+        ? parseBeforeDeadline(parser, opaqueCfmlQuerySource(original, projection), deadline)
+        : null;
+      if (!projected) {
+        keepEarlier = true;
+        return earlier;
+      }
+      try {
+        alternate = cfmlEarlierQueryBoundaries(projected.rootNode, source, unresolved);
+      } finally {
+        projected.delete();
+      }
+    }
+    const preserve = plan.disputes.filter(dispute =>
+      dispute.unproved || witnesses.has(dispute) || alternate?.has(dispute));
+    if (preserve.length) plan = mergeCfmlQueryMasks(plan, baseline, preserve);
+    const masked = applyCfmlQueryMasks(source, plan.marks);
+    if (masked === original && plan.opaque.length === baseline.opaque.length && plan.opaque.every((query, i) => {
+      const prior = baseline.opaque[i]!;
+      return query.start === prior.start && query.end === prior.end &&
+        query.interpolations.length === prior.interpolations.length &&
+        query.interpolations.every(({ start, end }, j) =>
+          start === prior.interpolations[j]!.start && end === prior.interpolations[j]!.end);
+    })) {
+      keepEarlier = true;
+      return earlier;
+    }
+
+    trial = parse(masked, plan.opaque);
+    if (trial) {
+      const confirmed = witnesses.size
+        ? cfmlEarlierQueryBoundaries(trial.rootNode, source, preserve, allowRecoveredBindings)
+        : undefined;
+      const addedError = preserve.length && !allowRecoveredBindings && trial.rootNode.hasError;
+      if (!addedError && [...witnesses].every(([dispute, boundary]) => {
+        const actual = confirmed?.get(dispute);
+        return boundary.literals ? actual?.literals === boundary.literals :
+          actual?.binding === boundary.binding && actual?.damagedExpression === boundary.damagedExpression;
+      })) {
+        const accepted = trial;
+        trial = null;
+        return accepted;
+      }
+    }
+    keepEarlier = true;
+    return earlier;
+  } finally {
+    trial?.delete();
+    if (!keepEarlier) earlier.delete();
+  }
+}
 
 /** A successful trial must still read every changed literal as SQL. Check
  * all exact ranges in one source-order tree walk. */
