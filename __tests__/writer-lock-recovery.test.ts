@@ -416,6 +416,47 @@ describe('writer lock recovery', () => {
     });
   });
 
+  it.each(['briefly busy', 'still busy', 'replaced by the same PID', 'replaced by another PID'])(
+    'retries a stale rebuild only after releasing its own guard (%s)', (state) => {
+      const marker = getWriterPidPath(root, 'rebuild.pid');
+      const guard = `${marker}.break`;
+      const stale = { pid: DEAD_PID, mode: 'rebuild', startedAt: 10 };
+      fs.writeFileSync(marker, JSON.stringify(stale));
+      fs.writeFileSync(path.join(path.dirname(marker), 'codegraph.db'), 'original');
+      const replacement = state === 'replaced by the same PID' ? `${process.pid}:other`
+        : state === 'replaced by another PID' ? `${process.ppid}:other` : undefined;
+      const unlink = fs.unlinkSync;
+      let markerAttempts = 0;
+      const guards: string[] = [];
+      vi.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+        if (file === marker && ++markerAttempts === 1) throw fsError('EPERM');
+        if (file === guard) {
+          guards.push(fs.readFileSync(guard, 'utf8'));
+          if (replacement && guards.length === 1) {
+            fs.writeFileSync(guard, replacement);
+            throw fsError('EBUSY');
+          }
+          if (state === 'still busy' || guards.length <= 2) throw fsError('EBUSY');
+        }
+        return unlink(file);
+      });
+
+      const result = tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid');
+      if (state === 'briefly busy') {
+        expect(result.kind).toBe('acquired');
+        expect(markerAttempts).toBe(2);
+        expect(readWriterLock(root, 'rebuild.pid')?.pid).toBe(process.pid);
+        expect(fs.existsSync(guard)).toBe(false);
+        expect(new Set(guards).size).toBeGreaterThan(1);
+      } else {
+        expect(result).toMatchObject({ kind: 'taken', existing: stale });
+        expect(markerAttempts).toBe(1);
+        expect(guards).toHaveLength(replacement ? 1 : 3);
+        expect(fs.readFileSync(guard, 'utf8')).toBe(replacement ?? guards[0]);
+      }
+    },
+  );
+
   it.each(['no database', 'the original database'])('rebuild makes progress through a publication gap with %s', (state) => {
     const marker = getWriterPidPath(root, 'rebuild.pid');
     const database = path.join(path.dirname(marker), 'codegraph.db');
@@ -648,9 +689,11 @@ describe('writer lock recovery', () => {
     const marker = getWriterPidPath(root, 'rebuild.pid');
     const stale = { pid: DEAD_PID, mode: 'rebuild', startedAt: 10 };
     fs.writeFileSync(marker, JSON.stringify(stale));
-    const denied = denyOneUnlink(marker);
+    let guard: string | undefined;
+    const denied = denyOneUnlink(marker, () => { guard = fs.readFileSync(`${marker}.break`, 'utf8'); });
 
     expect(() => holdIndexForRemoval(path.dirname(marker))).toThrow('The CodeGraph index is already in use');
+    expect(guard).toBe(String(process.pid));
     expect(denied()).toBe(true);
     expect(readWriterLock(root, 'rebuild.pid')).toEqual(stale);
   });
