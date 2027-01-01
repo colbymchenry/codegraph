@@ -49,6 +49,8 @@ beforeAll(async () => {
     write(`${dir}/work-caller.js`, `import { work } from './work.js';\nexport function ${dir}Worker() { work(); }\n`);
   }
   write('shared.js', 'export function shared() {}\n');
+  write('hub.js', 'export function relay() { return 0; }\nexport function rootRelay() { return relay(); }\n');
+  write('a/hub.js', 'export function relay() { return 1; }\nexport function aRelay() { return relay(); }\n');
   write('both.js', "import { work as aWork } from './a/work.js';\nimport { work as bWork } from './b/work.js';\nexport function both() { aWork(); bWork(); }\n");
   write('quiet-a.js', 'export function quiet() {}\n');
   write('quiet-b.js', "import { alpha } from './a/alpha.js';\nexport function quiet() { alpha(); }\nexport function wake() { quiet(); }\n");
@@ -125,7 +127,9 @@ describe.each(COMMANDS)('%s definition grouping (#1512)', (command) => {
     }
   });
 
-  it.each(['a/svc.js', './a/svc.js'])('--file %s selects the same definition as MCP', async (file) => {
+  it.each(['a/svc.js', './a/svc.js', 'a\\svc.js', '.\\a\\svc.js', 'ABSOLUTE'])('--file %s selects the same definition as MCP', async (given) => {
+    // An agent passes the absolute path it read the file from; on Windows, with back-slashes.
+    const file = given === 'ABSOLUTE' ? path.join(projectRoot, 'a', 'svc.js') : given;
     const out = json(command, 'handle', ['--file', file]);
     expect(out.definitions).toHaveLength(1);
     expect(out.definitions[0].definition.filePath).toBe('a/svc.js');
@@ -140,6 +144,16 @@ describe.each(COMMANDS)('%s definition grouping (#1512)', (command) => {
       expect(text).not.toContain('distinct definitions');
       expect(text).toContain(command === 'callees' ? 'a/alpha.js' : 'a/main.js');
     }
+  });
+
+  it('an absolute --file keeps the definition at that path, not a shorter path it also ends with', async () => {
+    const file = path.join(projectRoot, 'a', 'hub.js');
+    const out = json(command, 'relay', ['--file', file]);
+    expect(out.filteredOut).toBe(false);
+    expect(out.definitions.map((d: any) => d.definition.filePath)).toEqual(['a/hub.js']);
+    const mcp = (await handler.execute(`codegraph_${command}`, { symbol: 'relay', file })).content[0]?.text ?? '';
+    expect(mcp).not.toContain('distinct definitions');
+    expect(mcp).not.toContain('matches file');
   });
 
   it('a suffix matching both files keeps both definitions', () => {
