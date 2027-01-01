@@ -87,6 +87,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When you explore one symbol, CodeGraph shows configuration keys and their locations without quoting values from YAML or properties files.
 - When several definitions share a name, `codegraph_explore` now reports usage for each one separately and counts only the source excerpts it shows.
 - When you look up one symbol, `codegraph_explore` skips an extra read of files that have grown past the indexing limit since the last sync.
+- `codegraph_search` now says when its `limit` cut the list, instead of giving the number of rows shown as the number found.
 - When checking changes with Git, `codegraph status` reports edits to and deletions of indexed Shopify templates even if the theme marker is unreadable.
 - In Git projects, status no longer reports indexed files as removed just because their folder is temporarily unreadable.
 - Strict status now reports a removed file when a directory replaces a Git-ignored file explicitly included in the index.

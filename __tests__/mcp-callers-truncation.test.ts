@@ -1,6 +1,6 @@
 /**
- * The MCP `codegraph_callers` / `codegraph_callees` answers say when their
- * `limit` cut the list (#1639, #1674). A capped list with no marker reads as
+ * The MCP `codegraph_callers` / `codegraph_callees` / `codegraph_search`
+ * answers say when their `limit` cut the list (#1639, #1674). A capped list with no marker reads as
  * the complete set, and an agent under-counts "who calls this" from it.
  * `offset` pages past the limit.
  */
@@ -188,6 +188,26 @@ describe('codegraph_callees truncation', () => {
     for (const [heading, rows] of all) {
       expect(rows).toHaveLength(CALLERS);
       expect(paged.get(heading)).toEqual(rows.slice(20));
+    }
+  });
+});
+
+describe('codegraph_search truncation', () => {
+  const rows = (out: string) => out.match(/^\*\*spreadHelper\d+\*\* /gm) ?? [];
+
+  it('says that the default limit cut the list', async () => {
+    const out = await text('codegraph_search', { query: 'spreadHelper', kind: 'function' });
+    expect(rows(out)).toHaveLength(10);
+    expect(out).toContain('**Search Results (first 10)**');
+    expect(out).toContain('Showing the first 10; more symbols match — pass `limit` (up to 100) to widen.');
+  });
+
+  it('is silent when the list is complete, a list of exactly `limit` rows included', async () => {
+    for (const limit of [CALLERS, 100]) {
+      const out = await text('codegraph_search', { query: 'spreadHelper', kind: 'function', limit });
+      expect(rows(out)).toHaveLength(CALLERS);
+      expect(out).toContain(`**Search Results (${CALLERS} found)**`);
+      expect(out).not.toContain('Showing');
     }
   });
 });

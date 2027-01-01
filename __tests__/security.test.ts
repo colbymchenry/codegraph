@@ -1006,12 +1006,13 @@ describe('MCP Input Validation', () => {
   });
 
   it('should truncate oversized tool output', async () => {
-    // Force a huge result set through codegraph_search; the response must be
-    // truncated with the sentinel rather than flooding the agent's context.
+    // Force a huge answer through codegraph_search, the widest list of very
+    // long names; the response must be truncated with the sentinel rather than
+    // flooding the agent's context.
     const many = Array.from({ length: 3000 }, (_, i) => ({
       node: {
         id: `n${i}`,
-        name: `symbol_${i}_${'x'.repeat(40)}`,
+        name: `symbol_${i}_${'x'.repeat(200)}`,
         kind: 'function',
         filePath: `src/very/deep/path/file_${i}.ts`,
         startLine: 1,
@@ -1030,7 +1031,7 @@ describe('MCP Input Validation', () => {
     };
     const fakeHandler = new ToolHandler(fakeCg as unknown as CodeGraph);
 
-    const result = await fakeHandler.execute('codegraph_search', { query: 'x' });
+    const result = await fakeHandler.execute('codegraph_search', { query: 'x', limit: 100 });
 
     expect(result.isError).toBeFalsy();
     expect(result.content[0].text).toContain('... (output truncated)');
