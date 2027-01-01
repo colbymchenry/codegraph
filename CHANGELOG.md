@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- When Cursor or OpenCode is already configured, `codegraph install` now says so even if it can’t remove old instructions.
 - After an upgrade, sync clears stale theme links for deleted Shopify templates that Git still lists.
 - A comment before a ColdFusion query’s SQL string no longer makes the query itself appear as a function call.
 - Older C functions defined as `name(void)` without a return type now appear under their own names instead of `(void)`.

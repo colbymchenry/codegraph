@@ -244,6 +244,7 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
   const installed: string[] = [];
   const notInstalled: string[] = [];
   const partiallyInstalled: string[] = [];
+  const cleanupIncomplete: string[] = [];
   const leftAlone: string[] = [];
 
   function logInstalledFile(name: string, file: WriteResult['files'][number]): void {
@@ -281,6 +282,9 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
         for (const file of err.changedFiles) logInstalledFile(target.displayName, file);
         clack.log.warn(`${target.displayName}: partially set up — ${err.message}`);
         partiallyInstalled.push(target.displayName);
+      } else if (err.legacyCleanupIncomplete) {
+        clack.log.warn(`${target.displayName}: already configured (legacy cleanup incomplete) — ${err.message}`);
+        cleanupIncomplete.push(target.displayName);
       } else {
         clack.log.warn(`${target.displayName}: not installed — ${err.message}`);
         leftAlone.push(target.displayName);
@@ -342,10 +346,11 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     const summary: string[] = [];
     if (installed.length > 0) {
       summary.push(`Installed for ${installed.join(', ')}. Restart ${installed.length > 1 ? 'them' : 'it'} to use CodeGraph.`);
-    } else if (partiallyInstalled.length === 0) {
+    } else if (partiallyInstalled.length === 0 && cleanupIncomplete.length === 0) {
       summary.push('No agent was set up.');
     }
     if (partiallyInstalled.length > 0) summary.push(`Partially set up: ${partiallyInstalled.join(', ')}.`);
+    if (cleanupIncomplete.length > 0) summary.push(`Already configured (legacy cleanup incomplete): ${cleanupIncomplete.join(', ')}.`);
     if (leftAlone.length > 0) summary.push(`Left alone: ${leftAlone.join(', ')}.`);
     clack.outro(summary.join(' '));
     return { notInstalled };

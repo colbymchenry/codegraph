@@ -330,6 +330,8 @@ function removeFileOrEmptyLink(filePath: string, emptied: string): 'removed' | '
 export class ConfigNotEditableError extends Error {
   /** Files changed before the operation reached the config it could not edit. */
   changedFiles?: WriteResult['files'];
+  /** The active setup completed before cleanup of obsolete files failed. */
+  legacyCleanupIncomplete?: boolean;
 
   constructor(fileOrMessage: string, problem?: string) {
     super(problem === undefined ? fileOrMessage :

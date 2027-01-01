@@ -203,6 +203,7 @@ class OpencodeTarget implements AgentTarget {
       try {
         cleanupLegacyWindowsState(legacy, active, agents, false, files);
       } catch (err) {
+        if (err instanceof ConfigNotEditableError) err.legacyCleanupIncomplete = true;
         // The failure report describes completed file changes. Removing an
         // MCP entry rewrites the legacy JSON or JSONC file in place.
         for (const file of files.slice(beforeCleanup)) {

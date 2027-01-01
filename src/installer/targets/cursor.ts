@@ -238,6 +238,7 @@ function unlinkRulesFile(file: string, operation: 'install' | 'uninstall'): Writ
       `Make sure the file can be deleted, then run \`codegraph ${operation} --location local --target cursor\` again.`,
     );
     failure.cause = err;
+    if (operation === 'install') failure.legacyCleanupIncomplete = true;
     throw failure;
   }
   return { path: file, action: 'removed' };
