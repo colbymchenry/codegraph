@@ -4497,7 +4497,7 @@ function resolveObjectLiteralAlias(
   if (container.kind !== 'constant' && container.kind !== 'variable') return null;
   if (!JS_FAMILY_FILE.test(container.filePath)) return null;
   const resolved = resolveObjectLiteralBinding(container, member, ref, context);
-  return resolved ? { ...resolved, confidence: 0.9, resolvedBy: 'import' } : null;
+  return resolved ? { ...resolved, confidence: 0.9, resolvedBy: 'import', choice: undefined } : null;
 }
 
 function resolveModuleImportToFile(

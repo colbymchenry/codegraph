@@ -84,6 +84,8 @@ codegraph impact AuthMiddleware --depth 3
 
 `callers` lists each caller at every line where it makes the call, and a function that calls itself is listed too, marked `(calls itself)`. With `--json`, each caller has its `lines` and a `recursive` flag.
 
+With `--json`, `callers` and `callees` also say how sure a call's link is. `candidates` is how many symbols CodeGraph chose among, and `byName` is there when nothing but the name pointed to the one it chose. So `"candidates": 1, "byName": true` is the only symbol of that name the call could mean, and `"candidates": 5, "byName": true` is the likeliest of five: check it before you rely on it. (`confidence`, in `edges`, also weighs how near the chosen one is: one in the caller's own file scores high.) Neither is there when the code itself says which symbol is meant, as an import or a declared type does, or when CodeGraph has no count. A caller or callee linked at several lines shows its surest link, and `edges` has each one. An existing index gets them at its next `codegraph index`.
+
 ```text
 $ codegraph callers Format.Price
 
