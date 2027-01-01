@@ -798,7 +798,7 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
 // is often in a `.ts` file, or the other way round.
 const IFACE_OVERRIDE_LANGS = new Set([
   'java', 'kotlin', 'csharp', 'typescript', 'tsx', 'javascript', 'jsx', 'swift', 'scala', 'go', 'rust',
-  'arkts',
+  'arkts', 'prismio',
 ]);
 /**
  * Languages whose static and instance methods override only their own kind:
@@ -5380,7 +5380,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
   {
     name: 'ifaceEdges',
-    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', ...JS_FAMILY),
+    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', 'prismio', ...JS_FAMILY),
     run: (q, c, y) => interfaceOverrideEdges(q, c, y),
   },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },
@@ -5445,7 +5445,62 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'svelteKitPageEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitPageComponentEdges(c, y) },
   { name: 'svelteKitLinkEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLinkEdges(c, y) },
   { name: 'nixOptionEdges', gate: (has) => has('nix'), run: (q, _c, y) => nixOptionPathEdges(q, y) },
+  { name: 'prismioExternEdges', gate: (has) => has('prismio') && has('c', 'cpp'), run: (q, c, y) => prismioExternBridgeEdges(q, c, y) },
 ];
+
+/**
+ * Prismio's `extern fn name(…)` declares a function some C or C++ file defines:
+ * a call of the declaration runs that definition. A `static` function is not
+ * what the linker binds. A name defined more than a few times (one definition a
+ * platform is usual) says nothing about which one is linked, so it links none.
+ */
+const PRISMIO_EXTERN_DEFINITION_CAP = 4;
+
+async function prismioExternBridgeEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  const externs = new Map<string, Node[]>();
+  let scanned = 0;
+  for (const node of queries.iterateNodesByKindIn('function', ['prismio'])) {
+    if ((++scanned & 0x3ff) === 0) await onYield();
+    if (!node.signature || !/\bextern\s+fn\b/.test(node.signature)) continue;
+    const list = externs.get(node.name);
+    if (list) list.push(node);
+    else externs.set(node.name, [node]);
+  }
+  if (externs.size === 0) return [];
+
+  const definitions = new Map<string, Node[]>();
+  for (const node of queries.iterateNodesByKindIn('function', ['c', 'cpp'])) {
+    if ((++scanned & 0x3ff) === 0) await onYield();
+    if (!externs.has(node.name)) continue;
+    const written = ctx.getFileLines?.(node.filePath)?.[node.startLine - 1] ?? '';
+    if (/^\s*static\b/.test(written)) continue;
+    const list = definitions.get(node.name);
+    if (list) list.push(node);
+    else definitions.set(node.name, [node]);
+  }
+
+  const edges: Edge[] = [];
+  for (const [name, found] of definitions) {
+    if (found.length > PRISMIO_EXTERN_DEFINITION_CAP) continue;
+    for (const declaration of externs.get(name)!) {
+      for (const definition of found) {
+        edges.push({
+          source: declaration.id,
+          target: definition.id,
+          kind: 'calls',
+          line: declaration.startLine,
+          column: declaration.startColumn,
+          provenance: 'heuristic',
+          metadata: {
+            synthesizedBy: 'prismio-extern',
+            registeredAt: `${declaration.filePath}:${declaration.startLine}`,
+          },
+        });
+      }
+    }
+  }
+  return edges;
+}
 
 /**
  * Rough relative cost of the passes that run longest on large repos. Only

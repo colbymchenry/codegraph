@@ -51,6 +51,7 @@ import {
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
 import { dropKernelImportMemos, helperResolved, jsonAnswer, nodeOfAnswer, nodeOfHelperArg, registerHostHelper, routed, routedJson, routedStrings } from './kernel-route';
+import { clearPrismioMemos, resolvePrismioModule } from './prismio';
 
 /**
  * Extension resolution order by language
@@ -92,6 +93,10 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   objc: ['.h', '.m', '.mm'],
   nix: ['.nix', '/default.nix'],
 };
+
+export function isPrismioImportRef(ref: UnresolvedRef): boolean {
+  return ref.language === 'prismio' && ref.referenceKind === 'imports';
+}
 
 export function isNixPathImportRef(ref: UnresolvedRef): boolean {
   return (
@@ -423,6 +428,7 @@ const cppIncludeSearches = new WeakMap<ResolutionContext, Map<string, string | n
 
 /** Drop the per-context memo tables (see ReferenceResolver.clearCaches). */
 export function clearImportResolverMemos(context: ResolutionContext): void {
+  clearPrismioMemos();
   importPathMemos.delete(context);
   cppIncludeSearches.delete(context);
   exportedSymbolMemos.delete(context);
@@ -486,6 +492,15 @@ function resolveImportPathUncached(
   // misclassified as an external package.
   if (language === 'cobol') {
     return resolveCobolCopybook(importPath, fromFile, context);
+  }
+
+  // Prismio names modules by dotted paths (see ./prismio).
+  // Must run before isExternalImport: dotted names like `std.mem` or
+  // `ir.bridge` have no leading `./` and would otherwise be treated as packages.
+  if (language === 'prismio') {
+    // One path only: a directory import's several files are its ref's targets (resolveViaImportReference).
+    const files = resolvePrismioModule(importPath, fromFile, context);
+    return files.length === 1 ? files[0]! : null;
   }
 
   // Skip external/npm packages — but pass the context so the
@@ -3835,6 +3850,28 @@ export function resolveViaImportReference(
       };
     }
     return null;
+  }
+
+  // Prismio dotted module imports (`import ir.bridge`, `from std import {io}`,
+  // `import {ums_cli} from project`) resolve to `.psm` file nodes.
+  if (isPrismioImportRef(ref)) {
+    // A directory import (`std.io`, `parse.*`) imports every module in it.
+    const targets = resolvePrismioModule(ref.referenceName, ref.filePath, context)
+      .filter((file) => file !== ref.filePath)
+      .flatMap((file) => {
+        const basename = file.split('/').pop()!;
+        const node = (context.getNodesInFileNamed?.(file, basename) ?? context.getNodesInFile(file))
+          .find((n) => n.kind === 'file');
+        return node ? [{ targetNodeId: node.id }] : [];
+      });
+    if (targets.length === 0) return null;
+    return {
+      original: ref,
+      targetNodeId: targets[0]!.targetNodeId,
+      confidence: 0.9,
+      resolvedBy: 'import',
+      ...(targets.length > 1 ? { alsoTargets: targets.slice(1) } : {}),
+    };
   }
 
   // Use cached import mappings (avoids re-reading and re-parsing per ref)

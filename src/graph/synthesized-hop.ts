@@ -88,6 +88,9 @@ export function describeSynthesizedHop(edge: Edge | null | undefined): Synthesiz
     case 'cpp-template-argument':
       // C++: a call through a template parameter; the wiring site writes the argument.
       return hop(`template argument ${quoted(m.argument, 'a class')} for ${quoted(m.via, 'a parameter')}`);
+    case 'prismio-extern':
+      // Prismio: an `extern fn` declaration and the C function it names.
+      return hop('extern C definition');
     case 'go-func-field':
       // Go: a call through a struct field holding a function, `d.refreshf(ctx)`;
       // `via` is the field it was copied from, which the wiring site writes.

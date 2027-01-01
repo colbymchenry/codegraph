@@ -52,6 +52,7 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
+  prismio: 'tree-sitter-prismio.wasm',
 };
 
 /**
@@ -118,6 +119,7 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.dpk': 'pascal',
   '.lpr': 'pascal',
   '.dfm': 'pascal',
+  '.psm': 'prismio',
   '.fmx': 'pascal',
   '.scala': 'scala',
   '.sc': 'scala',
@@ -467,7 +469,8 @@ export async function initGrammars(): Promise<void> {
  */
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
-  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix',
+  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix', 'prismio',
+  // tree-sitter-prismio 8138782 (ABI 15), `tree-sitter build --wasm`.
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go',
   // R7a (C/C++ kernel port prep): tree-sitter-c v0.24.2 (b780e47) +
   // tree-sitter-cpp v0.23.4 (f41e1a0), parser.c/scanner.c sha-matched against
@@ -1259,6 +1262,7 @@ export function getLanguageDisplayName(language: Language): string {
     erlang: 'Erlang',
     terraform: 'Terraform',
     arkts: 'ArkTS',
+    prismio: 'Prismio',
     unknown: 'Unknown',
   };
   return names[language] || language;

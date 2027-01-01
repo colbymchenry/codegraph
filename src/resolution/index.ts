@@ -53,7 +53,7 @@ import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
 import { importsBoundTo, importsReadBy } from './import-lookup';
-import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
+import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isPrismioImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
@@ -86,6 +86,7 @@ import { builtinModules } from 'module';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { nodesNamed } from './nodes-around';
 import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createKernelSession, endKernelSession, markKernelModuleFileSelf, releaseKernelViews, withRouteMode, type KernelSession } from './kernel-route';
+import { matchPrismioRef } from './prismio';
 
 const NODE_BUILTINS = new Set(builtinModules);
 const SYNTHESIS_READ_RETRIES = 'synthesis_read_retries';
@@ -1986,6 +1987,11 @@ export class ReferenceResolver {
   }
 
   private resolveOneIn(ref: UnresolvedRef): ResolvedRef | null {
+    // Prismio's imports and visibility decide its names; its `import` refs
+    // name modules and resolve with every other language's (see ./prismio).
+    if (ref.language === 'prismio' && ref.referenceKind !== 'imports') {
+      return matchPrismioRef(ref, this.context);
+    }
     if (ref.referenceKind === 'function_ref' && ref.language === 'rust' && ref.referenceName.includes('::')) {
       return this.resolveRustPathValue(ref);
     }
@@ -2308,6 +2314,7 @@ export class ReferenceResolver {
     const tPre = this.profileStages ? process.hrtime.bigint() : 0n;
     const preFilterPass =
       isNixPathImportRef(ref) ||
+      isPrismioImportRef(ref) ||
       isJsPathImportRef(ref) ||
       this.hasAnyPossibleMatch(existenceName) ||
       // PHP, Pascal, CFML, COBOL and VB.NET names ignore case: `formatprice()`
@@ -2502,7 +2509,7 @@ export class ReferenceResolver {
     // is a Dart import's URI: `package:flutter/foundation.dart` matched by
     // its last segment went to riverpod's own foundation.dart. And a Lua
     // `require`, whose leaf matched the local it is assigned to.
-    if (isPhpIncludePathRef(ref) || isCobolCopybookRef(ref) || isNixPathImportRef(ref) || isDartImportRef(ref) || isLuaRequireRef(ref) || ref.language === 'terraform') {
+    if (isPhpIncludePathRef(ref) || isCobolCopybookRef(ref) || isNixPathImportRef(ref) || isPrismioImportRef(ref) || isDartImportRef(ref) || isLuaRequireRef(ref) || ref.language === 'terraform') {
       return candidates.length > 0
         ? candidates.reduce((best, curr) =>
             curr.confidence > best.confidence ? curr : best
@@ -3515,7 +3522,11 @@ export class ReferenceResolver {
       // async boot reports ready, admission order is mode-independent, and
       // 2-core/low-memory hosts still decline inside tryCreate's sizing —
       // so the switch changes wall-clock, never the graph.
-      if (inFlight.mode === 'seq' && parallel && pool === null && !poolEngageTried) {
+      // A Prismio reference costs about 11µs, but the first batch also pays for
+      // reading the files' imports: projected from it, a small project started a
+      // pool that made the whole run slower. So that batch is not counted.
+      const coldPrismio = processed === 0 && batch.filter((ref) => ref.language === 'prismio').length * 2 > batch.length;
+      if (inFlight.mode === 'seq' && parallel && pool === null && !poolEngageTried && !coldPrismio) {
         adaptiveSeqMs += Date.now() - tBatch;
         adaptiveSeqRefs += batch.length;
         const remaining = total - processed - batch.length;
