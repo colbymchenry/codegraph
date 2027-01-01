@@ -596,6 +596,13 @@ static bool eat_operators(
                     } // Otherwise, fall through to DEFAULT which checks its groups directly
                 // fall through
                 default:
+                    // The cases above cover ASCII. A Unicode operator
+                    // character can also extend a dot, as in .⊕/.
+                    if (op_idx == OPERATOR_INDEX_DOT && possible_custom_operator &&
+                        lexer->lookahead >= 0x80 && is_legal_custom_operator(str_idx, first_char, lexer->lookahead)) {
+                        break;
+                    }
+
                     if (iswalnum(lexer->lookahead) && illegal_terminators == ALPHANUMERIC) {
                         break;
                     }
@@ -605,7 +612,9 @@ static bool eat_operators(
                     }
 
                     full_match = op_idx;
-                    if (mark_end) {
+                    // A dot can cross a newline. Always mark it here, before
+                    // any lookahead into a possible comment.
+                    if (mark_end || op_idx == OPERATOR_INDEX_DOT) {
                         lexer->mark_end(lexer);
                     }
                 }
@@ -653,11 +662,12 @@ static bool eat_operators(
                                        lexer->lookahead
                                    );
 
+        bool dot_slash = str_idx == 1 && first_char == '.' && lexer->lookahead == '/';
         uint32_t encountered_ops = possible_operator_count;
         if (encountered_ops == 0) {
             if (!possible_custom_operator) {
                 break;
-            } else if (mark_end && full_match == -1) {
+            } else if ((mark_end && full_match == -1) || (dot_slash && valid_symbols[DOT_OPERATOR])) {
                 lexer->mark_end(lexer);
             }
         }
@@ -665,6 +675,13 @@ static bool eat_operators(
         last_examined_char = lexer->lookahead;
         lexer->advance(lexer, false);
         str_idx += 1;
+
+        // A slash may extend a dot operator (./ or ./+), but a comment
+        // starts a new token. Leave both opening characters for the next scan.
+        if (dot_slash && (lexer->lookahead == '*' || lexer->lookahead == '/')) {
+            *symbol_result = DOT_OPERATOR;
+            return valid_symbols[DOT_OPERATOR];
+        }
 
         if (encountered_ops == 0 && !is_legal_custom_operator(
                     str_idx,
@@ -1147,7 +1164,8 @@ bool tree_sitter_swift_external_scanner_scan(
 
     if (saw_operator && (!has_ws_result || is_cross_semi_token(operator_result))) {
         lexer->result_symbol = operator_result;
-        if (has_ws_result) lexer->mark_end(lexer);
+        // eat_operators already marked a dot, possibly before a slash.
+        if (has_ws_result && operator_result != DOT_OPERATOR) lexer->mark_end(lexer);
         return true;
     }
 

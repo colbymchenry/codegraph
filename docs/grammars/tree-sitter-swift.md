@@ -7,8 +7,8 @@ the [alex-pinkus/tree-sitter-swift](https://github.com/alex-pinkus/tree-sitter-s
 `docs/design/swift-kernel-port-checklist.md` §Grammar prep for why the
 tarball and not the tag) — with the patch in `tree-sitter-swift.patch`
 applied. The scanner includes upstream's fixes in `0c5444e4` and `40735af9`
-and local changes for allocation failures, nested interpolation and regex
-literals with multiple hashes.
+and local changes for allocation failures, nested interpolation, regex
+literals with multiple hashes, spaced semicolons and comments after a dot.
 The patch also changes three rules in `src/grammar.json` and registers one
 existing token as external. Both the kernel and wasm use the resulting
 `src/parser.c` and the same scanner.
@@ -17,7 +17,7 @@ existing token as external. Both the kernel and wasm use the resulting
 |---|---|---|
 | `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | `9d1330ef718c7c6d1ca6fbf0699a25c0bd4612c9642e15d644fd2a539f1bbc07` |
 | `src/grammar.json` (not vendored) | `d53a541b8aab32c84138a1be8360a9ad2f6e6a6823a79e69c7cc8b957ebbcdb1` | `f84f3f3912978b64ba11190ca598e9a4a4cbda6dbf788428e36f3c97d91fdeb0` |
-| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `dca3d5c8154d77ed7f010cbbe2719bfe6ce988d465e2291c2e2b563098803611` |
+| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `f979e346217271149a319c9930fe7292b6b2283b75bf3c9c3cd6796894962618` |
 
 (sha256 of the files as the tarball ships them, LF line endings. The
 `tree_sitter/` headers and `LICENSE` are the tarball's, unchanged.)
@@ -169,6 +169,16 @@ It now marks the end again after the semicolon so the parser consumes it
 once. In a script such as `print(9) ; print(3)`, recovery used to leave a
 syntax error and trigger the warning for a file with no declarations.
 
+**Comments after a dot** (CodeGraph's). In `./* look() */load(seed())`,
+the scanner could take `./*` as a custom operator and expose `look()` as
+a call. When a slash might extend a dot operator, the scanner checks the
+next character. A star or another slash starts a comment. The dot ends
+before the slash, even when it continues a member access across a newline.
+The next scan reads the comment. Other operators such as `./` and `./+`
+keep their full spans. The scanner also checks for Unicode operator
+characters before accepting a standalone dot. This keeps `.⊕` and `.⊕/`
+together even when the operator starts a continuation line.
+
 **`src/parser.c`** is what `tree-sitter generate --abi 15 src/grammar.json`
 writes with tree-sitter-cli 0.25.10 from the patched `src/grammar.json`, with
 the tarball's first line kept (the CLI now names its version there). The same
@@ -208,11 +218,14 @@ Then rebuild the kernel (`npm run build:kernel`) and run
 parse the same.
 
 Two builds with tree-sitter-cli 0.25.10 and emsdk 4.0.4 on macOS (Apple
-silicon) produced identical wasm files after the explicit semicolon fix.
-The wasm is 4,150,181 bytes, sha256
-`8dd23cba61d99f84d56e195362a7956c302fad5ccd331f07ebe270c74b676af4`.
+silicon) produced identical wasm files after the fix for comments after a dot.
+The wasm is 4,150,301 bytes, sha256
+`fd7f6c62d313911e52a51ead17aa114c0c9544333300ee038f5e56220600ec4b`.
 Both builds reproduced the existing `src/parser.c` and patched
 `src/grammar.json` byte for byte.
+
+The explicit semicolon fix produced 4,150,181 bytes, sha256
+`8dd23cba61d99f84d56e195362a7956c302fad5ccd331f07ebe270c74b676af4`.
 
 The preceding wasm was 4,150,171 bytes,
 sha256 `f32224a47195118dd3acf6152a4ab16a20f75430f4067d3167710fd4557aebfa`.
@@ -255,6 +268,11 @@ node kinds and flags, fields, supertypes, and next-state entries.
   every other vendored file is the tarball's.
 - `__tests__/kernel-grammar-parity.test.ts`: the kernel's and the wasm's ABI,
   node-kind and field tables are equal.
+- `__tests__/swift-dot-comment.test.ts` checks comments touching the dot
+  of an implicit member or a member access, including a dot on the next
+  line. With LF and CRLF, it checks the comment and call ranges and keeps
+  `./`, `./+` and `.+.` as custom operators. It checks `.⊕` and `.⊕/` on one
+  line, before and after a newline, and next to comments.
 - `__tests__/swift-spaced-semicolon.test.ts`: spaces, tabs, and block comments
   before a semicolon on a line with two calls, with LF and CRLF. Both calls
   keep their locations, and the script parses without a warning. An
