@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- CodeGraph now reports a rebuilt project as ready only once searches can use its index again.
 - Objective-C++ no longer counts simple function declarations that return references as calls.
 - CodeGraph now keeps later methods visible when a Ruby class or module method appends a quoted string to a local variable or parameter.
 - CodeGraph now finds Ruby singleton methods defined inside other methods and attributes calls in their bodies to the nested methods.

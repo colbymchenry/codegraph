@@ -313,6 +313,45 @@ describe('an engine that holds the project on its own', () => {
     expect(text(await engine.getToolHandler().execute('codegraph_search', { query: 'laterSymbol' }))).toContain('laterSymbol');
   });
 
+  it('reports the default project as available only once a search can use the reopened index', async () => {
+    const root = await project('reopenedSymbol');
+    engine = new MCPEngine({ rebuildHandover: { root } });
+    await engine.ensureInitialized(root);
+    expect(engine.hasDefaultCodeGraph()).toBe(true);
+
+    // Hold the return between opening the database and lifting the rebuild fence.
+    const inside = engine as unknown as { doInitialize(from: string): Promise<void> };
+    const open = inside.doInitialize.bind(engine);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    let reopened = false;
+    inside.doInitialize = async (from) => {
+      await open(from);
+      reopened = true;
+      await hold;
+    };
+    const rebuild = rebuildHolding(root);
+    const search = () => engine!.getToolHandler().execute('codegraph_search', { query: 'reopenedSymbol' });
+    try {
+      await until(() => rebuild.said().includes('holding'));
+      await search();
+      await until(() => readWriterLock(root) === null);
+      rebuild.kill('SIGKILL');
+      await until(() => reopened);
+      expect(engine.isSteppedAside()).toBe(true);
+      const during = await search();
+      expect(during.isError).not.toBe(true);
+      expect(text(during)).toContain('index is being built right now');
+      expect(engine.hasDefaultCodeGraph()).toBe(false);
+    } finally {
+      release();
+    }
+    await until(() => engine!.hasDefaultCodeGraph());
+    const after = await search();
+    expect(after.isError).not.toBe(true);
+    expect(text(after)).toContain('reopenedSymbol');
+  });
+
   it('remembers the path its session started from through two rebuilds back to back', async () => {
     const root = await project('twiceSymbol');
     const from = path.join(root, 'sub');
