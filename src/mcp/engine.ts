@@ -22,6 +22,8 @@ import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
 import {
   RebuildInProgressError,
   assertNoRebuild,
+  checkRebuildWhileServing,
+  type DeadRebuildMarker,
   getWriterPidPath,
   isRebuildInProgress,
   isRebuildRunning,
@@ -505,7 +507,7 @@ export class MCPEngine {
     // The default project of a direct-mode or fallback engine.
     if (this.opts.rebuildHandover) {
       const root = this.cg?.getProjectRoot() ?? this.opts.rebuildHandover.root ?? this.writerLockRoot;
-      if (root && this.rebuildStarted(root)) {
+      if (root && this.rebuildStarted(root, this.cg !== null)) {
         this.stepAside(root);
         return;
       }
@@ -521,12 +523,16 @@ export class MCPEngine {
 
   /** Where each held project's rebuild lock would be, worked out once per project. */
   private rebuildLockPaths = new Map<string, string>();
+  private deadRebuild?: DeadRebuildMarker;
 
   /**
    * Whether `codegraph index` has started rebuilding `root`. The normal path,
    * no rebuild lock, is one existence check that throws nothing.
    */
-  private rebuildStarted(root: string): boolean {
+  private rebuildStarted(root: string, servingDefault = false): boolean {
+    // Forget the last observation even when the file has simply gone away.
+    const previous = this.deadRebuild;
+    if (servingDefault) this.deadRebuild = undefined;
     let lockPath = this.rebuildLockPaths.get(root);
     if (lockPath === undefined) {
       try { lockPath = getWriterPidPath(root, 'rebuild.pid'); } catch { return false; }
@@ -534,7 +540,12 @@ export class MCPEngine {
       this.rebuildLockPaths.set(root, lockPath);
     }
     if (!fs.existsSync(lockPath)) return false;
-    try { return isRebuildInProgress(root); } catch { return false; }
+    try {
+      if (!servingDefault) return isRebuildInProgress(root);
+      const { active, dead } = checkRebuildWhileServing(root, previous);
+      this.deadRebuild = dead;
+      return active;
+    } catch { return false; }
   }
 
   /** Projects held by `projectPath` this engine is closing for a rebuild of them. */
@@ -724,6 +735,14 @@ export class MCPEngine {
         continue;
       }
       break;
+    }
+    // Record a dead marker before serving again. Its PID could be reused
+    // before the first call or monitor tick. A rebuild that started during
+    // the reopen gets the usual handover without lifting the fence.
+    const reopenedRoot = this.cg?.getProjectRoot();
+    if (reopenedRoot && this.rebuildStarted(reopenedRoot, true)) {
+      this.stepAside(reopenedRoot);
+      return;
     }
     this.toolHandler.setRebuildFence(null);
     this.handover = null;
