@@ -98,7 +98,10 @@ touched, no `EXTRACTION_VERSION` bump, no wasm change.
    `f{value: 1}{value: 1}…()` with D levels asked for about 11·D²/2 bytes
    (D = 10,000: a 500 MB arena; D = 200,000, a 2.2 MB file: a 32 GB
    allocation that aborted the process), and curried `f()()()…` 2 bytes a
-   level. The reference keeps those names as slices of the source and
+   level. *(Since #3797 a plain or curried chain is stored as `(...)` and its
+   last steps in every language but Pascal, so it no longer grows this way;
+   call options and nested calls still do.)* The reference keeps those names as
+   slices of the source and
    overflows its own stack near depth 2,150. The walker checks the arena at
    the head of every visited node and defers once it passes 64 MiB plus 32
    bytes per source byte (capped at 3 GiB, inside the `u32` offsets), so such a

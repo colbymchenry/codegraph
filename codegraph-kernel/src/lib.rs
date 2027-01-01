@@ -32,6 +32,7 @@ macro_rules! stack_guard {
 
 mod buffers;
 mod ccpp;
+mod chain_text;
 mod cfnptr;
 mod commonjs;
 mod csharp;

@@ -12,6 +12,8 @@ import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
 
+const lines = (n: number, line: (i: number) => string): string => Array.from({ length: n }, (_, i) => line(i)).join('');
+
 const FILES: Record<string, string> = {
   'App.csproj':
     '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework><Nullable>enable</Nullable></PropertyGroup></Project>\n',
@@ -40,6 +42,14 @@ public static class MailerExtensions
     public static void Tag<T>(this T item, string tag) { }
 }
 `,
+  'Post.cs': `namespace App;
+
+public class Post
+{
+    public static Post Create() => new Post();
+    public void Send(int n) { }
+}
+`,
   'Other/Hidden.cs': `namespace Other;
 
 public static class HiddenExtensions
@@ -62,6 +72,9 @@ public class Consumer
     public void Interface() { _mailer.Ping(); }
     public void Generic() { _mailer.Tag("x"); }
     public string Trim(string s) => s.Trim();
+    public string LongLiteral() => @"${lines(40, (i) => `select column_${i}, other_${i} from table_${i}\n`)}".Shout();
+    public void LongArgument(Builder b) => b.Configure(o => { ${lines(60, (i) => `o.Option${i} = ${i}; `)}}).Post.Create().Send(1);
+    public void DeepChain(Builder b) => b${lines(100, (i) => `.With(${i}, "row ${i}")`)}.Post.Create().Send(1);
 }
 `,
 };
@@ -119,6 +132,12 @@ describe.each(['default', 'wasm'])('C# extension methods match the receiver by t
   it("reaches one that takes an interface the type implements, or any type, but not one in a namespace the file doesn't use", () => {
     expect(calls('Interface')).toEqual(['22 App::MailerExtensions::Ping']);
     expect(calls('Generic')).toEqual(['23 App::MailerExtensions::Tag']);
+  });
+
+  it('links a call on a long literal, past a long argument and at the end of a deep chain (#3797)', () => {
+    expect(calls('LongLiteral')).toEqual(['13 App::TextExtensions::Shout']);
+    expect(calls('LongArgument')).toEqual(['6 App::Post::Send']);
+    expect(calls('DeepChain')).toEqual(['6 App::Post::Send']);
   });
 
   it("links nothing for a string's own method", () => {

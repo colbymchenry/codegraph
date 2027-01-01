@@ -33,6 +33,7 @@
 //! an `ERROR` under the program is not one; a tree with an error and no
 //! symbol carries the reference's parse warning (`tree::no_symbols_warning`).
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, Tables, FLAG_IS_EXPORTED, NONE, NONE_STR,
@@ -607,7 +608,8 @@ impl<'t> Walker<'t> {
             Some(f) => f,
             None => return,
         };
-        let mut callee: &str = self.text(func);
+        let text = chain_text(func, self.src);
+        let mut callee: &str = &text;
         if let Some(caps) = util::paren_conversion().captures(callee) {
             if let Some(inner) = caps.get(1) {
                 callee = &callee[inner.range()];

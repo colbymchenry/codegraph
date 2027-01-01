@@ -29,6 +29,7 @@
 //! extracted); an empty type is no type in a field's signature; `trim()` is
 //! JavaScript's; the parse warning when no symbol survived.
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE, NONE, NONE_STR,
@@ -1205,7 +1206,7 @@ impl<'t> Walker<'t> {
                 let inner_name = object_field.child_by_field_name("name");
                 let callee = match (inner_scope, inner_name) {
                     (Some(s), Some(n)) => {
-                        format!("{}::{}().{method_name}", self.text(s), self.text(n))
+                        format!("{}::{}().{method_name}", chain_text(s, self.src), self.text(n))
                     }
                     _ => method_name.to_string(),
                 };
@@ -1220,7 +1221,8 @@ impl<'t> Walker<'t> {
             // resolution machinery is TS-side); chains keep args
             // (`this->factory($cfg).m`); literals are NOT suppressed
             // (`"chain".upper`); scoped calls are DOT-joined (`UserModel.query`).
-            let receiver_raw = self.text(object_field);
+            let receiver_text = chain_text(object_field, self.src);
+            let receiver_raw = &*receiver_text;
             let receiver = receiver_raw.strip_prefix('$').unwrap_or(receiver_raw);
             if !method_name.is_empty() {
                 if matches!(receiver, "self" | "this" | "cls" | "super" | "parent" | "static") {
@@ -1237,7 +1239,7 @@ impl<'t> Walker<'t> {
                 .child_by_field_name("function")
                 .or_else(|| node.named_child(0));
             if let Some(func) = func {
-                callee_name = self.text(func).to_string();
+                callee_name = chain_text(func, self.src).into_owned();
             }
         }
 

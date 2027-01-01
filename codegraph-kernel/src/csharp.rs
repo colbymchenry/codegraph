@@ -23,6 +23,7 @@
 //! the kernel receives pre-blanked bytes — port NOTHING of it here (its regex
 //! carries JS `(?m)`/CRLF semantics that must not be re-implemented).
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_ASYNC, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE,
@@ -1180,7 +1181,7 @@ impl<'t> Walker<'t> {
                 // (inner whitespace stripped, EVERY call-receiver re-encodes —
                 // no capitalization gate, unlike kotlin/scala).
                 let inner_func = recv.unwrap().child_by_field_name("function");
-                let inner_callee = inner_func.map(|f| strip_js_ws(self.text(f))).unwrap_or_default();
+                let inner_callee = inner_func.map(|f| strip_js_ws(&chain_text(f, self.src))).unwrap_or_default();
                 callee_name = if inner_callee.is_empty() {
                     method_name.to_string()
                 } else {
@@ -1190,13 +1191,13 @@ impl<'t> Walker<'t> {
                 // RAW full member-access text: `this.Run`, `base.Method`,
                 // `"lit".ToUpper`, multi-line fluent chains with their
                 // newlines — no SKIP_RECEIVERS, no literal filter (preserve).
-                callee_name = self.text(func).to_string();
+                callee_name = chain_text(func, self.src).into_owned();
             }
         } else {
             // Bare `Helper()`, generic `Generic<int>` kept verbatim,
             // `nameof(...)` → a calls ref named `nameof`, `?.` chains raw,
             // `(myDel)(x)` → parenthesized text (normalized below).
-            callee_name = self.text(func).to_string();
+            callee_name = chain_text(func, self.src).into_owned();
         }
 
         // Null-conditional / null-forgiving receivers spelled with plain dots

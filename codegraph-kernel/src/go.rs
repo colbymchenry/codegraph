@@ -21,6 +21,7 @@
 //! `func (s *Fooé) N()` is `Foo::N`); a return type or a 2-hop chain with such
 //! a letter is none.
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_EXPORTED, FUNCTION_REF_CODE, NONE, NONE_STR,
@@ -943,7 +944,7 @@ impl<'t> Walker<'t> {
                     }
                 }
             } else {
-                callee_name = self.text(func).to_string();
+                callee_name = chain_text(func, self.src).into_owned();
             }
         }
 

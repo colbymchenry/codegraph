@@ -88,6 +88,7 @@
 //!  - texts the reference tests for truth where the port tested a node: an
 //!    inner selector that is one zero-width MISSING keyword names no chain.
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE, NONE, NONE_STR,
@@ -1785,7 +1786,8 @@ impl<'t> Walker<'t> {
                 let receiver = node.child_by_field_name("receiver");
                 match receiver {
                     Some(r) if r.kind() != "message_expression" => {
-                        let receiver_name = self.text(r);
+                        let receiver_text = chain_text(r, self.src);
+                        let receiver_name = &*receiver_text;
                         if !receiver_name.is_empty() && receiver_name != "self" && receiver_name != "super" {
                             callee_name = format!("{receiver_name}.{method_name}");
                             if is_capitalized_name(receiver_name) {
@@ -1852,7 +1854,7 @@ impl<'t> Walker<'t> {
                         };
                     }
                 } else {
-                    callee_name = self.text(func).to_string();
+                    callee_name = chain_text(func, self.src).into_owned();
                 }
             }
         }
