@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- CodeGraph now finds Ruby singleton methods defined inside other methods and attributes calls in their bodies to the nested methods.
 - When Cursor or OpenCode is already configured, `codegraph install` now says so even if it can’t remove old instructions.
 - After an upgrade, sync clears stale theme links for deleted Shopify templates that Git still lists.
 - A comment before a ColdFusion query’s SQL string no longer makes the query itself appear as a function call.

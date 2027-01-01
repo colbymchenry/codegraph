@@ -931,7 +931,8 @@ type PendingVisit =
   | null // Leave the function scope after its queued body.
   | { node: SyntaxNode; parent?: SyntaxNode }
   | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] }
-  | { leaveScope: () => void };
+  | { leaveScope: () => void }
+  | { node: SyntaxNode; rubySingleton: RubySingletonParts; queueBody: QueueFunctionBody };
 
 function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: SyntaxNode[]): void {
   // Carry parents forward because reading node.parent walks from the tree root.
@@ -942,7 +943,184 @@ function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: Syn
   }
 }
 
-type QueueFunctionBody = (body: SyntaxNode, defaults: readonly SyntaxNode[]) => void;
+type QueueFunctionBody = (body: SyntaxNode | null, defaults: readonly SyntaxNode[]) => void;
+
+interface RubyReceiver {
+  definition: SyntaxNode;
+  end: number;
+  visible: boolean;
+}
+
+interface RubyHeredocs {
+  openers: Map<number, number>;
+  receiverBodies: Map<number, SyntaxNode[]>;
+  relocatedDefaultOpeners: Map<number, SyntaxNode[]>;
+  bodiesByOpener: Map<number, SyntaxNode>;
+  relocatedBodies: Set<number>;
+  singletonValueChildren: Map<number, SyntaxNode[]>;
+}
+
+interface RubySingletonParts {
+  enclosing: SyntaxNode[];
+  defaults: SyntaxNode[];
+  movedHeredocs: readonly SyntaxNode[];
+}
+
+/** Match Ruby's FIFO openers, with interpolation heredocs queued inside their parent body. */
+function rubyHeredocs(root: SyntaxNode): RubyHeredocs {
+  const openers = new Map<number, number>();
+  const receiverBodies = new Map<number, SyntaxNode[]>();
+  const relocatedDefaultOpeners = new Map<number, SyntaxNode[]>();
+  const bodiesByOpener = new Map<number, SyntaxNode>();
+  const relocatedBodies = new Set<number>();
+  const singletonValueChildren = new Map<number, SyntaxNode[]>();
+  // The outermost method stays the same across nested siblings, even after
+  // several defs end. An ordinary header has an outer method but no call scope.
+  type MethodContext = { outer?: number; singletonPart?: number; scope?: SyntaxNode };
+  type HeredocSite = {
+    node: SyntaxNode;
+    context: MethodContext;
+    outsideMethod: boolean;
+    receiver?: RubyReceiver;
+    // The indexed declaration whose default the call walk skips.
+    skippedDefault?: SyntaxNode;
+    // The hidden singleton whose own reads are excluded by an enclosing singleton.
+    hiddenSingleton?: number;
+  };
+  const outside: MethodContext = {};
+  const pending: ((HeredocSite & { parentId?: number }) | null)[] = [
+    { node: root, context: outside, outsideMethod: true },
+  ];
+  const levels = [{ openers: [] as HeredocSite[], next: 0, valuesOnly: false }];
+  while (pending.length > 0) {
+    const step = pending.pop();
+    if (!step) {
+      levels.pop();
+      continue;
+    }
+    const { node, parentId, receiver } = step;
+    let context = step.context;
+    let outsideMethod = step.outsideMethod;
+    let hiddenSingleton = step.hiddenSingleton;
+    const level = levels[levels.length - 1]!;
+    let valuesOnly = level.valuesOnly;
+    const children = node.namedChildren;
+    const kind = node.type;
+    if (kind === 'heredoc_beginning') {
+      level.openers.push(step);
+    } else if (kind === 'heredoc_body') {
+      const opener = level.openers[level.next];
+      if (opener) {
+        openers.set(node.id, opener.node.startIndex);
+        level.next++;
+        // Interpolations walk with the opener, even if the parser put the body
+        // outside that scope. Use it when matching heredocs nested in the body.
+        const openerScope = opener.context.scope;
+        if (openerScope) context = opener.context;
+        outsideMethod = opener.outsideMethod;
+        hiddenSingleton = opener.hiddenSingleton;
+        // The parser can place the receiver's heredoc deep in the parameters
+        // or body. Direct children are classified by their opener at the def.
+        const owner = opener.receiver;
+        const bodyEnd = node.endIndex;
+        if (valuesOnly) {
+          // The call walk never enters this interpolation. For singleton
+          // readers, follow its inner heredocs from their openers so a
+          // detached default stays separate from a detached receiver.
+          singletonValueChildren.set(opener.node.id, children);
+          singletonValueChildren.set(node.id, []);
+        } else if (owner?.visible && bodyEnd > owner.end && bodyEnd <= owner.definition.endIndex) {
+          if (node.startIndex >= owner.end && parentId !== owner.definition.id) {
+            const id = owner.definition.id;
+            const bodies = receiverBodies.get(id);
+            if (bodies) bodies.push(node);
+            else receiverBodies.set(id, [node]);
+          }
+        } else {
+          // The value walk reads ordinary headers. Follow the opener whenever
+          // a nested singleton separates it from its body, including receivers.
+          const skipped = opener.skippedDefault;
+          const landing = step.context;
+          const movedDefault = skipped && opener.context.outer === landing.outer &&
+            opener.context.singletonPart !== landing.singletonPart;
+          if (movedDefault) {
+            context = opener.context;
+            // Recover a call only if the body was on the original call walk.
+            if (landing.scope) {
+              const defaults = relocatedDefaultOpeners.get(skipped.id);
+              if (defaults) defaults.push(opener.node);
+              else relocatedDefaultOpeners.set(skipped.id, [opener.node]);
+              context = { ...context, scope: skipped };
+            } else {
+              valuesOnly = true;
+            }
+          }
+          if (movedDefault || (openerScope && openerScope.id !== landing.scope?.id &&
+              parentId !== openerScope.id)) {
+            bodiesByOpener.set(opener.node.id, node);
+            relocatedBodies.add(node.id);
+          } else if (hiddenSingleton !== step.hiddenSingleton) {
+            // Moving across a hidden singleton only changes singleton readers.
+            singletonValueChildren.set(opener.node.id, children);
+            singletonValueChildren.set(node.id, []);
+          }
+        }
+        // Only nested singleton readers exclude a body opened outside a method.
+        if (outsideMethod) singletonValueChildren.set(node.id, []);
+      }
+      levels.push({ openers: [], next: 0, valuesOnly });
+      pending.push(null);
+    }
+    const singleton = kind === 'singleton_method';
+    const method = kind === 'method';
+    const object = singleton ? getChildByField(node, 'object') : null;
+    const body = singleton || method ? getChildByField(node, 'body') : null;
+    const parameters = singleton || method ? getChildByField(node, 'parameters') : null;
+    // A def inside a skipped header cannot restart the call walk. For a
+    // visited nested singleton, the receiver still runs in the enclosing scope.
+    const visible = context.outer === undefined || context.scope !== undefined;
+    const walksParameters = singleton && context.scope !== undefined;
+    let header = context;
+    let inside = context;
+    if (visible && (singleton || method)) {
+      header = {
+        outer: context.outer ?? node.id,
+        singletonPart: walksParameters ? node.id : context.singletonPart,
+        scope: walksParameters ? context.scope : undefined,
+      };
+      inside = { ...header, scope: node };
+    } else if (visible && kind === 'class') {
+      header = inside = outside;
+    }
+    const childReceiver = object ? { definition: node, end: object.endIndex, visible } : undefined;
+    const startsScope = singleton || method || kind === 'class';
+    const inherited = startsScope ? undefined : receiver;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i];
+      if (!child) continue;
+      const entersScope = child.id === body?.id || (walksParameters && child.id === parameters?.id);
+      const isReceiver = child.id === object?.id;
+      // An unvisited declaration keeps the nearest indexed default owner.
+      const skippedDefault = (startsScope && visible && !isReceiver) || kind === 'heredoc_body'
+        ? undefined : step.skippedDefault;
+      const hiddenPart = singleton && !visible && !isReceiver;
+      let childContext = entersScope ? inside : header;
+      // A default opened in the receiver can land inside this very singleton.
+      if (isReceiver && walksParameters) childContext = { ...header, singletonPart: child.id };
+      pending.push({
+        node: child,
+        parentId: node.id,
+        context: childContext,
+        // A method receiver evaluates in the surrounding scope.
+        outsideMethod: visible && startsScope && !isReceiver ? kind === 'class' : outsideMethod,
+        receiver: isReceiver ? childReceiver : inherited,
+        skippedDefault: visible && !walksParameters && child.id === parameters?.id ? node : skippedDefault,
+        hiddenSingleton: hiddenPart ? node.id : hiddenSingleton,
+      });
+    }
+  }
+  return { openers, receiverBodies, relocatedDefaultOpeners, bodiesByOpener, relocatedBodies, singletonValueChildren };
+}
 
 interface CfmlQuerySpan {
   nested: boolean;
@@ -992,6 +1170,9 @@ export class TreeSitterExtractor {
   private cfmlQueryBounds?: readonly CfmlQuerySpan[];
   private cfmlQueryExpressions: CfmlQuerySite[] = [];
   private tree: Tree | null = null;
+  private rubyHeredocs?: RubyHeredocs;
+  private rubySingletons = new Map<number, RubySingletonParts>();
+  private rubyMovedHeredocs = new Set<number>();
   private nodes: Node[] = [];
   /**
    * The file's nodes by id, the first of an id as `nodes.find` finds it. A
@@ -1244,6 +1425,9 @@ export class TreeSitterExtractor {
           ? parseBeforeDeadline(parser, parsed, rubyDeadline)
           : parseWithinBudget(parser, parsed, budgetMs);
       }
+      this.rubyHeredocs = undefined;
+      this.rubySingletons.clear();
+      this.rubyMovedHeredocs.clear();
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
       }
@@ -1737,9 +1921,15 @@ export class TreeSitterExtractor {
       if (targets.size === 0) return;
     }
 
+    const rubyHeredocs = this.rubyHeredocs;
     for (const scope of scopes) {
       const seen = new Set<string>();
-      const stack: SyntaxNode[] = [scope.node];
+      const rubySingleton = this.rubySingletons.get(scope.node.id);
+      const stack = rubySingleton ? [...rubySingleton.defaults] : [scope.node];
+      if (rubySingleton) {
+        const body = getChildByField(scope.node, 'body');
+        if (body) stack.push(body);
+      }
       // Dart and Pascal attach a function/method BODY as a *next sibling* of the
       // signature node that is stored as the reader scope (Dart `method_signature`
       // ← `function_body`; Pascal `declProc` ← `block`, both under a `defProc`),
@@ -1750,12 +1940,36 @@ export class TreeSitterExtractor {
       // elsewhere.) A Pascal routine nested in another is stored as its whole
       // `defProc`, body included, and the `block` after it is the outer
       // routine's body: its reads are not the nested routine's.
-      const sib = scope.node.type === 'defProc' ? null : scope.node.nextNamedSibling;
+      const sib = rubySingleton || scope.node.type === 'defProc' ? null : scope.node.nextNamedSibling;
       if (sib && (sib.type === 'function_body' || sib.type === 'block')) stack.push(sib);
       let visited = 0;
       while (stack.length > 0 && visited < TreeSitterExtractor.MAX_VALUE_REF_NODES) {
         const n = stack.pop()!;
         visited++;
+        if (rubyHeredocs?.relocatedBodies.has(n.id)) continue;
+        if (rubySingleton) {
+          if (this.rubyMovedHeredocs.has(n.id)) continue;
+          const children = rubyHeredocs?.singletonValueChildren.get(n.id);
+          if (children) {
+            pushAll(stack, children);
+            continue;
+          }
+          if (n.type === 'singleton_method') {
+            // A nested singleton evaluates its receiver here, even when its
+            // declaration was skipped by the call walk.
+            const nested = this.rubySingletons.get(n.id);
+            if (nested) {
+              for (const expression of nested.enclosing) {
+                if (this.rubyMovedHeredocs.has(expression.id)) pushAll(stack, expression.namedChildren);
+                else stack.push(expression);
+              }
+            } else {
+              const receiver = getChildByField(n, 'object');
+              if (receiver) stack.push(receiver);
+            }
+            continue;
+          }
+        }
         // `constant` covers Ruby, where both a constant's definition and its
         // references are `constant`-typed nodes, not `identifier`. `name` covers
         // PHP, where a constant reference — bare `MAX_ITEMS` or the const half of
@@ -1784,7 +1998,8 @@ export class TreeSitterExtractor {
             });
           }
         }
-        for (const c of n.namedChildren) {
+        const expression = rubyHeredocs?.bodiesByOpener.get(n.id) ?? n;
+        for (const c of expression.namedChildren) {
           if (c) stack.push(c);
         }
       }
@@ -1891,6 +2106,7 @@ export class TreeSitterExtractor {
     if (!this.extractor) return;
 
     const nodeType = node.type;
+    if (nodeType === 'heredoc_body' && this.rubyHeredocs?.relocatedBodies.has(node.id)) return;
     let skipChildren = false;
 
     // Language-specific custom visitor hook
@@ -2616,7 +2832,12 @@ export class TreeSitterExtractor {
   /**
    * Extract a function
    */
-  private extractFunction(node: SyntaxNode, nameOverride?: string, queueBody?: QueueFunctionBody): void {
+  private extractFunction(
+    node: SyntaxNode,
+    nameOverride?: string,
+    queueBody?: QueueFunctionBody,
+    rubySingletonDefaults?: SyntaxNode[],
+  ): void {
     if (!this.extractor) return;
 
     // If the language provides getReceiverType and this function has a receiver
@@ -2733,17 +2954,17 @@ export class TreeSitterExtractor {
     this.nodeStack.push(funcNode.id);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
-    if (body && queueBody) {
-      const defaults: SyntaxNode[] = [];
+    if (queueBody && (body || rubySingletonDefaults?.length)) {
+      const defaults = rubySingletonDefaults ?? [];
       this.visitParameterDefaults(node, body, (value) => defaults.push(value));
       // The body walker keeps this scope active for the defaults and body.
       queueBody(body, defaults);
       return;
     }
     this.visitParameterDefaults(node, body);
-    if (body) {
-      this.visitFunctionBody(body, funcNode.id);
-    }
+    // A nested method can end before its default heredoc, even without a body.
+    this.visitRelocatedRubyDefaults(node);
+    if (body) this.visitFunctionBody(body, funcNode.id);
     this.nodeStack.pop();
   }
 
@@ -3295,6 +3516,7 @@ export class TreeSitterExtractor {
       ?? getChildByField(node, this.extractor.bodyField);
     this.visitParameterDefaults(node, body);
     if (body) {
+      this.visitRelocatedRubyDefaults(node);
       this.visitFunctionBody(body, methodNode.id);
     }
     this.nodeStack.pop();
@@ -8502,22 +8724,50 @@ export class TreeSitterExtractor {
     return nameNode?.type === 'identifier' ? getNodeText(nameNode, this.source) : null;
   }
 
+  private getRubyHeredocs(): RubyHeredocs {
+    return this.rubyHeredocs ??= this.source.includes('<<')
+      ? rubyHeredocs(this.tree!.rootNode)
+      : {
+          openers: new Map(), receiverBodies: new Map(), relocatedDefaultOpeners: new Map(),
+          bodiesByOpener: new Map(), relocatedBodies: new Set(), singletonValueChildren: new Map(),
+        };
+  }
+
+  private visitRelocatedRubyDefaults(node: SyntaxNode): void {
+    if (this.language !== 'ruby' || !getChildByField(node, 'parameters')) return;
+    for (const opener of this.getRubyHeredocs().relocatedDefaultOpeners.get(node.id) ?? []) {
+      this.visitFunctionBody(opener, '');
+    }
+  }
+
   private visitFunctionBody(body: SyntaxNode, _functionId: string): void {
     if (!this.extractor) return;
 
     const pending: PendingVisit[] = [{ node: body }];
-    const rubyBlockParameters = this.language === 'ruby' ? new RubyBlockParameters() : undefined;
+    let rubyBlockParameters = this.language === 'ruby' ? new RubyBlockParameters() : undefined;
     const queueNamedBodies = this.language === 'typescript' || this.language === 'tsx';
-    const queueBody: QueueFunctionBody | undefined = queueNamedBodies ? (nestedBody, defaults) => {
+    const queueBody: QueueFunctionBody = (nestedBody, defaults) => {
+      // Only the receiver sees enclosing Ruby block parameters.
+      if (rubyBlockParameters) {
+        const outer = rubyBlockParameters;
+        rubyBlockParameters = new RubyBlockParameters();
+        pending.push({ leaveScope: () => { rubyBlockParameters = outer; } });
+      }
       // Visit defaults and body in the new scope, then restore the enclosing scope.
-      pending.push(null, { node: nestedBody });
+      pending.push(null);
+      if (nestedBody) pending.push({ node: nestedBody });
       for (let i = defaults.length - 1; i >= 0; i--) {
         pending.push({ node: defaults[i]! });
       }
-    } : undefined;
+    };
     // Return children for the walk to visit when no structural handler owns them.
     const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): SyntaxNode[] | undefined => {
       const nodeType = node.type;
+      if (nodeType === 'heredoc_body' &&
+          (this.rubyMovedHeredocs.has(node.id) || this.rubyHeredocs?.relocatedBodies.has(node.id))) return;
+      if (nodeType === 'heredoc_beginning' && this.language === 'ruby') {
+        return this.getRubyHeredocs().bodiesByOpener.get(node.id)?.namedChildren;
+      }
       const leaveScope = rubyBlockParameters?.enter(node, nodeType, parent);
       if (leaveScope) pending.push({ leaveScope });
 
@@ -8754,10 +9004,38 @@ export class TreeSitterExtractor {
       // recursion below, keeping their inner calls attributed to the enclosing
       // function: this bounds the new nodes to NAMED functions only (no explosion,
       // no lost edges). extractFunction handles the nested body, so we return.
-      if (this.extractor!.functionTypes.includes(nodeType)) {
+      const rubySingleton = this.language === 'ruby' && nodeType === 'singleton_method';
+      if (rubySingleton || this.extractor!.functionTypes.includes(nodeType)) {
         const nestedName = extractName(node, this.source, this.extractor!);
         if (nestedName && nestedName !== '<anonymous>') {
-          this.extractFunction(node, undefined, queueBody);
+          if (rubySingleton) {
+            const receiver = getChildByField(node, 'object');
+            const parameters = getChildByField(node, 'parameters');
+            const heredocs = this.getRubyHeredocs();
+            const movedHeredocs = heredocs.receiverBodies.get(node.id) ?? [];
+            const enclosing = receiver ? [receiver] : [];
+            pushAll(enclosing, movedHeredocs);
+            const defaults = parameters ? [parameters] : [];
+            for (const child of namedChildrenOf(node)) {
+              if (child.type !== 'heredoc_body' || this.rubyMovedHeredocs.has(child.id) ||
+                  heredocs.relocatedBodies.has(child.id)) continue;
+              const opener = heredocs.openers.get(child.id);
+              if (parameters && opener !== undefined &&
+                  opener >= parameters.startIndex && opener < parameters.endIndex) {
+                defaults.push(child);
+              } else {
+                enclosing.push(child);
+              }
+            }
+            // Evaluate the receiver before entering the nested function scope.
+            pending.push({ node, rubySingleton: { enclosing, defaults, movedHeredocs }, queueBody });
+            // These roots keep the current bindings without probing the method's body field.
+            for (let i = enclosing.length - 1; i >= 0; i--) {
+              pending.push({ node: enclosing[i]! });
+            }
+            return;
+          }
+          this.extractFunction(node, undefined, queueNamedBodies ? queueBody : undefined);
           return;
         }
         // `const handleSubmit = useCallback(() => {…}, [deps])` — React's
@@ -8794,7 +9072,7 @@ export class TreeSitterExtractor {
         // the declarator; a destructuring or otherwise unnamed binding stays
         // anonymous and falls through.
         if (this.declaratorBoundFunction(node)) {
-          this.extractFunction(node, undefined, nodeType === 'arrow_function' ? queueBody : undefined);
+          this.extractFunction(node, undefined, queueNamedBodies && nodeType === 'arrow_function' ? queueBody : undefined);
           return;
         }
         // `Ctor.prototype.m = function () {…}` in a body — a module wrapper,
@@ -8852,6 +9130,14 @@ export class TreeSitterExtractor {
       }
       if ('leaveScope' in step) {
         step.leaveScope();
+        continue;
+      }
+      if ('rubySingleton' in step) {
+        // The enclosing walk already visited these. The tree still places
+        // them inside the nested function's parameters or body.
+        for (const heredoc of step.rubySingleton.movedHeredocs) this.rubyMovedHeredocs.add(heredoc.id);
+        this.rubySingletons.set(step.node.id, step.rubySingleton);
+        this.extractFunction(step.node, undefined, step.queueBody, step.rubySingleton.defaults);
         continue;
       }
       const children = 'body' in step
