@@ -75,12 +75,13 @@ import { getTelemetry, TELEMETRY_DOCS, recordIndexEvent } from '../telemetry';
 import { BROWSER_ENV, DEFAULT_UI_PORT } from '../ui-server/constants';
 import type { UiServerHandle } from '../ui-server';
 import { lookupSymbolNodes, describeSymbolNode, groupDefinitions } from '../graph/symbol-lookup';
+import { isStableKey } from '../db/symbol-keys';
 import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
 import { goPackageReaderFor } from '../graph/go-package';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
 import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_DEPTH } from '../graph/type-hierarchy';
 import { isTestCode, testCodeReading } from '../graph/test-code';
-import type { Node, Edge, Language } from '../types';
+import type { Node, Edge, Language, SymbolKey } from '../types';
 import type { IndexOptions } from '../index';
 import { isTestPath } from '../search/query-utils';
 
@@ -607,19 +608,27 @@ function formatSymbolNotFound(symbol: string, fuzzyNames: string[]): string {
   return `Symbol "${symbol}" not found — did you mean: ${suggestions.join(', ')}?`;
 }
 
-/** Compact node shape retained by the CLI's existing JSON lists. */
-function cliNode(node: Node) {
-  return { name: node.name, kind: node.kind, filePath: node.filePath, startLine: node.startLine };
+/** Compact node shape retained by the CLI's existing JSON lists, with the symbol's stable key. */
+function cliNode(node: Node, keys: ReadonlyMap<string, SymbolKey>) {
+  return { name: node.name, kind: node.kind, filePath: node.filePath, startLine: node.startLine, ...keys.get(node.id) };
+}
+
+/** What a command says when nothing in the index is `symbol`. */
+function symbolNotFound(cg: Awaited<ReturnType<typeof openIndexToRead>>, symbol: string): string {
+  if (!isStableKey(symbol)) return formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name));
+  return cg.symbolKeysPending()
+    ? 'This index was built before stable keys existed. Run "codegraph sync" to add them.'
+    : `No symbol has the stable key "${symbol}" now.`;
 }
 
 /** Call-site lines `codegraph callers` prints for one caller; `--json` lists them all. */
 const CLI_CALL_SITES_SHOWN = 10;
 
 /** Attribute a group's edges to every overload of this definition. */
-function cliDefinition(group: Node[]) {
+function cliDefinition(group: Node[], keys: ReadonlyMap<string, SymbolKey>) {
   const head = group[0]!;
   return {
-    definition: { ...cliNode(head), id: head.id, qualifiedName: head.qualifiedName, language: head.language },
+    definition: { ...cliNode(head, keys), id: head.id, qualifiedName: head.qualifiedName, language: head.language },
     roots: group.map((node) => node.id),
   };
 }
@@ -1993,7 +2002,8 @@ program
       const truncationMessage = `Results truncated at ${limit}; pass --limit to widen.`;
 
       if (options.json) {
-        console.log(JSON.stringify(results, null, 2));
+        const keys = cg.getSymbolKeys(results.map((r) => r.node.id));
+        console.log(JSON.stringify(results.map((r) => ({ ...r, node: { ...r.node, ...keys.get(r.node.id) } })), null, 2));
         if (truncated) console.error(truncationMessage);
       } else {
         if (results.length === 0) {
@@ -2367,7 +2377,11 @@ program
       // never contain either ('/' isn't an identifier char anywhere we
       // index; C++ scope is '::', JS members '.').
       const args: Record<string, unknown> = {};
-      if (options.file) {
+      if (name && isStableKey(name)) {
+        // A stable key holds a path, and names one symbol.
+        args.symbol = name;
+        args.includeCode = true;
+      } else if (options.file) {
         args.file = options.file;
         if (name && name !== options.file) {
           args.symbol = name;
@@ -3038,7 +3052,7 @@ for (const direction of ['callers', 'callees'] as const) {
           const limit = parseInt(options.limit || '20', 10);
           const { nodes: targets } = lookupSymbolNodes(cg, symbol, goPackageReaderFor(cg));
           if (targets.length === 0) {
-            info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
+            info(symbolNotFound(cg, symbol));
             return;
           }
 
@@ -3079,8 +3093,11 @@ for (const direction of ['callers', 'callees'] as const) {
             if (lines.length > 0) return `:${formatCallSiteLines(lines, CLI_CALL_SITES_SHOWN)}`;
             return node.startLine ? `:${node.startLine}` : '';
           };
+          const keys = options.json
+            ? cg.getSymbolKeys([...groups.flat(), ...collected.flatMap(({ nodes }) => nodes)].map((node) => node.id))
+            : new Map<string, SymbolKey>();
           const row = (node: Node, edges: Edge[], recursive: boolean) => ({
-            ...cliNode(node),
+            ...cliNode(node, keys),
             relationships: relationships(node, edges),
             lines: callSiteLines(ownEdges(node, edges)),
             recursive,
@@ -3098,7 +3115,7 @@ for (const direction of ['callers', 'callees'] as const) {
               const limited = nodes.slice(0, limit);
               const shown = new Set(limited.map((node) => node.id));
               return {
-                ...cliDefinition(group),
+                ...cliDefinition(group, keys),
                 [direction]: limited.map((node) => ({ id: node.id, ...row(node, edges, recursive.has(node.id)) })),
                 edges: edges.filter((edge) => shown.has(direction === 'callers' ? edge.source : edge.target)),
                 total: nodes.length,
@@ -3114,7 +3131,7 @@ for (const direction of ['callers', 'callees'] as const) {
             const allEdges = collected.flatMap((entry) => entry.edges);
             console.log(JSON.stringify({
               symbol,
-              targets: groups.flat().map((node) => cliDefinition([node]).definition),
+              targets: groups.flat().map((node) => cliDefinition([node], keys).definition),
               ambiguous,
               aggregation: ambiguous ? 'union' : 'definition',
               file: options.file,
@@ -3193,7 +3210,7 @@ program
         const depth = Math.min(Math.max(parseInt(options.depth || '2', 10), 1), 10);
         const { nodes: targets } = lookupSymbolNodes(cg, symbol, goPackageReaderFor(cg));
         if (targets.length === 0) {
-          info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
+          info(symbolNotFound(cg, symbol));
           return;
         }
 
@@ -3223,24 +3240,25 @@ program
         warnChangedOnDisk(changedOnDisk, options.json);
 
         if (options.json) {
+          const keys = cg.getSymbolKeys([...new Set([...groups.flat().map((node) => node.id), ...collected.flatMap(({ nodes }) => [...nodes.keys()])])]);
           const unionNodes = new Map<string, Node>();
           const unionEdges = new Map<string, Edge>();
           const definitions = collected.map(({ group, nodes, edges, truncated }) => {
             for (const [id, node] of nodes) unionNodes.set(id, node);
             for (const [key, edge] of edges) unionEdges.set(key, edge);
             return {
-              ...cliDefinition(group),
+              ...cliDefinition(group, keys),
               nodeCount: nodes.size,
               edgeCount: edges.size,
               ...(truncated ? { truncated } : {}),
-              affected: [...nodes.values()].map((node) => ({ id: node.id, ...cliNode(node) })),
+              affected: [...nodes.values()].map((node) => ({ id: node.id, ...cliNode(node, keys) })),
               edges: [...edges.values()],
             };
           });
           console.log(JSON.stringify({
             symbol,
             depth,
-            targets: groups.flat().map((node) => cliDefinition([node]).definition),
+            targets: groups.flat().map((node) => cliDefinition([node], keys).definition),
             ambiguous,
             aggregation: ambiguous ? 'union' : 'definition',
             file: options.file,
@@ -3251,7 +3269,7 @@ program
             nodeCount: unionNodes.size,
             edgeCount: unionEdges.size,
             ...(truncated ? { truncated } : {}),
-            affected: [...unionNodes.values()].map(cliNode),
+            affected: [...unionNodes.values()].map((node) => cliNode(node, keys)),
           }, null, 2));
         } else {
           if (note) warn(note);
@@ -3350,7 +3368,7 @@ program
         const depth = Math.min(Math.max(parseInt(options.depth || '1', 10) || 1, 1), MAX_DESCENDANT_DEPTH);
         const { nodes: found } = lookupSymbolNodes(cg, symbol, goPackageReaderFor(cg));
         if (found.length === 0) {
-          info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
+          info(symbolNotFound(cg, symbol));
           return;
         }
         const targets = found.filter(canHaveHierarchy);
@@ -3379,8 +3397,9 @@ program
           const entries = (hierarchy?.descendants ?? []).filter((e) => e.depth <= depth);
           const nameOf = new Map<string, string>([[focus.id, focus.name]]);
           for (const e of entries) nameOf.set(e.node.id, e.node.name);
+          const keys = cg.getSymbolKeys(entries.map((e) => e.node.id));
           const implementations = entries.map((e) => ({
-            ...cliNode(e.node),
+            ...cliNode(e.node, keys),
             qualifiedName: e.node.qualifiedName,
             language: e.node.language,
             relation: e.relation,
@@ -3393,16 +3412,17 @@ program
         });
 
         if (options.json) {
+          const keys = cg.getSymbolKeys(groups.flat().map((node) => node.id));
           console.log(JSON.stringify({
             symbol,
             depth,
-            targets: groups.flat().map((node) => cliDefinition([node]).definition),
+            targets: groups.flat().map((node) => cliDefinition([node], keys).definition),
             ambiguous,
             file: options.file,
             filteredOut,
             note,
             definitions: collected.map(({ group, implementations, directSubtypes, bounded }) => ({
-              ...cliDefinition(group),
+              ...cliDefinition(group, keys),
               directSubtypes,
               bounded,
               implementations,

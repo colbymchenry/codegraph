@@ -9,11 +9,14 @@
 
 import { Worker } from 'worker_threads';
 import { ExtractionResult, Language, Node, Edge, UnresolvedReference, FileRecord } from '../types';
+import { symbolKeyRows, type SymbolKeyRow } from '../db/symbol-keys';
 import { terminateOnceStarted, workerStarted } from '../worker-teardown';
 
 /** One file's complete store payload (pre-filtered — see storeFileBundle). */
 export interface StoreBundle {
   nodes: Node[];
+  /** What the nodes' rows store of their stable keys. */
+  keys: Map<string, SymbolKeyRow>;
   edges: Edge[];
   refs: UnresolvedReference[];
   file: FileRecord;
@@ -30,6 +33,8 @@ export interface KernelStoreBundle {
   filePath: string;
   language: Language;
   buffers: NonNullable<ExtractionResult['kernelBuffers']>;
+  /** The file's text, which the nodes' stable keys are worked out of. */
+  content: string;
   file: FileRecord;
   /** References read beside the kernel's tables (a CommonJS `require`). */
   extraRefs?: ExtractionResult['unresolvedReferences'];
@@ -42,13 +47,15 @@ export interface KernelStoreBundle {
  *   - nodes missing identity fields are dropped (#42-class safety),
  *   - edges must connect inserted nodes (FK integrity),
  *   - refs must originate from inserted nodes and carry the denormalized
- *     filePath/language the resolver reads.
+ *     filePath/language the resolver reads,
+ *   - nodes get their stable keys.
  */
 export function finalizeStoreBundle(
   result: Pick<ExtractionResult, 'nodes' | 'edges' | 'unresolvedReferences'>,
   filePath: string,
   language: Language,
-  file: FileRecord
+  file: FileRecord,
+  content: string
 ): StoreBundle {
   const validNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
   const insertedIds = new Set(validNodes.map((n) => n.id));
@@ -62,7 +69,7 @@ export function finalizeStoreBundle(
       filePath: ref.filePath ?? filePath,
       language: ref.language ?? language,
     }));
-  return { nodes: validNodes, edges: validEdges, refs: validRefs, file };
+  return { nodes: validNodes, keys: symbolKeyRows(validNodes, content), edges: validEdges, refs: validRefs, file };
 }
 
 export class StoreWriter {

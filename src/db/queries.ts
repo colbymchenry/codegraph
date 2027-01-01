@@ -17,6 +17,7 @@ import {
   SearchOptions,
   SearchResult,
   NODE_KINDS,
+  SymbolKey,
 } from '../types';
 import { safeJsonParse } from '../utils';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
@@ -28,6 +29,7 @@ import { isModuleKey, referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } fr
 import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberNameWords, parseListedMemberId, type ListedMember } from '../search/object-member-names';
 import { ParameterFlowQueries } from './parameter-flow-queries';
+import { stableKeyPaths, symbolKeyRows, type SymbolKeyRow } from './symbol-keys';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
 
 /**
@@ -520,6 +522,8 @@ export class QueryBuilder {
     updateNode?: SqliteStatement;
     deleteNode?: SqliteStatement;
     deleteNodesByFile?: SqliteStatement;
+    setSymbolKey?: SqliteStatement;
+    getNodeIdByStableKey?: SqliteStatement;
     findObjectMembers?: SqliteStatement;
     getObjectMemberList?: SqliteStatement;
     getObjectMembersOfOwner?: SqliteStatement;
@@ -876,9 +880,11 @@ export class QueryBuilder {
   }
 
   /**
-   * Insert multiple nodes in a transaction
+   * Insert multiple nodes in a transaction. `keys` holds what their rows store
+   * of their stable keys (symbol-keys.ts); a node without an entry has no key
+   * until {@link rekeyFile} gives its file theirs.
    */
-  insertNodes(nodes: Node[]): void {
+  insertNodes(nodes: Node[], keys?: ReadonlyMap<string, SymbolKeyRow>): void {
     this.db.transaction(() => {
       // Bulk path: same semantics as insertNode() per row (validation, cache
       // invalidation, segment vocab), but bound as multi-row INSERTs — the
@@ -898,6 +904,7 @@ export class QueryBuilder {
           continue;
         }
         this.nodeCache.delete(node.id);
+        const key = keys?.get(node.id);
         rows.push([
           node.id,
           node.kind,
@@ -920,6 +927,9 @@ export class QueryBuilder {
           node.typeParameters ? JSON.stringify(node.typeParameters) : null,
           node.returnType ?? null,
           node.updatedAt ?? Date.now(),
+          key?.name ?? null,
+          key?.ordinal ?? null,
+          key?.hash ?? null,
         ]);
         if (this.isSegmentableKind(node.kind)) this.collectNameSegmentRows(node.name, segmentRows);
         if (node.objectMembers) memberRows.push([node.id, node.objectMembers.lines, node.objectMembers.names]);
@@ -931,9 +941,10 @@ export class QueryBuilder {
           start_line, end_line, start_column, end_column,
           docstring, signature, visibility,
           is_exported, is_async, is_static, is_abstract,
-          decorators, type_parameters, return_type, updated_at
+          decorators, type_parameters, return_type, updated_at,
+          key_name, key_ordinal, source_hash
         ) VALUES `,
-        '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         rows
       );
       this.runBatched(
@@ -968,12 +979,13 @@ export class QueryBuilder {
    */
   storeFileBundle(bundle: {
     nodes: Node[];
+    keys?: ReadonlyMap<string, SymbolKeyRow>;
     edges: Edge[];
     refs: UnresolvedReference[];
     file: FileRecord;
   }): void {
     this.db.transaction(() => {
-      this.insertNodes(bundle.nodes);
+      this.insertNodes(bundle.nodes, bundle.keys);
       if (bundle.edges.length > 0) {
         const rows: unknown[][] = [];
         for (const edge of bundle.edges) {
@@ -1111,6 +1123,66 @@ export class QueryBuilder {
       }
     }
     this.stmts.deleteNodesByFile.run(filePath);
+  }
+
+  // ===========================================================================
+  // Stable symbol keys (symbol-keys.ts)
+  // ===========================================================================
+
+  /** Give every node of an indexed file its stable key, from the file's text as it was indexed. */
+  rekeyFile(filePath: string, content: string): void {
+    this.db.transaction(() => {
+      this.stmts.setSymbolKey ??= this.db.prepare('UPDATE nodes SET key_name = ?, key_ordinal = ?, source_hash = ? WHERE id = ?');
+      for (const [id, key] of symbolKeyRows(this.getNodesByFile(filePath), content)) {
+        this.stmts.setSymbolKey.run(key.name, key.ordinal, key.hash, id);
+      }
+    })();
+  }
+
+  /** The indexed files with a node that has no stable key yet, a page at a time in path order. */
+  getFilesWithoutSymbolKeys(after: string, limit: number): Array<{ path: string; contentHash: string }> {
+    return this.db
+      .prepare(`SELECT path, content_hash AS contentHash FROM files
+        WHERE path > ? AND EXISTS (SELECT 1 FROM nodes WHERE file_path = files.path AND source_hash IS NULL)
+        ORDER BY path LIMIT ?`)
+      .all(after, limit) as Array<{ path: string; contentHash: string }>;
+  }
+
+  /** The stable keys of the nodes `ids` name. A node that has none yet is absent, as is a listed member (#3408), which has no row. */
+  getSymbolKeys(ids: readonly string[]): Map<string, SymbolKey> {
+    const out = new Map<string, SymbolKey>();
+    if (ids.length === 0 || !this.hasSchema('nodes', 'source_hash')) return out;
+    for (let i = 0; i < ids.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const rows = this.db
+        .prepare(`SELECT node_id, stable_key, key_ordinal, source_hash FROM symbol_keys WHERE node_id IN (${chunk.map(() => '?').join(',')})`)
+        .all(...chunk) as Array<{ node_id: string; stable_key: string; key_ordinal: number | null; source_hash: string | null }>;
+      for (const row of rows) {
+        out.set(row.node_id, {
+          stableKey: row.stable_key,
+          ...(row.key_ordinal !== null ? { keyOrdinal: row.key_ordinal } : {}),
+          ...(row.source_hash !== null ? { sourceHash: row.source_hash } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Whether the index still waits for its stable keys (ExtractionOrchestrator.backfillSymbolKeys). */
+  symbolKeysPending(): boolean {
+    return !this.hasSchema('nodes', 'source_hash') || this.getMetadata('symbol_keys_pending') === '1';
+  }
+
+  /** The node a stable key names, or null. */
+  getNodeByStableKey(key: string): Node | null {
+    const paths = stableKeyPaths(key);
+    if (paths.length === 0 || !this.hasSchema('nodes', 'source_hash')) return null;
+    this.stmts.getNodeIdByStableKey ??= this.db.prepare('SELECT node_id FROM symbol_keys WHERE file_path = ? AND stable_key = ?');
+    for (const filePath of paths) {
+      const row = this.stmts.getNodeIdByStableKey.get(filePath, key) as { node_id: string } | undefined;
+      if (row) return this.getNodeById(row.node_id);
+    }
+    return null;
   }
 
   // ===========================================================================

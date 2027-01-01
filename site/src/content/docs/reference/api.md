@@ -40,6 +40,8 @@ cg.close();
 | `searchNodes(query)` | Full-text symbol search |
 | `getCallers(id)` / `getCallees(id)` | Walk the call graph |
 | `getImpactRadius(id, depth)` | Transitive impact of a change |
+| `getSymbolKeys(ids)` | Each symbol's `stableKey`, to save in place of its `id`, and a `sourceHash` of its text |
+| `getNodeByStableKey(key)` | The symbol a saved key names now, or `null`; methods that take an `id` take a key too |
 | `buildContext(task, opts)` | Markdown / JSON context for AI |
 | `watch()` / `unwatch()` | Start / stop the file watcher |
 | `close()` | Close the database connection |

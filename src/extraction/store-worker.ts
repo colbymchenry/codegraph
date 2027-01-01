@@ -71,7 +71,7 @@ function decodeKernelBundle(bundle: KernelStoreBundle): StoreBundle {
     bundle.language
   );
   if (bundle.extraRefs?.length) pushAll(decoded.unresolvedReferences, bundle.extraRefs);
-  return finalizeStoreBundle(decoded, bundle.filePath, bundle.language, bundle.file);
+  return finalizeStoreBundle(decoded, bundle.filePath, bundle.language, bundle.file, bundle.content);
 }
 
 port.on('message', (msg: InMessage) => {

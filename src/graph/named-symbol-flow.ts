@@ -36,7 +36,7 @@ import type CodeGraph from '../index';
 import type { Node, Edge } from '../types';
 import { isTestFile, splitAtCjkSwitches, isQueryNameToken } from '../search/query-utils';
 
-import { qualifiedSymbolMatches } from './symbol-lookup';
+import { qualifiedSymbolMatches, stableKeyMatches } from './symbol-lookup';
 import { goPackageReaderFor } from './go-package';
 
 // Preserve the existing imports while sharing the matcher with the CLI and MCP.
@@ -51,6 +51,9 @@ export { RUST_PATH_PREFIXES, lastQualifierPart, matchesSymbol } from './symbol-l
  * hits may appear in `note` as a did-you-mean hint when `nodes` is empty.
  */
 export function findAllSymbols(cg: CodeGraph, symbol: string): { nodes: Node[]; note: string } {
+  const keyed = stableKeyMatches(cg, symbol);
+  if (keyed) return { nodes: keyed, note: '' };
+
   // Nix option paths: the declaration is stored as `options.<path>` and
   // config writes carry longer/quoted tails (`<path>."git/config".text`),
   // so a dotted option token (`xdg.configFile`, `launchd.user.agents`) has

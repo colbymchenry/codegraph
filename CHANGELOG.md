@@ -63,6 +63,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- Every symbol now has a stable key and a hash of its text, so a saved reference to it survives edits elsewhere in the file and tells a moved symbol from a changed one; `--json` shows both, commands and library calls that take a symbol accept the key, and an existing index gets them at its next `codegraph sync`.
 
 ### Fixes
 

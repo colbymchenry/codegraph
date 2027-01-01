@@ -80,6 +80,8 @@ codegraph impact AuthMiddleware --depth 3
 
 `callers`, `callees`, `impact`, `implementations` and `node` take a name the way your code writes it: a bare name, a qualified one like `Format.Price` or `Format::Price`, or one written with its package, like `gin.Context.Next`. A qualified name answers for the symbol spelled that way only, so `Format.Price` doesn't bring in `LegacyFormat.Price`. When a name still matches several definitions, each one gets its own answer, and `--file` narrows them to the one in a file, by its path or the end of it.
 
+They also take a symbol's stable key, such as `src/store.ts#method:Store::save` (quote it in a shell). `--json` shows it as `stableKey`. Unlike `id`, which holds the symbol's line, it stays the same when the rest of the file is edited, so it's the one to save. `sourceHash` beside it changes only when the symbol's own text does. `keyOrdinal` appears when several symbols in the file share the name, such as overloads: adding or removing one of them can move the key to another, so compare `sourceHash` too. Stable keys contain the file path, so moving the file changes them.
+
 ### callers and impact
 
 `callers` lists each caller at every line where it makes the call, and a function that calls itself is listed too, marked `(calls itself)`. With `--json`, each caller has its `lines` and a `recursive` flag.

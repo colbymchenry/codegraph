@@ -442,7 +442,8 @@ export interface FrameworkResolver {
    * `name`); the orchestrator persists each via `updateNode`. The node `id`
    * MUST be preserved so existing edges (route → handler, etc.) stay intact;
    * `qualifiedName` SHOULD be preserved so the pass stays idempotent — a
-   * second run can recover the original in-file form from `qualifiedName`.
+   * second run can recover the original in-file form from `qualifiedName`,
+   * and the node's stable key, which is made from it, stays what the file says.
    */
   postExtract?(context: ResolutionContext): Node[];
   /**

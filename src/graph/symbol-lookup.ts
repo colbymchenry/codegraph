@@ -26,6 +26,7 @@
 
 import type { Node } from '../types';
 import type { GoPackageOf } from './go-package';
+import { isStableKey } from '../db/symbol-keys';
 
 /** Rust path prefixes that name no directory (`crate::x`, `super::y`). */
 export const RUST_PATH_PREFIXES = new Set(['crate', 'super', 'self']);
@@ -196,6 +197,17 @@ export interface SymbolLookupHost {
   getNodesByName(name: string): Node[];
   searchNodes(query: string, options?: { limit?: number }): Array<{ node: Node }>;
   generatedFilePredicate(paths: string[]): (path: string) => boolean;
+  getNodeByStableKey?(key: string): Node | null;
+}
+
+/**
+ * What a stable key names (db/symbol-keys.ts): its one symbol, or nothing when
+ * the key is no longer any symbol's. Null for a query that is not a key.
+ */
+export function stableKeyMatches(cg: Pick<SymbolLookupHost, 'getNodeByStableKey'>, symbol: string): Node[] | null {
+  if (!isStableKey(symbol)) return null;
+  const node = cg.getNodeByStableKey?.(symbol);
+  return node ? [node] : [];
 }
 
 export interface SymbolLookupResult {
@@ -252,6 +264,9 @@ export function lookupSymbolNodes(
   symbol: string,
   goPackageOf?: GoPackageOf
 ): SymbolLookupResult {
+  const keyed = stableKeyMatches(cg, symbol);
+  if (keyed) return { nodes: keyed, ambiguous: false };
+
   const qualified = isQualifiedSymbol(symbol);
 
   // Exact-name index, then filter by the qualifier the user actually wrote.
