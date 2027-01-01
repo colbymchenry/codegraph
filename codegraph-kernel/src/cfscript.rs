@@ -853,6 +853,8 @@ struct QuotedGroup {
     closers: Vec<u8>,
     head: Option<OperandHead>,
     operand_start: usize,
+    operand_depth: usize,
+    extended_operand: bool,
 }
 
 #[derive(Default)]
@@ -969,23 +971,43 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             && !text[at..].starts_with(&b"<!---".map(T::from))
             && !(ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star))
         {
-            if let Some(group) = quoted_groups.last_mut().filter(|g| matches!(g.head, Some(OperandHead::Name | OperandHead::Named))) {
+            if let Some(group) = quoted_groups.last_mut().filter(|g| {
+                matches!(g.head, Some(OperandHead::Name | OperandHead::Named)) && g.closers.len() == g.operand_depth
+            }) {
                 let name_unit = |unit: T| {
                     u8::try_from(Into::<u32>::into(unit)).map_or(true, |c| {
                         !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'$' | b'_' | b'.')
                     })
                 };
-                if group.head == Some(OperandHead::Name) && name_unit(ch) {
+                if (group.head == Some(OperandHead::Name) || ch == T::from(b'.')) && name_unit(ch) {
+                    group.extended_operand |= group.head == Some(OperandHead::Named);
                     group.head = Some(OperandHead::Named);
                     while text.get(cursor).is_some_and(|&c| name_unit(c)) {
                         cursor += 1;
                     }
                     continue;
                 }
+                // Scan the index with the usual delimiter stack. Resume checking
+                // this operand at the matching ']', including any .field or operator.
+                if group.head == Some(OperandHead::Named) && ch == T::from(b'[') {
+                    group.extended_operand = true;
+                    group.closers.push(b']');
+                    continue;
+                }
+                if group.head == Some(OperandHead::Named) && b"&+-*/%^\\".map(T::from).contains(&ch) {
+                    group.head = Some(OperandHead::Name);
+                    group.extended_operand = true;
+                    continue;
+                }
                 if group.head == Some(OperandHead::Named) && ch == T::from(b'(') {
-                    group.head = Some(OperandHead::Call);
+                    // Keep the existing handling of a call on a single name token.
+                    // A longer expression may be SQL, as in #oops(# dbo.[calc](col) FROM t.
+                    // Resume checking at operand_depth when the call closes.
+                    if !group.extended_operand {
+                        group.head = Some(OperandHead::Call);
+                    }
                 } else if group.head == Some(OperandHead::Named) && ch == hash {
-                    // A variable is complete. Still check the next operand's head.
+                    // The operand is complete. Still check the next operand's head.
                     group.closers.pop();
                     group.head = None;
                     continue;
@@ -1297,6 +1319,8 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                                 }
                                 group.head = Some(OperandHead::Name);
                                 group.operand_start = cursor;
+                                group.operand_depth = group.closers.len() + 1;
+                                group.extended_operand = false;
                             }
                             group.closers.push(b'#');
                         }

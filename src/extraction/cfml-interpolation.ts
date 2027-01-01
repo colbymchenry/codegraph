@@ -241,6 +241,8 @@ interface QuotedGroup {
   closers: string[];
   head?: 'name' | 'named' | 'call';
   operandStart: number;
+  operandDepth: number;
+  extendedOperand?: boolean;
 }
 
 function* scanInterpolationRanges(
@@ -340,17 +342,35 @@ function* scanInterpolationRanges(
     // and before '('. Looking past each comment from every hash can
     // rescan an unterminated comment many times.
     if (context === '#' && !commentDepth && quotedGroup?.head && quotedGroup.head !== 'call' &&
+        quotedGroup.closers.length === quotedGroup.operandDepth &&
         !/[ \t\r\n]/.test(text.charAt(i)) && !text.startsWith('<!---', i) &&
         !text.startsWith('//', i) && !text.startsWith('/*', i)) {
       callee.lastIndex = i;
-      if (quotedGroup.head === 'name' && callee.test(text)) {
+      if ((quotedGroup.head === 'name' || character === '.') && callee.test(text)) {
+        if (quotedGroup.head === 'named') quotedGroup.extendedOperand = true;
         quotedGroup.head = 'named';
         i = callee.lastIndex - 1;
         continue;
       }
-      if (quotedGroup.head === 'named' && character === '(') quotedGroup.head = 'call';
-      else if (quotedGroup.head === 'named' && character === '#') {
-        // A variable is a complete operand. Still check the next operand's head.
+      // Scan the index with the usual delimiter stack. Resume checking
+      // this operand at the matching ']', including any .field or operator.
+      if (quotedGroup.head === 'named' && character === '[') {
+        quotedGroup.extendedOperand = true;
+        quotedGroup.closers.push(']');
+        continue;
+      }
+      if (quotedGroup.head === 'named' && '&+-*/%^\\'.includes(text.charAt(i))) {
+        quotedGroup.head = 'name';
+        quotedGroup.extendedOperand = true;
+        continue;
+      }
+      if (quotedGroup.head === 'named' && character === '(') {
+        // Keep the existing handling of a call on a single name token.
+        // A longer expression may be SQL, as in #oops(# dbo.[calc](col) FROM t.
+        // Resume checking at operandDepth when the call closes.
+        if (!quotedGroup.extendedOperand) quotedGroup.head = 'call';
+      } else if (quotedGroup.head === 'named' && character === '#') {
+        // The operand is complete. Still check the next operand's head.
         quotedGroup.closers.pop();
         quotedGroup.head = undefined;
         continue;
@@ -456,7 +476,7 @@ function* scanInterpolationRanges(
         else {
           containsQuotedInterpolation ||= canHideInterpolations;
           contexts.push('#');
-          quotedGroups.push({ closers: [], operandStart: 0 });
+          quotedGroups.push({ closers: [], operandStart: 0, operandDepth: 0 });
         }
       }
     } else if (script && !qualified && (character === 'q' || character === 'Q') && !/[.$\u007f-\uffff]/.test(text.charAt(i - 1))) {
@@ -556,6 +576,8 @@ function* scanInterpolationRanges(
                 if (!trailer) retry?.quoted.add(root);
                 group.head = 'name';
                 group.operandStart = i + 1;
+                group.operandDepth = group.closers.length + 1;
+                group.extendedOperand = false;
               }
               group.closers.push('#');
             }
@@ -572,7 +594,7 @@ function* scanInterpolationRanges(
             trailer = undefined;
           } else {
             contexts.push('#');
-            quotedGroups.push({ closers: [], operandStart: 0 });
+            quotedGroups.push({ closers: [], operandStart: 0, operandDepth: 0 });
           }
           continue;
         }
