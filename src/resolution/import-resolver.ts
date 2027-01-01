@@ -679,7 +679,7 @@ const PYTHON_NON_PROJECT_DIRS = new Set([
  * defines `escape`. CPython's own `test` package isn't one, as Python leaves it
  * out too, so `from test import TestCase` stays open to a project's runner.
  */
-const PYTHON_STDLIB_MODULES = new Set([
+export const PYTHON_STDLIB_MODULES = new Set([
   '__future__', 'abc', 'annotationlib', 'antigravity', 'argparse', 'array', 'ast', 'asyncio', 'atexit',
   'base64', 'bdb', 'binascii', 'bisect', 'builtins', 'bz2', 'cProfile', 'calendar', 'cmath', 'cmd', 'code',
   'codecs', 'codeop', 'collections', 'colorsys', 'compileall', 'compression', 'concurrent', 'configparser',

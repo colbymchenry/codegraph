@@ -1351,10 +1351,20 @@ function pythonOwnLinesUncached(scope: Node | null, filePath: string, context: R
   const from = scope ? scope.startLine : 1;
   const to = scope ? Math.min(scope.endLine, count) : count;
   const nested = new Uint8Array(to - from + 1);
-  for (const n of context.getNodesInFile(filePath)) {
-    if ((n.kind !== 'function' && n.kind !== 'method' && n.kind !== 'class') || n.id === scope?.id) continue;
-    if (n.startLine < from || n.endLine > to || (scope && n.startLine <= scope.startLine)) continue;
-    nested.fill(1, n.startLine - from, n.endLine - from + 1);
+  // Only what starts inside the scope: a file of ten thousand classes asks this of each of them.
+  const blocks = pythonNameScan(context, `blocks\0${filePath}`, () => context.getNodesInFile(filePath)
+    .filter((n) => n.kind === 'function' || n.kind === 'method' || n.kind === 'class')
+    .sort((a, b) => a.startLine - b.startLine));
+  const first = scope ? scope.startLine + 1 : from;
+  let low = 0;
+  for (let high = blocks.length; low < high;) {
+    const mid = (low + high) >> 1;
+    if (blocks[mid]!.startLine < first) low = mid + 1;
+    else high = mid;
+  }
+  for (let b = low; b < blocks.length && blocks[b]!.startLine <= to; b++) {
+    const n = blocks[b]!;
+    if (n.endLine <= to) nested.fill(1, n.startLine - from, n.endLine - from + 1);
   }
   const own: number[] = [];
   for (let l = from; l <= to; l++) if (!nested[l - from]) own.push(l - 1);
@@ -2113,6 +2123,94 @@ function scanPythonImportKeys(name: string, filePath: string, context: Resolutio
     for (const b of pythonLineBindings(lines, i, statements, name)) if (b.kind === 'import') keys.add(b.key);
   }
   return keys;
+}
+
+/**
+ * Whether a class's own body gives `name` a value in some way other than a
+ * `def`: `run = helper`, an import, a nested class. An annotation alone
+ * (`run: Handler`) gives it none. A binding that can't be read as anything
+ * else counts. Kept per class and name.
+ */
+export function pythonClassAssigns(cls: Node, name: string, context: ResolutionContext): boolean {
+  return pythonNameScan(context, `classassigns\0${cls.id}\0${name}`, () => {
+    if (nodesNamed(context, cls.filePath, name).some((n) => n.name === name && n.kind !== 'method' && n.kind !== 'import' &&
+        n.qualifiedName === `${cls.qualifiedName}::${name}`)) return true;
+    const lines = pythonMemberLines(cls.filePath, context);
+    const statements = pythonStatementStarts(cls.filePath, context);
+    return (pythonClassBodyWords(cls, context).get(name) ?? []).some((i) =>
+      pythonLineBindings(lines, i, statements, name).some((b) => b.kind !== 'assign' || b.value !== ''));
+  });
+}
+
+/**
+ * Whether a class's body gives `name` something else below its `def`, which is
+ * then not what the name holds: `run = helper`, `run = None`. One made from the
+ * def, `run = staticmethod(run)`, still runs it.
+ */
+export function pythonClassRebinds(cls: Node, def: Node, context: ResolutionContext): boolean {
+  const name = def.name;
+  const lines = pythonMemberLines(cls.filePath, context);
+  const statements = pythonStatementStarts(cls.filePath, context);
+  if (nodesNamed(context, cls.filePath, name).some((n) => n.kind === 'class' && n.startLine > def.endLine &&
+      n.qualifiedName === `${cls.qualifiedName}::${name}`)) return true;
+  const itself = new RegExp(`(?<![\\w.])${escapeRegExp(name)}\\b`);
+  return (pythonClassBodyWords(cls, context).get(name) ?? []).some((i) => i >= def.endLine &&
+    pythonLineBindings(lines, i, statements, name).some((b) => b.kind !== 'assign' || (b.value !== '' && !itself.test(b.value))));
+}
+
+/**
+ * By each word of a class's own body, the lines a binding of it can be read
+ * from: the line it is on, and the one that line's statement starts on. Read
+ * once per class, since every name called through `super()` asks it of every
+ * class it passes over: a mixin of some thousand methods was read whole for each.
+ */
+function pythonClassBodyWords(cls: Node, context: ResolutionContext): Map<string, number[]> {
+  return pythonNameScan(context, `classwords\0${cls.id}`, () => {
+    const lines = pythonMemberLines(cls.filePath, context);
+    const statements = pythonStatementStarts(cls.filePath, context);
+    const words = new Map<string, number[]>();
+    const add = (from: number, at: number): void => {
+      for (const [word] of lines[from]!.matchAll(/\w+/g)) {
+        const found = words.get(word);
+        if (!found) words.set(word, [at]);
+        else if (found[found.length - 1] !== at) found.push(at);
+      }
+    };
+    for (const i of pythonOwnLines(cls, cls.filePath, context)) {
+      if (i < cls.startLine) continue;
+      add(i, i);
+      if (statements[i]) for (let j = i + 1; j < lines.length && !statements[j]; j++) add(j, i);
+    }
+    return words;
+  });
+}
+
+/** Whether a Python file star-imports a module, which can bind any name. Read once per file. */
+export function pythonStarImports(filePath: string, context: ResolutionContext): boolean {
+  return pythonStarSources(filePath, context).length > 0;
+}
+
+/** The modules a Python file star-imports, as written. Read once per file. */
+function pythonStarSources(filePath: string, context: ResolutionContext): string[] {
+  return pythonNameScan(context, `starimports\0${filePath}`, () =>
+    pythonMemberLines(filePath, context).flatMap((line) => /^\s*from\s+([\w.]+)\s+import[\s(]*\*/.exec(line)?.[1] ?? []));
+}
+
+/**
+ * Whether a star import of `filePath` can bring `name` in from `target`: the
+ * module it names is that file, or itself imports the name or star-imports on.
+ */
+export function pythonStarImportReaches(name: string, target: string, filePath: string, context: ResolutionContext): boolean {
+  return pythonNameScan(context, `starreaches\0${filePath}\0${name}\0${target}`, () => {
+    const files = new Set([filePath]);
+    for (const file of files) {
+      if (file !== filePath && (file === target || importsBoundTo(context.getImportMappings(file, 'python'), name).length > 0)) return true;
+      const next = pythonNameScan(context, `starfiles\0${file}`, () =>
+        pythonStarSources(file, context).flatMap((source) => pythonModuleFiles(source, file, context)));
+      for (const f of next) files.add(f);
+    }
+    return false;
+  });
 }
 
 /** Every binding of module global `name` in `filePath`: at module scope, and in each function that declares it `global`. */
