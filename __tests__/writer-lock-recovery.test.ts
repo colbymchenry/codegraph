@@ -317,6 +317,105 @@ describe('writer lock recovery', () => {
     expect(readWriterLock(root, 'rebuild.pid')).toMatchObject({ pid: process.pid, mode: 'rebuild' });
   });
 
+  describe('publishing the rebuild marker after a retried stale unlink', () => {
+    function refuseCreate(code: string, refusals = 1, duringWait?: () => void) {
+      const marker = getWriterPidPath(root, 'rebuild.pid');
+      const directory = path.dirname(marker);
+      const database = path.join(directory, 'codegraph.db');
+      fs.writeFileSync(marker, JSON.stringify({ pid: DEAD_PID, mode: 'rebuild', startedAt: 10 }));
+      fs.writeFileSync(database, 'original');
+      const denied = denyOneUnlink(marker);
+      const open = fs.openSync;
+      let creates = 0;
+      let unreadable = false;
+      vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+        if (file === marker && unreadable && flags !== 'wx') throw fsError('EACCES');
+        if (file === marker && flags === 'wx' && ++creates <= refusals) throw fsError(code);
+        return open(file, flags, mode);
+      });
+      const wait = vi.spyOn(Atomics, 'wait').mockImplementation(() => {
+        expect(denied()).toBe(true);
+        expect(fs.existsSync(`${marker}.break`)).toBe(false);
+        if (creates === 1) {
+          expect(fs.existsSync(marker)).toBe(false);
+          duringWait?.();
+        }
+        return 'timed-out';
+      });
+      return { marker, directory, database, creates: () => creates, wait, refuseReads: () => { unreadable = true; } };
+    }
+
+    it.each(['EPERM', 'EACCES', 'EBUSY', 'EINTR', 'EAGAIN'])('recovers from one exclusive create refusal with %s', code => {
+      const { creates, wait } = refuseCreate(code);
+      const result = tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid');
+      expect(result.kind).toBe('acquired');
+      expect(creates()).toBe(2);
+      expect(wait).toHaveBeenCalledTimes(2);
+      expect(readWriterLock(root, 'rebuild.pid')).toMatchObject({ pid: process.pid, mode: 'rebuild' });
+    });
+
+    it.each(['live', 'stale', 'unreadable'])('preserves a competing %s marker during the create retry', state => {
+      const raw = JSON.stringify({ pid: state === 'live' ? process.ppid : DEAD_PID, mode: 'rebuild', startedAt: 20 });
+      const { marker, wait, refuseReads } = refuseCreate('EPERM', 1, () => {
+        fs.writeFileSync(marker, raw);
+        if (state === 'unreadable') refuseReads();
+      });
+      expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('taken');
+      expect(wait).toHaveBeenCalledTimes(2);
+      expect(fs.readFileSync(marker, 'utf8')).toBe(raw);
+    });
+
+    it.each(['directory', 'database', 'uncertain database'])('stops if the %s changes during the create retry', target => {
+      const { marker, directory, database, wait, creates } = refuseCreate('EBUSY', 1, () => {
+        if (target === 'uncertain database') {
+          const stat = fs.statSync;
+          vi.spyOn(fs, 'statSync').mockImplementation((file, options) => {
+            if (file === database) throw fsError('EACCES');
+            return stat(file, options);
+          });
+        } else if (target === 'directory') {
+          fs.renameSync(directory, path.join(root, 'retired'));
+          fs.mkdirSync(directory);
+          fs.renameSync(path.join(root, 'retired', 'codegraph.db'), database);
+        } else {
+          fs.renameSync(database, path.join(root, 'retired'));
+          fs.writeFileSync(database, 'replacement');
+        }
+      });
+      expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('taken');
+      expect(wait).toHaveBeenCalledTimes(2);
+      expect(creates()).toBe(1);
+      expect(fs.existsSync(marker)).toBe(false);
+      expect(fs.readFileSync(database, 'utf8')).toBe(target === 'database' ? 'replacement' : 'original');
+    });
+
+    it.each([['EPERM', 6], ['EIO', 1], ['EEXIST', 1]] as const)('bounds repeated %s create failures', (code, attempts) => {
+      const { marker, creates, wait } = refuseCreate(code, 10);
+      expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('taken');
+      expect(creates()).toBe(attempts);
+      expect(wait).toHaveBeenCalledTimes(attempts);
+      expect(fs.existsSync(marker)).toBe(false);
+    });
+
+    it('does not retry a transient failure after the exclusive open succeeded', () => {
+      const { creates, wait } = refuseCreate('EPERM', 0);
+      const stat = fs.fstatSync;
+      let failed = false;
+      vi.spyOn(fs, 'fstatSync').mockImplementation((fd, options) => {
+        if (!failed && creates() && options?.bigint) {
+          failed = true;
+          throw fsError('EPERM');
+        }
+        return stat(fd, options);
+      });
+      expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('taken');
+      expect(failed).toBe(true);
+      expect(creates()).toBe(1);
+      expect(wait).toHaveBeenCalledTimes(1);
+      expect(readWriterLock(root, 'rebuild.pid')?.pid).toBe(process.pid);
+    });
+  });
+
   it.each(['no database', 'the original database'])('rebuild makes progress through a publication gap with %s', (state) => {
     const marker = getWriterPidPath(root, 'rebuild.pid');
     const database = path.join(path.dirname(marker), 'codegraph.db');
