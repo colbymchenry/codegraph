@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Daemon, installChangedReason } from '../src/mcp/daemon';
+import { InstallChangedError, assertInstallUnchangedBeforeLoad } from '../src/mcp/version';
 
 describe('installChangedReason', () => {
   let dir: string;
@@ -79,5 +80,53 @@ describe('Daemon.checkInstall', () => {
     d.stopping = true;
     expect(d.checkInstall(() => 'Install removed')).toBe(false);
     expect(d.stop).not.toHaveBeenCalled();
+  });
+});
+
+describe('assertInstallUnchangedBeforeLoad (#3812)', () => {
+  let dir: string;
+  let pkg: string;
+  const modPath = '/fake/dist/index.js';
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-load-guard-'));
+    pkg = path.join(dir, 'package.json');
+    fs.writeFileSync(pkg, JSON.stringify({ name: '@colbymchenry/codegraph', version: '1.6.7' }));
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('allows loading when the install version matches', () => {
+    expect(() => assertInstallUnchangedBeforeLoad(modPath, {}, pkg, '1.6.7')).not.toThrow();
+  });
+
+  it('throws InstallChangedError before loading an uncached module after an in-place upgrade', () => {
+    fs.writeFileSync(pkg, JSON.stringify({ name: '@colbymchenry/codegraph', version: '1.6.8' }));
+    let caught: unknown;
+    try {
+      assertInstallUnchangedBeforeLoad(modPath, {}, pkg, '1.6.7');
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(InstallChangedError);
+    expect((caught as Error).message).toContain('replaced by v1.6.8');
+    expect((caught as Error).message).toMatch(/Restart this MCP session/i);
+  });
+
+  it('throws InstallChangedError before loading an uncached module after the install is removed', () => {
+    fs.rmSync(pkg);
+    expect(() => assertInstallUnchangedBeforeLoad(modPath, {}, pkg, '1.6.7')).toThrow(InstallChangedError);
+  });
+
+  it('keeps returning a module already cached before the upgrade', () => {
+    fs.writeFileSync(pkg, JSON.stringify({ name: '@colbymchenry/codegraph', version: '1.6.8' }));
+    expect(() => assertInstallUnchangedBeforeLoad(modPath, { [modPath]: {} }, pkg, '1.6.7')).not.toThrow();
+  });
+
+  it('skips the check when the running version is unknown', () => {
+    fs.writeFileSync(pkg, JSON.stringify({ name: '@colbymchenry/codegraph', version: '1.6.8' }));
+    expect(() => assertInstallUnchangedBeforeLoad(modPath, {}, pkg, '0.0.0-unknown')).not.toThrow();
   });
 });

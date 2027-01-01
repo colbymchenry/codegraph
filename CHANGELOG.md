@@ -241,6 +241,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
 - Looking up a function again right after an edit no longer shows another function’s code under its name.
 - Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
+- After an upgrade replaces CodeGraph on disk while an MCP session is still running, that session no longer loads files from the new version alongside cached code from the old one and instead asks you to restart the session. (#3812)
 
 ## [1.6.7] - 2026-11-30
 

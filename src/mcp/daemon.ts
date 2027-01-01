@@ -55,7 +55,8 @@ import {
   getDaemonSocketCandidates,
   getDaemonSocketPath,
 } from './daemon-paths';
-import { CodeGraphPackageJsonPath, CodeGraphPackageVersion } from './version';
+import { CodeGraphPackageJsonPath, CodeGraphPackageVersion, installChangedReason } from './version';
+export { installChangedReason };
 import { MAX_CHALLENGE_LENGTH, daemonKey, daemonProof } from './daemon-proof';
 import {
   releaseWriterLock,
@@ -172,35 +173,6 @@ export function projectGoneReason(projectRoot: string, pidPath: string, pid: num
   }
   const holder = decodeLockInfo(raw)?.pid;
   return holder === undefined || holder === pid ? null : `its lock file ${pidPath} now names pid ${holder}`;
-}
-
-/**
- * Why the install this daemon was started from no longer matches it, or null
- * while it still does. An upgrade replaces or deletes the package directory
- * under a running daemon (npm reinstalling the package, the launcher pruning
- * an old bundle), and everything the daemon loads lazily from there afterwards
- * fails — grammars among them, so every file its watcher re-indexed came out
- * empty (#2335). Such a daemon should make way for one started from the
- * current install. Any other read failure, or a package.json caught mid-write,
- * answers null: the next check looks again. Exported for testing.
- */
-export function installChangedReason(packageJsonPath: string, runningVersion: string): string | null {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(packageJsonPath, 'utf8');
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ENOTDIR' ? `Install removed (${packageJsonPath} is gone)` : null;
-  }
-  let version: unknown;
-  try {
-    version = (JSON.parse(raw) as { version?: unknown } | null)?.version;
-  } catch {
-    return null;
-  }
-  return typeof version === 'string' && version !== runningVersion
-    ? `Install replaced by v${version} (this daemon is v${runningVersion})`
-    : null;
 }
 
 /** How long the daemon waits for the optional client-hello before proceeding without it. */
