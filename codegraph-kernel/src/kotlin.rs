@@ -233,6 +233,29 @@ fn class_header_code<'t>(node: Node<'t>) -> Vec<Node<'t>> {
     out
 }
 
+/// The default values in a function's parameter list, in source order (TS
+/// `kotlinParameterDefaults`). The grammar puts each beside its parameter:
+/// `parameter`, `=`, the expression.
+fn parameter_defaults<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    let mut out: Vec<Node<'t>> = Vec::new();
+    let Some(params) =
+        node.named_children(&mut node.walk()).find(|c| c.kind() == "function_value_parameters")
+    else {
+        return out;
+    };
+    let mut after_equals = false;
+    for c in params.children(&mut params.walk()) {
+        if matches!(c.kind(), "line_comment" | "multiline_comment") {
+            continue;
+        }
+        if after_equals && c.is_named() {
+            out.push(c);
+        }
+        after_equals = c.kind() == "=";
+    }
+    out
+}
+
 /// The sibling accessors that follow a property declaration, in source order.
 fn following_accessors<'t>(node: Node<'t>) -> Vec<Node<'t>> {
     let mut out = Vec::new();
@@ -1219,6 +1242,15 @@ impl<'t> Walker<'t> {
 
     // --- extractors ------------------------------------------------------------------
 
+    /// A parameter's default value is code the function runs, each time a call
+    /// leaves that argument out (#3776): walked as the body is, and also when
+    /// there is none (an interface method, an `expect fun`).
+    fn visit_parameter_defaults(&mut self, node: Node<'t>) {
+        for value in parameter_defaults(node) {
+            self.visit_function_body(value);
+        }
+    }
+
     fn extract_function(&mut self, node: Node<'t>) {
         stack_guard!();
         // getReceiverType short-circuit (1522) — extension fns at any scope.
@@ -1228,6 +1260,7 @@ impl<'t> Walker<'t> {
         }
         let name = self.extract_name(node);
         if name == "<anonymous>" {
+            self.visit_parameter_defaults(node);
             if let Some(body) = self.resolve_body(node) {
                 self.visit_function_body(body);
             }
@@ -1247,6 +1280,7 @@ impl<'t> Walker<'t> {
         // (zero fields) — kotlin emits ZERO type-annotation refs.
         self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "function", name });
+        self.visit_parameter_defaults(node);
         if let Some(body) = self.resolve_body(node) {
             self.visit_function_body(body);
         }
@@ -1299,6 +1333,7 @@ impl<'t> Walker<'t> {
         // Type annotations: dead. Decorators: live.
         self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "method", name });
+        self.visit_parameter_defaults(node);
         if let Some(body) = self.resolve_body(node) {
             self.visit_function_body(body);
         }

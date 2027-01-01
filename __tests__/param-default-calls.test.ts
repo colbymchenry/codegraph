@@ -8,7 +8,9 @@
  * methods, constructors, class-field arrows, object-literal methods and the
  * render functions of React wrappers — in the kernel and the wasm extractor
  * alike. The names a parameter binds and its type are not code, and a Python
- * default, which runs once when the `def` does, is left as it was.
+ * default, which runs once when the `def` does, is left as it was. Kotlin's
+ * defaults are walked the same way, and in a function with no body too: an
+ * interface method's default runs when a call leaves it out (#3776).
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
@@ -142,6 +144,48 @@ const TSX_EXPECTED = [
   'src/ui.tsx calls setTimeout',
 ];
 
+const KOTLIN_SOURCE = `package repro
+fun plain(x: Int = one()): Int = x
+fun block(x: Int = one()): Int { return x }
+fun lambda(f: () -> Int = { two() }): () -> Int = f
+fun qualified(f: () -> Int = { repro.two() }): () -> Int = f
+fun several(a: Int, b: Int = one(), vararg c: Int, d: Int = /* why */ two()): Int = a + b + d
+fun earlier(repo: Repo, x: Int = repo.load()): Int = x
+fun typed(f: (Int) -> Int = ::twice): Int = f(1)
+fun String.ext(x: Int = one()): Int = x
+expect fun expected(x: Int = one()): Int
+interface Api { fun get(x: Int = one()): Int }
+abstract class Base { abstract fun open(x: Int = one()): Int }
+class K {
+  fun method(x: Int = one()): Int {
+    fun local(y: Int = two()): Int = y
+    return local()
+  }
+  companion object { fun make(x: Int = one()): Int = x }
+}
+fun inBody(x: Int): Int = one()
+`;
+
+const KOTLIN_EXPECTED = [
+  'repro::plain calls one',
+  'repro::block calls one',
+  'repro::lambda calls two',
+  'repro::qualified calls repro.two',
+  'repro::several calls one',
+  'repro::several calls two',
+  'repro::earlier calls repo.load',
+  'repro::typed calls f',
+  'String::ext calls one',
+  'repro::expected calls one',
+  'repro::Api::get calls one',
+  'repro::Base::open calls one',
+  'repro::K::method calls one',
+  'repro::K::method::local calls two',
+  'repro::K::method calls local',
+  'repro::K::make calls one',
+  'repro::inBody calls one',
+];
+
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
 
 describe('a call in a parameter default is the function’s call (#2588)', () => {
@@ -149,7 +193,7 @@ describe('a call in a parameter default is the function’s call (#2588)', () =>
 
   beforeAll(async () => {
     await initGrammars();
-    await loadGrammarsForLanguages(['typescript', 'tsx', 'javascript', 'jsx']);
+    await loadGrammarsForLanguages(['typescript', 'tsx', 'javascript', 'jsx', 'kotlin']);
   });
 
   beforeEach(() => {
@@ -206,6 +250,10 @@ describe('a call in a parameter default is the function’s call (#2588)', () =>
     it.each(backends)(`in a React wrapper's render function and a styled attrs function: %s${label}`, (backend) => {
       expect(callsOf(extract(backend, 'src/ui.tsx', eol(TSX_SOURCE), 'tsx'))).toEqual([...TSX_EXPECTED].sort());
     });
+
+    it.each(backends)(`in Kotlin functions and methods, with a body or without: %s${label}`, (backend) => {
+      expect(callsOf(extract(backend, 'src/Calls.kt', eol(KOTLIN_SOURCE), 'kotlin'))).toEqual([...KOTLIN_EXPECTED].sort());
+    });
   }
 
   it.runIf(kernelAvailable)('the kernel and the wasm extractor agree on every node, edge and reference', () => {
@@ -218,6 +266,7 @@ describe('a call in a parameter default is the function’s call (#2588)', () =>
       ['src/use.ts', TS_SOURCE, 'typescript'],
       ['src/plain.js', JS_SOURCE, 'javascript'],
       ['src/ui.tsx', TSX_SOURCE, 'tsx'],
+      ['src/Calls.kt', KOTLIN_SOURCE, 'kotlin'],
     ] as const) {
       expect(canon(extract('kernel', file, source, language)), file).toEqual(canon(extract('wasm', file, source, language)));
     }
