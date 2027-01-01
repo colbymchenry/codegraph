@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'child_process';
+import { once } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 import { stopDaemonAt, isProcessAlive } from '../src/mcp/daemon-registry';
-import { readWriterLock, releaseWriterLock, tryAcquireWriterLock } from '../src/mcp/writer-lock';
+import { getWriterPidPath, readWriterLock, releaseWriterLock, tryAcquireWriterLock } from '../src/mcp/writer-lock';
 import { recordedPids, recordSpawns, removeSpawnLog } from './daemon-candidates';
 import { EXTRACTION_VERSION } from '../src/extraction/extraction-version';
 import { INDEX_VERSION_WARNING_PREFIX } from '../src/mcp/index-version-warning';
@@ -595,6 +596,126 @@ it('a direct-mode server that starts while `codegraph index` runs is not left wa
   } finally { await index.finish(); }
   await rebuild();
 }, 120000);
+
+it('an index retry recovers when deleting a dead rebuild marker is briefly refused', async () => {
+  fs.writeFileSync(path.join(root, 'app.ts'), 'export function originalSymbol() { return helperSymbol(); }\nexport function helperSymbol() {}\n');
+  const markerPath = path.join(root, '.codegraph', 'rebuild.pid');
+  const preload = `${holdFile()}.cjs`;
+  fs.writeFileSync(preload, `
+    const fs = require('node:fs');
+    const unlinkSync = fs.unlinkSync;
+    let refused = false;
+    fs.unlinkSync = (file) => {
+      if (file === ${JSON.stringify(markerPath)} && !refused) {
+        refused = true;
+        console.error('Simulated rebuild marker sharing refusal');
+        throw Object.assign(new Error('Simulated sharing refusal'), { code: 'EPERM' });
+      }
+      return unlinkSync(file);
+    };
+  `);
+  const retry = async () => {
+    const cmd = start(['index', '--quiet'], {}, [preload]);
+    await once(cmd.child, 'close', { signal: AbortSignal.timeout(60000) });
+    return cmd;
+  };
+  const index = await indexHeld();
+  let marker: ReturnType<typeof readWriterLock>;
+  try {
+    marker = readWriterLock(root, 'rebuild.pid');
+    expect(marker?.pid).toBe(index.child.pid);
+    const refused = await retry();
+    expect(refused.child.exitCode, refused.errors()).toBe(1);
+    expect(refused.errors()).toContain('Another index rebuild is already in progress');
+    expect(refused.errors()).not.toContain('Simulated rebuild marker sharing refusal');
+    expect(readWriterLock(root, 'rebuild.pid')).toEqual(marker);
+    expect(index.child.exitCode).toBeNull();
+    expect(index.child.kill('SIGKILL')).toBe(true);
+  } finally { await index.finish(); }
+  expect(isProcessAlive(marker!.pid)).toBe(false);
+  expect(readWriterLock(root, 'rebuild.pid')).toEqual(marker);
+  fs.writeFileSync(path.join(root, 'after.ts'), 'export function afterKilledRebuild() {}\n');
+
+  const retried = await retry();
+  expect(retried.errors()).toContain('Simulated rebuild marker sharing refusal');
+  expect(retried.child.exitCode, retried.errors()).toBe(0);
+  expect(readWriterLock(root, 'rebuild.pid')).toBeNull();
+  expect(indexOf(root)).toMatchObject({ state: 'complete', pending: 0, fileCount: 2 });
+}, 150000);
+
+it.each(['directory', 'database'])('an index rebuild leaves a replacement %s after a stale marker unlink refusal', async (target) => {
+  const sandbox = path.dirname(holdFile());
+  const incoming = path.join(sandbox, 'incoming');
+  const retired = path.join(sandbox, 'retired');
+  fs.mkdirSync(incoming);
+  fs.writeFileSync(path.join(incoming, 'replacement.ts'), 'export function replacementSymbol() {}\n');
+  const replacement = await CodeGraph.init(incoming);
+  try { await replacement.indexAll(); }
+  finally { replacement.close(); }
+
+  const marker = getWriterPidPath(root, 'rebuild.pid');
+  const directory = path.dirname(marker);
+  const database = path.join(directory, 'codegraph.db');
+  const incomingDir = path.dirname(getWriterPidPath(incoming));
+  const incomingDb = path.join(incomingDir, 'codegraph.db');
+  const expectedEntry = fs.statSync(incomingDb, { bigint: true });
+  const originalEntry = fs.statSync(database, { bigint: true });
+  expect(expectedEntry.ino).not.toBe(originalEntry.ino);
+  const expectedBytes = fs.readFileSync(incomingDb);
+  const stale = { pid: 2147483646, mode: 'rebuild', startedAt: 10 };
+  expect(isProcessAlive(stale.pid)).toBe(false);
+  fs.writeFileSync(marker, JSON.stringify(stale));
+
+  const preload = path.join(sandbox, 'swap-index.cjs');
+  const swap = { target, marker, directory, database, incomingDir, incomingDb, retired };
+  fs.writeFileSync(preload, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { target, marker, directory, database, incomingDir, incomingDb, retired } = ${JSON.stringify(swap)};
+    const unlinkSync = fs.unlinkSync;
+    let refused = false;
+    let swapped = false;
+    fs.unlinkSync = (file) => {
+      if (file === marker && !refused) {
+        refused = true;
+        throw Object.assign(new Error('Simulated sharing refusal'), { code: 'EPERM' });
+      }
+      unlinkSync(file);
+      if (file !== marker + '.break' || !refused || swapped) return;
+      swapped = true;
+      if (target === 'directory') {
+        fs.renameSync(directory, retired);
+        fs.renameSync(incomingDir, directory);
+      } else {
+        fs.mkdirSync(retired);
+        fs.renameSync(marker, path.join(retired, 'rebuild.pid'));
+        fs.renameSync(database, path.join(retired, 'codegraph.db'));
+        fs.renameSync(incomingDb, database);
+      }
+      // Windows can give a file renamed into a recently vacated path the old file's creation time.
+      const installed = fs.statSync(database, { bigint: true });
+      console.error('Swapped index after guard release, birthtime=' + installed.birthtimeNs);
+    };
+  `);
+
+  const cmd = start(['index', '--quiet'], {}, [preload]);
+  await once(cmd.child, 'close', { signal: AbortSignal.timeout(60000) });
+  const installed = /Swapped index after guard release, birthtime=(\d+)/.exec(cmd.errors());
+  expect(installed, cmd.errors()).not.toBeNull();
+  expect(cmd.errors()).toContain('Another index rebuild is already in progress');
+  expect(cmd.child.exitCode, cmd.errors()).toBe(1);
+  expect(readWriterLock(root, 'rebuild.pid')).toBeNull();
+  expect(JSON.parse(fs.readFileSync(path.join(retired, 'rebuild.pid'), 'utf8'))).toEqual(stale);
+  const actualEntry = fs.statSync(database, { bigint: true });
+  const installedBirthtime = BigInt(installed![1]!);
+  const allowedBirthtimes = process.platform === 'win32' && target === 'database'
+    ? [expectedEntry.birthtimeNs, originalEntry.birthtimeNs]
+    : [expectedEntry.birthtimeNs];
+  expect(allowedBirthtimes).toContain(installedBirthtime);
+  expect([actualEntry.dev, actualEntry.ino, actualEntry.birthtimeNs])
+    .toEqual([expectedEntry.dev, expectedEntry.ino, installedBirthtime]);
+  expect(fs.readFileSync(database)).toEqual(expectedBytes);
+}, 90000);
 
 it('a launcher without a daemon that starts while `codegraph index` runs answers with the guidance, and serves once it is done', async () => {
   fs.writeFileSync(path.join(root, 'app.ts'), 'export function originalSymbol() { return helperSymbol(); }\nexport function helperSymbol() {}\n');

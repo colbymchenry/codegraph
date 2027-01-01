@@ -218,36 +218,84 @@ function matchesLease(current: WriterLockInfo | null, expected: WriterLockInfo):
     current.processBirth === expected.processBirth;
 }
 
+const REBUILD_UNLINK_RETRY_DELAYS_MS = [5, 10, 20, 40, 80];
+
+interface RebuildIndexIdentity {
+  directory: fs.BigIntStats;
+  database: fs.BigIntStats | undefined;
+}
+
+function readRebuildIndexIdentity(pidPath: string): RebuildIndexIdentity | undefined {
+  const directoryPath = path.dirname(pidPath);
+  try {
+    const directory = fs.statSync(directoryPath, { bigint: true });
+    const database = readDatabaseStat(path.join(directoryPath, 'codegraph.db'));
+    if (!directory.isDirectory() || directory.ino === 0n || database === null ||
+        (database && (!database.isFile() || database.ino === 0n))) return undefined;
+    // A missing database is meaningful only while the directory still exists.
+    if (!isSameWriterEntry(fs.statSync(directoryPath, { bigint: true }), directory)) return undefined;
+    return { directory, database };
+  } catch {
+    return undefined;
+  }
+}
+
+function matchesRebuildIndex(current: RebuildIndexIdentity | undefined, expected: RebuildIndexIdentity): boolean {
+  return !!current && isSameWriterEntry(current.directory, expected.directory) &&
+    (expected.database ? isSameWriterEntry(current.database, expected.database) : current.database === undefined);
+}
+
 function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: StaleWriterRetry): SlotAcquireResult {
   const withSlotGuard = <T>(operation: () => T): T => writerSlot
     ? withWriterGuard(pidPath, operation)
     : new FileLock(`${pidPath}.break`).withLock(operation);
   const taken = (): WriterAcquireResult => ({ kind: 'taken', existing: readLockAt(pidPath), pidPath });
-  const attempt = (): WriterAcquireResult => {
+  const attempt = (rebuildIndex?: RebuildIndexIdentity): WriterAcquireResult => {
     const info = withOwnBirth({ pid: process.pid, mode, startedAt: Date.now(), ready: false });
-    const tmp = `${pidPath}.${process.pid}.tmp`;
     const record = encode(info);
     const acquired = (): WriterAcquireResult => ({ kind: 'acquired', pidPath, info });
-    const linked = linkLockFile(pidPath, tmp, record, 0o600);
-    if (linked !== undefined) return linked ? acquired() : taken();
+    if (!rebuildIndex) {
+      const linked = linkLockFile(pidPath, `${pidPath}.${process.pid}.tmp`, record, 0o600);
+      if (linked !== undefined) return linked ? acquired() : taken();
+    }
 
     // Keep stale cleanup out between exclusive create and the PID write.
     let entered = false;
+    let published: fs.BigIntStats | undefined;
+    let result: WriterAcquireResult;
     try {
-      return withSlotGuard(() => {
+      result = withSlotGuard(() => {
+        if (rebuildIndex && !matchesRebuildIndex(readRebuildIndexIdentity(pidPath), rebuildIndex)) return taken();
         entered = true;
         const fd = fs.openSync(pidPath, 'wx', 0o600);
         try {
           fs.writeSync(fd, record);
+          // Capture the exact marker for cleanup if the index changes before handoff.
+          if (rebuildIndex) published = fs.fstatSync(fd, { bigint: true });
           return acquired();
         } finally {
           fs.closeSync(fd);
         }
       });
     } catch (error) {
-      if (!entered || (error as NodeJS.ErrnoException).code === 'EEXIST') return taken();
+      if (rebuildIndex || !entered || (error as NodeJS.ErrnoException).code === 'EEXIST') return taken();
       throw error;
     }
+    if (rebuildIndex && result.kind === 'acquired') {
+      const ownsMarker = () => {
+        try {
+          return !!published?.ino && isSameWriterEntry(statWriterEntry(pidPath), published) &&
+            matchesLease(readLockAt(pidPath, true), info) && isSameWriterEntry(statWriterEntry(pidPath), published);
+        } catch {
+          return false;
+        }
+      };
+      if (!matchesRebuildIndex(readRebuildIndexIdentity(pidPath), rebuildIndex) || !ownsMarker()) {
+        releaseOwnedFileSync(pidPath, ownsMarker);
+        return taken();
+      }
+    }
+    return result;
   };
 
   let result: WriterAcquireResult;
@@ -282,36 +330,56 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: 
 
   // Two readers can both see a stale writer. Serialize the recheck and unlink
   // so a late reader cannot delete the winner's live record (#2979).
-  try {
-    const cleared = withSlotGuard(() => {
-      const entry = existing ? statWriterEntry(pidPath) : undefined;
-      const raw = readRegularFileSync(pidPath, 'utf8', 4096);
-      const current = decodeWriterLockInfo(raw);
-      if (current && (!existing || !matchesLease(current, existing) || writerOwner(current) !== 'stale')) return false;
-      if (!current && existing) return false;
-      if (existing) {
-        // Checking a process can take time. A replacement file belongs to
-        // a new lease, even on the first attempt or with identical contents.
-        if (!entry?.isFile() || !isSameWriterEntry(statWriterEntry(pidPath), entry) ||
-            (retry?.record && (retry.record.raw !== raw || !isSameWriterEntry(entry, retry.record.entry)))) return false;
-      }
-      try {
-        fs.unlinkSync(pidPath);
-      } catch (error) {
-        if (retry && entry && (error as NodeJS.ErrnoException).code === 'EBUSY') {
-          retry.record = { entry, raw };
-          retry.busy = true;
-          return false;
+  const retryRebuild = !writerSlot && mode === 'rebuild' && existing?.mode === 'rebuild';
+  let rebuildRetry: { entry: fs.BigIntStats; raw: string; index: RebuildIndexIdentity } | undefined;
+  for (let attemptNumber = 0; ; attemptNumber++) {
+    const delay = retryRebuild ? REBUILD_UNLINK_RETRY_DELAYS_MS[attemptNumber] : undefined;
+    try {
+      const outcome = withSlotGuard(() => {
+        const index = retryRebuild ? readRebuildIndexIdentity(pidPath) : undefined;
+        if ((retryRebuild && !index) || (rebuildRetry && !matchesRebuildIndex(index, rebuildRetry.index))) return 'taken';
+        const entry = existing ? statWriterEntry(pidPath) : undefined;
+        // Preserve every byte for a rebuild retry, including invalid UTF-8.
+        const raw = readRegularFileSync(pidPath, retryRebuild ? 'latin1' : 'utf8', 4096);
+        const current = decodeWriterLockInfo(retryRebuild ? Buffer.from(raw, 'latin1').toString('utf8') : raw);
+        if (current && (!existing || !matchesLease(current, existing) || writerOwner(current) !== 'stale')) return 'taken';
+        if (!current && existing) return 'taken';
+        if (existing) {
+          // Checking a process can take time. A replacement file belongs to
+          // a new lease, even on the first attempt or with identical contents.
+          const previous = rebuildRetry ?? retry?.record;
+          if (!entry?.isFile() || !isSameWriterEntry(statWriterEntry(pidPath), entry) ||
+              (previous && (previous.raw !== raw || !isSameWriterEntry(entry, previous.entry)))) return 'taken';
         }
-        throw error;
-      }
-      return true;
-    });
-    if (!cleared) return taken();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return taken();
+        try {
+          fs.unlinkSync(pidPath);
+        } catch (error) {
+          if (entry && index && delay !== undefined && retryableWriterError(error)) {
+            rebuildRetry ??= { entry, raw, index };
+            return 'retry';
+          }
+          if (retry && entry && (error as NodeJS.ErrnoException).code === 'EBUSY') {
+            retry.record = { entry, raw };
+            retry.busy = true;
+            return 'taken';
+          }
+          throw error;
+        }
+        return 'cleared';
+      });
+      if (outcome === 'cleared') break;
+      if (outcome === 'taken' || delay === undefined) return taken();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') break;
+      return taken();
+    }
+    // Windows can briefly refuse deletion. Wait outside the guard so the
+    // other process can close the file, then recheck ownership under guard.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
   }
-  return attempt();
+  // A vanished marker can be the gap before another contender publishes. A
+  // delayed claim may use that gap only if the same index is still there.
+  return attempt(rebuildRetry?.index);
 }
 
 /**
