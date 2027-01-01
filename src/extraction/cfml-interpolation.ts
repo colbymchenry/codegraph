@@ -1,4 +1,4 @@
-type QueryMask = 'direct' | 'direct-legacy' | 'batch' | 'batch-legacy' | 'comments';
+type QueryMask = 'direct' | 'direct-simple' | 'direct-legacy' | 'batch' | 'batch-simple' | 'batch-legacy' | 'comments';
 
 // A competing string parse can gain dynamic precedence from these CFScript
 // constructs. Check the full literal, including quotes and sibling spans.
@@ -42,31 +42,54 @@ export function* cfmlQueryExpressions(
   }
 }
 
+export interface CfmlQueryDispute extends Range {
+  earlyClose: number;
+  unproved: boolean;
+  requiresOriginalBoundary: boolean;
+}
+
+interface CfmlQueryPlan {
+  marks: Range[];
+  opaque: CfmlOpaqueQuery[];
+  disputes: CfmlQueryDispute[];
+}
+
 /** The grammar pairs hashes flat, so a comment or a quoted argument in
  * #duo(#alpha(')')#)# can end the SQL early. Shield the delimiters for
  * parsing only. The original text supplies the expressions and positions. */
-export function maskCfmlQueryCommentHashes(
+export function planCfmlQueryMasks(
   source: string,
   bounds?: readonly Range[],
-  opaqueQueries?: CfmlOpaqueQuery[],
-): string {
-  if (!/\bqueryExecute\b/i.test(source) || !source.includes('#')) return source;
+  trackOpaque = !bounds,
+  expanded = true,
+): CfmlQueryPlan {
+  const empty = { marks: [], opaque: [], disputes: [] };
+  if (!/\bqueryExecute\b/i.test(source) || !source.includes('#')) return empty;
   const mask = (mode: QueryMask) => {
-    const parts: string[] = [];
-    let cursor = 0;
+    const plan: CfmlQueryPlan = { marks: [], opaque: [], disputes: [] };
     const maskSite = (text: string, offset: number) => {
       if (!text.includes('#')) return true;
+      const disputes: CfmlQueryDispute[] = [];
       const ranges = scanInterpolationRanges(
         text, undefined, mode, false, undefined, undefined, undefined,
-        mode === 'direct' ? opaqueQueries : undefined,
+        trackOpaque && (mode === 'direct' || mode === 'direct-simple') ? plan.opaque : undefined,
+        mode === 'direct' || mode === 'batch' ? disputes : undefined,
       );
-      let next = ranges.next();
-      while (!next.done) {
-        parts.push(source.slice(cursor, offset + next.value.start), ' ');
-        cursor = offset + next.value.end;
-        next = ranges.next();
+      for (;;) {
+        const next = ranges.next();
+        if (next.done) {
+          if (!next.value) return false;
+          for (const dispute of disputes) {
+            plan.disputes.push({
+              start: offset + dispute.start, earlyClose: offset + dispute.earlyClose,
+              end: offset + dispute.end, unproved: dispute.unproved,
+              requiresOriginalBoundary: dispute.requiresOriginalBoundary,
+            });
+          }
+          return true;
+        }
+        plan.marks.push({ start: offset + next.value.start, end: offset + next.value.end });
       }
-      return next.value;
     };
     if (!bounds) {
       if (!maskSite(source, 0)) return;
@@ -80,15 +103,63 @@ export function maskCfmlQueryCommentHashes(
         if (!maskSite(source.slice(start, end), start)) return;
       }
     }
-    return cursor ? parts.join('') + source.slice(cursor) : source;
+    return plan;
   };
-  // An ambiguous boundary can change how the grammar reads other queries.
-  // Discard every tentative mask and replay once from the original text.
-  if (bounds) return mask('batch') ?? mask('batch-legacy') ?? source;
-  const masked = mask('direct');
-  if (masked !== undefined) return masked;
-  if (opaqueQueries) opaqueQueries.length = 0;
-  return mask('direct-legacy') ?? source;
+  const simple = () => bounds
+    ? mask('batch-simple') ?? mask('batch-legacy') ?? empty
+    : mask('direct-simple') ?? mask('direct-legacy') ?? empty;
+  return (expanded ? mask(bounds ? 'batch' : 'direct') : undefined) ?? simple();
+}
+
+export function mergeCfmlQueryMasks(
+  expanded: CfmlQueryPlan, baseline: CfmlQueryPlan, earlier: readonly Range[],
+): CfmlQueryPlan {
+  const merge = <T extends Range>(preferred: T[], original: T[]): T[] => {
+    const edits: T[] = [];
+    let next = 0;
+    let base = 0;
+    for (const { start, end } of earlier) {
+      while (next < preferred.length && preferred[next]!.end <= start) edits.push(preferred[next++]!);
+      while (next < preferred.length && preferred[next]!.start < end) next++;
+      while (base < original.length && original[base]!.start < start) base++;
+      while (base < original.length && original[base]!.end <= end) edits.push(original[base++]!);
+    }
+    while (next < preferred.length) edits.push(preferred[next++]!);
+    return edits;
+  };
+  return {
+    marks: merge(expanded.marks, baseline.marks),
+    opaque: merge(expanded.opaque, baseline.opaque),
+    disputes: [],
+  };
+}
+
+export function applyCfmlQueryMasks(source: string, marks: readonly Range[]): string {
+  if (!marks.length) return source;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const { start, end } of marks) {
+    // A masked callee must remain an identifier of the same width.
+    const initial = source[start];
+    parts.push(source.slice(cursor, start), initial === 'q' || initial === 'Q' ? '_' : ' ');
+    cursor = end;
+  }
+  return parts.join('') + source.slice(cursor);
+}
+
+export function maskCfmlQueryCommentHashes(
+  source: string,
+  bounds?: readonly Range[],
+  opaqueQueries?: CfmlOpaqueQuery[],
+): string {
+  let plan = planCfmlQueryMasks(source, bounds, !!opaqueQueries);
+  const earlier = plan.disputes.filter(dispute => !dispute.requiresOriginalBoundary);
+  if (earlier.length) {
+    // With no parser to resolve the disputed range, keep the earlier masks.
+    plan = mergeCfmlQueryMasks(plan, planCfmlQueryMasks(source, bounds, !!opaqueQueries, false), earlier);
+  }
+  if (opaqueQueries) for (const query of plan.opaque) opaqueQueries.push(query);
+  return applyCfmlQueryMasks(source, plan.marks);
 }
 
 /** Hide nested interpolation syntax from the outer grammar without moving
@@ -120,7 +191,7 @@ export function cfmlAdjacentRanges(text: string, tagStarts: readonly number[] = 
 
 // Mirror scan_query_text in the grammar. A tentative comment mask can
 // leave an odd hash, causing the parser to consume the following method.
-function closesAt(text: string, start: number, end: number, marks: Span[]): boolean {
+function queryTextEnd(text: string, start: number, end: number, marks: Span[]): number | undefined {
   let inHash = false;
   let next = 0;
   const quote = text[end];
@@ -130,11 +201,39 @@ function closesAt(text: string, start: number, end: number, marks: Span[]): bool
     } else if (text[i] === '#') {
       inHash = !inHash;
     } else if (!inHash && text[i] === quote) {
-      if (i + 1 >= end || text[i + 1] !== quote || marks[next]?.start === i + 1) return false;
+      if (i + 1 >= end || text[i + 1] !== quote || marks[next]?.start === i + 1) return i;
       i++;
     }
   }
-  return !inHash;
+  return inHash ? undefined : end;
+}
+
+function skipCfscriptTrivia(text: string, start: number): number {
+  const space = /[\s\u200b\u2060]*/y;
+  const lineEnd = /[\r\n\u2028\u2029]/g;
+  let at = start;
+  for (;;) {
+    space.lastIndex = at;
+    space.exec(text);
+    at = space.lastIndex;
+    if (text.startsWith('//', at)) {
+      lineEnd.lastIndex = at + 2;
+      const end = lineEnd.exec(text);
+      if (!end) return text.length;
+      at = end.index;
+    } else if (text.startsWith('/*', at)) {
+      const end = text.indexOf('*/', at + 2);
+      if (end < 0) return text.length;
+      at = end + 2;
+    } else {
+      return at;
+    }
+  }
+}
+
+function endsFirstArgument(text: string, start: number): boolean {
+  const next = text[skipCfscriptTrivia(text, start)];
+  return next === ',' || next === ')';
 }
 
 interface QuotedGroup {
@@ -153,16 +252,24 @@ function* scanInterpolationRanges(
   tagStarts?: readonly number[],
   queryTextQuote?: string,
   opaqueQueries?: CfmlOpaqueQuery[],
+  disputes?: CfmlQueryDispute[],
 ): Generator<Span, boolean> {
-  const queryStart = /\bqueryExecute[ \t\r\n]*\([ \t\r\n]*['"]?/iy;
+  const queryName = /\bqueryExecute\b/iy;
   const callee = /[$\w.\u0080-\uffff]+/y;
+  const constructorKeyword = /(?:^|[^$\w\u0080-\uffff]|[\s\u200b\u2060])new$/i;
   const argumentEnd = /[ \t\r\n]*[,)]/y;
-  const checkBoundaries = maskScript === 'direct' || maskScript === 'batch';
-  let awaitingSql = false;
+  const expandedCallee = maskScript === 'direct' || maskScript === 'batch';
+  const checkBoundaries = expandedCallee || maskScript === 'direct-simple' || maskScript === 'batch-simple';
+  let queryHead: 'paren' | 'argument' | 'commentedArgument' | undefined;
+  let queryHasCalleeTrivia = false;
   let queryQuote: string | undefined;
   let queryHasLeadingComment = false;
-  let queryOffset = 0;
+  let queryInitial: Span | undefined;
   let queryBody = 0;
+  // A tentative flat-token end inside a balanced interpolation is code or
+  // comment syntax. Discard that evidence when the interpolation fails.
+  const interpolationQuotes: number[] = [];
+  let beforeInterpolation = 0;
   let canHideInterpolations = false;
   let opaqueInterpolations: Range[] | undefined;
   let containsQuotedInterpolation = false;
@@ -213,7 +320,7 @@ function* scanInterpolationRanges(
   // alternating fragments can stand alone if the outer join fails.
   let standalone = true;
   let lastOperand = 0;
-  let afterDot = false;
+  let afterQualifier = false;
   let broken = false;
   let incomplete = false;
   let commentDepth = 0;
@@ -270,19 +377,40 @@ function* scanInterpolationRanges(
       }
     }
     const script = maskScript && !queryQuote && !context;
-    const member = afterDot;
-    if (script && !commentDepth && !text.startsWith('<!---', i) &&
-        !text.startsWith('//', i) && !text.startsWith('/*', i)) {
-      if (!/\s/.test(text.charAt(i))) afterDot = character === '.';
-      // The existing comment paths skip leading trivia. Only the first
-      // argument token can open the SQL literal.
-      if (awaitingSql && !/[ \t\r\n]/.test(text.charAt(i))) {
-        awaitingSql = false;
-        if (character === "'" || character === '"') {
-          queryQuote = character;
-          queryHasLeadingComment = true;
-          queryBody = i + 1;
-          continue;
+    const qualified = afterQualifier;
+    if (script && !commentDepth) {
+      const tagComment = text.startsWith('<!---', i);
+      if (tagComment || text.startsWith('//', i) || text.startsWith('/*', i)) {
+        if (queryHead === 'paren') {
+          if (tagComment || !expandedCallee) queryHead = undefined;
+          else queryHasCalleeTrivia = true;
+        }
+        if (queryHead === 'argument') {
+          queryHead = checkBoundaries ? 'commentedArgument' : undefined;
+        }
+      } else {
+        // The CFScript lexer also treats U+200B and U+2060 as whitespace.
+        const space = /[\s\u200b\u2060]/.test(text.charAt(i));
+        if (!space) {
+          afterQualifier = character === '.' || (character === ':' && text[i - 1] === ':') ||
+            ((character === 'w' || character === 'W') && constructorKeyword.test(text.slice(Math.max(0, i - 3), i + 1)));
+        }
+        // Let the normal scanner consume trivia without looking ahead.
+        // Reprocess the token that interrupts a candidate as ordinary code.
+        if (queryHead === 'paren') {
+          const simpleSpace = /[ \t\r\n]/.test(text.charAt(i));
+          if (expandedCallee && space && !simpleSpace) queryHasCalleeTrivia = true;
+          if (!(simpleSpace || (expandedCallee && space))) queryHead = character === '(' ? 'argument' : undefined;
+        } else if (queryHead && !/[ \t\r\n]/.test(text.charAt(i))) {
+          const leadingComment = queryHead === 'commentedArgument';
+          queryHead = undefined;
+          if (character === "'" || character === '"') {
+            queryQuote = character;
+            queryHasLeadingComment = leadingComment;
+            queryBody = i + 1;
+            canHideInterpolations = !queryHasLeadingComment && opaqueQueries !== undefined;
+            continue;
+          }
         }
       }
     }
@@ -294,6 +422,9 @@ function* scanInterpolationRanges(
         ((open.operand && groups[groups.length - 1]?.open === open) || quotedGroups[quotedGroups.length - 1]?.closers.length) &&
         !(context === character && text[i + 1] === character);
       const comment = commentDepth > 0 || context === '//' || context === '/*';
+      if (queryHasCalleeTrivia && context && character === queryQuote) {
+        interpolationQuotes.push(i);
+      }
       if (argument || comment) {
         pending.push({ start: i, end: i + 1, row, column: i - lineStart, argumentQuote: !!argument && !comment });
       }
@@ -328,46 +459,67 @@ function* scanInterpolationRanges(
           quotedGroups.push({ closers: [], operandStart: 0 });
         }
       }
-    } else if (script && !member && (character === 'q' || character === 'Q') && !/[.$\u0080-\uffff]/.test(text.charAt(i - 1))) {
-      queryStart.lastIndex = i;
-      if (queryStart.test(text)) {
-        queryOffset = i;
-        i = queryStart.lastIndex - 1;
-        if (text[i] === "'" || text[i] === '"') {
-          queryQuote = text[i];
-          queryHasLeadingComment = false;
-          queryBody = i + 1;
-          canHideInterpolations = opaqueQueries !== undefined;
-        } else awaitingSql = checkBoundaries;
+    } else if (script && !qualified && (character === 'q' || character === 'Q') && !/[.$\u007f-\uffff]/.test(text.charAt(i - 1))) {
+      queryName.lastIndex = i;
+      if (queryName.test(text)) {
+        queryInitial = { start: i, end: i + 1, row, column: i - lineStart };
+        i = queryName.lastIndex - 1;
+        queryHead = 'paren';
+        queryHasCalleeTrivia = false;
       }
     } else if (queryQuote && !context && character === queryQuote) {
       if (text[i + 1] === character) i++;
       else {
         // An unterminated comment can run into the next method. Commit
         // masks only after seeing the end of this query string.
+        const queryLiteral = !queryHasCalleeTrivia || endsFirstArgument(text, i + 1);
         const commentMarks = pending.some((mark) => mark.argumentQuote)
           ? pending.filter((mark) => !mark.argumentQuote) : pending;
+        // A concatenated string is ordinary code. An unmatched comment hash
+        // can make the flat SQL lexer swallow the next query. Shield the
+        // callee instead of changing the string, so the call stays visible
+        // even when the grammar also accepts a concatenation of SQL literals.
+        if (!queryLiteral && queryInitial && commentMarks.length &&
+            queryTextEnd(text, queryBody, i, []) === undefined &&
+            queryTextEnd(text, queryBody, i, commentMarks) === i) {
+          committed.push(queryInitial);
+        }
         // If the lexer already reaches this closing quote, preserve argument
         // quotes so their contents still parse as strings during recovery.
-        const commentsSuffice = commentMarks !== pending && closesAt(text, queryBody, i, commentMarks);
-        if (!commentsSuffice && (pending.length || batchSplit || checkBoundaries) &&
-            maskScript !== 'comments' && !closesAt(text, queryBody, i, pending)) {
+        const commentsSuffice = queryLiteral && commentMarks !== pending && queryTextEnd(text, queryBody, i, commentMarks) === i;
+        if (queryLiteral && !commentsSuffice && (pending.length || batchSplit || checkBoundaries) &&
+            maskScript !== 'comments' && queryTextEnd(text, queryBody, i, pending) !== i) {
           // Leave the query open so the caller can discard tentative masks
           // after speculative interpolation recovery has settled.
           if (checkBoundaries || batchSplit) break;
           // Restore the original direct comment mask for this closed literal.
-          if (maskScript === 'direct-legacy') {
+          if (maskScript === 'direct-legacy' && queryInitial) {
+            const queryOffset = queryInitial.start;
             for (const mark of scanInterpolationRanges(text.slice(queryOffset, i + 1), undefined, 'comments')) {
               committed.push({ ...mark, start: mark.start + queryOffset, end: mark.end + queryOffset });
             }
           }
-        } else {
-          for (const mark of commentsSuffice ? commentMarks : pending) committed.push(mark);
+        } else if (queryLiteral) {
+          const marks = commentsSuffice ? commentMarks : pending;
+          const opaqueStart = opaqueQueries?.length;
+          for (const mark of marks) committed.push(mark);
           if (canHideInterpolations && opaqueInterpolations) {
             // Avoid a string which is only part of a dynamic first argument.
             argumentEnd.lastIndex = i + 1;
             if (argumentEnd.test(text) && !queryPrecedenceSyntax.test(text.slice(queryBody, i))) {
               opaqueQueries?.push({ start: queryBody, end: i, interpolations: opaqueInterpolations });
+            }
+          }
+          if (disputes && queryHasCalleeTrivia && (marks.length || opaqueQueries?.length !== opaqueStart)) {
+            const earlyClose = queryTextEnd(text, queryBody, i, []);
+            if (earlyClose !== undefined && earlyClose < i) {
+              // A CFScript expression can continue after the earlier literal.
+              // Require the original tree to own both sides of such a split.
+              const requiresOriginalBoundary = !endsFirstArgument(text.slice(earlyClose + 1, i + 1), 0);
+              disputes.push({
+                start: queryBody - 1, earlyClose, end: i + 1, requiresOriginalBoundary,
+                unproved: !requiresOriginalBoundary && !interpolationQuotes.includes(earlyClose),
+              });
             }
           }
         }
@@ -376,6 +528,7 @@ function* scanInterpolationRanges(
         pending.length = 0;
         batchSplit = false;
         queryQuote = undefined;
+        interpolationQuotes.length = 0;
         queryHasLeadingComment = false;
       }
     } else if (!context && splitOperand && (character === "'" || character === '"') && character === recoveryQuote) {
@@ -425,11 +578,14 @@ function* scanInterpolationRanges(
         }
         contexts.pop();
         const balanced = groups[groups.length - 1]?.open !== open;
-        if (!broken && balanced && standalone && !groups.length && !invalidQuote) retry?.quoted.delete(root);
+        const balancedInterpolation = !broken && balanced && standalone && !groups.length && !invalidQuote;
+        if (balancedInterpolation) retry?.quoted.delete(root);
+        const completeInterpolation = balancedInterpolation && !incomplete;
+        if (queryHasCalleeTrivia && !completeInterpolation) interpolationQuotes.length = beforeInterpolation;
         if (canHideInterpolations) {
           // Joining across root hashes or recovering a broken expression can
           // sweep up intervening SQL. Keep the whole literal in that case.
-          if (!balanced || !standalone || groups.length || broken || invalidQuote || incomplete) {
+          if (!completeInterpolation) {
             canHideInterpolations = false;
           } else if (containsQuotedInterpolation) {
             (opaqueInterpolations ??= []).push({ start: root, end: i + 1 });
@@ -486,6 +642,7 @@ function* scanInterpolationRanges(
         i++;
       } else {
         root = i;
+        beforeInterpolation = interpolationQuotes.length;
         invalidQuote = false;
         containsQuotedInterpolation = false;
         open = { start: i + 1, row, column: i + 1 - lineStart, pending: pending.length, operand: false };
@@ -554,9 +711,15 @@ function* scanInterpolationRanges(
     // unmatched outer opener in one rescan, never once per broken group.
     if (queryComments) queryComments.length = 0;
     if (opaqueQueries) opaqueQueries.length = 0;
-    return yield* scanInterpolationRanges(text, queryComments, maskScript, splitFirst, retry, tagStarts, queryTextQuote);
+    if (disputes) disputes.length = 0;
+    return yield* scanInterpolationRanges(
+      text, queryComments, maskScript, splitFirst, retry, tagStarts, queryTextQuote, undefined, disputes,
+    );
   }
-  if (checkBoundaries && queryQuote) return false;
+  if (checkBoundaries && queryQuote) {
+    if (opaqueQueries) opaqueQueries.length = 0;
+    return false;
+  }
   yield* maskScript ? committed : pending;
   return true;
 }

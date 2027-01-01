@@ -73,6 +73,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When Cursor or OpenCode is already configured, `codegraph install` now says so even if it can’t remove old instructions.
 - After an upgrade, sync clears stale theme links for deleted Shopify templates that Git still lists.
 - A comment before a ColdFusion query’s SQL string no longer makes the query itself appear as a function call.
+- ColdFusion now recognizes SQL literals when comments or extra whitespace separate `queryExecute` from the opening parenthesis.
 - Older C functions defined as `name(void)` without a return type now appear under their own names instead of `(void)`.
 - Large C and C++ files with implicit return types now index faster.
 - Indexing stays responsive when Python, Go, Java, Kotlin, C, or C++ files contain long runs of unfinished imports or block comments.

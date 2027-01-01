@@ -394,48 +394,69 @@ pub(crate) fn interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
 ) -> impl Iterator<Item = Range<usize>> {
     let mut comments = Vec::new();
     let grouped = prefixed_name || tag_starts.is_some();
-    scan_interpolation_ranges(text, grouped.then_some(&mut comments), None, false, None, tag_starts, None, None)
+    scan_interpolation_ranges(text, grouped.then_some(&mut comments), None, false, None, tag_starts, None, None, None)
         .unwrap_or_default().into_iter().map(|(range, _)| range)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueryMask {
     Direct,
+    DirectSimple,
     DirectLegacy,
     Batch,
+    BatchSimple,
     BatchLegacy,
     Comments,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct OpaqueQuery {
     body: Range<usize>,
     interpolations: Vec<Range<usize>>,
 }
 
-/// The grammar pairs hashes flat, so a comment or a quoted argument in
-/// #duo(#alpha(')')#)# can end the SQL early. Shield the delimiters for
+#[derive(Clone)]
+struct QueryDispute {
+    literal: Range<usize>,
+    early_close: usize,
+    unproved: bool,
+    requires_original_boundary: bool,
+}
+
+#[derive(Default)]
+struct QueryMaskPlan {
+    marks: Vec<Range<usize>>,
+    opaque: Vec<OpaqueQuery>,
+    disputes: Vec<QueryDispute>,
+}
+
+/// The grammar pairs hashes flat. Shield comment or argument delimiters for
 /// parsing only. The original text supplies the expressions and positions.
-fn mask_query_comment_hashes<'a>(
-    source: &'a str,
-    lines: Option<&[QueryLine]>,
-    opaque_queries: &mut Vec<OpaqueQuery>,
-) -> Cow<'a, str> {
+fn plan_query_masks(source: &str, lines: Option<&[QueryLine]>, expanded: bool) -> QueryMaskPlan {
     static QUERY: OnceLock<Regex> = OnceLock::new();
-    let query = QUERY.get_or_init(|| Regex::new(r#"(?i-u:\bqueryexecute[ \t\r\n]*\()"#).unwrap());
+    let query = QUERY.get_or_init(|| Regex::new(r"(?i-u:\bqueryexecute\b)").unwrap());
     if !query.is_match(source) || !source.contains('#') {
-        return Cow::Borrowed(source);
+        return QueryMaskPlan::default();
     }
-    let mask = |mode, mut opaque: Option<&mut Vec<OpaqueQuery>>| {
-        let mut masked = None;
+    let mask = |mode| {
+        let mut plan = QueryMaskPlan::default();
         let mut mask_site = |text: &str, offset: usize| {
             if !text.contains('#') {
                 return Some(());
             }
-            for (mark, _) in scan_interpolation_ranges(
-                text.as_bytes(), None, Some((text, mode)), false, None, None, None, opaque.as_deref_mut(),
-            )? {
-                masked.get_or_insert_with(|| source.as_bytes().to_vec())[offset + mark.start] = b' ';
-            }
+            let mut disputes = Vec::new();
+            let marks = scan_interpolation_ranges(
+                text.as_bytes(), None, Some((text, mode)), false, None, None, None,
+                matches!(mode, QueryMask::Direct | QueryMask::DirectSimple).then_some(&mut plan.opaque),
+                matches!(mode, QueryMask::Direct | QueryMask::Batch).then_some(&mut disputes),
+            )?;
+            plan.marks.extend(marks.into_iter().map(|(mark, _)| offset + mark.start..offset + mark.end));
+            plan.disputes.extend(disputes.into_iter().map(|dispute| QueryDispute {
+                literal: offset + dispute.literal.start..offset + dispute.literal.end,
+                early_close: offset + dispute.early_close,
+                unproved: dispute.unproved,
+                requires_original_boundary: dispute.requires_original_boundary,
+            }));
             Some(())
         };
         if let Some(lines) = lines {
@@ -448,22 +469,265 @@ fn mask_query_comment_hashes<'a>(
         } else {
             mask_site(source, 0)?;
         }
-        Some(masked)
+        Some(plan)
     };
-    // An ambiguous boundary can change how the grammar reads other queries.
-    // Discard every tentative mask and replay once from the original text.
-    let masked = if lines.is_some() {
-        mask(QueryMask::Batch, None).or_else(|| mask(QueryMask::BatchLegacy, None))
-    } else if let Some(masked) = mask(QueryMask::Direct, Some(&mut *opaque_queries)) {
-        Some(masked)
+    let (first, simple, legacy) = if lines.is_some() {
+        (QueryMask::Batch, QueryMask::BatchSimple, QueryMask::BatchLegacy)
     } else {
-        opaque_queries.clear();
-        mask(QueryMask::DirectLegacy, None)
-    }.flatten();
-    match masked {
-        Some(bytes) => Cow::Owned(String::from_utf8(bytes).expect("only ASCII delimiters replaced")),
-        None => Cow::Borrowed(source),
+        (QueryMask::Direct, QueryMask::DirectSimple, QueryMask::DirectLegacy)
+    };
+    expanded.then(|| mask(first)).flatten()
+        .or_else(|| mask(simple))
+        .or_else(|| mask(legacy))
+        .unwrap_or_default()
+}
+
+fn merge_query_mask_edits<T: Clone>(
+    expanded: Vec<T>, baseline: &[T], earlier: &[QueryDispute],
+    range: impl Fn(&T) -> &Range<usize>,
+) -> Vec<T> {
+    let mut chosen = Vec::new();
+    let mut preferred = expanded.into_iter().peekable();
+    let mut original = baseline.iter().cloned().peekable();
+    for dispute in earlier {
+        let Range { start, end } = dispute.literal;
+        while preferred.peek().is_some_and(|edit| range(edit).end <= start) {
+            chosen.push(preferred.next().unwrap());
+        }
+        while preferred.peek().is_some_and(|edit| range(edit).start < end) {
+            preferred.next();
+        }
+        while original.peek().is_some_and(|edit| range(edit).start < start) {
+            original.next();
+        }
+        while original.peek().is_some_and(|edit| range(edit).end <= end) {
+            chosen.push(original.next().unwrap());
+        }
     }
+    chosen.extend(preferred);
+    chosen
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LiteralBoundary {
+    open: usize,
+    close: usize,
+    owner: Range<usize>,
+    owner_kind: &'static str,
+}
+
+#[derive(Default)]
+struct QueryBoundaryWitness {
+    damaged_expression: Option<(&'static str, Range<usize>)>,
+    literals: Option<(LiteralBoundary, LiteralBoundary)>,
+    binding: Option<(LiteralBoundary, Range<usize>, &'static str)>,
+}
+
+/// Match both literals using the parser's own ranges. A clean binding can
+/// still establish the earlier quote when recovery leaves no later literal owner.
+fn earlier_query_boundaries(
+    tree: &crate::tree::Tree, source: &str, disputes: &[QueryDispute], allow_recovered_bindings: bool,
+) -> HashMap<usize, QueryBoundaryWitness> {
+    let mut matches: HashMap<_, QueryBoundaryWitness> = HashMap::new();
+    let mut cursor = tree.walk();
+    let mut parents: Vec<Node<'_>> = Vec::new();
+    let mut index = 0;
+    let mut first: Option<(LiteralBoundary, Node<'_>)> = None;
+    loop {
+        let node = cursor.node();
+        let start = node.start_byte();
+        let end = node.end_byte();
+        while disputes.get(index).is_some_and(|dispute| dispute.literal.end <= start) {
+            index += 1;
+            first = None;
+        }
+        let Some(dispute) = disputes.get(index) else { return matches };
+        if end >= dispute.literal.start && (allow_recovered_bindings || !node.is_error()) {
+            if let Some(parent) = parents.last() {
+                if allow_recovered_bindings && !dispute.requires_original_boundary && !parent.has_error()
+                    && matches!(parent.kind(), "query_expression" | "arguments")
+                    && parent.end_byte() < dispute.literal.end && start > dispute.early_close && end > start
+                    && node.is_named() && !node.is_extra() && !node.has_error()
+                {
+                    if let Some((earlier, owner)) = &first {
+                        if parent.id() == owner.id() {
+                            matches.entry(dispute.literal.start).or_insert_with(|| QueryBoundaryWitness {
+                                binding: Some((earlier.clone(), start..end, node.kind())),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                // Even when neither call survives recovery, the parser can retain both
+                // SQL tokens under ERROR. Require exact first quotes and a distinct later token.
+                let recovered_sql = allow_recovered_bindings && node.kind() == "query_text" && parent.is_error()
+                    && ((start == dispute.literal.start + 1 && end == dispute.early_close)
+                        || first.as_ref().is_some_and(|(_, owner)| {
+                            owner.has_error() && (owner.is_error() || owner.end_byte() < start)
+                        }));
+                let sql = recovered_sql || (node.kind() == "query_text" && parent.kind() == "query_expression");
+                // An unfinished argument can leave damage across the early quote.
+                // If recovery accepts that quote inside a string, the damage can
+                // instead reach the proposed closing quote from a later expression.
+                // Protect either boundary before masking the whole range as SQL.
+                if allow_recovered_bindings && node.has_error() && start > dispute.literal.start && end > dispute.early_close
+                    && (start <= dispute.early_close
+                        || (start < dispute.literal.end - 1 && end >= dispute.literal.end - 1
+                            && !matches.contains_key(&dispute.literal.start)))
+                {
+                    matches.entry(dispute.literal.start).or_default().damaged_expression = Some((node.kind(), start..end));
+                }
+                if (sql || node.kind() == "string") && !node.has_error() {
+                    // The grammar owns both the query_text and its surrounding quotes.
+                    let open = if sql { start.saturating_sub(1) } else { start };
+                    // A query_text under ERROR can extend to EOF. Check the disputed closing
+                    // quote inside that token, not the parser's recovery endpoint.
+                    let close = if recovered_sql {
+                        end.min(dispute.literal.end - 1)
+                    } else if sql {
+                        end
+                    } else {
+                        end.saturating_sub(1)
+                    };
+                    let quote = source.as_bytes().get(open);
+                    if matches!(quote, Some(b'"' | b'\'')) && source.as_bytes().get(close) == quote {
+                        let boundary = LiteralBoundary {
+                            open,
+                            close,
+                            owner: parent.byte_range(),
+                            owner_kind: parent.kind(),
+                        };
+                        if open == dispute.literal.start && close == dispute.early_close
+                            && (!parent.has_error() || (sql && allow_recovered_bindings))
+                        {
+                            first = Some((boundary, *parent));
+                        } else if (recovered_sql || !parent.has_error()) && open > dispute.early_close && close >= dispute.literal.end - 1 {
+                            // A recovered query can still own its intact first literal.
+                            // Require a separate, intact later literal to corroborate that reading.
+                            if let Some((early, owner)) = &first {
+                                let needs_separate_owner = dispute.requires_original_boundary || owner.has_error();
+                                if !needs_separate_owner || owner.end_byte() <= open || (owner.is_error() && recovered_sql) {
+                                    matches.entry(dispute.literal.start).or_default().literals = Some((early.clone(), boundary));
+                                    index += 1;
+                                    first = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if cursor.goto_first_child() {
+                parents.push(node);
+                continue;
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return matches;
+            }
+            parents.pop();
+        }
+    }
+}
+
+fn parse_query_masks(
+    parser: &mut Parser, source: &str, lines: Option<&[QueryLine]>, language: &str,
+) -> Result<crate::tree::Tree, String> {
+    let parse = |parser: &mut Parser, masked: &str, opaque: &[OpaqueQuery]| {
+        if opaque.is_empty() {
+            return crate::tree::parse(parser, masked, language);
+        }
+        let hidden = opaque_query_source(masked, opaque);
+        match crate::tree::parse(parser, &hidden, language) {
+            Ok(tree) if matches_query_text(&tree, opaque) => Ok(tree),
+            Err(message) if message.starts_with("timeout:") => Err(message),
+            _ => {
+                parser.reset();
+                crate::tree::parse(parser, masked, language)
+            }
+        }
+    };
+    let mut plan = plan_query_masks(source, lines, true);
+    if plan.disputes.is_empty() {
+        return parse(parser, &apply_query_masks(source, &plan.marks), &plan.opaque);
+    }
+
+    let baseline = plan_query_masks(source, lines, false);
+    let original = apply_query_masks(source, &baseline.marks);
+    let earlier = parse(parser, &original, &baseline.opaque)?;
+    let allow_recovered_bindings = earlier.root_node().has_error();
+    let witnesses = earlier_query_boundaries(&earlier, source, &plan.disputes, allow_recovered_bindings);
+    let unresolved: Vec<_> = plan.disputes.iter()
+        .filter(|dispute| !dispute.unproved && !dispute.requires_original_boundary
+            && !witnesses.contains_key(&dispute.literal.start))
+        .cloned().collect();
+    // The grammar can prefer a valid-looking long ordinary string over the
+    // early query token. Neutralize only the early bodies in one trial to
+    // see whether their unchanged surroundings also support a clean split.
+    let projection: Vec<_> = unresolved.iter().filter_map(|dispute| {
+        let body = dispute.literal.start + 1..dispute.early_close;
+        let hash = source.as_bytes()[body.clone()].iter().position(|&byte| byte == b'#')?;
+        Some(OpaqueQuery { body: body.clone(), interpolations: vec![body.start + hash..body.end] })
+    }).collect();
+    let alternate = if projection.is_empty() {
+        HashMap::new()
+    } else {
+        let projected = opaque_query_source(&original, &projection);
+        match crate::tree::parse(parser, &projected, language) {
+            Ok(tree) => earlier_query_boundaries(&tree, source, &unresolved, false),
+            Err(message) if message.starts_with("timeout:") => {
+                parser.reset();
+                return Ok(earlier);
+            }
+            Err(message) => return Err(message),
+        }
+    };
+    let preserve: Vec<_> = plan.disputes.into_iter()
+        .filter(|dispute| dispute.unproved || witnesses.contains_key(&dispute.literal.start) ||
+            alternate.contains_key(&dispute.literal.start))
+        .collect();
+    if !preserve.is_empty() {
+        plan.marks = merge_query_mask_edits(plan.marks, &baseline.marks, &preserve, |edit| edit);
+        plan.opaque = merge_query_mask_edits(plan.opaque, &baseline.opaque, &preserve, |edit| &edit.body);
+    }
+    let masked = apply_query_masks(source, &plan.marks);
+    if masked == original && plan.opaque == baseline.opaque {
+        return Ok(earlier);
+    }
+
+    let trial = match parse(parser, &masked, &plan.opaque) {
+        Ok(trial) => trial,
+        Err(message) if message.starts_with("timeout:") => return Ok(earlier),
+        Err(message) => return Err(message),
+    };
+    if !preserve.is_empty() && !allow_recovered_bindings && trial.root_node().has_error() {
+        return Ok(earlier);
+    }
+    if !witnesses.is_empty() {
+        let confirmed = earlier_query_boundaries(&trial, source, &preserve, allow_recovered_bindings);
+        if witnesses.iter().any(|(start, boundary)| confirmed.get(start).is_none_or(|actual| {
+            if boundary.literals.is_some() {
+                actual.literals != boundary.literals
+            } else {
+                actual.binding != boundary.binding || actual.damaged_expression != boundary.damaged_expression
+            }
+        })) {
+            return Ok(earlier);
+        }
+    }
+    Ok(trial)
+}
+
+fn apply_query_masks<'a>(source: &'a str, marks: &[Range<usize>]) -> Cow<'a, str> {
+    if marks.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    for mark in marks {
+        // A masked callee must remain an identifier of the same width.
+        bytes[mark.start] = if matches!(bytes[mark.start], b'q' | b'Q') { b'_' } else { b' ' };
+    }
+    Cow::Owned(String::from_utf8(bytes).expect("only ASCII delimiters replaced"))
 }
 
 /// Preserve both UTF-8 bytes and UTF-16 units in the parse-only copy.
@@ -526,12 +790,12 @@ struct Fragment {
 
 // Mirror scan_query_text in the grammar. A tentative comment mask can
 // leave an odd hash, causing the parser to consume the following method.
-fn closes_at<T: Copy + Eq + From<u8>>(
+fn query_text_end<T: Copy + Eq + From<u8>>(
     text: &[T],
     mut at: usize,
     end: usize,
     marks: impl Iterator<Item = usize>,
-) -> bool {
+) -> Option<usize> {
     let mut in_hash = false;
     let mut marks = marks.peekable();
     let quote = text[end];
@@ -542,13 +806,38 @@ fn closes_at<T: Copy + Eq + From<u8>>(
             in_hash = !in_hash;
         } else if !in_hash && text[at] == quote {
             if at + 1 >= end || text[at + 1] != quote || marks.peek() == Some(&(at + 1)) {
-                return false;
+                return Some(at);
             }
             at += 1;
         }
         at += 1;
     }
-    !in_hash
+    (!in_hash).then_some(end)
+}
+
+fn skip_cfscript_trivia(mut tail: &str) -> &str {
+    loop {
+        tail = tail.trim_start_matches(cfscript_space);
+        if let Some(comment) = tail.strip_prefix("//") {
+            let Some(end) = comment.find(['\r', '\n', '\u{2028}', '\u{2029}']) else { return "" };
+            tail = &comment[end..];
+        } else if let Some(comment) = tail.strip_prefix("/*") {
+            let Some(end) = comment.find("*/") else { return "" };
+            tail = &comment[end + 2..];
+        } else {
+            return tail;
+        }
+    }
+}
+
+fn ends_first_argument(tail: &str) -> bool {
+    skip_cfscript_trivia(tail).starts_with([',', ')'])
+}
+
+static QUERY_NAME: OnceLock<Regex> = OnceLock::new();
+
+fn cfscript_space(character: char) -> bool {
+    is_js_space(character) || matches!(character, '\u{200b}' | '\u{2060}')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -579,6 +868,13 @@ enum QueryTrailer {
     ClosedCall,
 }
 
+#[derive(Clone, Copy)]
+enum QueryHead {
+    Paren,
+    Argument,
+    CommentedArgument,
+}
+
 fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     text: &[T],
     mut query_comments: Option<&mut Vec<Range<usize>>>,
@@ -588,14 +884,19 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     tag_starts: Option<&[usize]>,
     query_text_quote: Option<T>,
     mut opaque_queries: Option<&mut Vec<OpaqueQuery>>,
+    mut disputes: Option<&mut Vec<QueryDispute>>,
 ) -> Option<Vec<(Range<usize>, bool)>> {
-    static QUERY_START: OnceLock<Regex> = OnceLock::new();
     static QUERY_PRECEDENCE_SYNTAX: OnceLock<Regex> = OnceLock::new();
-    let mut awaiting_sql = false;
+    let mut query_head = None;
+    let mut query_has_callee_trivia = false;
     let mut query_quote = None;
     let mut query_has_leading_comment = false;
     let mut query_offset = 0;
     let mut query_body = 0;
+    // A tentative flat-token end inside a balanced interpolation is code or
+    // comment syntax. Discard that evidence when the interpolation fails.
+    let mut interpolation_quotes = Vec::new();
+    let mut before_interpolation = 0;
     let mut can_hide_interpolations = false;
     let mut opaque_interpolations = Vec::new();
     let mut contains_quoted_interpolation = false;
@@ -605,7 +906,8 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     let mut trailer = None;
     let mut trailer_string = None;
     let mask_mode = script_source.map(|(_, mode)| mode);
-    let check_boundaries = matches!(mask_mode, Some(QueryMask::Direct | QueryMask::Batch));
+    let expanded_callee = matches!(mask_mode, Some(QueryMask::Direct | QueryMask::Batch));
+    let check_boundaries = expanded_callee || matches!(mask_mode, Some(QueryMask::DirectSimple | QueryMask::BatchSimple));
     let mut committed_masks = 0;
     let hash = T::from(b'#');
     let single = T::from(b'\'');
@@ -630,7 +932,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
         // Each string contributes a disjoint range to this scan.
         let mut comments = Vec::new();
         for (range, joined) in scan_interpolation_ranges(
-            &text[start..end], Some(&mut comments), None, false, None, None, None, None,
+            &text[start..end], Some(&mut comments), None, false, None, None, None, None, None,
         ).unwrap_or_default() {
             ranges.push((start + range.start..start + range.end, joined));
         }
@@ -650,7 +952,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     // alternating fragments can stand alone if the outer join fails.
     let mut standalone = true;
     let mut last_operand = 0;
-    let mut after_dot = false;
+    let mut after_qualifier = false;
     let mut broken = false;
     let mut incomplete = false;
     let mut comment_depth = 0;
@@ -720,24 +1022,56 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             }
         }
         let script = script_source.is_some() && query_quote.is_none() && context.is_none();
-        let member = after_dot;
-        if script && comment_depth == 0 && !text[at..].starts_with(&b"<!---".map(T::from))
-            && !(ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star))
-        {
-            let (source, _) = script_source.unwrap();
-            if source.is_char_boundary(at) {
-                if !source[at..].chars().next().is_some_and(is_js_space) {
-                    after_dot = ch == T::from(b'.');
+        let qualified = after_qualifier;
+        if script && comment_depth == 0 {
+            let tag_comment = text[at..].starts_with(&b"<!---".map(T::from));
+            if tag_comment || (ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star)) {
+                match query_head {
+                    Some(QueryHead::Paren) if tag_comment || !expanded_callee => query_head = None,
+                    Some(QueryHead::Paren) => query_has_callee_trivia = true,
+                    Some(QueryHead::Argument) if check_boundaries => query_head = Some(QueryHead::CommentedArgument),
+                    Some(QueryHead::Argument) => query_head = None,
+                    _ => {}
                 }
-                // The existing comment paths skip leading trivia. Only the
-                // first argument token can open the SQL literal.
-                if awaiting_sql && !b" \t\r\n".map(T::from).contains(&ch) {
-                    awaiting_sql = false;
-                    if ch == single || ch == double {
-                        query_quote = Some(ch);
-                        query_has_leading_comment = true;
-                        query_body = cursor;
-                        continue;
+            } else if let Some((source, _)) = script_source {
+                if let Some(character) = source.get(at..).and_then(|rest| rest.chars().next()) {
+                    // The CFScript lexer also treats U+200B and U+2060 as whitespace.
+                    let space = cfscript_space(character);
+                    if !space {
+                        let keyword_start = at.saturating_sub(2);
+                        let constructor = matches!(character, 'w' | 'W')
+                            && source.get(keyword_start..cursor).is_some_and(|word| word.eq_ignore_ascii_case("new"))
+                            && source[..keyword_start].chars().next_back().is_none_or(|previous| {
+                                cfscript_space(previous) || (previous.is_ascii() && !previous.is_ascii_alphanumeric()
+                                    && !matches!(previous, '_' | '$'))
+                            });
+                        after_qualifier = character == '.' || constructor
+                            || (character == ':' && at > 0 && text[at - 1] == T::from(b':'));
+                    }
+                    // Let the normal scanner consume trivia without looking ahead.
+                    // Reprocess the token that interrupts a candidate as ordinary code.
+                    match query_head {
+                        Some(QueryHead::Paren) => {
+                            let simple_space = matches!(character, ' ' | '\t' | '\r' | '\n');
+                            if expanded_callee && space && !simple_space {
+                                query_has_callee_trivia = true;
+                            }
+                            if !(simple_space || (expanded_callee && space)) {
+                                query_head = (ch == T::from(b'(')).then_some(QueryHead::Argument);
+                            }
+                        }
+                        Some(QueryHead::Argument | QueryHead::CommentedArgument) if !b" \t\r\n".map(T::from).contains(&ch) => {
+                            let leading_comment = matches!(query_head, Some(QueryHead::CommentedArgument));
+                            query_head = None;
+                            if ch == single || ch == double {
+                                query_quote = Some(ch);
+                                query_has_leading_comment = leading_comment;
+                                query_body = cursor;
+                                can_hide_interpolations = !query_has_leading_comment && opaque_queries.is_some();
+                                continue;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -753,6 +1087,9 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     || quoted_groups.last().is_some_and(|group| !group.closers.is_empty()))
                 && !(context == Some(ch) && text.get(cursor) == Some(&ch));
             let comment = comment_depth > 0 || context == Some(slash) || context == Some(star);
+            if query_has_callee_trivia && context.is_some() && query_quote == Some(ch) {
+                interpolation_quotes.push(at);
+            }
             if argument || comment {
                 ranges.push((at..cursor, argument && !comment));
             }
@@ -816,25 +1153,16 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     quoted_groups.push(QuotedGroup::default());
                 }
             }
-        } else if script && !member && (ch == T::from(b'q') || ch == T::from(b'Q')) {
+        } else if script && !qualified && (ch == T::from(b'q') || ch == T::from(b'Q')) {
             let (source, _) = script_source.unwrap();
             let prev = at.checked_sub(1).map(|i| source.as_bytes()[i]);
-            if !prev.is_some_and(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')) {
-                let re = QUERY_START.get_or_init(|| {
-                    Regex::new(r#"^(?i-u:queryexecute[ \t\r\n]*\([ \t\r\n]*['"]?)"#).unwrap()
-                });
+            if !prev.is_some_and(|c| c >= 0x7f || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')) {
+                let re = QUERY_NAME.get_or_init(|| Regex::new(r"^(?i-u:queryexecute\b)").unwrap());
                 if let Some(found) = re.find(&source[at..]) {
                     query_offset = at;
                     cursor = at + found.end();
-                    let last = text[cursor - 1];
-                    if last == single || last == double {
-                        query_quote = Some(last);
-                        query_has_leading_comment = false;
-                        query_body = cursor;
-                        can_hide_interpolations = opaque_queries.is_some();
-                    } else {
-                        awaiting_sql = check_boundaries;
-                    }
+                    query_head = Some(QueryHead::Paren);
+                    query_has_callee_trivia = false;
                 }
             }
         } else if context.is_none() && query_quote == Some(ch) {
@@ -842,13 +1170,28 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 cursor += 1;
             } else {
                 let pending = &ranges[committed_masks..];
+                let query_literal = !query_has_callee_trivia || ends_first_argument(&script_source.unwrap().0[cursor..]);
+                let opaque_start = opaque_queries.as_ref().map(|queries| queries.len());
                 // Preserve the argument quotes when the flat query lexer
                 // already reaches the closing quote using only comment masks.
-                let comments_suffice = pending.iter().any(|(_, argument)| *argument)
-                    && closes_at(text, query_body, at, pending.iter().filter_map(|(mark, argument)| {
+                let comments_suffice = query_literal && pending.iter().any(|(_, argument)| *argument)
+                    && query_text_end(text, query_body, at, pending.iter().filter_map(|(mark, argument)| {
                         (!argument).then_some(mark.start)
-                    }));
-                if comments_suffice {
+                    })) == Some(at);
+                if !query_literal {
+                    // An unmatched comment hash can make the flat SQL lexer swallow
+                    // the next query. Shield the callee rather than changing an
+                    // ordinary string that may also parse as concatenated SQL.
+                    let ordinary_call = pending.iter().any(|(_, argument)| !*argument)
+                        && query_text_end(text, query_body, at, std::iter::empty()).is_none()
+                        && query_text_end(text, query_body, at, pending.iter().filter_map(|(mark, argument)| {
+                            (!argument).then_some(mark.start)
+                        })) == Some(at);
+                    ranges.truncate(committed_masks);
+                    if ordinary_call {
+                        ranges.push((query_offset..query_offset + 1, false));
+                    }
+                } else if comments_suffice {
                     let mut keep = committed_masks;
                     for index in committed_masks..ranges.len() {
                         if !ranges[index].1 {
@@ -859,7 +1202,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     ranges.truncate(keep);
                 } else if (!pending.is_empty() || batch_split || check_boundaries)
                     && mask_mode != Some(QueryMask::Comments)
-                    && !closes_at(text, query_body, at, pending.iter().map(|(mark, _)| mark.start))
+                    && query_text_end(text, query_body, at, pending.iter().map(|(mark, _)| mark.start)) != Some(at)
                 {
                     // Leave the query open so the caller can discard tentative masks
                     // after speculative interpolation recovery has settled.
@@ -871,13 +1214,13 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     if mask_mode == Some(QueryMask::DirectLegacy) {
                         let literal = &script_source.unwrap().0[query_offset..cursor];
                         for (mark, _) in scan_interpolation_ranges(
-                            &text[query_offset..cursor], None, Some((literal, QueryMask::Comments)), false, None, None, None, None,
+                            &text[query_offset..cursor], None, Some((literal, QueryMask::Comments)), false, None, None, None, None, None,
                         ).unwrap_or_default() {
                             ranges.push((mark.start + query_offset..mark.end + query_offset, false));
                         }
                     }
                 }
-                if can_hide_interpolations && !opaque_interpolations.is_empty() {
+                if query_literal && can_hide_interpolations && !opaque_interpolations.is_empty() {
                     // Avoid a string which is only part of a dynamic first argument.
                     let next = text[cursor..].iter().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
                     if next.is_some_and(|ch| b",)".map(T::from).contains(&ch)) {
@@ -896,11 +1239,32 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                         }
                     }
                 }
+                if let Some(disputes) = &mut disputes {
+                    if query_has_callee_trivia && query_literal &&
+                        (ranges.len() > committed_masks || opaque_queries.as_ref().map(|queries| queries.len()) != opaque_start)
+                    {
+                        if let Some(early_close) = query_text_end(text, query_body, at, std::iter::empty())
+                            .filter(|&end| end < at)
+                        {
+                            let source = script_source.unwrap().0;
+                            // A CFScript expression can continue after the earlier literal.
+                            // Require the original tree to own both sides of such a split.
+                            let requires_original_boundary = !ends_first_argument(&source[early_close + 1..=at]);
+                            disputes.push(QueryDispute {
+                                literal: query_body - 1..cursor,
+                                early_close,
+                                requires_original_boundary,
+                                unproved: !requires_original_boundary && !interpolation_quotes.contains(&early_close),
+                            });
+                        }
+                    }
+                }
                 can_hide_interpolations = false;
                 opaque_interpolations.clear();
                 committed_masks = ranges.len();
                 batch_split = false;
                 query_quote = None;
+                interpolation_quotes.clear();
                 query_has_leading_comment = false;
             }
         } else if context.is_none() && split_operand && (ch == single || ch == double) && recovery_quote == Some(ch) {
@@ -957,12 +1321,17 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 }
                 contexts.pop();
                 let balanced = groups.last().map(|&(_, start)| start) != Some(open);
-                if !broken && balanced && standalone && groups.is_empty() && !invalid_quote {
+                let balanced_interpolation = !broken && balanced && standalone && groups.is_empty() && !invalid_quote;
+                if balanced_interpolation {
                     retry.quoted.remove(&root);
+                }
+                let complete_interpolation = balanced_interpolation && !incomplete;
+                if query_has_callee_trivia && !complete_interpolation {
+                    interpolation_quotes.truncate(before_interpolation);
                 }
                 if can_hide_interpolations {
                     // A joined or repaired expression can include intervening SQL.
-                    if !balanced || !standalone || !groups.is_empty() || broken || invalid_quote || incomplete {
+                    if !complete_interpolation {
                         can_hide_interpolations = false;
                     } else if contains_quoted_interpolation {
                         opaque_interpolations.push(root..cursor);
@@ -1015,6 +1384,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 cursor += 1;
             } else {
                 root = at;
+                before_interpolation = interpolation_quotes.len();
                 invalid_quote = false;
                 contains_quoted_interpolation = false;
                 open = Fragment { start: cursor, pending: ranges.len(), operand: false };
@@ -1108,9 +1478,17 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
         if let Some(queries) = opaque_queries {
             queries.clear();
         }
-        return scan_interpolation_ranges(text, query_comments, script_source, split_first, Some(&retry), tag_starts, query_text_quote, None);
+        if let Some(boundaries) = &mut disputes {
+            boundaries.clear();
+        }
+        return scan_interpolation_ranges(
+            text, query_comments, script_source, split_first, Some(&retry), tag_starts, query_text_quote, None, disputes,
+        );
     }
     if check_boundaries && query_quote.is_some() {
+        if let Some(queries) = opaque_queries {
+            queries.clear();
+        }
         return None;
     }
     // Commit masks only after seeing the end of the query string.
@@ -1190,26 +1568,10 @@ fn extract_impl(file_path: &str, source: &str, language: &str, mut query_lines: 
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let mut opaque_queries = Vec::new();
-    let parsed = if !query {
-        mask_query_comment_hashes(source, query_lines.as_deref(), &mut opaque_queries)
+    let tree = if query {
+        crate::tree::parse(&mut parser, source, language)?
     } else {
-        Cow::Borrowed(source)
-    };
-    let tree = if opaque_queries.is_empty() {
-        crate::tree::parse(&mut parser, &parsed, language)?
-    } else {
-        let opaque = opaque_query_source(&parsed, &opaque_queries);
-        match crate::tree::parse(&mut parser, &opaque, language) {
-            Ok(tree) if matches_query_text(&tree, &opaque_queries) => tree,
-            Err(message) if message.starts_with("timeout:") => return Err(message),
-            _ => {
-                // A cancelled parse can leave its stack behind. Both
-                // attempts are under the extraction's existing deadline.
-                parser.reset();
-                crate::tree::parse(&mut parser, &parsed, language)?
-            }
-        }
+        parse_query_masks(&mut parser, source, query_lines.as_deref(), language)?
     };
     if let Some(lines) = query_lines.as_deref_mut().filter(|_| tree.root_node().has_error()) {
         // Recovery can put the next wrapper inside an ERROR or read
@@ -2323,7 +2685,7 @@ impl<'t> Walker<'t> {
         let text = &self.src[input];
         let mut comments = Vec::new();
         let ranges = scan_interpolation_ranges(
-            text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None, None, query_text_quote, None,
+            text.as_bytes(), Some(&mut comments), None, retry_site.is_some(), None, None, query_text_quote, None, None,
         ).unwrap_or_default();
         let mut comments = comments.into_iter().peekable();
         for (range, joined) in ranges {
