@@ -292,6 +292,7 @@ CodeGraph's parsing engine is a **native Rust kernel**: 20 languages — TypeScr
 | **Framework-aware Routes** | Recognizes web-framework routing files and links URL patterns to their handlers across more than 20 web frameworks and routers |
 | **Mixed iOS / React Native / Expo** | Closes cross-language flows that static parsing misses: Swift ↔ ObjC bridging, React Native legacy bridge + TurboModules + Fabric view components, native → JS event emitters, Expo Modules |
 | **Tauri** | Follows a desktop app across its web frontend and Rust core: `invoke('save_file')`, tauri-specta's typed `commands.saveFile()`, your own wrappers around `invoke`, and events in both directions |
+| **Vert.x** | Follows the event bus by address: `eventBus.publish("orders.created")` reaches its `consumer(…)`, through your own wrappers and address helpers, and the browser's `registerHandler` behind the SockJS bridge |
 | **100% Local** | No data leaves your machine. No API keys. No external services. SQLite database only |
 
 <details>

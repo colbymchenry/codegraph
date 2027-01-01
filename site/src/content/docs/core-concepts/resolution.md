@@ -28,6 +28,7 @@ Static parsing misses computed and indirect calls, so flows can break at dynamic
 - Interface → implementation dispatch
 - MediatR `Send` / `Publish` → the handler for what is sent (C#)
 - Tauri `invoke` → the Rust `#[tauri::command]` that answers it, and Tauri events in both directions
+- Vert.x event bus `publish` / `send` / `request` → the `consumer` of the same address, and a browser's `registerHandler` behind the SockJS bridge
 - A Next.js route → the `proxy.ts` or `middleware.ts` that runs before it
 
 Every synthesized edge is marked `provenance: 'heuristic'` with the site that wired it, and is shown inline wherever a path crosses it.

@@ -112,6 +112,8 @@ describe('describeSynthesizedHop', () => {
     // The detail only the call paths print.
     [{ synthesizedBy: 'queue-job', event: 'send-email', queue: 'emails' }, 'queue job `send-email`', ' on `emails`'],
     [{ synthesizedBy: 'event-bus', channel: 'socket', event: 'chat', tier: 'client→server' }, 'socket message `chat`', ' → server'],
+    [{ synthesizedBy: 'vertx-event-bus', event: 'order.*.changed', tier: 'server→client' }, 'Vert.x event bus `order.*.changed`', ' → browser'],
+    [{ synthesizedBy: 'vertx-event-bus', event: 'orders.created' }, 'Vert.x event bus `orders.created`', ''],
     [{ synthesizedBy: 'http-client', method: 'POST', href: '/api/users' }, 'HTTP POST /api/users', " — the client's call onto its own route"],
   ])('%o reads "%s"', (metadata, summary, detail) => {
     expect(describeSynthesizedHop(edge(metadata))).toEqual({ summary, detail, registeredAt: at });
