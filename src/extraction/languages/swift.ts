@@ -84,6 +84,51 @@ export function joinSwiftCompositionContinuations(source: string): string {
   return changed ? lines.join('\n') : source;
 }
 
+/**
+ * Long runs of block-comment tokens between statements can corrupt the wasm
+ * parser's memory and spoil later parses too. Join only adjacent, whole-line
+ * plain comments, keeping their text and every line and column. Leave possible
+ * multiline strings and extended regexes alone, along with documentation and
+ * comments containing nested delimiters.
+ */
+export function joinSwiftCommentRuns(source: string): string {
+  if (!source.includes('/*') || source.includes('"""') || source.includes('#/') || source.includes('\0')) {
+    return source;
+  }
+
+  const commentOrDelimiter = /(?:^|\n)[ \t]*\/\*(?![!*])[^*/\r\n]*\*\/[ \t]*\r?(?=\n|$)|\/\*|\*\//g;
+  const call = /^[ \t]*[A-Za-z_]\w*\(\)[ \t]*\r?$/;
+  const parts: string[] = [];
+  let start = 0, end = 0, count = 0, copied = 0;
+  function finishRun() {
+    // A few thousand tokens can already fail. Keep ordinary comment runs as written.
+    if (count < 512) return;
+    // Import signatures and continued member calls can contain the comment
+    // text itself. Require a simple call on either side, or a file boundary.
+    if (start > 0 && !call.test(source.slice(source.lastIndexOf('\n', start - 1) + 1, start))) return;
+    if (end + 1 < source.length) {
+      const next = source.indexOf('\n', end + 1);
+      if (!call.test(source.slice(end + 1, next < 0 ? source.length : next))) return;
+    }
+    const joined = source.slice(start, end).replace(/\*\/([ \t]*\r?\n[ \t]*)\/\*/g, '  $1  ');
+    parts.push(source.slice(copied, start), joined);
+    copied = end;
+  }
+  for (const match of source.matchAll(commentOrDelimiter)) {
+    // A delimiter outside a simple whole-line comment may enclose this run.
+    if (match[0] === '/*' || match[0] === '*/') return source;
+    if (match.index !== end) {
+      finishRun();
+      start = match.index;
+      count = 0;
+    }
+    count++;
+    end = match.index + match[0].length;
+  }
+  finishRun();
+  return copied === 0 ? source : parts.join('') + source.slice(copied);
+}
+
 export const swiftExtractor: LanguageExtractor = {
   preParse: joinSwiftCompositionContinuations,
   functionTypes: ['function_declaration'],
