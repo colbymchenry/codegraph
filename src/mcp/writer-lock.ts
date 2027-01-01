@@ -246,9 +246,21 @@ function matchesRebuildIndex(current: RebuildIndexIdentity | undefined, expected
 }
 
 function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: StaleWriterRetry): SlotAcquireResult {
-  const withSlotGuard = <T>(operation: () => T): T => writerSlot
-    ? withWriterGuard(pidPath, operation)
-    : new FileLock(`${pidPath}.break`).withLock(operation);
+  const withSlotGuard = <T>(operation: () => T): T => {
+    if (writerSlot) return withWriterGuard(pidPath, operation);
+    const guardPath = `${pidPath}.break`;
+    if (mode !== 'rebuild') return new FileLock(guardPath).withLock(operation);
+
+    // A stranded guard blocks the next rebuild attempt. Retry cleanup only
+    // for this acquisition, even if another guard has the same PID.
+    const guard = new FileLock(guardPath, randomUUID());
+    guard.acquire();
+    try {
+      return operation();
+    } finally {
+      guard.releaseTaggedGuard();
+    }
+  };
   const taken = (): WriterAcquireResult => ({ kind: 'taken', existing: readLockAt(pidPath), pidPath });
   const attempt = (rebuildIndex?: RebuildIndexIdentity, createRetry = 0): WriterAcquireResult => {
     const info = withOwnBirth({ pid: process.pid, mode, startedAt: Date.now(), ready: false });
