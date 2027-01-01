@@ -109,6 +109,7 @@ describe('describeSynthesizedHop', () => {
       'func field `Discovery.refreshf` (set from `Options.RefreshF`)',
       '',
     ],
+    [{ synthesizedBy: 'lua-func-field', field: 'w.on_click' }, 'Lua callback field `w.on_click`', ''],
     // The detail only the call paths print.
     [{ synthesizedBy: 'queue-job', event: 'send-email', queue: 'emails' }, 'queue job `send-email`', ' on `emails`'],
     [{ synthesizedBy: 'event-bus', channel: 'socket', event: 'chat', tier: 'client→server' }, 'socket message `chat`', ' → server'],
