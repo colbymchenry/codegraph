@@ -1102,11 +1102,14 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             comment_hash = at;
         }
         if query_quote.is_some() && (ch == hash || ch == single || ch == double) {
-            // An unmatched #bad(# can leave SQL in a speculative operand.
-            // Shield only argument quotes inside that operand's own group.
+            // A speculative #bad(# operand must open its own group first. After
+            // #inner()# in #host(#outer(#inner()#, "x")#)#, the continuation still belongs
+            // to the enclosing operand when it isn't a standalone fragment.
+            let in_operand = groups.last().is_some_and(|&(_, start)| {
+                if open.operand { start == open } else { !standalone }
+            });
             let argument = mask_mode != Some(QueryMask::Comments) && query_quote == Some(ch)
-                && ((open.operand && groups.last().is_some_and(|&(_, start)| start == open))
-                    || quoted_groups.last().is_some_and(|group| !group.closers.is_empty()))
+                && (in_operand || quoted_groups.last().is_some_and(|group| !group.closers.is_empty()))
                 && !(context == Some(ch) && text.get(cursor) == Some(&ch));
             let comment = comment_depth > 0 || context == Some(slash) || context == Some(star);
             if query_has_callee_trivia && context.is_some() && query_quote == Some(ch) {
