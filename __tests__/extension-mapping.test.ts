@@ -14,7 +14,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { CodeGraph } from '../src';
-import { detectLanguage, isSourceFile } from '../src/extraction/grammars';
+import { detectLanguage, detectShebangLanguage, isSourceFile } from '../src/extraction/grammars';
 import { loadExtensionOverrides, clearProjectConfigCache } from '../src/project-config';
 
 describe('custom extension → language mapping (#906)', () => {
@@ -37,6 +37,68 @@ describe('custom extension → language mapping (#906)', () => {
       expect(detectLanguage('x.py')).toBe('python');
       expect(isSourceFile('x.ts')).toBe(true);
       expect(isSourceFile('x.unknownext')).toBe(false);
+    });
+  });
+
+  describe('extensionless scripts detected by shebang (#3819)', () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-shebang-'));
+      clearProjectConfigCache();
+    });
+    afterEach(() => {
+      clearProjectConfigCache();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const write = (rel: string, body: string) => {
+      const p = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, body);
+    };
+
+    it('maps supported interpreters and ignores shells/unknown ones', () => {
+      expect(detectShebangLanguage('#!/usr/bin/env python3\nprint(1)')).toBe('python');
+      expect(detectShebangLanguage('#!/usr/bin/python3.12\nprint(1)')).toBe('python');
+      expect(detectShebangLanguage('#!/usr/bin/env -S python3 -u\n')).toBe('python');
+      expect(detectShebangLanguage('#!/usr/bin/env NODE_ENV=test node\n')).toBe('javascript');
+      expect(detectShebangLanguage('#!/usr/bin/env TS_NODE_PROJECT=tsconfig.json ts-node\n')).toBe('typescript');
+      expect(detectShebangLanguage('#!/usr/bin/env ruby\n')).toBe('ruby');
+      expect(detectShebangLanguage('#!/bin/bash\necho hi\n')).toBe('unknown');
+      expect(detectShebangLanguage('const x = 1\n')).toBe('unknown');
+    });
+
+    it('detects an extensionless script from source or from rootDir', () => {
+      write('bin/land', '#!/usr/bin/env python3\ndef land():\n    pass\n');
+      expect(detectLanguage('bin/land', '#!/usr/bin/env python3\ndef land():\n    pass\n')).toBe('python');
+      expect(detectLanguage('bin/land', undefined, undefined, dir)).toBe('python');
+      expect(isSourceFile('bin/land', undefined, dir)).toBe(true);
+      expect(isSourceFile('bin/land')).toBe(false);
+    });
+
+    it('does not let a shebang override a real unknown extension or a non-script', () => {
+      write('bin/tool.txt', '#!/usr/bin/env python3\nprint(1)\n');
+      write('bin/data', 'just data\n');
+      expect(detectLanguage('bin/tool.txt', '#!/usr/bin/env python3\n')).toBe('unknown');
+      expect(isSourceFile('bin/tool.txt', undefined, dir)).toBe(false);
+      expect(isSourceFile('bin/data', undefined, dir)).toBe(false);
+    });
+
+    it('indexes an extensionless shebang script end-to-end', async () => {
+      write('bin/land', '#!/usr/bin/env python3\ndef land_command():\n    return 1\n');
+      const cg = await CodeGraph.init(dir, { silent: true });
+      await cg.indexAll();
+      const db = (cg as any).db.db;
+      const nodes = db
+        .prepare('SELECT name, language FROM nodes WHERE file_path = ?')
+        .all('bin/land');
+      const files = db
+        .prepare('SELECT path, language FROM files WHERE path = ?')
+        .all('bin/land');
+      cg.close?.();
+
+      expect(files.length).toBe(1);
+      expect(files[0].language).toBe('python');
+      expect(nodes.some((n: any) => n.name === 'land_command' && n.language === 'python')).toBe(true);
     });
   });
 
