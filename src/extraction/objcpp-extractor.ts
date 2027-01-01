@@ -110,14 +110,6 @@ export function extractObjcpp(filePath: string, source: string, run: Run): Extra
     checked = checkCppPass(cpp, parts, offsetOf);
     if (checked === null || checked.misread.size > 0) return null;
   }
-  // An item the C++ pass found nothing in is one it has no symbol for, as a
-  // file-scope constant: it stays with the Objective-C grammar, which may.
-  const kept = parts.items.filter((item, k) => item.bare || checked!.found[k]! > 0);
-  const keptStarts = kept.map((item) => item.start);
-  const inKept = (offset: number): boolean => {
-    const k = lastStartingBefore(keptStarts, offset);
-    return k >= 0 && offset < kept[k]!.end;
-  };
 
   const cppNodes: Node[] = [];
   // The C++ functions and methods by their extent, to find the one a message send is written in.
@@ -129,8 +121,17 @@ export function extractObjcpp(filePath: string, source: string, run: Run): Extra
       owners.add(offsetOf(node.startLine, node.startColumn) - 1, offsetOf(node.endLine, node.endColumn), node.id);
     }
   }
-  // Nothing C++ to keep (a `using` declaration, a forward declaration): the file is read as before.
-  if (cppNodes.length === 0) return null;
+  // Without C++ symbols the Objective-C fallback still needs its namespace
+  // braces and other bare declarations. Blank only the reference prototypes
+  // it would mistake for calls. Otherwise keep bare items with the C++ symbols.
+  const kept = parts.items.filter((item, k) =>
+    item.referencePrototype || (item.bare && cppNodes.length > 0) || checked!.found[k]! > 0);
+  if (kept.length === 0) return null;
+  const keptStarts = kept.map((item) => item.start);
+  const inKept = (offset: number): boolean => {
+    const k = lastStartingBefore(keptStarts, offset);
+    return k >= 0 && offset < kept[k]!.end;
+  };
 
   const objc = run(withoutObjcppItems(source, kept), 'objc');
   const fileId = `file:${filePath}`;
@@ -159,12 +160,18 @@ export function extractObjcpp(filePath: string, source: string, run: Run): Extra
 
   for (const node of cppNodes) objc.nodes.push(node);
   for (const edge of cpp.edges) objc.edges.push(edge);
+  // A kept prototype can leave both passes without symbols. Report either pass's warning once.
+  let errors = objc.errors;
+  if (cppNodes.length > 0) {
+    errors = errors.filter((error) => error.code !== 'parse_error' || error.severity === 'error');
+  } else if (errors.length === 0 && cpp.errors.length > 0 && objc.nodes.every((node) => node.kind === 'file')) {
+    errors = cpp.errors;
+  }
   return {
     nodes: objc.nodes,
     edges: objc.edges,
     unresolvedReferences: references,
-    // "No symbols" is said of the Objective-C pass alone, and the C++ pass found some.
-    errors: objc.errors.filter((error) => error.code !== 'parse_error' || error.severity === 'error'),
+    errors,
     durationMs: Date.now() - startTime,
   };
 }

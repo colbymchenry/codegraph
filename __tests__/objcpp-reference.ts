@@ -6,12 +6,8 @@
  * `src/extraction/languages/objcpp.ts` and `src/extraction/objcpp-extractor.ts`
  * are read as they are, transpiled, and run as second instances of the
  * modules with one line appended to each that exports their module-local
- * functions (`placeholder`, `directiveEnd`, `directiveName`, `groupEnd`,
- * `OPERATOR_NAME`; `checkCppPass`, `lineStartsOf`, `lastStartingBefore`): the
- * reference's own text, unchanged. Their imports are the real modules. The
- * split's first test is written inline in `splitObjcpp`: it is read out of
- * the module's text and compiled alone (`FIRST_TEST`), and a test holds it to
- * the split's own answer.
+ * functions, including the first test used by `splitObjcpp`. Their imports
+ * are the real modules.
  */
 
 import * as fs from 'fs';
@@ -29,6 +25,7 @@ export interface ObjcppItem {
   end: number;
   bodyEnd: number;
   bare: boolean;
+  referencePrototype: boolean;
 }
 export interface ObjcppParts {
   cpp: string;
@@ -38,6 +35,7 @@ export interface ObjcppParts {
 }
 
 export interface ObjcppReference {
+  splitHint: (source: string) => 'general' | 'references' | 'none';
   splitObjcpp: (source: string, exclude?: ReadonlySet<number>) => ObjcppParts | null;
   withoutObjcppItems: (source: string, items: readonly ObjcppItem[]) => string;
   placeholder: (text: string) => string;
@@ -53,8 +51,6 @@ export interface ObjcppReference {
   ) => { misread: Set<number>; found: Uint32Array } | null;
   lineStartsOf: (source: string) => number[];
   lastStartingBefore: (starts: ArrayLike<number>, offset: number) => number;
-  /** `splitObjcpp`'s first test, read out of the module's text. */
-  FIRST_TEST: RegExp;
 }
 
 function load(file: string, append: string, modules: Record<string, unknown>): Record<string, unknown> {
@@ -74,25 +70,19 @@ let loaded: ObjcppReference | null = null;
 /** The reference's Objective-C++ functions (one instance per test process). */
 export function objcppReference(): ObjcppReference {
   if (loaded) return loaded;
-  const split = load(SPLIT, 'export const __internals = { placeholder, directiveEnd, directiveName, groupEnd, OPERATOR_NAME };', {
+  const split = load(SPLIT, 'export const __internals = { splitHint, placeholder, directiveEnd, directiveName, groupEnd, OPERATOR_NAME };', {
     './cpp-brace-scopes': braceScopes,
   });
   const reader = load(READER, 'export const __internals = { checkCppPass, lineStartsOf, lastStartingBefore };', {
     './languages/cpp-brace-scopes': braceScopes,
     './languages/objcpp': split,
   });
-  const source = fs.readFileSync(SPLIT, 'utf8');
-  const m = /if \(!(\/.*\/)\.test\(source\)\) \{/.exec(source);
-  if (!m) throw new Error("objcpp-reference: splitObjcpp's first test was not found in objcpp.ts");
-  const literal = m[1]!;
-  const FIRST_TEST = new RegExp(literal.slice(1, literal.lastIndexOf('/')), literal.slice(literal.lastIndexOf('/') + 1));
   loaded = {
     splitObjcpp: split.splitObjcpp as ObjcppReference['splitObjcpp'],
     withoutObjcppItems: split.withoutObjcppItems as ObjcppReference['withoutObjcppItems'],
-    ...(split.__internals as Pick<ObjcppReference, 'placeholder' | 'directiveEnd' | 'directiveName' | 'groupEnd' | 'OPERATOR_NAME'>),
+    ...(split.__internals as Pick<ObjcppReference, 'splitHint' | 'placeholder' | 'directiveEnd' | 'directiveName' | 'groupEnd' | 'OPERATOR_NAME'>),
     extractObjcpp: reader.extractObjcpp as ObjcppReference['extractObjcpp'],
     ...(reader.__internals as Pick<ObjcppReference, 'checkCppPass' | 'lineStartsOf' | 'lastStartingBefore'>),
-    FIRST_TEST,
   };
   return loaded;
 }
