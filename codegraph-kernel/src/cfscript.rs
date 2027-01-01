@@ -904,6 +904,9 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     let mut contains_quoted_interpolation = false;
     let mut batch_split = false;
     let mut split_operand = false;
+    let mut after_split = false;
+    let mut stranded_operand = false;
+    let mut plain_argument = false;
     let mut recovery_quote = query_text_quote;
     let mut trailer = None;
     let mut trailer_string = None;
@@ -1154,6 +1157,21 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             if ch == star && text.get(cursor) == Some(&slash) {
                 contexts.pop();
                 cursor += 1;
+                // In #bad(#fn() /* # */ , the comma cannot belong to the operand.
+                // Keep the consumed comment hash out of SQL and resume at the next
+                // interpolation. A leading comment uses the existing literal recovery.
+                if query_text_quote.is_some() && plain_argument && contexts.len() == 3 && comment_hash >= comment_start &&
+                    quoted_groups.last().is_some_and(|group| {
+                        group.head == Some(OperandHead::Call) && group.closers.len() == group.operand_depth
+                            && group.closers.last() == Some(&b'#')
+                    })
+                {
+                    let next = text[cursor..].iter().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                    if next == Some(T::from(b',')) {
+                        quoted_groups.pop();
+                        contexts.pop();
+                    }
+                }
             }
         } else if context == Some(single) || context == Some(double) {
             if Some(ch) == context {
@@ -1292,10 +1310,19 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 interpolation_quotes.clear();
                 query_has_leading_comment = false;
             }
-        } else if context.is_none() && split_operand && (ch == single || ch == double) && recovery_quote == Some(ch) {
+        } else if context.is_none() && (split_operand || stranded_operand) && (ch == single || ch == double) && recovery_quote == Some(ch) {
             if text.get(cursor) == Some(&ch) {
                 cursor += 1;
             } else {
+                // A stranded operand may precede a separate statement. Only enter
+                // the trailer when the quote closes an enclosing interpolation.
+                if stranded_operand && !split_operand {
+                    stranded_operand = false;
+                    let next = text[cursor..].iter().copied().find(|ch| !b") \t\r\n".map(T::from).contains(ch));
+                    if next != Some(hash) {
+                        continue;
+                    }
+                }
                 // A broken interpolation can make the flat query token overrun its
                 // closing quote. Read the enclosing CFScript until its closing hash.
                 recovery_quote = None;
@@ -1372,6 +1399,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 // On a failed join, retry with the first unmatched
                 // expression ending here and the following SQL opaque.
                 if !balanced && ((split_first && open.start == 1) || split_at.is_some_and(|set| set.unjoined.contains(&open.start))) {
+                    after_split = query_text_quote.is_some() && split_at.is_some();
                     groups.clear();
                     continue;
                 }
@@ -1408,8 +1436,22 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     contexts.push(hash);
                 }
             } else if text.get(cursor) == Some(&hash) {
+                after_split = false;
                 cursor += 1;
             } else {
+                // On replay of an unmatched #bad(#fn()#, SQL(), #live()#, the
+                // operand's closing hash must not start an expression with a comma.
+                if after_split {
+                    after_split = false;
+                    if text[at - 1] == T::from(b')') && text.get(cursor) == Some(&T::from(b',')) {
+                        let next = text[cursor + 1..].iter().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                        if next.is_some_and(|ch| u8::try_from(Into::<u32>::into(ch))
+                            .is_ok_and(|c| c.is_ascii_alphabetic() || c == b'_')) {
+                            stranded_operand = true;
+                            continue;
+                        }
+                    }
+                }
                 root = at;
                 before_interpolation = interpolation_quotes.len();
                 invalid_quote = false;
@@ -1428,9 +1470,14 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     trailer_string = Some((cursor, comments.len()));
                 }
             }
+            if query_text_quote.is_some() && contexts.len() == 1 {
+                let before = text[..at].iter().rev().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                plain_argument = before == Some(T::from(b'('));
+            }
             incomplete = false;
             contexts.push(ch);
         } else if (script || context == Some(hash)) && ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star) {
+            comment_start = at;
             contexts.push(text[cursor]);
             cursor += 1;
         } else if (query_comments.is_some() || query_quote.is_some()) && contexts.len() > 1 && context == Some(hash) {
