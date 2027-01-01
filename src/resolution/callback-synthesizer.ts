@@ -56,6 +56,7 @@ import { isTestPath } from '../search/query-utils';
 import { withoutLongRuns } from '../file-limits';
 import { nodesNamed } from './nodes-around';
 import { rulesOf } from '../rattle/rules';
+import { rattleForeignEdges } from './rattle-foreign';
 
 const REGISTRAR_NAME = /^(on[A-Z]\w*|subscribe|addListener|addEventListener|register|watch|listen|addCallback)$/;
 const DISPATCHER_NAME = /(emit|trigger|notify|dispatch|fire|publish|flush)/i;
@@ -5445,6 +5446,8 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'angularTemplateEdges', gate: (has) => has('typescript'), run: (_q, c, y) => angularTemplateEdges(c, y) },
   { name: 'svelteKitPageEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitPageComponentEdges(c, y) },
   { name: 'svelteKitLinkEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLinkEdges(c, y) },
+  // A call through an `extern` declaration onto the function of the other language, Rust's or Rattle's.
+  { name: 'rattleForeign', gate: (has) => has('rattle'), run: (q, c, y) => rattleForeignEdges(q, c, y) },
   { name: 'nixOptionEdges', gate: (has) => has('nix'), run: (q, _c, y) => nixOptionPathEdges(q, y) },
 ];
 

@@ -159,6 +159,106 @@ describe('Rattle resolves by the rules of Rust', () => {
   });
 });
 
+describe('functions shared with Rust', () => {
+  const HOST = {
+    'Cargo.toml': '[workspace]\nmembers = ["host", "tools"]\n',
+    'host/Cargo.toml': '[package]\nname = "host"\n',
+    'host/src/main.rs': `mod ffi {
+    unsafe extern "C" {
+        /// The length of a frame.
+        pub fn frame_len(data: u64) -> u64;
+        #[link_name = "frame_byte_v2"]
+        pub fn frame_byte(at: u64) -> u8;
+        pub fn strlen(text: u64) -> u64;
+    }
+}
+fn read() -> u64 { unsafe { ffi::frame_byte(0); ffi::strlen(0); ffi::frame_len(1) } }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn clock() -> u64 { 0 }
+`,
+    'tools/Cargo.toml': '[package]\nname = "tools"\n',
+    'tools/src/lib.rs': 'pub mod math;\n',
+    'tools/src/math.rs': 'pub fn round(n: u64) -> u64 { n }\npub struct Money;\nimpl Money { pub fn zero() -> Money { Money } }\npub fn zero() {}\n',
+    'rules/src/lib.rt': `#![dialect(Rust)]
+unsafe extern "C" { safe fn clock() -> u64; }
+
+#[rust_path = "tools::math"]
+unsafe extern "Rust" {
+    fn round(n: u64) -> u64;
+    #[rust_name = "Money::zero"]
+    fn no_money() -> u64;
+}
+#[rust_path = "std::time"]
+extern "Rust" { fn zero(); }
+
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn frame_len(data: u64) -> u64
+    ensures { result ≡ 0 }
+{ round(clock()); no_money(); zero(); 0 }
+
+#[unsafe(export_name = "frame_byte_v2")]
+pub unsafe extern "C" fn byte_at(at: u64) -> u8 { 0 }
+
+// #[unsafe(no_mangle)] pub extern "C" fn strlen(text: u64) -> u64 { 0 }
+pub fn strlen(text: u64) -> u64 { 0 }
+`,
+  };
+
+  it('links a call to the definition on the other side, both ways', async () => {
+    const calls = links(await index(HOST), 'calls').filter((l) => !/ -> host.*(?:frame_|strlen)| -> rules.*(?:clock|round|no_money|zero)$/.test(l));
+    expect(calls).toEqual([
+      'host/src/main.rs:read -> rules/src/lib.rt:byte_at',
+      'host/src/main.rs:read -> rules/src/lib.rt:frame_len',
+      'rules/src/lib.rt:frame_len -> host/src/main.rs:clock',
+      'rules/src/lib.rt:frame_len -> tools/src/math.rs:Money::zero',
+      'rules/src/lib.rt:frame_len -> tools/src/math.rs:round',
+    ]);
+  });
+
+  it('takes the definition nearest the declaration, and none of two as near', async () => {
+    const declare = 'extern "C" { fn parse(); }\nfn main() { unsafe { parse() } }\n';
+    const define = '#[no_mangle]\npub extern "C" fn parse() {}\n';
+    const cg = await index({
+      'one/main.rs': declare, 'one/rules/src/lib.rt': define,
+      'two/main.rs': declare, 'two/rules/src/lib.rt': define,
+      'far/main.rs': declare,
+    });
+    const calls = links(cg, 'calls').filter((l) => l.includes('.rt:'));
+    expect(calls).toEqual(['one/main.rs:main -> one/rules/src/lib.rt:parse', 'two/main.rs:main -> two/rules/src/lib.rt:parse']);
+    const main = cg.getNodesInFile('one/main.rs').find((n) => n.name === 'main')!;
+    const edge = cg.getOutgoingEdges(main.id).find((e) => e.metadata?.synthesizedBy === 'foreign-function')!;
+    expect(edge.metadata).toMatchObject({ symbol: 'parse', confidence: 0.7 });
+  });
+
+  it('takes no definition of another convention or library, nor a test\'s for code that is none', async () => {
+    const cg = await index({
+      'src/main.rs': `extern "Rattle" { fn scale(); }
+extern "system" { fn last_error(); fn tick(); }
+#[link(name = "zlib")]
+extern "C" { fn inflate(); }
+#[link(name = "packer")]
+extern "C" { fn pack(); }
+fn main() { unsafe { scale(); last_error(); tick(); inflate(); pack() } }
+`,
+      'packer/src/lib.rt': ['scale', 'tick', 'inflate', 'pack'].map((name) => `#[no_mangle]\npub extern "C" fn ${name}() {}\n`).join(''),
+      'tests/fake/src/lib.rt': '#[no_mangle]\npub extern "C" fn last_error() {}\n',
+    });
+    expect(links(cg, 'calls').filter((l) => l.includes('.rt:'))).toEqual([
+      'src/main.rs:main -> packer/src/lib.rt:pack', 'src/main.rs:main -> packer/src/lib.rt:tick',
+    ]);
+  });
+
+  it('keeps the links when one side changes', async () => {
+    const cg = await index(HOST);
+    const before = links(cg, 'calls');
+    write(roots[0]!, { 'rules/src/lib.rt': `// moved\n${HOST['rules/src/lib.rt']}` });
+    await cg.sync();
+    expect(links(cg, 'calls')).toEqual(before);
+  });
+});
+
 describe('the text of contracts', () => {
   it('reads the words of AnTT', () => {
     const text = 'get_elem? «data» a-b b\'x\' "s\\"}" {- a {- } -} b -} { x.y } -- }';

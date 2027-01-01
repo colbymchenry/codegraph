@@ -16,6 +16,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - CodeGraph now indexes Rattle (`.rt`) files, so its functions, structs, enums, traits, constants, and imports show up in search and call graphs like any other language.
 - Calls, types and imports in Rattle projects now link by the same rules as Rust's, across the crates named in `Rattle.json` or `BUILD.bazel`.
+- Calls between Rust and Rattle through `extern` functions now link to the function itself, in both directions.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.
