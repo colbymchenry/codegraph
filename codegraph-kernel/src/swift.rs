@@ -170,8 +170,12 @@ fn peel_call_wrappers<'t>(node: Node<'t>, src: &str) -> Node<'t> {
 /// swiftUnwrappedText: a receiver's text from its innermost wrapped operand
 /// on — the wrappers sit on the chain's left edge, so `!Settings.Defaults`
 /// reads `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`.
-fn unwrapped_text<'s>(node: Node, src: &'s str) -> &'s str {
+fn unwrapped_text(node: Node, src: &str) -> String {
     let mut start = node.start_byte();
+    // Only the links on the receiver's left edge can contribute comments
+    // to a type path or factory name. Leave arguments and literals alone.
+    let mut chain = Vec::new();
+    let may_have_comments = src[node.byte_range()].contains('/');
     let mut cur = Some(node);
     while let Some(n) = cur {
         if is_call_wrapper(n, src) {
@@ -180,12 +184,31 @@ fn unwrapped_text<'s>(node: Node, src: &'s str) -> &'s str {
                 start = inner.start_byte();
             }
         } else if matches!(n.kind(), "navigation_expression" | "call_expression") {
+            if may_have_comments {
+                if let Some(suffix) = n.child_by_field_name("suffix").filter(|s| s.kind() == "navigation_suffix") {
+                    chain.push(suffix);
+                }
+                chain.push(n);
+            }
             cur = n.named_child(0);
         } else {
             break;
         }
     }
-    &src[start..node.end_byte()]
+    if chain.is_empty() {
+        return strip_js_ws(&src[start..node.end_byte()]);
+    }
+    let mut text = String::new();
+    for part in chain.into_iter().rev() {
+        for child in part.named_children(&mut part.walk()) {
+            if child.start_byte() >= start && matches!(child.kind(), "comment" | "multiline_comment") {
+                text.push_str(&src[start..child.start_byte()]);
+                start = child.end_byte();
+            }
+        }
+    }
+    text.push_str(&src[start..node.end_byte()]);
+    strip_js_ws(&text)
 }
 
 struct Scope {
@@ -1327,30 +1350,34 @@ impl<'t> Walker<'t> {
             func.kind(),
             "navigation_expression" | "selector_expression" | "attribute" | "member_expression" | "field_expression"
         ) {
-            // property = property/field fields (null) → namedChild(1), with
-            // the navigation_suffix simple_identifier unwrap.
-            let property = func.child_by_field_name("property")
-                .or_else(|| func.child_by_field_name("field"))
-                .or_else(|| {
-                    let c1 = func.named_child(1);
-                    match c1 {
-                        Some(c) if c.kind() == "navigation_suffix" => (0..c.named_child_count())
-                            .filter_map(|i| c.named_child(i))
-                            .find(|g| g.kind() == "simple_identifier")
-                            .or(Some(c)),
-                        other => other,
-                    }
-                });
+            // A comment before the dot can occupy named_child(1).
+            let navigation = func.kind() == "navigation_expression";
+            let property = if navigation {
+                func.child_by_field_name("suffix").map(|suffix| {
+                    suffix.child_by_field_name("suffix")
+                        .filter(|name| name.kind() == "simple_identifier")
+                        .unwrap_or(suffix)
+                })
+            } else {
+                func.child_by_field_name("property")
+                    .or_else(|| func.child_by_field_name("field"))
+                    .or_else(|| func.named_child(1))
+            };
             if let Some(property) = property {
                 let method_name = self.text(property);
+                if navigation && method_name.is_empty() {
+                    return; // Missing identifier on an incomplete call.
+                }
                 // Through a prefix operator, `try` and `await`:
                 // `(!store).contains(x)`, `(try! A()).b()`.
-                let receiver = func
-                    .child_by_field_name("object")
-                    .or_else(|| func.child_by_field_name("operand"))
-                    .or_else(|| func.child_by_field_name("argument"))
-                    .or_else(|| func.named_child(0))
-                    .map(|r| peel_call_wrappers(r, self.src));
+                let receiver = if navigation {
+                    func.child_by_field_name("target")
+                } else {
+                    func.child_by_field_name("object")
+                        .or_else(|| func.child_by_field_name("operand"))
+                        .or_else(|| func.child_by_field_name("argument"))
+                        .or_else(|| func.named_child(0))
+                }.map(|r| peel_call_wrappers(r, self.src));
                 if let Some(r) = receiver {
                     if is_literal_receiver(r.kind()) {
                         return; // `"lit".upper()` / `5.times()` — nothing
@@ -1373,7 +1400,7 @@ impl<'t> Walker<'t> {
                     // (`try! Foo.make().bar().baz()`).
                     let inner = receiver.unwrap().named_child(0);
                     let inner_callee =
-                        inner.map(|n| strip_js_ws(unwrapped_text(n, self.src))).unwrap_or_default();
+                        inner.map(|n| unwrapped_text(n, self.src)).unwrap_or_default();
                     let reencode = inner_callee
                         .as_bytes()
                         .first()
@@ -1386,7 +1413,7 @@ impl<'t> Walker<'t> {
                     };
                 } else if let Some(path) = receiver
                     .filter(|r| r.kind() == "navigation_expression")
-                    .map(|r| strip_js_ws(unwrapped_text(r, self.src)))
+                    .map(|r| unwrapped_text(r, self.src))
                     .filter(|p| is_type_path(p))
                 {
                     // A type path, `API.PackageController.GetRoute.query(on:)`:
@@ -1399,6 +1426,15 @@ impl<'t> Walker<'t> {
                     callee_name = method_name.to_string();
                 }
             }
+        } else if func.kind() == "prefix_expression"
+            && func.child_by_field_name("operation").map(|n| n.kind()) == Some(".")
+            && !func.has_error()
+        {
+            // An implicit member keeps its dot, even in `. /* note */ make()`.
+            callee_name = match func.child_by_field_name("target") {
+                Some(name) if name.kind() == "simple_identifier" => format!(".{}", self.text(name)),
+                _ => self.text(func).to_string(),
+            };
         } else {
             // Raw func text: bare `helper`, `Foo` (constructor = plain call),
             // `arr` (subscript reads!), `m[i]`, `defer`, `.make`, tuple
