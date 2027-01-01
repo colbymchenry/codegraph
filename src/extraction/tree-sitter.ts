@@ -796,18 +796,37 @@ function rustReceiverChain(node: SyntaxNode, source: string): string | null {
  */
 function swiftUnwrappedText(node: SyntaxNode, source: string): string {
   let start = node.startIndex;
+  // A type path or factory can contain comments on either side of a dot.
+  // Keep just the chain we're already walking, never its argument subtrees.
+  const chain: SyntaxNode[] | null = getNodeText(node, source).includes('/') ? [] : null;
   let cur: SyntaxNode | null = node;
   while (cur) {
     if (isSwiftCallWrapper(cur, source)) {
       cur = swiftWrappedOperand(cur);
       if (cur) start = cur.startIndex;
     } else if (cur.type === 'navigation_expression' || cur.type === 'call_expression') {
+      if (chain) {
+        const suffix = getChildByField(cur, 'suffix');
+        if (suffix?.type === 'navigation_suffix') chain.push(suffix);
+        chain.push(cur);
+      }
       cur = cur.namedChild(0);
     } else {
       break;
     }
   }
-  return source.substring(start, node.endIndex);
+  let text = '';
+  if (chain) {
+    // From the innermost receiver out, comments occur in source order.
+    for (const part of chain.reverse()) {
+      for (const child of part.namedChildren) {
+        if (child.startIndex < start || (child.type !== 'comment' && child.type !== 'multiline_comment')) continue;
+        text += source.substring(start, child.startIndex);
+        start = child.endIndex;
+      }
+    }
+  }
+  return text + source.substring(start, node.endIndex);
 }
 
 /**
@@ -7431,8 +7450,14 @@ export class TreeSitterExtractor {
           // Go uses selector_expression with 'field', JS/TS uses member_expression with 'property'
           // Kotlin uses navigation_expression with navigation_suffix > simple_identifier
           // C/C++ use field_expression for both `obj.method()` and `ptr->method()`
-          let property = getChildByField(func, 'property') || getChildByField(func, 'field');
-          if (!property) {
+          // In Swift a comment before the dot can occupy namedChild(1).
+          const swiftNav = this.language === 'swift' && func.type === 'navigation_expression';
+          let property = swiftNav ? getChildByField(func, 'suffix')
+            : getChildByField(func, 'property') || getChildByField(func, 'field');
+          if (swiftNav && property) {
+            const member = getChildByField(property, 'suffix');
+            if (member?.type === 'simple_identifier') property = member;
+          } else if (!swiftNav && !property) {
             const child1 = func.namedChild(1);
             // Kotlin: navigation_suffix wraps the method name — extract simple_identifier from it
             if (child1?.type === 'navigation_suffix') {
@@ -7443,12 +7468,13 @@ export class TreeSitterExtractor {
           }
           if (property) {
             const methodName = getNodeText(property, this.source);
+            if (swiftNav && !methodName) return; // Missing identifier on an incomplete call.
             // Include receiver name for qualified resolution (e.g., console.print → "console.print")
             // This helps the resolver distinguish method calls from bare function calls
             // (e.g., Python's console.print() vs builtin print())
             // Skip self/this/cls as they don't aid resolution
-            const rawReceiver =
-              getChildByField(func, 'object') ||
+            const rawReceiver = swiftNav ? getChildByField(func, 'target')
+              : getChildByField(func, 'object') ||
               getChildByField(func, 'operand') ||
               getChildByField(func, 'argument') ||
               func.namedChild(0);
@@ -7807,6 +7833,15 @@ export class TreeSitterExtractor {
               calleeName = methodName;
             }
           }
+        } else if (
+          this.language === 'swift' && func.type === 'prefix_expression' &&
+          getChildByField(func, 'operation')?.type === '.' && !func.hasError
+        ) {
+          // An implicit member keeps its dot, even in `. /* note */ make()`.
+          const target = getChildByField(func, 'target');
+          calleeName = target?.type === 'simple_identifier'
+            ? `.${getNodeText(target, this.source)}`
+            : getNodeText(func, this.source);
         } else if (func.type === 'scoped_identifier' || func.type === 'scoped_call_expression') {
           // Scoped call: Module::function(); a Rust path's turbofish is no
           // part of the name (`Vec::<u8>::with_capacity` → `Vec::with_capacity`).
