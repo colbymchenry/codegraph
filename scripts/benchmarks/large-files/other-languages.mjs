@@ -102,6 +102,13 @@ const CASES = {
   'solidity/members': () => one('src/Big.sol', fill((i) => `  function thing${i}(uint name) public pure returns (uint) {\n    uint value = helper(name);\n    return thing${p(i)}(value);\n  }\n\n`, 'pragma solidity ^0.8.0;\n\ncontract Big {\n  function helper(uint x) internal pure returns (uint) { return x; }\n\n', '}\n')),
   'terraform/resources': () => one('main.tf', fill((i) => `variable "name${i}" {\n  type = string\n}\n\nresource "null_resource" "thing${i}" {\n  triggers = {\n    value = var.name${i}\n    prev  = null_resource.thing${p(i)}.id\n  }\n}\n\n`)),
   'nix/bindings': () => one('default.nix', fill((i) => `  thing${i} = name: let value = helper name; in thing${p(i)} value;\n`, '{ pkgs }:\nlet\n  helper = x: x;\n', 'in { inherit thing0; }\n')),
+  'sql/schema': () => one('db/schema.sql', fill((i) => `CREATE TABLE thing${i} (\n  id bigint PRIMARY KEY,\n  parent_id bigint REFERENCES thing${p(i)} (id),\n  name varchar(40) NOT NULL DEFAULT lower('X')\n);\n\nCREATE INDEX thing${i}_name ON thing${i} (name);\nALTER TABLE thing${i} ADD COLUMN created_at timestamptz DEFAULT now();\n\n`)),
+  'sql/functions': () => one('db/functions.sql', fill((i) => `CREATE FUNCTION thing${i}(account bigint) RETURNS bigint AS $$\nDECLARE\n  total bigint;\nBEGIN\n  SELECT count(*) INTO total FROM orders o JOIN accounts a ON a.id = o.account_id WHERE a.id = account;\n  IF total > 0 THEN\n    UPDATE accounts SET orders = total WHERE id = account;\n  END IF;\n  RETURN thing${p(i)}(account);\nEND;\n$$ LANGUAGE plpgsql;\n\n`, 'CREATE TABLE accounts (id bigint PRIMARY KEY, orders bigint);\nCREATE TABLE orders (id bigint PRIMARY KEY, account_id bigint);\n\n')),
+  // One table that every later statement changes, and one function that each of them replaces.
+  'sql/one-table': () => one('db/schema.sql', fill((i) => `ALTER TABLE accounts ADD COLUMN field${i} text;\nCREATE OR REPLACE FUNCTION touch() RETURNS trigger AS $$ BEGIN UPDATE accounts SET field${i} = ''; RETURN new; END $$ LANGUAGE plpgsql;\n`, 'CREATE TABLE accounts (id bigint PRIMARY KEY);\n')),
+  'sql/rows': () => one('db/seed.sql', fill((i) => `${i ? ',\n' : ''}  (${i}, 'name ${i}', '{"a": [${i}, ${i}]}')`, 'CREATE TABLE accounts (id bigint, name text, data json);\nINSERT INTO accounts (id, name, data) VALUES\n', ';\n')),
+  'sql/one-query': () => one('db/report.sql', fill((i) => `,\n  step${i} AS (SELECT a.id FROM step${p(i)} a JOIN accounts b ON b.id = a.id)`, 'CREATE TABLE accounts (id bigint PRIMARY KEY);\nCREATE VIEW report AS\nWITH start AS (SELECT id FROM accounts)', '\nSELECT id FROM start;\n')),
+  'sql/unclosed': () => one('db/broken.sql', fill((i) => `SELECT $tag${i}$ FROM accounts WHERE (a IN (SELECT id FROM accounts;\n`, 'CREATE TABLE accounts (id bigint PRIMARY KEY);\n')),
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),
@@ -123,6 +130,8 @@ const CASES = {
   'objc/comments': () => one('src/Big.m', '#import <Foundation/Foundation.h>\nint use(void) { return 1; }\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
   'erlang/comments': () => one('src/big.erl', '-module(big).\n-export([use/0]).\n\nuse() -> 1.\n' + fill((i) => `% a line of commentary, number ${i}\n`)),
   'solidity/comments': () => one('src/Big.sol', 'pragma solidity ^0.8.0;\ncontract Big {\n  function use() public pure returns (uint) { return 1; }\n}\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
+  'sql/hex': () => one('db/big.sql', `CREATE TABLE blobs (data text);\nINSERT INTO blobs VALUES ('${hex()}');\n`),
+  'sql/comments': () => one('db/big.sql', 'CREATE TABLE accounts (id bigint PRIMARY KEY);\n' + fill((i) => `-- a line of commentary, number ${i}\n`)),
   'terraform/comments': () => one('main.tf', 'variable "name" {\n  type = string\n}\n' + fill((i) => `# a line of commentary, number ${i}\n`)),
   'nix/comments': () => one('default.nix', '{ pkgs }:\n' + fill((i) => `# a line of commentary, number ${i}\n`) + '{ x = 1; }\n'),
 
