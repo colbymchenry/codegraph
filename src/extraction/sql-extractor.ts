@@ -19,7 +19,9 @@ const IF_NOT_EXISTS = 'IF NOT EXISTS';
 /**
  * Extracts an SQL file from what sql-statements.ts reads in it. A part of a
  * table that stands outside it (`ALTER TABLE users ADD COLUMN email`, an
- * index, a trigger) is named after it, `users::email`, and references it.
+ * index, a trigger) is named after it, `users::email`, and references it;
+ * sqlTablePartEdges (resolution/sql-nodes.ts) then puts it in the table, whichever
+ * file holds that.
  */
 export class SqlExtractor {
   constructor(private readonly filePath: string, private readonly source: string) {}

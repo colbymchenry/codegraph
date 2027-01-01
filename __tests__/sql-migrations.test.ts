@@ -5,7 +5,7 @@
  *
  * A PostgreSQL project keeps its schema as a folder of numbered migrations,
  * most of which change a table that an earlier one made. These tests pin that
- * a later column, index, trigger or policy is named after its table, that what a
+ * a later column, index, trigger or policy is part of its table, that what a
  * function's body reads and writes is the function's, that a statement the
  * reader does not know costs that statement alone, and that a name two
  * databases or two schemas share links to the one that is meant, or to none.
@@ -177,6 +177,18 @@ describe('names in a folder of migrations', () => {
   /** The files that hold what `node` names, one a link. */
   const linked = (node: Node, kind = 'references'): string[] =>
     cg!.getOutgoingEdges(node.id).filter((e) => e.kind === kind).map((e) => cg!.getNode(e.target)!.filePath);
+  const parts = (table: Node): string[] =>
+    cg!.getOutgoingEdges(table.id).filter((e) => e.kind === 'contains').map((e) => cg!.getNode(e.target)!.name).sort();
+
+  it('puts a later column, index and trigger in the table they change, whatever case it is written in', async () => {
+    await index({
+      'migrations/0001_users.sql': 'CREATE TABLE Users (id bigint PRIMARY KEY);',
+      'migrations/0002_email.sql': 'ALTER TABLE users ADD COLUMN email text;\nCREATE INDEX users_email ON USERS (email);',
+      'migrations/0010_touch.sql': 'CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$;\nCREATE TRIGGER on_touch BEFORE UPDATE ON "Users" FOR EACH ROW EXECUTE PROCEDURE touch();',
+    });
+    expect(parts(find('Users', '0001_users.sql'))).toEqual(['email', 'on_touch', 'users_email']);
+    expect(linked(find('Users::on_touch', '0010_touch.sql'), 'calls')).toEqual(['migrations/0010_touch.sql']);
+  });
 
   it('links a name to the last CREATE before it, and a function to its last one', async () => {
     await index({
@@ -249,8 +261,11 @@ describe('names in a folder of migrations', () => {
     write({ 'migrations/2.sql': 'DROP TABLE users;\nCREATE TABLE users (id bigint);' });
     await cg!.sync();
     expect(linked(find('users::users_id', '3.sql'))).toEqual(['migrations/2.sql']);
+    expect(parts(find('users', '2.sql'))).toEqual(['users_id']);
+    expect(parts(find('users', '1.sql'))).toEqual([]);
     fs.rmSync(path.join(dir, 'migrations/2.sql'));
     await cg!.sync();
     expect(linked(find('users::users_id', '3.sql'))).toEqual(['migrations/1.sql']);
+    expect(parts(find('users', '1.sql'))).toEqual(['users_id']);
   });
 });
