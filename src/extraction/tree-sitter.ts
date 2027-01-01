@@ -22,7 +22,7 @@ import { isGeneratedFile, isMinifiedContent } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
 import { EXTRACTORS } from './languages';
 import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDeclaratorIdentifier, cMemberTypeNames, isClassLikeDefinition, isUnnamedMemberType, type CTypeName } from './languages/c-cpp';
-import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
+import { NestedIntervals, recoverCppCastComparison, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import {
   findRubyQuotedAppend, mayHaveRubyQuotedAppend, rubyQuotedAppendInRootError, rubyQuotedAppendIsShift,
@@ -1257,6 +1257,7 @@ export class TreeSitterExtractor {
   // file, and the class-like nodes extracted so far by the braces of their
   // bodies.
   private cppBraceScopes: CppBraceScopes | null = null;
+  private cppPreservedVariables: ReadonlySet<number> | null = null;
   private cppClassScopes = new NestedIntervals<string>();
   private cppClassScopeIds = new Set<string>();
   // C, C++ and Objective-C: whether a class, struct, union or enum defined in
@@ -1452,11 +1453,13 @@ export class TreeSitterExtractor {
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
       const rubyDeadline = this.language === 'ruby' ? Date.now() + budgetMs : 0;
+      const cppDeadline = this.language === 'cpp' ? Date.now() + budgetMs : 0;
+      const recoveryDeadline = rubyDeadline || cppDeadline;
       if (this.language === 'cfscript') {
         this.tree = parseCfmlQueryMasks(parser, parsed, Date.now() + budgetMs, this.cfmlQueryBounds);
       } else {
-        this.tree = rubyDeadline
-          ? parseBeforeDeadline(parser, parsed, rubyDeadline)
+        this.tree = recoveryDeadline
+          ? parseBeforeDeadline(parser, parsed, recoveryDeadline)
           : parseWithinBudget(parser, parsed, budgetMs);
       }
       this.rubyHeredocCache = undefined;
@@ -1520,7 +1523,17 @@ export class TreeSitterExtractor {
         }
       }
       if (this.language === 'cpp' && this.tree.rootNode.hasError) {
-        this.cppBraceScopes = scanCppBraceScopes(this.source);
+        this.cppBraceScopes = scanCppBraceScopes(this.source, Date.now() < cppDeadline);
+        if (this.cppBraceScopes) {
+          const retry = recoverCppCastComparison(this.tree.rootNode, parsed, this.cppBraceScopes, cppDeadline,
+            (corrected) => parseBeforeDeadline(parser, corrected, cppDeadline));
+          if (retry) {
+            this.tree.delete();
+            this.tree = retry.tree;
+            if (retry.preservedVariables.size > 0) this.cppPreservedVariables = retry.preservedVariables;
+            if (!retry.tree.rootNode.hasError && !this.cppPreservedVariables) this.cppBraceScopes = null;
+          }
+        }
       }
       this.walkDeclaredTypes =
         this.language === 'c' ||
@@ -5400,7 +5413,11 @@ export class TreeSitterExtractor {
       // A Rust impl's associated const is its type's (`Limits::MAX`), as its methods are.
       const owner = this.language === 'rust' ? rustImplItemOwner(node, this.source) : undefined;
       let declared: Node | null = null;
-      for (const child of node.namedChildren) {
+      for (let child of node.namedChildren) {
+        if (child?.type === 'init_declarator' && this.cppPreservedVariables) {
+          const identifier = getChildByField(child, 'declarator');
+          if (identifier && this.cppPreservedVariables.has(identifier.startIndex)) child = identifier;
+        }
         if (child?.type === 'identifier' || child?.type === 'variable_declarator') {
           const name = child.type === 'identifier'
             ? getNodeText(child, this.source)
