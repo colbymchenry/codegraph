@@ -36,7 +36,7 @@ import type CodeGraph from '../index';
 import type { Node, Edge } from '../types';
 import { isTestFile, splitAtCjkSwitches, isQueryNameToken } from '../search/query-utils';
 
-import { qualifiedSymbolMatches } from './symbol-lookup';
+import { nodesNamed, qualifiedSymbolMatches } from './symbol-lookup';
 import { goPackageReaderFor } from './go-package';
 
 // Preserve the existing imports while sharing the matcher with the CLI and MCP.
@@ -76,9 +76,10 @@ export function findAllSymbols(cg: CodeGraph, symbol: string): { nodes: Node[]; 
   let exactNodes: Node[];
 
   if (!isQualified) {
-    // Direct index — every exact-name overload, case-sensitive. Avoids FTS
-    // ranking a differently-cased sibling above the real node (#1473 Fetch).
-    exactNodes = cg.getNodesByName(symbol);
+    // Direct index — every exact-name overload, case-sensitive but for Pascal.
+    // Avoids FTS ranking a differently-cased sibling above the real node
+    // (#1473 Fetch).
+    exactNodes = nodesNamed(cg, symbol);
   } else {
     // Shared with codegraph_node's lookup: search rank first, the complete
     // exact-name index when the search's cut misses the definition.

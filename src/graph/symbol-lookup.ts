@@ -77,6 +77,17 @@ const TYPE_MEMBER_KINDS = new Set<Node['kind']>(['method', 'property', 'field', 
  * package qualifier that names no directory.
  */
 export function matchesSymbol(node: Node, symbol: string, goPackageOf?: GoPackageOf): boolean {
+  // Pascal ignores letter case, in unit names too (#3823).
+  if (node.language === 'pascal') {
+    symbol = symbol.toLowerCase();
+    node = {
+      ...node,
+      name: node.name.toLowerCase(),
+      qualifiedName: node.qualifiedName.toLowerCase(),
+      filePath: node.filePath.toLowerCase(),
+    };
+  }
+
   // Erlang arity spelling (`fn/3`, `mod:fn/3`): when the node's qualifiedName
   // carries an arity (#1610) the written arity must match exactly, and the rest
   // of the comparison runs on the arity-less spelling. A node with no arity
@@ -169,6 +180,16 @@ export function matchesSymbol(node: Node, symbol: string, goPackageOf?: GoPackag
 }
 
 /**
+ * Every node with this bare name: the exact-name index's, then the Pascal ones
+ * written in another letter case, which name the same symbol there (#3823).
+ */
+export function nodesNamed(cg: Pick<SymbolLookupHost, 'getNodesByName' | 'getPascalNodesByName'>, name: string): Node[] {
+  const exact = cg.getNodesByName(name);
+  const otherCase = cg.getPascalNodesByName(name).filter((n) => n.name !== name);
+  return otherCase.length > 0 ? [...exact, ...otherCase] : exact;
+}
+
+/**
  * The nodes a QUALIFIED query names, in search-rank order: the full-text
  * search's top hits that satisfy the matcher, else every exact-name definition
  * of the last part that does. The search ranks and truncates, so a definition
@@ -188,12 +209,13 @@ export function qualifiedSymbolMatches(
   if (hits.length === 0 && tail && tail !== symbol) hits = cg.searchNodes(tail, { limit: 50 });
   const ranked = hits.map((h) => h.node).filter((n) => matchesSymbol(n, symbol, goPackageOf));
   if (ranked.length > 0 || !tail) return ranked;
-  return cg.getNodesByName(tail).filter((n) => matchesSymbol(n, symbol, goPackageOf));
+  return nodesNamed(cg, tail).filter((n) => matchesSymbol(n, symbol, goPackageOf));
 }
 
 /** The slice of CodeGraph a symbol lookup needs — keeps this module testable. */
 export interface SymbolLookupHost {
   getNodesByName(name: string): Node[];
+  getPascalNodesByName(name: string): Node[];
   searchNodes(query: string, options?: { limit?: number }): Array<{ node: Node }>;
   generatedFilePredicate(paths: string[]): (path: string) => boolean;
 }
@@ -256,7 +278,7 @@ export function lookupSymbolNodes(
 
   // Exact-name index, then filter by the qualifier the user actually wrote.
   const tail = qualified ? lastQualifierPart(symbol) : symbol;
-  let nodes = tail ? cg.getNodesByName(tail) : [];
+  let nodes = tail ? nodesNamed(cg, tail) : [];
   if (qualified) nodes = nodes.filter((n) => matchesSymbol(n, symbol, goPackageOf));
 
   if (nodes.length === 0) {
