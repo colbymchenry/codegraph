@@ -218,7 +218,7 @@ function matchesLease(current: WriterLockInfo | null, expected: WriterLockInfo):
     current.processBirth === expected.processBirth;
 }
 
-const REBUILD_UNLINK_RETRY_DELAYS_MS = [5, 10, 20, 40, 80];
+const REBUILD_MARKER_RETRY_DELAYS_MS = [5, 10, 20, 40, 80];
 
 interface RebuildIndexIdentity {
   directory: fs.BigIntStats;
@@ -250,7 +250,7 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: 
     ? withWriterGuard(pidPath, operation)
     : new FileLock(`${pidPath}.break`).withLock(operation);
   const taken = (): WriterAcquireResult => ({ kind: 'taken', existing: readLockAt(pidPath), pidPath });
-  const attempt = (rebuildIndex?: RebuildIndexIdentity): WriterAcquireResult => {
+  const attempt = (rebuildIndex?: RebuildIndexIdentity, createRetry = 0): WriterAcquireResult => {
     const info = withOwnBirth({ pid: process.pid, mode, startedAt: Date.now(), ready: false });
     const record = encode(info);
     const acquired = (): WriterAcquireResult => ({ kind: 'acquired', pidPath, info });
@@ -261,6 +261,7 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: 
 
     // Keep stale cleanup out between exclusive create and the PID write.
     let entered = false;
+    let opened = false;
     let published: fs.BigIntStats | undefined;
     let result: WriterAcquireResult;
     try {
@@ -268,6 +269,7 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: 
         if (rebuildIndex && !matchesRebuildIndex(readRebuildIndexIdentity(pidPath), rebuildIndex)) return taken();
         entered = true;
         const fd = fs.openSync(pidPath, 'wx', 0o600);
+        opened = true;
         try {
           fs.writeSync(fd, record);
           // Capture the exact marker for cleanup if the index changes before handoff.
@@ -278,6 +280,14 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: 
         }
       });
     } catch (error) {
+      // After a delayed unlink, Windows can still refuse the replacement create.
+      // Wait outside the guard and recheck the same index. Once open succeeds,
+      // even a partial write belongs to this attempt and must not be retried.
+      const delay = REBUILD_MARKER_RETRY_DELAYS_MS[createRetry];
+      if (rebuildIndex && entered && !opened && delay !== undefined && retryableWriterError(error)) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+        return attempt(rebuildIndex, createRetry + 1);
+      }
       if (rebuildIndex || !entered || (error as NodeJS.ErrnoException).code === 'EEXIST') return taken();
       throw error;
     }
@@ -333,7 +343,7 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: 
   const retryRebuild = !writerSlot && mode === 'rebuild' && existing?.mode === 'rebuild';
   let rebuildRetry: { entry: fs.BigIntStats; raw: string; index: RebuildIndexIdentity } | undefined;
   for (let attemptNumber = 0; ; attemptNumber++) {
-    const delay = retryRebuild ? REBUILD_UNLINK_RETRY_DELAYS_MS[attemptNumber] : undefined;
+    const delay = retryRebuild ? REBUILD_MARKER_RETRY_DELAYS_MS[attemptNumber] : undefined;
     try {
       const outcome = withSlotGuard(() => {
         const index = retryRebuild ? readRebuildIndexIdentity(pidPath) : undefined;
