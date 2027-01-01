@@ -33,7 +33,7 @@ import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
-import { nodesAroundLine, nodesNamed, nodesNamedIn, nodesAroundLineIn } from './nodes-around';
+import { nodesAroundLine, nodesNamed, nodesNamedIn, nodesAroundLineIn, nodesUnder } from './nodes-around';
 /**
  * Ceiling on how many same-named definitions a FUZZY name-match strategy will
  * score. A name defined more times than this is "ubiquitous" — a method/symbol
@@ -19486,6 +19486,8 @@ interface JsFileScan {
   destructured?: Map<string, Set<string>>;
   /** Per object-literal holder, the `{…}` blocks of its own text (see blockBelowLiteral). */
   holderBlocks?: Map<string, JsBlockIndex | null>;
+  /** Its brackets of every kind, for whose `this` a call has (see jsThisBrackets). */
+  thisBrackets?: JsThisBrackets | null;
 }
 
 const JS_FILE_SCANS = new WeakMap<ResolutionContext, Map<string, JsFileScan>>();
@@ -38383,6 +38385,202 @@ function tsClassTypeParameter(cls: Node, name: string, context: ResolutionContex
 }
 
 /**
+ * What a bracket holds, for a call in it that has the `this` of the code
+ * around the bracket: statements, or an expression. Null when it may not:
+ * a function's parameters or body, a class's body, or a bracket that is none
+ * of the shapes jsThisBracket knows.
+ */
+type JsThisBracket = 'statements' | 'expression' | null;
+
+/** A JS/TS file's `(`, `[` and `{`, and what each holds for a call in a given class member. */
+interface JsThisBrackets {
+  code: string;
+  index: JsBlockIndex;
+  /** The opening bracket of each closing one. */
+  opens: Map<number, number>;
+  /** By the offset a member starts at: what the brackets in it hold, as they are asked for. */
+  members: Map<number, Map<number, JsThisBracket>>;
+}
+
+/**
+ * A file's brackets, regex literals skipped, or null when they don't pair up:
+ * then something in the file was misread (an apostrophe in JSX text), and what
+ * a bracket belongs to can't be told.
+ */
+function jsThisBrackets(filePath: string, context: ResolutionContext): JsThisBrackets | null {
+  const scan = jsFileScan(filePath, context);
+  if (scan.thisBrackets !== undefined) return scan.thisBrackets;
+  scan.thisBrackets = null;
+  const code = scannedCode(scan);
+  if (code === null) return null;
+  const regexes: number[] = [];
+  blankStringContents(code, regexes);
+  const index: JsBlockIndex = { lineStarts: [0], events: [], open: [], close: new Map(), length: code.length };
+  const opens = new Map<number, number>();
+  const stack: number[] = [];
+  let last = ''; // the last character that is no space
+  for (let i = 0, r = 0; i < code.length; i++) {
+    if (i === regexes[r]) {
+      r += 2;
+      // After a `]` it is a division, and after a `)` far more often than not: `(a + b) / (c / 2)`.
+      if (last !== ')' && last !== ']') {
+        i = regexes[r - 1]!;
+        last = '/';
+        continue;
+      }
+    }
+    const c = code[i]!;
+    if (c > ' ') last = c;
+    if (c === '\n') index.lineStarts.push(i + 1);
+    if (c === '(' || c === '[' || c === '{') stack.push(i);
+    else if (c === ')' || c === ']' || c === '}') {
+      const open = stack.pop();
+      if (open === undefined || code[open] !== (c === ')' ? '(' : c === ']' ? '[' : '{')) return null;
+      index.close.set(open, i);
+      opens.set(i, open);
+    } else continue;
+    index.events.push(i);
+    index.open.push(stack[stack.length - 1] ?? -1);
+  }
+  if (stack.length > 0) return null;
+  return (scan.thisBrackets = { code, index, opens, members: new Map() });
+}
+
+/** The end of a JSX tag, whose `<` follows no name: `Promise<Row>` is a type. */
+const JSX_TAG_END = /(?:^|[^\w$\s]|(?<![\w$.])return)\s*<(?:\/?[A-Za-z][\w.]*(?:\s[^<>]*)?)?>$/;
+
+/**
+ * What the bracket at `open` holds, from the code before it and, for a `(`,
+ * after its `)`; `outer` is what the bracket around it holds. Only shapes
+ * known to keep `this` are named.
+ */
+function jsThisBracket({ code, index, opens }: JsThisBrackets, open: number, outer: JsThisBracket): JsThisBracket {
+  if (outer === null) return null;
+  const before = (at: number): string => code.slice(Math.max(0, at - 200), at).trimEnd();
+  // `if (…) {`, where a statement can start: an object's method may be named `catch`.
+  const isControl = (paren: number): boolean =>
+    outer === 'statements' && /(?<![\w$.])(?:if|for|for\s+await|while|switch|catch|with)$/.test(before(paren));
+  if (code[open] === '[') return 'expression';
+  if (code[open] === '(') {
+    // Parameters, which a default value can call in, are followed by a body or a return type.
+    const next = /\S/.exec(code.slice(index.close.get(open)! + 1, index.close.get(open)! + 200))?.[0];
+    // `ok ? wrap(…) : null` is a call before a `:` all the same.
+    const isOperand = (): boolean => /\?\s*(?:(?:await|new)\s+)?(?!function$)[\w$.]*$/.test(before(open));
+    return next === undefined || (next === ':' && !isOperand()) || (next === '{' && !isControl(open)) ? null : 'expression';
+  }
+  const head = before(open);
+  if (head.endsWith('=>')) return 'statements';
+  if (head.endsWith(')')) return isControl(opens.get(code.lastIndexOf(')', open))!) ? 'statements' : null;
+  if (outer === 'statements' &&
+      // A `catch` with no binding, a label (`rows: {`).
+      (/[;{]$|[;{}]\s*[\w$]+\s*:$/.test(head) || /(?<![\w$.])(?:else|try|catch|do|finally|default\s*:|case\s[^;{}]*:)$/.test(head))) return 'statements';
+  if (/(?:[([,=:?&|!{]|\.\.\.|(?<![\w$.])(?:return|throw|await|yield|in))$/.test(head) || JSX_TAG_END.test(head)) return 'expression';
+  return null;
+}
+
+/**
+ * Whether the class member at `start` declares its `this`, as `run(this: Other)`
+ * and `run = function (this: Other)` do, in the parameter list before the body
+ * that opens at `body`: the first `(` in no type argument that the body or a
+ * return type follows. A decorator's, a callback type's or a constraint's is
+ * not the member's.
+ */
+function jsMemberDeclaresThis({ code, index }: JsThisBrackets, start: number, body: number): boolean {
+  let angles = 0;
+  for (let i = start; i < body; i++) {
+    const c = code[i]!;
+    if (c === '<') angles++;
+    else if (c === '>' && code[i - 1] !== '=') angles--;
+    const close = index.close.get(i);
+    if (close === undefined) continue;
+    if (c === '(' && angles === 0 && /^\s*(?::|$)/.test(code.slice(close + 1, body))) return declaresThisAt(code, i);
+    i = close;
+  }
+  return false;
+}
+
+/** Whether the parameter list that opens at `paren` starts with `this:`. */
+function declaresThisAt(code: string, paren: number): boolean {
+  const first = /\(\s*this\s*:/y;
+  first.lastIndex = paren;
+  return first.test(code);
+}
+
+/**
+ * Whether the call at (line, column) has the `this` of the class member
+ * `member`: every bracket around it, out to the member's own, keeps it.
+ */
+function jsCallHasThisOf(member: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const brackets = jsThisBrackets(ref.filePath, context);
+  if (!brackets) return false;
+  const { code, index } = brackets;
+  const at = jsOffset(index, ref.line, ref.column);
+  if (!code.startsWith('this', at)) {
+    // In a template literal, whose text is blanked: only `${…}` and arrow bodies in it are read.
+    const tick = code.slice(Math.max(0, at - 1000), at).lastIndexOf('`');
+    const text = tick < 0 ? null : context.readFile(ref.filePath)?.slice(at - Math.min(at, 1000) + tick, at);
+    if (!text || /(?<!\$|=>\s*)\{|\bfunction\b/.test(text)) return false;
+  }
+  const start = jsOffset(index, member.startLine, member.startColumn);
+  let held = brackets.members.get(start);
+  if (!held) brackets.members.set(start, (held = new Map()));
+  const chain: number[] = [];
+  let open = jsBlockAt(index, at)?.[0] ?? -1;
+  for (; open >= start && !held.has(open); open = jsBlockAt(index, open)?.[0] ?? -1) chain.push(open);
+  let outer: JsThisBracket = open >= start ? held.get(open)! : 'expression';
+  while (chain.length > 0) {
+    const bracket = chain.pop()!;
+    // The outermost is a method's own parameter list or body.
+    if (open < start && member.kind === 'method') {
+      // One that declares its `this` (`run(this: Other)`) has that one.
+      const declares = code[bracket] === '{' ? jsMemberDeclaresThis(brackets, start, bracket) : declaresThisAt(code, bracket);
+      outer = declares ? null : code[bracket] === '{' ? 'statements' : 'expression';
+    } else outer = jsThisBracket(brackets, bracket, outer);
+    held.set(bracket, outer);
+    open = bracket;
+  }
+  return outer !== null;
+}
+
+/**
+ * The class member whose `this` a call written in `written` sees, and its
+ * class, when `written` is an arrow function declared in that member, at any
+ * depth (`run() { const go = () => this.svc.load(); }`). Null when something
+ * between the call and the member may have a `this` of its own, or the member
+ * declares one (jsCallHasThisOf).
+ */
+function tsArrowThisMember(written: Node, ref: UnresolvedRef, context: ResolutionContext): { member: Node; cls: Node } | null {
+  let member = written;
+  while (member.kind === 'function' || member.kind === 'component') {
+    if (!isArrowMember(member, context)) return null;
+    // Out of the object literals it is a member of, else out of the function.
+    const scope = thisScopeCaller(member, context);
+    const up = scope.id !== member.id ? scope : qualifiedParentOf(member, context);
+    if (!up) return null;
+    member = up;
+  }
+  if (member.id === written.id || (member.kind !== 'method' && member.kind !== 'property')) return null;
+  const cls = qualifiedParentOf(member, context);
+  if (!cls || (cls.kind !== 'class' && cls.kind !== 'component')) return null;
+  return jsCallHasThisOf(member, ref, context) ? { member, cls } : null;
+}
+
+/**
+ * Whether the declaration of `field` read in `cls` can be the one `member`
+ * reaches through `this`: a static member sees static fields and an instance
+ * member the others, and a class nested in `cls` declares its own.
+ */
+function tsFieldIsMembers(field: string, cls: Node, member: Node, context: ResolutionContext): boolean {
+  const named = nodesNamed(context, cls.filePath, field);
+  const under = nodesUnder(context, cls.filePath, cls.qualifiedName);
+  const fields = (named.length < under.length ? named : under).filter((n) =>
+    n.name === field && (n.kind === 'property' || n.kind === 'field' || n.kind === 'method') && rangeWithin(n, cls));
+  const isStatic = member.isStatic === true;
+  return (fields.length > 0 || !isStatic) &&
+    fields.every((n) => n.qualifiedName === `${cls.qualifiedName}::${field}` && (n.isStatic === true) === isStatic);
+}
+
+/**
  * Resolve a TS/JS `this.<field>.<method>()` call (#1496) through the field's
  * declared type, read off the ENCLOSING class's own declaration lines, or
  * a class it extends (tsFieldThroughBases): a field or constructor-parameter
@@ -38405,14 +38603,15 @@ function matchTsThisFieldCall(
   const written = context.getNodeById?.(ref.fromNodeId);
   if (!written) return null;
   // An arrow member of an object literal written in a method has that
-  // method's `this` (#2300).
-  const caller = thisScopeCaller(written, context);
+  // method's `this` (#2300), and so has an arrow function the method declares.
+  const arrowIn = tsArrowThisMember(written, ref, context);
+  const caller = arrowIn?.member ?? thisScopeCaller(written, context);
   const sep = caller.qualifiedName.lastIndexOf('::');
   if (sep <= 0) return null; // not inside a class
   const owner = caller.qualifiedName.slice(0, sep).split('::').pop();
   if (!owner) return null;
 
-  const owners = preferCallSiteFile(context.getNodesByName(owner), ref.filePath).filter(
+  const owners = arrowIn ? [arrowIn.cls] : preferCallSiteFile(context.getNodesByName(owner), ref.filePath).filter(
     (n) => (n.kind === 'class' || n.kind === 'component') && sameLanguageFamily(n.language, ref.language)
   );
   // The calling class declares the field, or a class it extends does: each
@@ -38437,6 +38636,7 @@ function matchTsThisFieldCall(
         ? { valueType: false, type: decl.element }
         : null;
   if (found) {
+    if (arrowIn && !tsFieldIsMembers(field, found.cls, arrowIn.member, context)) return null;
     const decl = held(found.decl, found.cls);
     return decl ? tsFieldCall(decl, found.cls, methodName, ref, context) : null;
   }
