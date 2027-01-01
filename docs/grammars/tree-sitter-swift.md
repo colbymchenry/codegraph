@@ -17,7 +17,7 @@ existing token as external. Both the kernel and wasm use the resulting
 |---|---|---|
 | `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | `9d1330ef718c7c6d1ca6fbf0699a25c0bd4612c9642e15d644fd2a539f1bbc07` |
 | `src/grammar.json` (not vendored) | `d53a541b8aab32c84138a1be8360a9ad2f6e6a6823a79e69c7cc8b957ebbcdb1` | `f84f3f3912978b64ba11190ca598e9a4a4cbda6dbf788428e36f3c97d91fdeb0` |
-| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `e2c5280807dd54a019c01fddef3c575344a4c15befa5e629abd96ee758294c83` |
+| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `dca3d5c8154d77ed7f010cbbe2719bfe6ce988d465e2291c2e2b563098803611` |
 
 (sha256 of the files as the tarball ships them, LF line endings. The
 `tree_sitter/` headers and `LICENSE` are the tarball's, unchanged.)
@@ -41,7 +41,7 @@ call wrapper like `try` and `await`). Both engines handle them.
 
 ## What the patch fixes
 
-The patch makes five changes to `src/scanner.c` and three to the grammar rules.
+The patch makes six changes to `src/scanner.c` and three to the grammar rules.
 
 **The out-of-memory report** (CodeGraph's). 0.7.4's
 `tree_sitter_swift_external_scanner_create` reports a failed `calloc` with
@@ -163,6 +163,12 @@ four bytes, with the existing four-byte zero value for an empty stack.
 At the 1,024-byte serialization limit, the scanner declines to open another
 interpolation until an existing one closes.
 
+**Whitespace before an explicit semicolon** (CodeGraph's). The scanner
+marks the token end as it skips whitespace, then consumes the semicolon.
+It now marks the end again after the semicolon so the parser consumes it
+once. In a script such as `print(9) ; print(3)`, recovery used to leave a
+syntax error and trigger the warning for a file with no declarations.
+
 **`src/parser.c`** is what `tree-sitter generate --abi 15 src/grammar.json`
 writes with tree-sitter-cli 0.25.10 from the patched `src/grammar.json`, with
 the tarball's first line kept (the CLI now names its version there). The same
@@ -202,7 +208,13 @@ Then rebuild the kernel (`npm run build:kernel`) and run
 parse the same.
 
 Two builds with tree-sitter-cli 0.25.10 and emsdk 4.0.4 on macOS (Apple
-silicon) produced identical C and wasm files. The wasm is 4,150,171 bytes,
+silicon) produced identical wasm files after the explicit semicolon fix.
+The wasm is 4,150,181 bytes, sha256
+`8dd23cba61d99f84d56e195362a7956c302fad5ccd331f07ebe270c74b676af4`.
+Both builds reproduced the existing `src/parser.c` and patched
+`src/grammar.json` byte for byte.
+
+The preceding wasm was 4,150,171 bytes,
 sha256 `f32224a47195118dd3acf6152a4ab16a20f75430f4067d3167710fd4557aebfa`.
 Stopping at the first unescaped delimiter leaves the lexer at 2,126 states.
 The generated lexer gains a state for an escape and shares the terminal
@@ -243,6 +255,10 @@ node kinds and flags, fields, supertypes, and next-state entries.
   every other vendored file is the tarball's.
 - `__tests__/kernel-grammar-parity.test.ts`: the kernel's and the wasm's ABI,
   node-kind and field tables are equal.
+- `__tests__/swift-spaced-semicolon.test.ts`: spaces, tabs, and block comments
+  before a semicolon on a line with two calls, with LF and CRLF. Both calls
+  keep their locations, and the script parses without a warning. An
+  adjacent semicolon and a malformed script serve as controls.
 - `__tests__/swift-directive-nul.test.ts`: a NUL right after each of the four
   directives, followed by a line end, by a space and more on the line, by
   another NUL, by `#endif`, by a word, and at the end of the file, LF and
