@@ -277,6 +277,9 @@ function* scanInterpolationRanges(
   let containsQuotedInterpolation = false;
   let batchSplit = false;
   let splitOperand = false;
+  let afterSplit = false;
+  let strandedOperand = false;
+  let plainArgument = false;
   let recoveryQuote = queryTextQuote;
   let trailer: 'literal' | 'arguments' | 'closed-call' | undefined;
   let trailerString: { start: number; row: number; column: number; comments: number } | undefined;
@@ -465,6 +468,19 @@ function* scanInterpolationRanges(
       if (character === '*' && text[i + 1] === '/') {
         contexts.pop();
         i++;
+        // In #bad(#fn() /* # */ , the comma cannot belong to the operand.
+        // Keep the consumed comment hash out of SQL and resume at the next
+        // interpolation. A leading comment uses the existing literal recovery.
+        if (queryTextQuote && plainArgument && contexts.length === 3 && commentHash >= commentStart &&
+            quotedGroup?.head === 'call' && quotedGroup.closers.length === quotedGroup.operandDepth &&
+            quotedGroup.closers[quotedGroup.operandDepth - 1] === '#') {
+          let next = i + 1;
+          while (next < text.length && /[ \t\r\n]/.test(text.charAt(next))) next++;
+          if (text[next] === ',') {
+            quotedGroups.pop();
+            contexts.pop();
+          }
+        }
       }
     } else if (context === "'" || context === '"') {
       if (character === context) {
@@ -553,9 +569,17 @@ function* scanInterpolationRanges(
         interpolationQuotes.length = 0;
         queryHasLeadingComment = false;
       }
-    } else if (!context && splitOperand && (character === "'" || character === '"') && character === recoveryQuote) {
+    } else if (!context && (splitOperand || strandedOperand) && (character === "'" || character === '"') && character === recoveryQuote) {
       if (text[i + 1] === character) i++;
       else {
+        // A stranded operand may precede a separate statement. Only enter
+        // the trailer when the quote closes an enclosing interpolation.
+        if (strandedOperand && !splitOperand) {
+          strandedOperand = false;
+          let next = i + 1;
+          while (next < text.length && /[) \t\r\n]/.test(text.charAt(next))) next++;
+          if (text[next] !== '#') continue;
+        }
         // A broken interpolation can make the flat query token overrun its
         // closing quote. Read the enclosing CFScript until its closing hash.
         recoveryQuote = undefined;
@@ -627,6 +651,7 @@ function* scanInterpolationRanges(
         // A failed parse of a joined range can be a broken first
         // expression followed by SQL. Retry it once with that boundary fixed.
         if (!balanced && ((splitFirst && open.start === 1) || splitAt?.unjoined.has(open.start))) {
+          afterSplit = !!queryTextQuote && !!splitAt;
           groups.length = 0;
           continue;
         }
@@ -663,8 +688,22 @@ function* scanInterpolationRanges(
           contexts.push('#');
         }
       } else if (text[i + 1] === '#') {
+        afterSplit = false;
         i++;
       } else {
+        // On replay of an unmatched #bad(#fn()#, SQL(), #live()#, the
+        // operand's closing hash must not start an expression with a comma.
+        if (afterSplit) {
+          afterSplit = false;
+          if (text[i - 1] === ')' && text[i + 1] === ',') {
+            let next = i + 2;
+            while (next < text.length && /[ \t\r\n]/.test(text.charAt(next))) next++;
+            if (/[a-z_]/i.test(text.charAt(next))) {
+              strandedOperand = true;
+              continue;
+            }
+          }
+        }
         root = i;
         beforeInterpolation = interpolationQuotes.length;
         invalidQuote = false;
@@ -679,9 +718,15 @@ function* scanInterpolationRanges(
       if (trailer && contexts.length === 1 && queryComments) {
         trailerString = { start: i + 1, row, column: i + 1 - lineStart, comments: queryComments.length };
       }
+      if (queryTextQuote && contexts.length === 1) {
+        let before = i;
+        while (before > 0 && /[ \t\r\n]/.test(text.charAt(before - 1))) before--;
+        plainArgument = text[before - 1] === '(';
+      }
       incomplete = false;
       contexts.push(character);
     } else if ((script || context === '#') && character === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
+      commentStart = i;
       contexts.push(text[i + 1] === '/' ? '//' : '/*');
       i++;
     } else if ((queryComments || queryQuote) && contexts.length > 1 && context === '#') {
