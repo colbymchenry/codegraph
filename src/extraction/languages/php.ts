@@ -316,7 +316,7 @@ export const phpExtractor: LanguageExtractor = {
   enumMemberTypes: ['enum_case'],
   typeAliasTypes: [],
   importTypes: ['namespace_use_declaration', ...PHP_INCLUDE_TYPES],
-  callTypes: ['function_call_expression', 'member_call_expression', 'scoped_call_expression'],
+  callTypes: ['function_call_expression', 'member_call_expression', 'nullsafe_member_call_expression', 'scoped_call_expression'],
   variableTypes: ['const_declaration'],
   fieldTypes: ['property_declaration'],
   nameField: 'name',
