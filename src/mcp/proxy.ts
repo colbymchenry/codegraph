@@ -20,6 +20,7 @@
 
 import * as fs from 'fs';
 import * as net from 'net';
+import { pathToFileURL } from 'url';
 import { findNearestCodeGraphRoot } from '../directory';
 import { HOST_PPID_ENV } from '../extraction/wasm-runtime-flags';
 import { DaemonClientHello, DaemonHello, MAX_HELLO_LINE_BYTES } from './daemon';
@@ -30,7 +31,10 @@ import { armStartupHandshakeTimeout } from './startup-handshake';
 import { treatStdinFailureAsShutdown } from './stdin-teardown';
 import { treatStdoutFailureAsShutdown } from './stdout-teardown';
 import { CodeGraphPackageVersion, isOlderRelease } from './version';
-import { SERVER_INFO, PROTOCOL_VERSION, instructionsForClient, toolsForClient, toolCallArguments, TOOL_ARGUMENTS_NOT_OBJECT } from './session';
+import {
+  SERVER_INFO, PROTOCOL_VERSION, instructionsForClient, toolsForClient,
+  toolCallArguments, TOOL_ARGUMENTS_NOT_OBJECT, resolveSessionProject,
+} from './session';
 import { SERVER_INSTRUCTIONS } from './server-instructions';
 import { getStaticTools } from './tools';
 import { ErrorCodes } from './transport';
@@ -252,6 +256,8 @@ export interface LocalHandshakeDeps {
   canWrite?(): boolean;
   /** Project root for the fallback engine's lazy init. */
   root: string;
+  /** This launcher's absolute --path, before resolving the shared index. */
+  explicitProjectPath?: string;
 }
 
 /**
@@ -280,6 +286,8 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
   const livenessWatchdog: WatchdogHandle | null = installMainThreadWatchdog();
   let daemonStatus: 'connecting' | 'ready' | 'failed' = 'connecting';
   let daemonSocket: net.Socket | null = null;
+  let worktreeStart: string | null | undefined = deps.explicitProjectPath;
+  let pendingClientRootUri: string | undefined;
   let clientInitId: unknown = undefined;   // suppress the daemon's reply to the forwarded initialize
   let clientInitLine: string | undefined;  // replayed to a daemon that comes up mid-session (#2277)
   // The host's clientInfo from initialize, kept as MCPSession keeps it. It picks
@@ -424,7 +432,13 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       }
       try {
         const local = await ensureEngine();
-        const result = await local.getToolHandler().execute(params.name, args, exploreSession, indexVersionWarnings);
+        // Resolve the client's URI only if we actually serve a call locally.
+        // It affects the warning alone. The fallback engine stays on deps.root.
+        if (args.projectPath == null && typeof pendingClientRootUri === 'string' && pendingClientRootUri) {
+          worktreeStart = resolveSessionProject(pendingClientRootUri).worktreeStart;
+          pendingClientRootUri = undefined;
+        }
+        const result = await local.getToolHandler().execute(params.name, args, exploreSession, indexVersionWarnings, { worktreeStart });
         writeClient({ jsonrpc: '2.0', id, result });
         getTelemetry().recordUsage('mcp_tool', params.name, !result.isError, clientInfo);
       } catch (err) {
@@ -475,8 +489,18 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       let msg: JsonRpc; try { msg = JSON.parse(line) as JsonRpc; } catch { routeToDaemon(line); continue; }
       if (msg.method === 'initialize') {
         clientInitId = msg.id;
-        clientInitLine = line;
-        const initParams = (msg.params ?? {}) as { clientInfo?: { name?: unknown; version?: unknown } };
+        const initParams = (msg.params ?? {}) as {
+          clientInfo?: { name?: unknown; version?: unknown };
+          rootUri?: string;
+          workspaceFolders?: Array<{ uri: string }>;
+        };
+        // A client root takes precedence over --path. Otherwise forward the
+        // launcher's directory to this daemon session, including on reconnect.
+        pendingClientRootUri = initParams.rootUri || initParams.workspaceFolders?.[0]?.uri;
+        worktreeStart = pendingClientRootUri ? undefined : deps.explicitProjectPath;
+        clientInitLine = worktreeStart && worktreeStart !== deps.root
+          ? JSON.stringify({ ...msg, params: { ...initParams, rootUri: pathToFileURL(worktreeStart).href } })
+          : line;
         if (initParams.clientInfo) {
           clientInfo = {
             name: typeof initParams.clientInfo.name === 'string' ? initParams.clientInfo.name : undefined,
@@ -484,7 +508,7 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
           };
         }
         writeClient({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: instructionsForClient(SERVER_INSTRUCTIONS, clientInfo?.name) } });
-        routeToDaemon(line); // prime the daemon so it resolves the project (its reply is suppressed below)
+        routeToDaemon(clientInitLine); // prime the daemon so it resolves the project (its reply is suppressed below)
       } else if (msg.method === 'tools/list') {
         writeClient({ jsonrpc: '2.0', id: msg.id, result: { tools: toolsForClient(getStaticTools(), clientInfo?.name) } });
       } else if (msg.method === 'resources/list') {

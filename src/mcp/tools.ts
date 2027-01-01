@@ -1820,6 +1820,9 @@ export interface ToolResult {
 
 /** Options for {@link ToolHandler.execute}. */
 export interface ExecuteOptions {
+  /** Session start for the worktree comparison only. Never selects an index.
+   * A null hint suppresses the launch default for an unindexed client root. */
+  worktreeStart?: string | null;
   /**
    * Start the call now or not at all: when the handler is closing, the
    * project's post-open catch-up is still running, or every warm pool worker
@@ -3119,14 +3122,15 @@ export class ToolHandler {
    * Cached git worktree/index mismatch for a tool call's effective project.
    *
    * The "effective project" is what the request targets: an explicit
-   * `projectPath` arg, else the directory the server resolved its default
-   * project from (`defaultProjectHint`), else cwd. Memoized per start path —
+   * `projectPath` arg, else the session's start, then the engine's default
+   * directory (`defaultProjectHint`), else cwd. Memoized per start path —
    * see `worktreeMismatchCache`. Best-effort: if the project can't be resolved
    * (e.g. nothing initialized yet), it reports "no mismatch" so a tool is never
    * broken by this check.
    */
-  private worktreeMismatchFor(projectPath?: string): WorktreeIndexMismatch | null {
-    const startPath = projectPath ?? this.defaultProjectHint ?? process.cwd();
+  private worktreeMismatchFor(projectPath?: string, worktreeStart?: string | null): WorktreeIndexMismatch | null {
+    if (projectPath == null && worktreeStart === null) return null;
+    const startPath = projectPath ?? worktreeStart ?? this.defaultProjectHint ?? process.cwd();
 
     // The verdict depends on BOTH the start path AND the index root it resolves
     // to, so the cache must be keyed on the pair. Resolve the index root first
@@ -3162,9 +3166,9 @@ export class ToolHandler {
    * is no mismatch. `codegraph_status` is excluded — it embeds its own verbose
    * warning — so it stays out of this path.
    */
-  private withWorktreeNotice(result: ToolResult, projectPath?: string): ToolResult {
+  private withWorktreeNotice(result: ToolResult, projectPath?: string, worktreeStart?: string | null): ToolResult {
     if (result.isError) return result;
-    const mismatch = this.worktreeMismatchFor(projectPath);
+    const mismatch = this.worktreeMismatchFor(projectPath, worktreeStart);
     if (!mismatch) return result;
 
     const notice = worktreeMismatchNotice(mismatch);
@@ -3453,7 +3457,7 @@ export class ToolHandler {
       // a worker (whose read connection has no watcher). It also skips the
       // auto-banner wrapper to avoid duplicating its own pending-files section.
       if (toolName === 'codegraph_status') {
-        const result = await this.handleStatus(args);
+        const result = await this.handleStatus(args, opts.worktreeStart);
         return this.withIndexVersionNotice(
           result,
           args.projectPath as string | undefined,
@@ -3525,7 +3529,7 @@ export class ToolHandler {
       // internal bookkeeping and must never reach the client, whether or not a
       // caller passed session state.
       const result = this.takeExploreEmission(raw, sessionState);
-      const withWorktree = this.withWorktreeNotice(result, args.projectPath as string | undefined);
+      const withWorktree = this.withWorktreeNotice(result, args.projectPath as string | undefined, opts.worktreeStart);
       const withStaleness = this.withStalenessNotice(
         withWorktree,
         args.projectPath as string | undefined,
@@ -9248,7 +9252,7 @@ export class ToolHandler {
   /**
    * Handle codegraph_status
    */
-  private async handleStatus(args: Record<string, unknown>): Promise<ToolResult> {
+  private async handleStatus(args: Record<string, unknown>, worktreeStart?: string | null): Promise<ToolResult> {
     let cg = this.getCodeGraph(args.projectPath as string | undefined);
     // Same trick as withStalenessNotice — when an explicit projectPath
     // resolves to the same project as the default session cg, prefer the
@@ -9275,7 +9279,7 @@ export class ToolHandler {
     // one-liner via withWorktreeNotice. Both share the cached detection, and
     // both are worded for the agent: the user can index the worktree, the
     // agent doesn't.
-    const mismatch = this.worktreeMismatchFor(args.projectPath as string | undefined);
+    const mismatch = this.worktreeMismatchFor(args.projectPath as string | undefined, worktreeStart);
 
     const lines: string[] = [
       '**CodeGraph Status**',
