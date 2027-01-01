@@ -355,17 +355,54 @@ export function gatePascalCallReference(result: ResolvedRef, ref: UnresolvedRef,
     // taking them exactly, else one they fit.
     let chosen = declared;
     if (isRoutine(declared) && !declared.qualifiedName.includes('::')) {
-      const overloads = pascalNamed(ref.referenceName.toLowerCase(), context).filter((n) =>
-        n.kind === 'function' && !n.qualifiedName.includes('::') && unitRoutineInScope(n, ref.filePath!, context));
+      const overloads = unitOverloads(ref, context);
       if (overloads.some((n) => n.id === target.id) && fitsArguments(target, ref, context)) return pascalOverloadFor(result, ref, context);
-      const fitting = overloads.filter((n) => fitsArguments(n, ref, context));
-      chosen = fitting.find((n) => takesExactly(n, ref, context)) ?? fitting.find((n) => n.id === declared.id) ?? fitting[0] ?? declared;
+      chosen = fittingRoutine(declared, overloads, ref, context);
       if (sameRoutine(chosen, target, context)) return pascalOverloadFor(result, ref, context);
     }
     context.rememberNode?.(chosen);
     return pascalOverloadFor({ ...result, targetNodeId: chosen.id, confidence: decl.confidence, resolvedBy: decl.resolvedBy }, ref, context);
   }
   return pascalOverloadFor(result, ref, context);
+}
+
+/** The units' routines of a call's name that its file sees: one set of overloads. */
+function unitOverloads(ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  return pascalNamed(ref.referenceName.toLowerCase(), context).filter((n) =>
+    n.kind === 'function' && !n.qualifiedName.includes('::') && unitRoutineInScope(n, ref.filePath!, context));
+}
+
+/** Of those, the one taking a call's arguments exactly, else one they fit, `declared` (what the scope declares first) before the others. */
+function fittingRoutine(declared: Node, overloads: Node[], ref: UnresolvedRef, context: ResolutionContext): Node {
+  const fitting = overloads.filter((n) => fitsArguments(n, ref, context));
+  return fitting.find((n) => takesExactly(n, ref, context)) ?? fitting.find((n) => n.id === declared.id) ?? fitting[0] ?? declared;
+}
+
+/**
+ * What a bare Pascal call means by its scope alone, for one no other strategy
+ * found a target for. They look for the name as written, then for the one
+ * routine of the project that has it in another case, so `printit(nil)`, where
+ * two classes have a `PrintIt`, got none (#3823). The scope decides as it does
+ * in gatePascalCallReference, which then sees this answer as it does theirs.
+ */
+export function matchPascalCallInScope(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  if (ref.language !== 'pascal' || ref.referenceKind !== 'calls' || !isBareCall(ref, context)) return null;
+  const lower = ref.referenceName.toLowerCase();
+  const runs = (n: Node): boolean => isRoutine(n) || (DATA_KINDS.has(n.kind) && isProceduralData(n, context));
+  const member = withSubjectMember(lower, ref, context);
+  let found: Found | null = member && { node: member, resolvedBy: 'instance-method', confidence: 0.9 };
+  if (!found) {
+    const decl = declarationInScope(lower, classOfCall(ref, context), ref, context);
+    if (!decl) return null;
+    let node = isRoutine(decl.node) ? decl.node : routineAlternative(decl.node, context) ?? decl.node;
+    if (!isNestedRoutine(node, context) && declaredAsLocal(lower, ref, context)) return null;
+    // Another unit's only where what the scope declares first doesn't take the arguments.
+    if (isRoutine(node) && !node.qualifiedName.includes('::') && !fitsArguments(node, ref, context)) node = fittingRoutine(node, unitOverloads(ref, context), ref, context);
+    found = { ...decl, node };
+  }
+  if (!runs(found.node)) return null;
+  context.rememberNode?.(found.node);
+  return { original: ref, targetNodeId: found.node.id, confidence: found.confidence, resolvedBy: found.resolvedBy };
 }
 
 /**
