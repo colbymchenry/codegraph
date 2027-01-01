@@ -31,6 +31,7 @@ import {
 } from './languages/ruby';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
+import { joinSwiftCommentRuns } from './languages/swift';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
 import {
   dartMisparsedCtor, dartMisparsedCtorIn, dartMisparsedGenericCall, dartReceiverOf, dartTypeArgumentsType,
@@ -1547,6 +1548,10 @@ export class TreeSitterExtractor {
         this.source = preParsed;
         parsed = preParsed;
       }
+      // Join Swift comments only for the wasm grammar, even on a kernel
+      // deferral. References can include a whole closure's text. Read it
+      // from this.source, where only composition continuations have moved.
+      if (this.language === 'swift') parsed = joinSwiftCommentRuns(parsed);
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
       const rubyDeadline = this.language === 'ruby' ? Date.now() + budgetMs : 0;
