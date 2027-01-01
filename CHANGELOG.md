@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- CodeGraph now finds calls that supply values to a Swift tuple declared at file scope.
 - ColdFusion queries with quoted arguments after a nested interpolation no longer gain an extra `queryExecute` call.
 - ColdFusion caller searches now find calls after array lookups, arithmetic and string concatenation in nested queries.
 - `codegraph index` can now recover from an interrupted rebuild even when the system briefly holds the cleanup lock open.

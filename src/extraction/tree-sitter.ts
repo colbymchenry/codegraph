@@ -317,6 +317,20 @@ function firstSimpleIdentifier(node: SyntaxNode | null): SyntaxNode | null {
   return null;
 }
 
+const PAREN_CALLEE = /^\(\s*(?:\*\s*)?([A-Za-z_][\w.]*)\s*\)$/;
+
+/** A Swift tuple has sibling patterns. Peel grouping parentheses so that
+ * `((a, b))` counts but `(a)` does not. Wildcards are patterns too. */
+function isSwiftTuplePattern(pattern: SyntaxNode): boolean {
+  while (pattern.type === 'pattern') {
+    const parts = pattern.namedChildren.filter((c) => c?.type === 'pattern');
+    if (parts.length > 1) return true;
+    if (!parts[0]) break;
+    pattern = parts[0];
+  }
+  return false;
+}
+
 /** Swift property facts: the bound name, whether it's a `let`, and whether it's
  * a *computed* property (a getter block, no stored value — never a constant). */
 function swiftPropertyInfo(
@@ -633,6 +647,80 @@ function peelSwiftCallWrappers(node: SyntaxNode, source: string): SyntaxNode {
     cur = inner;
   }
   return cur;
+}
+
+// Keeping every prefix of Factory.a().b()... would produce quadratic output.
+const SWIFT_INITIALIZER_CHAIN_MAX_LINKS = 16;
+
+interface SwiftInitializerCall {
+  name: string;
+  links: number;
+  reference: boolean;
+}
+
+/** A grouped callee has exactly one value, independently of comments. */
+function swiftInitializerTarget(node: SyntaxNode, source: string): SyntaxNode {
+  let target = peelSwiftCallWrappers(node, source);
+  while (target.type === 'tuple_expression') {
+    const values = target.childrenForFieldName('value');
+    if (values.length !== 1 || !values[0]) break;
+    target = peelSwiftCallWrappers(values[0], source);
+  }
+  return target;
+}
+
+/** Follow the same receiver rules as extractCall, using only the identifiers
+ * and calls in the initializer. Mirrored in swift.rs. */
+function swiftInitializerName(
+  node: SyntaxNode, source: string, resolved: Map<number, SwiftInitializerCall>,
+): [name: string, links: number] | null {
+  const callee = swiftInitializerTarget(node, source);
+  if (callee.type === 'call_expression') {
+    // f(_:)(1) invokes f. A second suffix on maker()() has no name.
+    const inner = resolved.get(callee.id);
+    return inner?.reference ? [inner.name, inner.links] : null;
+  }
+  if (callee.type === 'simple_identifier' || callee.type === 'bang') {
+    return [getNodeText(callee, source), 1];
+  }
+  if (callee.type === 'prefix_expression' && callee.firstChild?.type === '.') {
+    const member = callee.childForFieldName('target');
+    return member?.type === 'simple_identifier' ? ['.' + getNodeText(member, source), 1] : null;
+  }
+  if (callee.type !== 'navigation_expression') return null;
+  const member = callee.childForFieldName('suffix')?.childForFieldName('suffix');
+  const target = callee.childForFieldName('target');
+  // A numeric suffix selects a tuple position, even in (handlers.0)(x).
+  if (member?.type !== 'simple_identifier' || !target) return null;
+  const method = getNodeText(member, source);
+  let receiver = swiftInitializerTarget(target, source);
+  if (LITERAL_RECEIVER_TYPES.has(receiver.type)) return null;
+  if (receiver.type === 'call_expression') {
+    const inner = resolved.get(receiver.id);
+    if (!inner || inner.reference) return [method, 1];
+    // Keep the count saturated so an uppercase method cannot restart the chain.
+    if (inner.links >= SWIFT_INITIALIZER_CHAIN_MAX_LINKS) return [method, inner.links];
+    return [/^[A-Z]/.test(inner.name) ? `${inner.name}().${method}` : method, inner.links + 1];
+  }
+  if (receiver.type === 'simple_identifier') {
+    const name = getNodeText(receiver, source);
+    const implicit = ['self', 'this', 'cls', 'super'].includes(name);
+    return [implicit ? method : `${name}.${method}`, 1];
+  }
+
+  // Keep qualified type paths like API /* ... */ .Service, omit instance paths.
+  const path: string[] = [];
+  while (receiver.type === 'navigation_expression') {
+    const suffix = receiver.childForFieldName('suffix')?.childForFieldName('suffix');
+    const parent = receiver.childForFieldName('target');
+    if (suffix?.type !== 'simple_identifier' || !parent) return [method, 1];
+    path.push(getNodeText(suffix, source));
+    receiver = swiftInitializerTarget(parent, source);
+  }
+  if (receiver.type !== 'simple_identifier') return [method, 1];
+  path.push(getNodeText(receiver, source));
+  const name = path.reverse().join('.');
+  return [SWIFT_TYPE_PATH_RECEIVER.test(name) ? `${name}.${method}` : method, 1];
 }
 
 /**
@@ -1246,6 +1334,7 @@ export class TreeSitterExtractor {
   private reExportImports = 0;
   private extractor: LanguageExtractor | null = null;
   private nodeStack: string[] = []; // Stack of parent node IDs
+  private inSwiftClosure = false;
   // C/C++ enclosing `namespace ns { … }` names, prepended to every contained
   // symbol's qualifiedName (see visitNode). Prefix-only by design — no
   // namespace NODE is created: `namespace cutlass {` opens in thousands of
@@ -2097,6 +2186,11 @@ export class TreeSitterExtractor {
         continue;
       }
       if (braceScopes) pending.push(this.enterCppBraceScope(next, braceScopes));
+      // A closure inside a file-level call has no scope on the symbol stack.
+      if (this.language === 'swift' && !this.inSwiftClosure && next.type === 'lambda_literal') {
+        this.inSwiftClosure = true;
+        pending.push(() => { this.inSwiftClosure = false; });
+      }
       const children = this.dispatchNode(next);
       if (!children) continue;
       for (let i = children.length - 1; i >= 0; i--) {
@@ -2439,8 +2533,8 @@ export class TreeSitterExtractor {
       if (definedType) this.visitNode(definedType);
       const walked = this.extractVariable(node);
       // extractVariable doesn't walk every initializer (a store's members are
-      // extracted one by one, and only TS/JS, Python, Go and Rust walk one at
-      // all), so scan the declaration subtree for function-as-value candidates
+      // extracted one by one, and Swift tuples only walk calls), so scan
+      // the declaration subtree for function-as-value candidates
       // — `const routes = { home: renderHome }`, `handlers = {"recv":
       // target_cb}`. The scan halts at nested function definitions (their
       // bodies are walked — and attributed — separately). It skips what was
@@ -5002,6 +5096,71 @@ export class TreeSitterExtractor {
     }
   }
 
+  /** Each tuple RHS runs once in the enclosing file, even for `(_, _)`.
+   * Match fields in order: in `var x: Int, (a,b) = pair()` x has no value.
+   * Keep the normal function-as-value scan separate. Mirrored in swift.rs. */
+  private extractSwiftTupleCalls(node: SyntaxNode): void {
+    const cursor = node.walk();
+    try {
+      if (!cursor.gotoFirstChild()) return;
+      let tuple = false;
+      do {
+        const field = cursor.currentFieldName;
+        if (field === 'name') tuple = isSwiftTuplePattern(cursor.currentNode);
+        if (tuple && field === 'value') {
+          this.scanSwiftInitializerCalls(cursor.currentNode);
+          tuple = false;
+        }
+      } while (cursor.gotoNextSibling());
+    } finally {
+      cursor.delete();
+    }
+  }
+
+  private scanSwiftInitializerCalls(value: SyntaxNode): void {
+    const fromNodeId = this.nodeStack[this.nodeStack.length - 1];
+    if (!fromNodeId) return;
+    const calls: SyntaxNode[] = [];
+    const pending = [value];
+    while (pending.length) {
+      const n = pending.pop()!;
+      const kind = n.type;
+      if (kind === 'lambda_literal' || kind.endsWith('_declaration')) continue;
+      if (kind === 'call_expression') calls.push(n);
+      const children = n.namedChildren;
+      for (let i = children.length - 1; i >= 0; i--) {
+        if (children[i]) pending.push(children[i]!);
+      }
+    }
+
+    // Resolve inner calls first so a receiver chain never needs to be reparsed
+    // from source. Emit in the original preorder, including argument calls.
+    const resolved = new Map<number, SwiftInitializerCall>();
+    for (let i = calls.length - 1; i >= 0; i--) {
+      const call = calls[i]!;
+      const target = call.namedChild(0);
+      const suffix = call.namedChildren.find((child) => child?.type === 'call_suffix');
+      if (!target || !suffix || this.source[suffix.startIndex] === '[') continue;
+      const result = swiftInitializerName(target, this.source, resolved);
+      if (!result) continue;
+      const [name, links] = result;
+      if (!name) continue;
+      // A single argument holds all labels in a reference like build(from:using:).
+      const args = suffix.namedChildren.find((c) => c?.type === 'value_arguments');
+      const arg = args?.namedChildren.find((c) => c?.type === 'value_argument');
+      const reference = !!arg?.childForFieldName('reference_specifier');
+      resolved.set(call.id, { name, links, reference });
+    }
+    for (const call of calls) {
+      const result = resolved.get(call.id);
+      if (!result || result.reference) continue;
+      this.unresolvedReferences.push({
+        fromNodeId, referenceName: result.name, referenceKind: 'calls',
+        line: call.startPosition.row + 1, column: call.startPosition.column,
+      });
+    }
+  }
+
   /**
    * Extract a variable declaration (const, let, var, etc.)
    *
@@ -5406,6 +5565,7 @@ export class TreeSitterExtractor {
           isExported,
         });
       }
+      if (!this.inSwiftClosure) this.extractSwiftTupleCalls(node);
     } else {
       // Generic fallback for other languages
       // Try to find identifier children
@@ -7695,7 +7855,7 @@ export class TreeSitterExtractor {
     // literal `(*T)`. Normalize to the inner name so it resolves to `T` (a real
     // dependency on the converted-to type) instead of dropping on the floor.
     if (calleeName) {
-      const conv = calleeName.match(/^\(\s*\*?\s*([A-Za-z_][\w.]*)\s*\)$/);
+      const conv = calleeName.match(PAREN_CALLEE);
       if (conv && conv[1]) calleeName = conv[1];
     }
 
