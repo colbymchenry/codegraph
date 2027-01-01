@@ -12,7 +12,7 @@
 //! functions, in-body methods vanish) and their instantiates ref is the whole
 //! anon-class text run through the suffix logic; scoped calls are DOT-joined
 //! (`UserModel.query`); `$this->prop->m()` emits `this->prop.m` (the #1251
-//! machinery is resolution-side); nullsafe `?->` emits nothing; literal
+//! machinery is resolution-side); nullsafe `?->` is extracted like `->`; literal
 //! receivers are not suppressed; interface multi-extends drops all but the
 //! first base; property type-hints emit no refs from field nodes. Positions in
 //! UTF-16 code units.
@@ -610,7 +610,7 @@ impl<'t> Walker<'t> {
             // children still visited (importTypes sets no skipChildren)
         } else if matches!(
             kind,
-            "function_call_expression" | "member_call_expression" | "scoped_call_expression"
+            "function_call_expression" | "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression"
         ) {
             self.extract_call(node);
         } else if kind == "object_creation_expression" {
@@ -658,7 +658,7 @@ impl<'t> Walker<'t> {
 
         if matches!(
             kind,
-            "function_call_expression" | "member_call_expression" | "scoped_call_expression"
+            "function_call_expression" | "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression"
         ) {
             self.extract_call(node);
         } else if kind == "object_creation_expression" {
@@ -1191,7 +1191,7 @@ impl<'t> Walker<'t> {
         let object_field = node
             .child_by_field_name("object")
             .or_else(|| node.child_by_field_name("scope"));
-        let member_call = matches!(node.kind(), "member_call_expression" | "scoped_call_expression");
+        let member_call = matches!(node.kind(), "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression");
 
         if let (Some(name_field), Some(object_field), true) = (name_field, object_field, member_call) {
             // member_call_expression / scoped_call_expression.
@@ -1338,7 +1338,7 @@ impl<'t> Walker<'t> {
         if let Some(parent) = node.parent() {
             if matches!(
                 parent.kind(),
-                "function_call_expression" | "member_call_expression" | "scoped_call_expression"
+                "function_call_expression" | "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression"
             ) {
                 let callee = parent
                     .child_by_field_name("function")
@@ -1672,7 +1672,7 @@ fn php_enclosing_call_name(node: Node) -> Option<Node> {
         if c.kind() == "function_call_expression" {
             return c.child_by_field_name("function");
         }
-        if matches!(c.kind(), "member_call_expression" | "scoped_call_expression") {
+        if matches!(c.kind(), "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression") {
             return None;
         }
         cur = c.parent();
