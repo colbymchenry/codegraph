@@ -1198,8 +1198,9 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             }
         } else if script && !qualified && (ch == T::from(b'q') || ch == T::from(b'Q')) {
             let (source, _) = script_source.unwrap();
-            let prev = at.checked_sub(1).map(|i| source.as_bytes()[i]);
-            if !prev.is_some_and(|c| c >= 0x7f || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')) {
+            if source[..at].chars().next_back().is_none_or(|c| {
+                cfscript_space(c) || (c < '\u{7f}' && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '$'))
+            }) {
                 let re = QUERY_NAME.get_or_init(|| Regex::new(r"^(?i-u:queryexecute\b)").unwrap());
                 if let Some(found) = re.find(&source[at..]) {
                     query_offset = at;
