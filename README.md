@@ -972,6 +972,13 @@ Framework routing is validated the same way, on a canonical app per framework: E
 
 **Indexing is slow** — Check that `node_modules` and other large directories are excluded. Use `--quiet` to reduce output overhead.
 
+**Indexing uses too much memory** — Limit concurrency by setting these environment variables before running `codegraph index`:
+
+- `CODEGRAPH_PARSE_WORKERS` sets the maximum number of parse workers (1–16). Set it to `1` for single-worker parsing; `0` also selects one worker. Leave it unset for automatic sizing.
+- `CODEGRAPH_RESOLVE_WORKERS` sets the number of reference-resolution workers (1–16). Set it to `0` to disable the resolver pool and resolve sequentially. Leave it unset for automatic sizing based on CPU and memory.
+
+For example, on macOS or Linux, start with `CODEGRAPH_PARSE_WORKERS=2 CODEGRAPH_RESOLVE_WORKERS=1 codegraph index`. Fewer workers can reduce peak memory at the cost of throughput; lower the counts further if necessary.
+
 **MCP hits `database is locked`** — current builds shouldn't: CodeGraph bundles its own Node runtime and uses Node's built-in `node:sqlite` in WAL mode, where concurrent reads never block on a writer. If you still see it:
 
 - **You're on an old (pre-0.9) install.** Reinstall to get the bundled runtime — `curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh` (macOS/Linux), `irm https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.ps1 | iex` (Windows), or `npm i -g @colbymchenry/codegraph@latest`.
