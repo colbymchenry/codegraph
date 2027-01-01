@@ -2612,11 +2612,9 @@ export class ToolHandler {
     );
   }
 
-  /**
-   * Whether a default CodeGraph instance is available
-   */
+  /** A reopened default is available to calls only once the engine lifts its rebuild fence. */
   hasDefaultCodeGraph(): boolean {
-    return this.cg !== null;
+    return this.cg !== null && this.rebuildFenceRoot === null;
   }
 
   /**
