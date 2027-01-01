@@ -2376,10 +2376,16 @@ impl<'t> Walker<'t> {
                 if kind == "heredoc_body" && self.is_relocated_heredoc(n) {
                     continue;
                 }
-                if singleton.is_some() {
-                    if self.moved_heredocs.contains(&n.id()) {
+                if kind == "heredoc_body" && self.moved_heredocs.contains(&n.id()) {
+                    // A receiver heredoc can land inside a later ordinary method.
+                    // Keep the broad reads of enclosing methods that contain its opener.
+                    if singleton.is_some() || self.heredocs.as_ref().and_then(|h| h.openers.get(&n.id()))
+                        .is_some_and(|&opener| opener < scope.node.start_byte())
+                    {
                         continue;
                     }
+                }
+                if singleton.is_some() {
                     if let Some(children) = self.active_heredocs().and_then(|h| h.singleton_value_children.get(&n.id())) {
                         stack.extend_from_slice(children);
                         continue;
