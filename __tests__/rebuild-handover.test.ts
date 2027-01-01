@@ -11,7 +11,7 @@
  * real processes and the descriptors a server holds, in
  * `index-daemon-rebuild.test.ts`; the pieces here.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -274,6 +274,145 @@ describe('an engine that holds the project on its own', () => {
     expect(after.isError).not.toBe(true);
     expect(text(after)).toContain('heldSymbol');
     expect(engine.getToolHandler().hasDefaultCodeGraph()).toBe(true);
+  });
+
+  it.each(['reused PID', 'replacement', 'inaccessible replacement'])(
+    'checks the first call after a direct writer returns from a killed rebuild (%s)',
+    async (scenario) => {
+      const root = await project('firstAfterReturn');
+      expect(tryAcquireWriterLock(root, 'direct').kind).toBe('acquired');
+      engine = new MCPEngine({ rebuildHandover: { root } });
+      await engine.ensureInitialized(root);
+      await until(() => readWriterLock(root)?.ready);
+      // Only the handover's own poll can see the exit before the first call.
+      clearInterval((engine as unknown as { rebuildMonitor: NodeJS.Timeout }).rebuildMonitor);
+      const search = async () => text(await engine!.getToolHandler().execute('codegraph_search', { query: 'firstAfterReturn' }));
+      const marker = getWriterPidPath(root, 'rebuild.pid');
+      const pid = process.ppid;
+      const record = JSON.stringify({ pid, mode: 'rebuild', startedAt: Date.now() });
+      fs.writeFileSync(marker, record);
+      expect(await search()).toContain('index is being built right now');
+      await until(() => readWriterLock(root) === null);
+      expect(engine.isSteppedAside()).toBe(true);
+
+      const kill = process.kill.bind(process);
+      let code: string | undefined = 'ESRCH';
+      const probe = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
+        if (target === pid && signal === 0 && code) throw Object.assign(new Error(code), { code });
+        return kill(target, signal);
+      });
+      try {
+        await until(() => !engine!.isSteppedAside() && engine!.hasDefaultCodeGraph() && readWriterLock(root)?.ready);
+        expect(readWriterLock(root)).toMatchObject({ pid: process.pid, mode: 'direct' });
+        expect(fs.readFileSync(marker, 'utf8')).toBe(record);
+        if (scenario !== 'reused PID') {
+          fs.renameSync(marker, marker + '.retired');
+          fs.writeFileSync(marker, record);
+        }
+        code = scenario === 'inaccessible replacement' ? 'EPERM' : undefined;
+        expect(await search()).toContain(scenario === 'reused PID' ? 'firstAfterReturn' : 'index is being built right now');
+        expect(engine.isSteppedAside()).toBe(scenario !== 'reused PID');
+      } finally {
+        probe.mockRestore();
+      }
+    },
+  );
+
+  it('keeps serving after a killed rebuild PID is reused, but steps aside for a replacement marker', async () => {
+    const root = await project('originalSymbol');
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    // A PID-only marker, as on Windows. Use the live test runner for the PID
+    // before and after a period in which the server observes the owner gone.
+    const pid = process.ppid;
+    const record = JSON.stringify({ pid, mode: 'rebuild', startedAt: Date.now() });
+    fs.writeFileSync(marker, record);
+    engine = new MCPEngine({ rebuildHandover: { root } });
+    const search = async () => text(await engine!.getToolHandler().execute('codegraph_search', { query: 'originalSymbol' }));
+    await engine.ensureInitialized(root);
+    expect(await search()).toContain('index is being built right now');
+
+    const kill = process.kill.bind(process);
+    const gone = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
+      if (target === pid && signal === 0) throw Object.assign(new Error('Process exited'), { code: 'ESRCH' });
+      return kill(target, signal);
+    });
+    try {
+      await until(() => engine!.hasDefaultCodeGraph() && readWriterLock(root)?.ready);
+      expect(await search()).toContain('originalSymbol');
+    } finally {
+      gone.mockRestore();
+    }
+
+    // The next call sees the same file but signal 0 now succeeds.
+    expect(fs.readFileSync(marker, 'utf8')).toBe(record);
+    expect.soft(await search()).toContain('originalSymbol');
+    expect.soft(engine.isSteppedAside()).toBe(false);
+
+    // A distinct marker with identical contents belongs to a new rebuild.
+    fs.renameSync(marker, marker + '.retired');
+    fs.writeFileSync(marker, record);
+    expect(await search()).toContain('index is being built right now');
+    await until(() => readWriterLock(root) === null);
+  });
+
+  it.each([
+    'EPERM before ESRCH', 'EPERM after ESRCH', 'different bytes', 'same bytes rewritten',
+    'absent then restored', 'replacement during probe', 'birth record', 'other mode',
+    ...(process.platform === 'win32' ? [] : ['symlink']),
+  ])('checks a PID-only rebuild marker while serving (%s)', async (scenario) => {
+    const root = await project('heldSymbol');
+    engine = new MCPEngine({ rebuildHandover: { root }, watch: false });
+    await engine.ensureInitialized(root);
+    const marker = getWriterPidPath(root, 'rebuild.pid');
+    const pid = process.ppid;
+    const record = JSON.stringify({
+      pid, mode: scenario === 'other mode' ? 'cleanup' : 'rebuild', startedAt: 1,
+      ...(scenario === 'birth record' ? { processBirth: 'unknown:1' } : {}),
+    });
+    if (scenario === 'symlink') {
+      fs.writeFileSync(marker + '.target', record);
+      fs.symlinkSync(marker + '.target', marker);
+    } else {
+      fs.writeFileSync(marker, record);
+    }
+    const replace = () => {
+      fs.renameSync(marker, marker + '.retired');
+      fs.writeFileSync(marker, record);
+    };
+    const kill = process.kill.bind(process);
+    let gone = scenario !== 'EPERM before ESRCH';
+    const probe = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
+      if (target !== pid || signal !== 0) return kill(target, signal);
+      if (gone) {
+        if (scenario === 'replacement during probe') {
+          replace();
+          gone = false;
+        }
+        throw Object.assign(new Error('Process exited'), { code: 'ESRCH' });
+      }
+      if (scenario.startsWith('EPERM')) throw Object.assign(new Error('Access denied'), { code: 'EPERM' });
+      return kill(target, signal);
+    });
+    try {
+      if (gone && scenario !== 'replacement during probe') {
+        expect(engine.getToolHandler().hasDefaultCodeGraph()).toBe(true);
+        gone = false;
+      }
+      if (scenario === 'different bytes') fs.writeFileSync(marker, record.replace('"startedAt":1', '"startedAt":2'));
+      if (scenario === 'same bytes rewritten') {
+        fs.writeFileSync(marker, record);
+        fs.utimesSync(marker, 1, 1);
+      }
+      if (scenario === 'absent then restored') {
+        fs.renameSync(marker, marker + '.away');
+        expect(engine.getToolHandler().hasDefaultCodeGraph()).toBe(true);
+        fs.renameSync(marker + '.away', marker);
+      }
+      const result = await engine.getToolHandler().execute('codegraph_search', { query: 'heldSymbol' });
+      expect(text(result)).toContain(scenario === 'EPERM after ESRCH' ? 'heldSymbol' : 'index is being built right now');
+    } finally {
+      probe.mockRestore();
+    }
   });
 
   it('tries again when opening the project after the rebuild throws, instead of ending the server', async () => {

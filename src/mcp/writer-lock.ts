@@ -861,6 +861,65 @@ export function writerBlockingRebuild(root: string): WriterLockInfo | null {
   return writerOwner(lock) === 'stale' ? null : lock;
 }
 
+/** A single default project's rebuild marker, held only by its serving engine. */
+export interface DeadRebuildMarker {
+  file: string;
+  entry: fs.BigIntStats;
+  raw: Buffer;
+}
+
+function unchangedMarkerEntry(current: fs.BigIntStats | undefined, entry: fs.BigIntStats): boolean {
+  return !!current?.isFile() && isSameWriterEntry(current, entry) && current.size === entry.size &&
+    current.mtimeNs === entry.mtimeNs && current.ctimeNs === entry.ctimeNs && current.nlink === 1n;
+}
+
+function readRebuildMarker(file: string): DeadRebuildMarker | undefined {
+  const entry = statWriterEntry(file);
+  if (!entry?.isFile() || !entry.ino || !entry.birthtimeNs || entry.nlink !== 1n ||
+      entry.size > MAX_FRESHNESS_LOCK_BYTES) return undefined;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(file, flags);
+  try {
+    if (!unchangedMarkerEntry(fs.fstatSync(fd, { bigint: true }), entry)) return undefined;
+    const size = Number(entry.size);
+    const bytes = Buffer.alloc(size + 1);
+    if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== size ||
+        !unchangedMarkerEntry(statWriterEntry(file), entry)) return undefined;
+    return { file, entry, raw: bytes.subarray(0, size) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function sameRebuildMarker(current: DeadRebuildMarker | undefined, previous: DeadRebuildMarker): boolean {
+  return current?.file === previous.file && unchangedMarkerEntry(current.entry, previous.entry) &&
+    current.raw.equals(previous.raw);
+}
+
+/**
+ * A killed index leaves rebuild.pid. Once a serving engine has seen ESRCH on
+ * that exact PID-only marker, reuse of the PID cannot start another rebuild.
+ * Never use this observation to claim a lock, delete a marker or open a project.
+ */
+export function checkRebuildWhileServing(root: string, previous?: DeadRebuildMarker): {
+  active: boolean; dead?: DeadRebuildMarker;
+} {
+  try {
+    const marker = readRebuildMarker(getWriterPidPath(root, 'rebuild.pid'));
+    if (marker) {
+      if (previous && sameRebuildMarker(marker, previous)) return { active: false, dead: previous };
+      const lock = decodeWriterLockInfo(marker.raw.toString('utf8'));
+      if (lock?.mode === 'rebuild' && lock.processBirth === undefined && lock.pid !== process.pid &&
+          Number.isSafeInteger(lock.startedAt) && lock.startedAt > 0) {
+        // With no birth identity, only ESRCH establishes staleness.
+        if (writerOwner(lock) !== 'stale') return { active: true };
+        if (sameRebuildMarker(readRebuildMarker(marker.file), marker)) return { active: false, dead: marker };
+      }
+    }
+  } catch { /* No stable observation. Check the current holder normally. */ }
+  return { active: isRebuildInProgress(root) };
+}
+
 /** Whether another live process holds the project's rebuild lock (`codegraph index`, or a first `codegraph init`). */
 export function isRebuildInProgress(root: string): boolean {
   const lock = readWriterLock(root, 'rebuild.pid');
