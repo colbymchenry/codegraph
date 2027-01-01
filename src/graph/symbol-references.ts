@@ -154,6 +154,7 @@ const SYNTAX: Partial<Record<string, Syntax>> = {
   terraform: { line: ['#', '//'], block: [['/*', '*/']], quotes: ['"'] },
   lua: { line: ['--'], block: [['--[[', ']]']], quotes: ['"', "'"] },
   luau: { line: ['--'], block: [['--[[', ']]']], quotes: ['"', "'"] },
+  sql: { line: ['--'], block: [['/*', '*/']], quotes: ["'"] },
   erlang: { line: ['%'], block: [], quotes: ['"'] },
   vbnet: { line: ["'"], block: [], quotes: ['"'] },
   vue: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },

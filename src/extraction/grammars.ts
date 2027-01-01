@@ -455,8 +455,8 @@ export async function initGrammars(): Promise<void> {
  * grammar.js with tree-sitter-cli 0.25.10. Rebuild:
  *   tree-sitter build --wasm --docker -o tree-sitter-sql.wasm   (cli 0.25.10,
  *   emscripten/emsdk:4.0.4, run in the extracted release tarball)
- * → src/extraction/wasm/tree-sitter-sql.wasm (sha256 d16a31c4…). Used for
- * plain `.sql` only; the grammar has no CREATE PROCEDURE or procedural bodies.
+ * → src/extraction/wasm/tree-sitter-sql.wasm (sha256 d16a31c4…). It only
+ * colours a file in the viewer: what is indexed is read by sql-extractor.ts.
  *
  * TypeScript/TSX/JavaScript (+jsx, which shares the javascript grammar): the
  * tree-sitter-wasms builds are 2023-era (^0.20.x); we vendor wasm built from

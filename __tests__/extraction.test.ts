@@ -14611,7 +14611,7 @@ describe('C++ COM interface declarations (#1519)', () => {
 });
 
 // =============================================================================
-// SQL (plain `.sql`, DerekStride/tree-sitter-sql v0.3.11, vendored wasm)
+// SQL (plain `.sql`); migrations and names across files are in sql-migrations.test.ts
 // =============================================================================
 
 describe('SQL Extraction', () => {
@@ -14665,7 +14665,8 @@ describe('SQL Extraction', () => {
       `CREATE TABLE orders (id INT, user_id INT REFERENCES public.users (id));
        CREATE VIEW v AS SELECT u.id FROM users u LEFT JOIN orders o ON o.user_id = u.id;`
     );
-    expect(refsFrom(result, 'orders', 'references')).toEqual(['users']);
+    // With its schema, which tells `public.users` from `auth.users`.
+    expect(refsFrom(result, 'orders', 'references')).toEqual(['public.users']);
     expect(refsFrom(result, 'v', 'references')).toEqual(['users', 'orders']);
   });
 
@@ -14697,12 +14698,13 @@ describe('SQL Extraction', () => {
     expect(refsFrom(result, 'v', 'references')).toEqual(['Users']);
   });
 
-  it('invents nothing for CREATE PROCEDURE, which the grammar does not parse', () => {
+  it('extracts a procedure and attributes its body to it', () => {
     const result = extractFromSource(
       'proc.sql',
       `CREATE PROCEDURE archive_user(uid INTEGER) LANGUAGE plpgsql AS $$ BEGIN DELETE FROM orders; END; $$;`
     );
-    expect(result.nodes.some((n) => n.name === 'archive_user')).toBe(false);
+    expect(result.nodes.find((n) => n.name === 'archive_user')?.kind).toBe('function');
+    expect(refsFrom(result, 'archive_user', 'references')).toEqual(['orders']);
   });
 
   describe('resolution', () => {

@@ -1187,7 +1187,8 @@ export function preloadLanguagesForFiles(
   ) {
     languages.push('pascal');
   }
-  return languages;
+  // SQL is indexed from its text (sql-extractor.ts); only the viewer parses it.
+  return languages.filter((language) => language !== 'sql');
 }
 
 type EmbeddedGitScope = { root: string; matcher: Ignore };
