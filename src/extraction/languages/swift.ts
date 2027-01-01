@@ -97,28 +97,38 @@ export function joinSwiftCommentRuns(source: string): string {
   }
 
   const commentOrDelimiter = /(?:^|\n)[ \t]*\/\*([^\r\n]*)\*\/[ \t]*\r?(?=\n|$)|\/\*|\*\/|"""/g;
-  const multiline = /[ \t]*(?:let|var)[ \t]+[A-Za-z_]\w*[ \t]*=[ \t]*"""\r?(?=\n)[^"\\]*\n[ \t]*"""[ \t]*\r?(?=\n|$)/y;
+  const multiline = /[ \t]*(?:let|var)[ \t]+[A-Za-z_]\w*[ \t]*=[ \t]*(#*)"""\r?(?=\n)[^"\\]*\n[ \t]*"""\1[ \t]*\r?(?=\n|$)/y;
   const call = /^[ \t]*[A-Za-z_]\w*\(\)(?:[ \t]*[-+*/%][ \t]*[A-Za-z_]\w*\(\))*[ \t]*\r?$/;
   const parts: string[] = [];
   let start = 0, end = 0, count = 0, copied = 0;
+
+  // The main scan rejects any block comment that isn't a single whole
+  // line. Look past adjacent docs and empty comments without joining them.
+  function atCallOrBoundary(offset: number, before: boolean): boolean {
+    while (before ? offset > 0 : offset + 1 < source.length) {
+      const edge = before ? source.lastIndexOf('\n', offset - 1) : source.indexOf('\n', offset + 1);
+      const line = before ? source.slice(edge + 1, offset) : source.slice(offset + 1, edge < 0 ? source.length : edge);
+      if (!/^[ \t]*\/\*[!*]/.test(line)) return call.test(line);
+      if (edge < 0) break;
+      offset = edge;
+    }
+    return true;
+  }
+
   function finishRun() {
     // A few thousand tokens can already fail. Keep ordinary comment runs as written.
     if (count < 512) return;
     // Import signatures and continued member calls can contain the comment
     // text itself. Require calls (possibly in arithmetic) or a file boundary.
-    if (start > 0 && !call.test(source.slice(source.lastIndexOf('\n', start - 1) + 1, start))) return;
-    if (end + 1 < source.length) {
-      const next = source.indexOf('\n', end + 1);
-      if (!call.test(source.slice(end + 1, next < 0 ? source.length : next))) return;
-    }
+    if (!atCallOrBoundary(start, true) || !atCallOrBoundary(end, false)) return;
     const joined = source.slice(start, end).replace(/\*\/([ \t]*\r?\n[ \t]*)\/\*/g, '  $1  ');
     parts.push(source.slice(copied, start), joined);
     copied = end;
   }
   for (let match; (match = commentOrDelimiter.exec(source));) {
     if (match[0] === '"""') {
-      // Skip a complete binding only at the start of its line. Raw strings,
-      // escapes and interpolation can change where the literal ends.
+      // Require matching hash counts and a body free of quotes and
+      // backslashes. Escapes or interpolation can hide the true closer.
       multiline.lastIndex = source.lastIndexOf('\n', match.index - 1) + 1;
       if (!multiline.test(source)) return source;
       commentOrDelimiter.lastIndex = multiline.lastIndex;
