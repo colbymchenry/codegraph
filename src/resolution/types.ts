@@ -166,6 +166,12 @@ export interface ResolutionContext {
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */
   getNodesByLowerName(lowerName: string): Node[];
   /**
+   * What the project's SQL defines by a name, in lower case: the tables, views
+   * and functions the lookups above leave out (see ./sql-nodes). Optional for
+   * external/test contexts.
+   */
+  getSqlDefinitions?(lowerName: string): Node[];
+  /**
    * The names of a language's nodes of the given kinds, nothing else decoded:
    * a cheap pre-filter before lookups by name. Optional for external/test
    * contexts.

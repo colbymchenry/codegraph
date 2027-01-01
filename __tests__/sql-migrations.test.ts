@@ -1,14 +1,22 @@
 /**
- * SQL read by its statements (src/extraction/sql-statements.ts).
+ * SQL read by its statements (src/extraction/sql-statements.ts), and the
+ * names in it linked in the order migrations are applied in
+ * (src/resolution/frameworks/sql.ts).
  *
  * A PostgreSQL project keeps its schema as a folder of numbered migrations,
  * most of which change a table that an earlier one made. These tests pin that
- * a later column, index, trigger or policy is named after its table, that what
- * a function's body reads and writes is the function's, and that a statement
- * the reader does not know costs that statement alone.
+ * a later column, index, trigger or policy is named after its table, that what a
+ * function's body reads and writes is the function's, that a statement the
+ * reader does not know costs that statement alone, and that a name two
+ * databases or two schemas share links to the one that is meant, or to none.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
+import type { Node } from '../src/types';
 
 /** What one file defines, as `kind qualified.name`, and what each thing in it names. */
 function read(source: string, filePath = 'schema.sql') {
@@ -144,5 +152,105 @@ describe('what an SQL file defines', () => {
     const down = read('ALTER TABLE users ADD COLUMN legacy text;', 'migrations/0002_drop_legacy.down.sql');
     expect(down.defined).toEqual([]);
     expect(down.tables()).toEqual(['users']);
+  });
+});
+
+describe('names in a folder of migrations', () => {
+  let dir: string;
+  let cg: CodeGraph | null = null;
+  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sql-migrations-')); });
+  afterEach(() => { cg?.close(); cg = null; fs.rmSync(dir, { recursive: true, force: true }); });
+
+  function write(files: Record<string, string>): void {
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), text);
+    }
+  }
+  async function index(files: Record<string, string>): Promise<void> {
+    write(files);
+    cg = await CodeGraph.init(dir, { silent: true });
+    await cg.indexAll();
+  }
+  const all = (): Node[] => (['struct', 'function', 'field', 'property'] as const).flatMap((kind) => cg!.getNodesByKind(kind));
+  const find = (qualifiedName: string, file: string): Node => all().find((n) => n.qualifiedName === qualifiedName && n.filePath.endsWith(file))!;
+  /** The files that hold what `node` names, one a link. */
+  const linked = (node: Node, kind = 'references'): string[] =>
+    cg!.getOutgoingEdges(node.id).filter((e) => e.kind === kind).map((e) => cg!.getNode(e.target)!.filePath);
+
+  it('links a name to the last CREATE before it, and a function to its last one', async () => {
+    await index({
+      'db/2_make.sql': 'CREATE TABLE jobs (id int);\nCREATE FUNCTION next_job() RETURNS int LANGUAGE sql AS $$ SELECT min(id) FROM jobs $$;',
+      'db/3_index.sql': 'CREATE INDEX jobs_id ON jobs (id);',
+      'db/9_again.sql': 'DROP TABLE jobs;\nCREATE TABLE IF NOT EXISTS jobs (id bigint, name text);\nCREATE OR REPLACE FUNCTION next_job() RETURNS int LANGUAGE sql AS $$ SELECT max(id) FROM jobs $$;',
+      'db/10_name.sql': 'CREATE INDEX jobs_name ON jobs (name);\nCREATE VIEW waiting AS SELECT next_job();\nCREATE TABLE IF NOT EXISTS jobs (id int);',
+      'db/11_late.sql': 'CREATE INDEX jobs_late ON jobs (name);',
+    });
+    expect(linked(find('jobs::jobs_id', '3_index.sql'))).toEqual(['db/2_make.sql']);
+    expect(linked(find('jobs::jobs_name', '10_name.sql'))).toEqual(['db/9_again.sql']);
+    // `IF NOT EXISTS` with the table there makes nothing.
+    expect(linked(find('jobs::jobs_late', '11_late.sql'))).toEqual(['db/9_again.sql']);
+    expect(linked(find('waiting', '10_name.sql'), 'calls')).toEqual(['db/9_again.sql']);
+    // A body looks its tables up when it runs.
+    expect(linked(find('next_job', '2_make.sql'))).toEqual(['db/9_again.sql']);
+  });
+
+  it('tells schemas apart', async () => {
+    await index({
+      'migrations/1.sql': 'CREATE TABLE auth.users (id int);\nCREATE TABLE users (id int);\nCREATE TABLE auth.keys (id int);',
+      'migrations/2.sql': 'CREATE VIEW a AS SELECT 1 FROM auth.users;\nCREATE VIEW b AS SELECT 1 FROM users;\nCREATE VIEW c AS SELECT 1 FROM public.users;\nCREATE VIEW d AS SELECT 1 FROM billing.users;',
+    });
+    const target = (view: string) => cg!.getOutgoingEdges(find(view, '2.sql').id).filter((e) => e.kind === 'references').map((e) => cg!.getNode(e.target)!.qualifiedName);
+    expect(target('a')).toEqual(['auth.users']);
+    expect(target('b')).toEqual(['users']);
+    expect(target('c')).toEqual(['users']);
+    expect(target('d')).toEqual([]);
+  });
+
+  it('keeps two databases apart, and guesses between none', async () => {
+    await index({
+      'shop/migrations/1_users.sql': 'CREATE TABLE users (id int);',
+      'shop/migrations/2_index.sql': 'CREATE INDEX shop_users ON users (id);',
+      'blog/migrations/1_users.sql': 'CREATE TABLE users (id int);',
+      'blog/migrations/2_index.sql': 'CREATE INDEX blog_users ON users (id);',
+      'shop/queries/all.sql': 'CREATE VIEW everyone AS SELECT * FROM users;',
+      'reports/all.sql': 'CREATE VIEW anyone AS SELECT * FROM users;',
+    });
+    expect(linked(find('users::shop_users', '2_index.sql'))).toEqual(['shop/migrations/1_users.sql']);
+    expect(linked(find('users::blog_users', '2_index.sql'))).toEqual(['blog/migrations/1_users.sql']);
+    expect(linked(find('everyone', 'all.sql'))).toEqual(['shop/migrations/1_users.sql']);
+    expect(linked(find('anyone', 'all.sql'))).toEqual([]);
+  });
+
+  it('leaves the links between code alone when a table has the name of a class', async () => {
+    const code = {
+      'src/users.ts': 'export class users { load() { return 1; } }\n',
+      'src/main.ts': "import { users } from './users';\nexport function main() { return new users().load(); }\n",
+    };
+    const links = (): string[] => {
+      const main = cg!.getNodesByKind('function').find((n) => n.name === 'main' && n.language === 'typescript')!;
+      return cg!.getOutgoingEdges(main.id).map((e) => `${e.kind} ${cg!.getNode(e.target)!.qualifiedName} ${JSON.stringify(e.metadata)}`).sort();
+    };
+    await index(code);
+    const alone = links();
+    expect(alone.length).toBeGreaterThan(0);
+    cg!.close();
+    fs.rmSync(path.join(dir, '.codegraph'), { recursive: true, force: true });
+    await index({ ...code, 'db/schema.sql': 'CREATE TABLE users (id int);\nALTER TABLE users ADD COLUMN load int;\nCREATE FUNCTION main() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;' });
+    expect(links()).toEqual(alone);
+  });
+
+  it('follows a migration that is added later, and one that is taken away', async () => {
+    await index({
+      'migrations/1.sql': 'CREATE TABLE users (id int);',
+      'migrations/3.sql': 'CREATE INDEX users_id ON users (id);',
+    });
+    expect(linked(find('users::users_id', '3.sql'))).toEqual(['migrations/1.sql']);
+    write({ 'migrations/2.sql': 'DROP TABLE users;\nCREATE TABLE users (id bigint);' });
+    await cg!.sync();
+    expect(linked(find('users::users_id', '3.sql'))).toEqual(['migrations/2.sql']);
+    fs.rmSync(path.join(dir, 'migrations/2.sql'));
+    await cg!.sync();
+    expect(linked(find('users::users_id', '3.sql'))).toEqual(['migrations/1.sql']);
   });
 });
