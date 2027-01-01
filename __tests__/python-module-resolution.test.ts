@@ -495,6 +495,68 @@ def test_it():
     expect(targets('test_it', 'tests/test_cart.py', 'calls')).toEqual(['total@src/shop/cart.py']);
   });
 
+  it('links subclasses through a named setuptools package-dir as well as a relative import', async () => {
+    write({
+      'pyproject.toml': '[tool.setuptools.package-dir]\nacme = "src"\n',
+      'src/__init__.py': '',
+      'src/storage.py': 'class Base:\n    pass\n',
+      'src/disk.py': 'from acme.storage import Base\nclass Disk(Base):\n    pass\n',
+      'src/memory.py': 'from .storage import Base\nclass Memory(Base):\n    pass\n',
+      'other.py': 'from external.storage import Base\nclass Other(Base):\n    pass\n',
+    });
+    cg = await CodeGraph.init(tempDir, { index: true });
+
+    const base = cg.getNodesInFile('src/storage.py').find((n) => n.name === 'Base')!;
+    const subclasses = cg.getIncomingEdges(base.id).filter((e) => e.kind === 'extends');
+    expect(subclasses.map((e) => cg!.getNode(e.source)!.name).sort()).toEqual(['Disk', 'Memory']);
+  });
+
+  it('uses the most specific package-dir and follows a change to the mapping alone', async () => {
+    const config = (dir: string) => `[tool.setuptools]
+package-dir = {"acme" = "code", "acme.io" = "${dir}"}
+`;
+    write({
+      'svc/pyproject.toml': config('fast'),
+      'svc/code/__init__.py': 'def start(): pass\n',
+      'svc/code/io/store.py': 'def save(): pass\n',
+      'svc/fast/store.py': 'def save(): pass\n',
+      'svc/slow/store.py': 'def save(): pass\n',
+      'app.py': 'from acme import start\nfrom acme.io.store import save\n\ndef run():\n    start()\n    save()\n',
+    });
+    cg = await CodeGraph.init(tempDir, { index: true });
+    expect(targets('run', 'app.py', 'calls').sort()).toEqual(['save@svc/fast/store.py', 'start@svc/code/__init__.py']);
+
+    write({ 'svc/pyproject.toml': config('slow') });
+    await cg.sync();
+    expect(targets('run', 'app.py', 'calls').sort()).toEqual(['save@svc/slow/store.py', 'start@svc/code/__init__.py']);
+  });
+
+  it('keeps a named package-dir with its service and does not add it to sys.path', async () => {
+    const caller = 'from acme.jobs import work\n\ndef run():\n    work()\n';
+    write({
+      'one/setup.cfg': '[options]\npackage_dir =\n    acme = lib\n',
+      'two/setup.py': `from setuptools import setup
+# setup(package_dir={"acme": "old"})
+setup(name="two", package_dir={"acme": "lib"})
+`,
+      'two/old/jobs.py': 'def work(): pass\n',
+      'one/lib/__init__.py': '',
+      'two/lib/__init__.py': '',
+      'one/lib/jobs.py': 'def work(): pass\n',
+      'two/lib/jobs.py': 'def work(): pass\n',
+      'one/app.py': caller,
+      'two/app.py': caller,
+      'outside.py': caller,
+      'one/bare.py': 'from jobs import work\n\ndef run():\n    work()\n',
+    });
+    cg = await CodeGraph.init(tempDir, { index: true });
+
+    expect(targets('run', 'one/app.py', 'calls')).toEqual(['work@one/lib/jobs.py']);
+    expect(targets('run', 'two/app.py', 'calls')).toEqual(['work@two/lib/jobs.py']);
+    expect(targets('run', 'outside.py', 'calls')).toEqual([]);
+    expect(targets('run', 'one/bare.py', 'calls')).toEqual([]);
+  });
+
   it("reads a service's own src/ layout and nested build configs, scoped to their tables", async () => {
     write({
       // A monorepo service with a src/ layout and nothing at the repo root.
