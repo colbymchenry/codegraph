@@ -2454,6 +2454,9 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     const SHAPES: Array<[string, string, string]> = [
       // [name, the exit the reference takes, text]
       ['no C++ (the first test)', 'objc', '@interface A : NSObject\n- (void)m;\n@end\n@implementation A\n- (void)m { [self n]; }\n@end\n'],
+      ['a reference prototype with no other C++ marker', 'merged', 'int &value();\n'],
+      ['a bitwise ampersand alone', 'objc', 'int bits(int n) { return n & 1; }\n'],
+      ['an ampersand before a general C++ marker', 'merged', 'int bits(int n) { return n & 1; }\nint *empty() { return nullptr; }\n'],
       ['the first test passes and no item names anything', 'objc', 'using namespace std;\nclass Forward;\n@interface A\n@end\n'],
       ['a block keyword inside a body', 'objc', 'void f() { int x{1}; @interface A\n@end\n}\n'],
       ['nothing C++ kept', 'objc', 'auto x = [](int a) { return a; };\nint y;\n'],
@@ -2501,8 +2504,9 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       );
       expect(step('split_objcpp', t), `${label}: split_objcpp`).toEqual(want);
       if (/^[\x00-\x7f]*$/.test(t)) expect(step('split_objcpp_bytes', t), `${label}: split_objcpp on bytes`).toEqual(want);
-      expect(step('may_split', t), `${label}: the first test`).toBe(r.FIRST_TEST.test(t));
-      expect(step('may_split_bytes', t), `${label}: the first test on bytes`).toBe(r.FIRST_TEST.test(t));
+      const maySplit = r.splitHint(t) !== 'none';
+      expect(step('may_split', t), `${label}: the first test`).toBe(maySplit);
+      expect(step('may_split_bytes', t), `${label}: the first test on bytes`).toBe(maySplit);
       for (let k = 0; k < t.length; k++) {
         const c = t[k];
         if (c === '#') {

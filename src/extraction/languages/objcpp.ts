@@ -55,6 +55,8 @@ export interface ObjcppItem {
    * not expected to find a symbol in it.
    */
   bare: boolean;
+  /** A reference-returning prototype like `T& get();` looks like a call to the Objective-C grammar. */
+  referencePrototype: boolean;
 }
 
 export interface ObjcppParts {
@@ -230,6 +232,14 @@ function groupEnd(source: string, i: number, open: number, close: number): numbe
   return -1;
 }
 
+function splitHint(source: string): 'general' | 'references' | 'none' {
+  // An ampersand alone can indicate a reference prototype. It should not
+  // change which grammar reads other items, even if a prototype is present.
+  const cppFile = /::|[\w>]\{|\b(?:namespace|template|class|nullptr|constexpr|noexcept|decltype|operator|virtual|explicit|auto|using|new|delete|try|catch|throw|this|\w+_cast)\b/.test(source);
+  if (cppFile) return 'general';
+  return source.includes('&') ? 'references' : 'none';
+}
+
 /**
  * Split an Objective-C++ file into what the Objective-C grammar reads and what
  * the C++ grammar reads. Null when no part of it is C++, or when the file's
@@ -237,11 +247,9 @@ function groupEnd(source: string, i: number, open: number, close: number): numbe
  * `exclude` stays with the Objective-C grammar whatever it holds.
  */
 export function splitObjcpp(source: string, exclude?: ReadonlySet<number>): ObjcppParts | null {
-  // A file with no `::`, no brace after a name and no C++ keyword has nothing
-  // to hand over; most Objective-C files stop here.
-  if (!/::|[\w>]\{|\b(?:namespace|template|class|nullptr|constexpr|noexcept|decltype|operator|virtual|explicit|auto|using|new|delete|try|catch|throw|this|\w+_cast)\b/.test(source)) {
-    return null;
-  }
+  const hint = splitHint(source);
+  if (hint === 'none') return null;
+  const cppFile = hint === 'general';
   const n = source.length;
   const items: ObjcppItem[] = [];
   let edits: Array<[number, string]> = [];
@@ -305,6 +313,11 @@ export function splitObjcpp(source: string, exclude?: ReadonlySet<number>): Objc
     let cpp = wrappers.includes(true);
     let eligible = !exclude?.has(start);
     let sawParen = false;
+    let referenceHead = false;
+    let sawDeclaratorComma = false;
+    let pendingAngleComma = false;
+    let angleDepth = 0;
+    let sawTypedef = false;
     let sawAssign = false;
     let aggregate = false;
     let parenAfterAggregate = false;
@@ -350,10 +363,12 @@ export function splitObjcpp(source: string, exclude?: ReadonlySet<number>): Objc
     const finish = (end: number): number => {
       if (stack.length > 0) eligible = false;
       for (const group of groups) if (group.item === index) eligible = false;
-      if (cpp && eligible && tokens > 0) {
+      // `typedef T &Fn();` declares a type. Only independent C++ markers should route it to C++.
+      const referencePrototype = referenceHead && !sawTypedef && !sawBrace && !sawAssign && prevChar() === SEMICOLON;
+      if (((cppFile && cpp) || referencePrototype) && eligible && tokens > 0) {
         // `using namespace std;`, `using std::string;`, `class Foo;`.
         if (!sawBrace && !sawParen && !sawAssign && (usingHead || wordsAfterAggregate === 1)) bare = true;
-        items.push({ start, end, bodyEnd, bare });
+        items.push({ start, end, bodyEnd, bare, referencePrototype });
         if (!bare) named++;
       } else {
         edits.length = editsAt;
@@ -528,6 +543,8 @@ export function splitObjcpp(source: string, exclude?: ReadonlySet<number>): Objc
           } else if (word === 'using') {
             if (nextIsWord) cpp = true;
             if (stack.length === 0) usingHead = true;
+          } else if (word === 'typedef') {
+            if (stack.length === 0) sawTypedef = true;
           } else if (word === 'new') {
             if (nextIsWord || next === LPAREN) cpp = true;
           } else if (word === 'delete') {
@@ -654,8 +671,15 @@ export function splitObjcpp(source: string, exclude?: ReadonlySet<number>): Objc
           open.forParen = pendingFor;
           pendingFor = false;
           if (stack.length === 0) {
+            // The first top-level `(` follows `& name` or `&& name`. Ignore operators inside arguments and bodies.
+            if (!sawParen && tokens >= 3 && prevKind === 1 && prev2Kind === 3 && source.charCodeAt(prev2Start) === AMP) {
+              referenceHead = !sawDeclaratorComma && !pendingAngleComma;
+            }
             sawParen = true;
             if (aggregate) parenAfterAggregate = true;
+          } else {
+            // A nested call can initialize a reference directly, as in `T& value(make(1));`.
+            referenceHead = false;
           }
           afterOperator = false;
         } else if (c === LBRACKET) {
@@ -718,6 +742,11 @@ export function splitObjcpp(source: string, exclude?: ReadonlySet<number>): Objc
         stack.pop();
         const after = skipBlank(source, j + 1);
         const next = source.charCodeAt(after);
+        // Check this argument list's close, not a later one in `T<Mask & bits()> make();`.
+        if (referenceHead && c === RPAREN && stack.length === 0 && next !== SEMICOLON) {
+          const tail = source.startsWith('noexcept', after) ? source.charCodeAt(skipBlank(source, after + 8)) : 0;
+          referenceHead = tail === SEMICOLON || tail === LPAREN;
+        }
         if (open.spanStart >= 0) {
           spans.push([open.spanStart, j + 1]);
         } else if (c === RBRACKET) {
@@ -786,6 +815,20 @@ export function splitObjcpp(source: string, exclude?: ReadonlySet<number>): Objc
         token(3, j, j + 2);
         j += 2;
         continue;
+      }
+      // A comma before the first argument list can separate declarators (`T a, &f();`)
+      // or template arguments in the return type (`Pair<T, U> &f();`).
+      // `<` and `<<` in expressions can inflate the depth. A template comma
+      // still needs a later `>` before the first `(`, unlike `Slot<1 << 2> a, &f();`.
+      if (!sawParen && stack.length === 0) {
+        if (c === LT) angleDepth++;
+        else if (c === GT && angleDepth > 0) {
+          angleDepth--;
+          pendingAngleComma = false;
+        } else if (c === COMMA) {
+          if (angleDepth === 0) sawDeclaratorComma = true;
+          else pendingAngleComma = true;
+        }
       }
       if (c === EQUALS && stack.length === 0 && !afterOperator) {
         const before = source.charCodeAt(j - 1);

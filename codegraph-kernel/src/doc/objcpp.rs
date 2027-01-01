@@ -43,8 +43,8 @@
 //! the offset, else the file; the language `objc` and the file's path); its
 //! nodes, then the C++ pass's but its file node (each carrying the language
 //! `cpp`, which decode applies over the file's); its edges, then the C++
-//! pass's. Its errors less the warning for a tree with no symbol, which is
-//! all its walker can write: none.
+//! pass's. A warning for a tree with no symbol survives once if neither
+//! pass contributed a symbol.
 
 use super::values::{self, End, VRef};
 use crate::buffers::{node_kind_index, ref_language_code, EmitOut};
@@ -184,10 +184,10 @@ struct Checked {
 /// warning for a tree with no symbol (severity `warning`, code
 /// `parse_error`), the one error the C++ and the Objective-C walkers write.
 /// Any other is not guessed at: the document defers.
-fn only_the_warning(errors: &Option<String>, file_path: &str, language: &str) -> Result<(), String> {
+fn only_the_warning(errors: &Option<String>, file_path: &str, language: &str) -> Result<Vec<values::VError>, String> {
     match errors {
-        None => Ok(()),
-        Some(json) if *json == crate::tree::no_symbols_warning(file_path) => Ok(()),
+        None => Ok(Vec::new()),
+        Some(json) if *json == crate::tree::no_symbols_warning(file_path) => Ok(vec![values::VError::no_symbols(file_path)]),
         Some(_) => Err(format!("defer: part-errors: an Objective-C++ file's {language} part wrote an error the document cannot read")),
     }
 }
@@ -252,8 +252,8 @@ fn cpp_pass<T: Unit>(
     kinds: &Kinds,
 ) -> Result<(values::Result, Option<Checked>), String> {
     let out = runner(&text_for(&parts.cpp)?, "cpp")?;
-    let (cpp, errors) = values::read(&out);
-    only_the_warning(&errors, file_path, "cpp")?;
+    let (mut cpp, errors) = values::read(&out);
+    cpp.errors = only_the_warning(&errors, file_path, "cpp")?;
     let checked = check_cpp_pass(&cpp, false, &parts.items, offset_of, kinds);
     Ok((cpp, checked))
 }
@@ -300,10 +300,6 @@ fn read<T: Unit>(file_path: &str, source: &str, v: &[T], runner: &mut Runner, t0
             _ => return runner(source, "objc"),
         }
     }
-    // An item the C++ pass found nothing in stays with the Objective-C grammar.
-    let kept: Vec<Item> = parts.items.iter().enumerate().filter(|(k, item)| item.bare || checked.found[*k] > 0).map(|(_, i)| *i).collect();
-    let kept_starts: Vec<usize> = kept.iter().map(|i| i.start).collect();
-    let in_kept = |offset: i64| last_starting_before(&kept_starts, offset).is_some_and(|k| offset < kept[k].end as i64);
 
     // The C++ nodes (every one but the file node), by their row; the
     // functions and methods by their extent, to find the one a send is in.
@@ -321,14 +317,20 @@ fn read<T: Unit>(file_path: &str, source: &str, v: &[T], runner: &mut Runner, t0
         }
         cpp_nodes += 1;
     }
-    // Nothing C++ to keep (a `using` declaration, a forward declaration).
-    if cpp_nodes == 0 {
+    // Without C++ symbols leave namespace braces and other bare declarations
+    // with Objective-C. Only blank the prototypes it would mistake for calls.
+    let kept: Vec<Item> = parts.items.iter().enumerate()
+        .filter(|(k, item)| item.reference_prototype || (item.bare && cpp_nodes > 0) || checked.found[*k] > 0)
+        .map(|(_, i)| *i).collect();
+    if kept.is_empty() {
         return runner(source, "objc");
     }
+    let kept_starts: Vec<usize> = kept.iter().map(|i| i.start).collect();
+    let in_kept = |offset: i64| last_starting_before(&kept_starts, offset).is_some_and(|k| offset < kept[k].end as i64);
 
     let objc_out = runner(&text_for(&objcpp::without_objcpp_items(v, &kept))?, "objc")?;
     let (mut result, objc_errors) = values::read(&objc_out);
-    only_the_warning(&objc_errors, file_path, "objc")?;
+    result.errors = only_the_warning(&objc_errors, file_path, "objc")?;
     let file_id = format!("file:{file_path}");
     let base = result.nodes.len() as u32;
     let objc_file_row = result.nodes.iter().position(|n| n.kind == kinds.file && n.id == file_id).map(|r| r as u32);
@@ -386,8 +388,12 @@ fn read<T: Unit>(file_path: &str, source: &str, v: &[T], runner: &mut Runner, t0
         result.nodes.push(values::VNode { extra_json, ..node });
     }
     result.edges.extend(edges);
-    // "No symbols" is said of the Objective-C pass alone, and the C++ pass found some.
-    result.errors.clear();
+    // A kept prototype can leave both passes without symbols. Report either pass's warning once.
+    if cpp_nodes > 0 {
+        result.errors.clear();
+    } else if result.errors.is_empty() && !cpp.errors.is_empty() && result.nodes.iter().all(|node| node.kind == kinds.file) {
+        result.errors = cpp.errors;
+    }
     Ok(values::emit(&result, t0.elapsed().as_secs_f64() * 1000.0))
 }
 

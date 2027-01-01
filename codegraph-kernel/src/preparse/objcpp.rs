@@ -439,18 +439,31 @@ pub fn operator_name<T: Unit>(v: &[T], from: usize) -> bool {
     k > from && c(k) == LPAREN
 }
 
-/// splitObjcpp's first test, `/::|[\w>]\{|\b(?:namespace|template|class|
+enum SplitHint {
+    None,
+    References,
+    General,
+}
+
+/// splitObjcpp's first test, `/::|&|[\w>]\{|\b(?:namespace|template|class|
 /// nullptr|constexpr|noexcept|decltype|operator|virtual|explicit|auto|using|
-/// new|delete|try|catch|throw|this|\w+_cast)\b/`: a `::`, a `{` after a `\w`
+/// new|delete|try|catch|throw|this|\w+_cast)\b/`: a `::` or `&`, a `{` after a `\w`
 /// unit or a `>`, or a word run that is one of the words, or of six units or
 /// more ending in `_cast`. `\w` and `\b` are ASCII: a word alternative must
 /// start where a run of `\w` starts (every alternative starts with a `\w`
 /// unit, so its `\b` is a run's start) and end where it ends, so it is the
 /// whole run; `\w+_cast\b` gives back from the greedy `\w+` until `_cast`
 /// ends the run. Exact on a text's UTF-8 bytes as on its units: every unit
-/// the pattern reads is ASCII, and no byte from 0x80 up is `\w`, `>`, `{` or
-/// `:`, as no unit from U+0080 up is.
+/// the pattern reads is ASCII, and no byte from 0x80 up is `\w`, `>`, `{`,
+/// `:` or `&`, as no unit from U+0080 up is.
 pub fn may_split<T: Unit>(v: &[T]) -> bool {
+    !matches!(split_hint(v), SplitHint::None)
+}
+
+fn split_hint<T: Unit>(v: &[T]) -> SplitHint {
+    // An ampersand alone only enables reference prototypes. A later C++
+    // marker can still enable the usual classification for the whole file.
+    let mut hint = SplitHint::None;
     const WORDS: &[&str] = &[
         "namespace", "template", "class", "nullptr", "constexpr", "noexcept", "decltype", "operator", "virtual",
         "explicit", "auto", "using", "new", "delete", "try", "catch", "throw", "this",
@@ -465,19 +478,22 @@ pub fn may_split<T: Unit>(v: &[T]) -> bool {
                 i += 1;
             }
             if one_of(v, (s, i), WORDS) || (i - s >= 6 && has(v, i - 5, b"_cast")) {
-                return true;
+                return SplitHint::General;
             }
             continue;
         }
+        if c == AMP {
+            hint = SplitHint::References;
+        }
         if c == COLON && at(v, i + 1) == COLON {
-            return true;
+            return SplitHint::General;
         }
         if c == LBRACE && i > 0 && (is_w(at(v, i - 1)) || at(v, i - 1) == GT) {
-            return true;
+            return SplitHint::General;
         }
         i += 1;
     }
-    false
+    hint
 }
 
 /// `ObjcppItem`: where the item's text starts (its leading comments
@@ -489,6 +505,7 @@ pub struct Item {
     pub end: usize,
     pub body_end: Option<usize>,
     pub bare: bool,
+    pub reference_prototype: bool,
 }
 
 /// `ObjcppParts`: the C++ grammar's text, the message sends' text (`None`
@@ -543,6 +560,7 @@ struct Group {
 
 /// The scan's state, the reference's closures' variables.
 struct Split<'a, T: Unit> {
+    cpp_file: bool,
     v: &'a [T],
     n: usize,
     exclude: Option<&'a HashSet<usize>>,
@@ -580,6 +598,8 @@ struct ItemScan {
     cpp: bool,
     eligible: bool,
     saw_paren: bool,
+    reference_head: bool,
+    saw_typedef: bool,
     saw_assign: bool,
     aggregate: bool,
     paren_after_aggregate: bool,
@@ -733,12 +753,14 @@ impl<'a, T: Unit> Split<'a, T> {
         if self.groups_of_item > 0 {
             s.eligible = false;
         }
-        if s.cpp && s.eligible && s.tokens > 0 {
+        // `typedef T &Fn();` declares a type. Only independent C++ markers should route it to C++.
+        let reference_prototype = s.reference_head && !s.saw_typedef && !s.saw_brace && !s.saw_assign && self.prev_char(s) == SEMICOLON;
+        if ((self.cpp_file && s.cpp) || reference_prototype) && s.eligible && s.tokens > 0 {
             // `using namespace std;`, `using std::string;`, `class Foo;`.
             if !s.saw_brace && !s.saw_paren && !s.saw_assign && (s.using_head || s.words_after_aggregate == 1) {
                 s.bare = true;
             }
-            self.items.push(Item { start: s.start, end, body_end: s.body_end, bare: s.bare });
+            self.items.push(Item { start: s.start, end, body_end: s.body_end, bare: s.bare, reference_prototype });
             if !s.bare {
                 self.named += 1;
             }
@@ -768,6 +790,8 @@ impl<'a, T: Unit> Split<'a, T> {
             cpp: self.wrappers_true > 0,
             eligible,
             saw_paren: false,
+            reference_head: false,
+            saw_typedef: false,
             saw_assign: false,
             aggregate: false,
             paren_after_aggregate: false,
@@ -786,6 +810,9 @@ impl<'a, T: Unit> Split<'a, T> {
         };
         let n = self.n;
         let v = self.v;
+        let mut saw_declarator_comma = false;
+        let mut pending_angle_comma = false;
+        let mut angle_depth = 0usize;
         let mut j = start;
         while j < n {
             let c = self.c(j);
@@ -1008,6 +1035,10 @@ impl<'a, T: Unit> Split<'a, T> {
                         if s.stack.is_empty() {
                             s.using_head = true;
                         }
+                    } else if eq(v, word, "typedef") {
+                        if s.stack.is_empty() {
+                            s.saw_typedef = true;
+                        }
                     } else if eq(v, word, "new") {
                         if next_is_word || next == LPAREN {
                             s.cpp = true;
@@ -1167,10 +1198,17 @@ impl<'a, T: Unit> Split<'a, T> {
                     self.frames[open].for_paren = s.pending_for;
                     s.pending_for = false;
                     if s.stack.is_empty() {
+                        // The first top-level `(` follows `& name` or `&& name`.
+                        if !s.saw_paren && s.tokens >= 3 && s.prev.kind == 1 && s.prev2.kind == 3 && self.c(s.prev2.start) == AMP {
+                            s.reference_head = !saw_declarator_comma && !pending_angle_comma;
+                        }
                         s.saw_paren = true;
                         if s.aggregate {
                             s.paren_after_aggregate = true;
                         }
+                    } else {
+                        // A nested call can initialize a reference directly, as in `T& value(make(1));`.
+                        s.reference_head = false;
                     }
                     s.after_operator = false;
                 } else if c == LBRACKET {
@@ -1257,6 +1295,11 @@ impl<'a, T: Unit> Split<'a, T> {
                 s.stack.pop();
                 let after = skip_blank(v, j + 1);
                 let next = self.c(after);
+                // Check this argument list's close, not a later one in `T<Mask & bits()> make();`.
+                if s.reference_head && c == RPAREN && s.stack.is_empty() && next != SEMICOLON {
+                    let tail = if has(v, after, b"noexcept") { self.c(skip_blank(v, after + 8)) } else { 0 };
+                    s.reference_head = tail == SEMICOLON || tail == LPAREN;
+                }
                 let o = self.frames[open];
                 if let Some(span_start) = o.span_start {
                     self.spans.push((span_start, j + 1));
@@ -1358,6 +1401,24 @@ impl<'a, T: Unit> Split<'a, T> {
                 j += 2;
                 continue;
             }
+            // A comma before the first argument list can separate declarators (`T a, &f();`)
+            // or template arguments in the return type (`Pair<T, U> &f();`).
+            // `<` and `<<` in expressions can inflate the depth. A template comma
+            // still needs a later `>` before the first `(`, unlike `Slot<1 << 2> a, &f();`.
+            if !s.saw_paren && s.stack.is_empty() {
+                if c == LT {
+                    angle_depth += 1;
+                } else if c == GT && angle_depth > 0 {
+                    angle_depth -= 1;
+                    pending_angle_comma = false;
+                } else if c == COMMA {
+                    if angle_depth == 0 {
+                        saw_declarator_comma = true;
+                    } else {
+                        pending_angle_comma = true;
+                    }
+                }
+            }
             if c == EQUALS && s.stack.is_empty() && !s.after_operator {
                 let before = at_i(v, j as isize - 1);
                 // `<=`, `>=`, `!=` and the compound assignments are no initializer's `=`.
@@ -1380,11 +1441,14 @@ impl<'a, T: Unit> Split<'a, T> {
 /// a body (`failed`). An item that starts at an offset in `exclude` stays
 /// with the Objective-C grammar whatever it holds.
 pub fn split_objcpp<T: Unit>(v: &[T], exclude: Option<&HashSet<usize>>) -> Option<Parts<T>> {
-    if !may_split(v) {
-        return None;
-    }
+    let cpp_file = match split_hint(v) {
+        SplitHint::None => return None,
+        SplitHint::References => false,
+        SplitHint::General => true,
+    };
     let n = v.len();
     let mut sp = Split {
+        cpp_file,
         v,
         n,
         exclude,
@@ -1592,7 +1656,7 @@ pub fn parts_json<T: Unit>(parts: &Option<Parts<T>>) -> Result<String, String> {
             out.push(',');
         }
         let body_end = it.body_end.map_or(-1, |b| b as i64);
-        out.push_str(&format!("{{\"start\":{},\"end\":{},\"bodyEnd\":{},\"bare\":{}}}", it.start, it.end, body_end, it.bare));
+        out.push_str(&format!("{{\"start\":{},\"end\":{},\"bodyEnd\":{},\"bare\":{},\"referencePrototype\":{}}}", it.start, it.end, body_end, it.bare, it.reference_prototype));
     }
     out.push_str("],\"spans\":[");
     for (k, (a, b)) in p.spans.iter().enumerate() {
@@ -1633,7 +1697,7 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         }
         "without_objcpp_items" => {
             let nums = numbers(arg);
-            let items: Vec<Item> = nums.chunks(2).filter(|c| c.len() == 2).map(|c| Item { start: c[0], end: c[1], body_end: None, bare: false }).collect();
+            let items: Vec<Item> = nums.chunks(2).filter(|c| c.len() == 2).map(|c| Item { start: c[0], end: c[1], body_end: None, bare: false, reference_prototype: false }).collect();
             json_units(&without_objcpp_items(&v, &items))
         }
         "placeholder" => {
