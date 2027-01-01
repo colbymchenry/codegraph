@@ -789,44 +789,32 @@ function rustReceiverChain(node: SyntaxNode, source: string): string | null {
   return null;
 }
 
+// A receiver shares the comments on its inner calls. Keep their spans in
+// reverse source order so each link adds only its own comments.
+interface SwiftCallComment {
+  node: SyntaxNode;
+  previous?: SwiftCallComment;
+}
+
 /**
- * A Swift receiver's text from its innermost wrapped operand on: the wrappers
- * sit on the chain's left edge, so `!Settings.Defaults` reads
- * `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`.
+ * tree-sitter-swift can attach the call suffix to the whole arithmetic
+ * expression: `x + 2 * f()` parses as `(x + 2 * f)()`. Follow only those
+ * rhs fields. Parentheses around a function-valued expression stop us.
+ * Mirrored in swift.rs.
  */
-function swiftUnwrappedText(node: SyntaxNode, source: string): string {
-  let start = node.startIndex;
-  // A type path or factory can contain comments on either side of a dot.
-  // Keep just the chain we're already walking, never its argument subtrees.
-  const chain: SyntaxNode[] | null = getNodeText(node, source).includes('/') ? [] : null;
-  let cur: SyntaxNode | null = node;
-  while (cur) {
-    if (isSwiftCallWrapper(cur, source)) {
-      cur = swiftWrappedOperand(cur);
-      if (cur) start = cur.startIndex;
-    } else if (cur.type === 'navigation_expression' || cur.type === 'call_expression') {
-      if (chain) {
-        const suffix = getChildByField(cur, 'suffix');
-        if (suffix?.type === 'navigation_suffix') chain.push(suffix);
-        chain.push(cur);
-      }
-      cur = cur.namedChild(0);
-    } else {
-      break;
-    }
+function isSwiftArithmetic(node: SyntaxNode): boolean {
+  return node.type === 'additive_expression' || node.type === 'multiplicative_expression';
+}
+
+function swiftCallTarget(node: SyntaxNode, source: string): SyntaxNode | null {
+  let cur = peelSwiftCallWrappers(node, source);
+  while (isSwiftArithmetic(cur)) {
+    const rhs = getChildByField(cur, 'rhs');
+    // `x + -(y)` has only an anonymous operator token before the suffix.
+    if (!rhs?.isNamed) return null;
+    cur = peelSwiftCallWrappers(rhs, source);
   }
-  let text = '';
-  if (chain) {
-    // From the innermost receiver out, comments occur in source order.
-    for (const part of chain.reverse()) {
-      for (const child of part.namedChildren) {
-        if (child.startIndex < start || (child.type !== 'comment' && child.type !== 'multiline_comment')) continue;
-        text += source.substring(start, child.startIndex);
-        start = child.endIndex;
-      }
-    }
-  }
-  return text + source.substring(start, node.endIndex);
+  return cur;
 }
 
 /**
@@ -1338,6 +1326,7 @@ export class TreeSitterExtractor {
   private unresolvedReferences: UnresolvedReference[] = [];
   // Spans in the append-only reference list, one per parameter list already scanned inside another.
   private nestedParameterTypeRefs?: Map<number, { start: number; end: number }>;
+  private swiftCallStarts?: Map<number, { start: SyntaxNode | null; comment?: SwiftCallComment }>;
   private rubyHeredocBindings?: Map<number, boolean>;
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
@@ -1743,6 +1732,7 @@ export class TreeSitterExtractor {
       this.sourceAsWritten = null;
       this.cfmlQueryExpressions = [];
       this.rubyHeredocBindings = undefined;
+      this.swiftCallStarts = undefined;
     }
 
     return {
@@ -6675,6 +6665,84 @@ export class TreeSitterExtractor {
     return !!span && node.startIndex >= span.start && node.endIndex <= span.end;
   }
 
+  /**
+   * A chain like `x + Box.make().read()` shares the inner call's left edge.
+   * Start both references at the operand. Strip prefix wrappers only when
+   * spelling a receiver name, keeping the usual source position for `-f()`.
+   */
+  private swiftCallStart(node: SyntaxNode, unwrap: boolean): { start: SyntaxNode; comment?: SwiftCallComment } {
+    // Only nested calls can be reached again from each enclosing call.
+    // Keep the incoming start so a miss can preserve the next caller's own start.
+    const path: ({ key: number; incoming: SyntaxNode } | { link: SyntaxNode })[] = [];
+    let comment: SwiftCallComment | undefined;
+    let start = node;
+    let cur: SyntaxNode | null = node;
+    while (cur) {
+      if (isSwiftArithmetic(cur)) {
+        cur = getChildByField(cur, 'rhs');
+        if (cur) start = cur;
+      } else if (isSwiftCallWrapper(cur, this.source)) {
+        cur = swiftWrappedOperand(cur);
+        if (cur && unwrap) start = cur;
+      } else if (cur.type === 'postfix_expression') {
+        // Keep prefixes inside a postfix receiver (`-Crate.vend!`). Descend
+        // only to locate an arithmetic operand, as in `x + -Crate.vend!()`.
+        unwrap = false;
+        cur = getChildByField(cur, 'target');
+      } else if (cur.type === 'navigation_expression' || cur.type === 'call_expression') {
+        if (cur.type === 'call_expression') {
+          // Each wasm node id has two possible walks. A postfix switches both to position mode.
+          const key = cur.id * 2 + Number(unwrap);
+          const cached = this.swiftCallStarts?.get(key);
+          if (cached !== undefined) {
+            start = cached.start ?? start;
+            comment = cached.comment;
+            break;
+          }
+          if (cur !== node) path.push({ key, incoming: start });
+        }
+        if (unwrap) {
+          // Only direct comments on a navigation or call and its navigation
+          // suffix belong to the name. Never descend into arguments.
+          const suffix = getChildByField(cur, 'suffix');
+          if (suffix?.type === 'navigation_suffix') path.push({ link: suffix });
+          path.push({ link: cur });
+        }
+        cur = cur.namedChild(0);
+      } else {
+        break;
+      }
+    }
+    for (const part of path.reverse()) {
+      if ('link' in part) {
+        for (const child of part.link.namedChildren) {
+          if (child.type === 'comment' || child.type === 'multiline_comment') {
+            comment = { node: child, previous: comment };
+          }
+        }
+      } else {
+        (this.swiftCallStarts ??= new Map()).set(part.key, {
+          start: start === part.incoming ? null : start, comment,
+        });
+      }
+    }
+    return { start, comment };
+  }
+
+  private swiftUnwrappedText(node: SyntaxNode): string {
+    const { start, comment } = this.swiftCallStart(node, true);
+    // Only capitalized names can qualify a receiver. Avoid rebuilding every
+    // prefix of a long instance chain.
+    if (/^[a-z_]$/.test(this.source.charAt(start.startIndex))) return '';
+    let end = node.endIndex;
+    let text = '';
+    for (let cur = comment; cur && cur.node.startIndex >= start.startIndex; cur = cur.previous) {
+      text = this.source.substring(cur.node.endIndex, end) + text;
+      end = cur.node.startIndex;
+    }
+    return this.source.substring(start.startIndex, end) + text;
+  }
+
   private extractCall(node: SyntaxNode): void {
     if (this.cfmlQueryBounds && !this.withinCfmlQueryExpression(node)) return;
     if (this.nodeStack.length === 0) return;
@@ -7378,6 +7446,7 @@ export class TreeSitterExtractor {
         func = peeled;
       }
 
+      let swiftStart: SyntaxNode | undefined;
       if (func && this.language === 'swift') {
         // `-(a + b)`: an operator token applied to a parenthesized value
         // leaves the call with no callee node, only its arguments — which
@@ -7385,7 +7454,10 @@ export class TreeSitterExtractor {
         // a project may declare a `prefix func !` for its own types.)
         // Mirrored in the kernel's extract_call (swift.rs).
         if (func.type === 'call_suffix') return;
-        func = peelSwiftCallWrappers(func, this.source);
+        swiftStart = this.swiftCallStart(node, false).start;
+        refStart = swiftStart.startPosition;
+        func = swiftCallTarget(func, this.source);
+        if (!func) return;
       }
 
       // A Rust turbofish — `s.get::<u32>()`, `helper::<u8>()`,
@@ -7486,7 +7558,7 @@ export class TreeSitterExtractor {
             const receiver = rawReceiver && TS_JS_CHAIN_LANGUAGES.has(this.language)
               ? peelTsJsReceiver(rawReceiver)
               : rawReceiver && this.language === 'swift'
-                ? peelSwiftCallWrappers(rawReceiver, this.source)
+                ? swiftCallTarget(rawReceiver, this.source)
                 : rawReceiver;
             // `this.<field>[]` / `this.<name>` of a subscript receiver, set by its branch below.
             let thisSubscript: string | null = null;
@@ -7598,7 +7670,7 @@ export class TreeSitterExtractor {
                 // Swift: without a `try`/`await`/prefix operator on its left
                 // edge (`try! Foo.make().bar().baz()`).
                 const innerText = !innerNav ? ''
-                  : this.language === 'swift' ? swiftUnwrappedText(innerNav, this.source)
+                  : this.language === 'swift' ? this.swiftUnwrappedText(innerNav)
                   : getNodeText(innerNav, this.source);
                 innerCallee = innerText.replace(/\s+/g, '');
                 // Only re-encode a CLASS / companion-factory / constructor chain,
@@ -7641,7 +7713,7 @@ export class TreeSitterExtractor {
               this.language === 'swift' &&
               receiver &&
               receiver.type === 'navigation_expression' &&
-              SWIFT_TYPE_PATH_RECEIVER.test(swiftUnwrappedText(receiver, this.source).replace(/\s+/g, ''))
+              SWIFT_TYPE_PATH_RECEIVER.test(this.swiftUnwrappedText(receiver).replace(/\s+/g, ''))
             ) {
               // Swift call through a type path — `API.PackageController.GetRoute.query(on:)`,
               // on one line or split before the `.query`. Keep the path: the
@@ -7653,7 +7725,7 @@ export class TreeSitterExtractor {
               // prefix operator on the path's head is not part of it
               // (`!Settings.Defaults.isOn()`). Mirrored in the kernel's
               // extract_call (swift.rs).
-              calleeName = `${swiftUnwrappedText(receiver, this.source).replace(/\s+/g, '')}.${methodName}`;
+              calleeName = `${this.swiftUnwrappedText(receiver).replace(/\s+/g, '')}.${methodName}`;
             } else if (this.language === 'cfscript' && receiver && (constructed = cfmlConstructedComponent(receiver, this.source))) {
               // CFML call on the component the receiver constructs —
               // `createObject("component", "a.b.Batch").init()`, `new
@@ -7871,6 +7943,9 @@ export class TreeSitterExtractor {
           if (named === null) return;
           calleeName = named.name;
           refStart = named.at.startPosition;
+        } else if (swiftStart && swiftStart.startIndex > func.startIndex) {
+          // The raw callee of `x + supplier()()` is just `supplier()`.
+          calleeName = this.source.substring(swiftStart.startIndex, func.endIndex);
         } else {
           calleeName = getNodeText(func, this.source);
         }

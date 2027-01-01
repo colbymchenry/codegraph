@@ -167,47 +167,130 @@ fn peel_call_wrappers<'t>(node: Node<'t>, src: &str) -> Node<'t> {
     cur
 }
 
-/// swiftUnwrappedText: a receiver's text from its innermost wrapped operand
-/// on — the wrappers sit on the chain's left edge, so `!Settings.Defaults`
-/// reads `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`.
-fn unwrapped_text(node: Node, src: &str) -> String {
-    let mut start = node.start_byte();
-    // Only the links on the receiver's left edge can contribute comments
-    // to a type path or factory name. Leave arguments and literals alone.
-    let mut chain = Vec::new();
-    let may_have_comments = src[node.byte_range()].contains('/');
+/// tree-sitter-swift can parse `x + 2 * f()` as `(x + 2 * f)()`.
+/// Follow only arithmetic rhs fields, stopping at parentheses.
+fn is_arithmetic(node: Node) -> bool {
+    matches!(node.kind(), "additive_expression" | "multiplicative_expression")
+}
+
+fn call_target<'t>(node: Node<'t>, src: &str) -> Option<Node<'t>> {
+    let mut cur = peel_call_wrappers(node, src);
+    while is_arithmetic(cur) {
+        // The rhs of `x + -(y)` is an anonymous operator token.
+        let rhs = cur.child_by_field_name("rhs").filter(|r| r.is_named())?;
+        cur = peel_call_wrappers(rhs, src);
+    }
+    Some(cur)
+}
+
+// Share inner comment spans across calls, in reverse source order. Indices
+// into a flat vector avoid a recursive drop on long chains.
+#[derive(Default)]
+struct CallStarts<'t> {
+    starts: HashMap<(usize, bool), (Option<Node<'t>>, Option<usize>)>,
+    comments: Vec<(Node<'t>, Option<usize>)>,
+}
+
+enum CallPart<'t> {
+    Call((usize, bool), Node<'t>),
+    Link(Node<'t>),
+}
+
+/// swiftCallStart: in `x + Box.make().read()` both references start at
+/// Box. Strip prefixes only for the receiver's spelling, not its position.
+fn call_start<'t>(node: Node<'t>, src: &str, mut unwrap: bool, starts: &mut CallStarts<'t>) -> (Node<'t>, Option<usize>) {
+    // Only nested calls can be reached again from each enclosing call.
+    // A miss leaves the next caller's own start intact.
+    let mut path = Vec::new();
+    let mut comment = None;
+    let mut start = node;
     let mut cur = Some(node);
     while let Some(n) = cur {
-        if is_call_wrapper(n, src) {
-            cur = wrapped_operand(n);
-            if let Some(inner) = cur {
-                start = inner.start_byte();
+        if is_arithmetic(n) {
+            cur = n.child_by_field_name("rhs");
+            if let Some(rhs) = cur {
+                start = rhs;
             }
-        } else if matches!(n.kind(), "navigation_expression" | "call_expression") {
-            if may_have_comments {
-                if let Some(suffix) = n.child_by_field_name("suffix").filter(|s| s.kind() == "navigation_suffix") {
-                    chain.push(suffix);
+        } else if is_call_wrapper(n, src) {
+            cur = wrapped_operand(n);
+            if unwrap {
+                if let Some(inner) = cur {
+                    start = inner;
                 }
-                chain.push(n);
+            }
+        } else if n.kind() == "postfix_expression" {
+            // Keep prefixes inside a postfix receiver (`-Crate.vend!`).
+            // Descend only to locate an arithmetic operand.
+            unwrap = false;
+            cur = n.child_by_field_name("target");
+        } else if matches!(n.kind(), "navigation_expression" | "call_expression") {
+            if n.kind() == "call_expression" {
+                let key = (n.id(), unwrap);
+                if let Some(&(cached, inner_comment)) = starts.starts.get(&key) {
+                    start = cached.unwrap_or(start);
+                    comment = inner_comment;
+                    break;
+                }
+                if n != node {
+                    path.push(CallPart::Call(key, start));
+                }
+            }
+            if unwrap {
+                // Read direct navigation and call comments, never arguments.
+                if let Some(suffix) = n.child_by_field_name("suffix").filter(|s| s.kind() == "navigation_suffix") {
+                    path.push(CallPart::Link(suffix));
+                }
+                path.push(CallPart::Link(n));
             }
             cur = n.named_child(0);
         } else {
             break;
         }
     }
-    if chain.is_empty() {
-        return strip_js_ws(&src[start..node.end_byte()]);
-    }
-    let mut text = String::new();
-    for part in chain.into_iter().rev() {
-        for child in part.named_children(&mut part.walk()) {
-            if child.start_byte() >= start && matches!(child.kind(), "comment" | "multiline_comment") {
-                text.push_str(&src[start..child.start_byte()]);
-                start = child.end_byte();
+    for part in path.into_iter().rev() {
+        match part {
+            CallPart::Link(link) => {
+                for child in link.named_children(&mut link.walk()) {
+                    if matches!(child.kind(), "comment" | "multiline_comment") {
+                        starts.comments.push((child, comment));
+                        comment = Some(starts.comments.len() - 1);
+                    }
+                }
+            }
+            CallPart::Call(key, incoming) => {
+                starts.starts.insert(key, ((start != incoming).then_some(start), comment));
             }
         }
     }
-    text.push_str(&src[start..node.end_byte()]);
+    (start, comment)
+}
+
+fn unwrapped_text<'t>(node: Node<'t>, src: &str, starts: &mut CallStarts<'t>) -> String {
+    let (start, mut comment) = call_start(node, src, true, starts);
+    // Only capitalized names can qualify a receiver. Avoid rebuilding every
+    // prefix of a long instance chain.
+    if matches!(src.as_bytes().get(start.start_byte()).copied(), Some(b'a'..=b'z' | b'_')) {
+        return String::new();
+    }
+    let mut end = node.end_byte();
+    let mut pieces = Vec::new();
+    while let Some(index) = comment {
+        let (child, previous) = starts.comments[index];
+        if child.start_byte() < start.start_byte() {
+            break;
+        }
+        pieces.push(&src[child.end_byte()..end]);
+        end = child.start_byte();
+        comment = previous;
+    }
+    let head = &src[start.start_byte()..end];
+    if pieces.is_empty() {
+        return strip_js_ws(head);
+    }
+    let mut text = head.to_string();
+    for piece in pieces.into_iter().rev() {
+        text.push_str(piece);
+    }
     strip_js_ws(&text)
 }
 
@@ -263,6 +346,7 @@ pub struct Walker<'t> {
     fn_ref_cands: Vec<Cand>,
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
+    call_starts: CallStarts<'t>,
     value_scopes: Vec<ValueScope<'t>>,
     /// The tree has an error: only then is a value scope's next sibling asked for.
     tree_has_error: bool,
@@ -292,6 +376,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fn_ref_cands: Vec::new(),
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
+        call_starts: CallStarts::default(),
         value_scopes: Vec::new(),
         tree_has_error: tree.root_node().has_error(),
     };
@@ -1338,7 +1423,8 @@ impl<'t> Walker<'t> {
         if func.kind() == "call_suffix" {
             return;
         }
-        let func = peel_call_wrappers(func, self.src);
+        let (start, _) = call_start(node, self.src, false, &mut self.call_starts);
+        let Some(func) = call_target(func, self.src) else { return };
         let mut callee_name = String::new();
 
         // The reference's member branch takes five callee kinds. Swift's
@@ -1377,7 +1463,7 @@ impl<'t> Walker<'t> {
                         .or_else(|| func.child_by_field_name("operand"))
                         .or_else(|| func.child_by_field_name("argument"))
                         .or_else(|| func.named_child(0))
-                }.map(|r| peel_call_wrappers(r, self.src));
+                }.and_then(|r| call_target(r, self.src));
                 if let Some(r) = receiver {
                     if is_literal_receiver(r.kind()) {
                         return; // `"lit".upper()` / `5.times()` — nothing
@@ -1400,7 +1486,7 @@ impl<'t> Walker<'t> {
                     // (`try! Foo.make().bar().baz()`).
                     let inner = receiver.unwrap().named_child(0);
                     let inner_callee =
-                        inner.map(|n| unwrapped_text(n, self.src)).unwrap_or_default();
+                        inner.map(|n| unwrapped_text(n, self.src, &mut self.call_starts)).unwrap_or_default();
                     let reencode = inner_callee
                         .as_bytes()
                         .first()
@@ -1413,7 +1499,7 @@ impl<'t> Walker<'t> {
                     };
                 } else if let Some(path) = receiver
                     .filter(|r| r.kind() == "navigation_expression")
-                    .map(|r| unwrapped_text(r, self.src))
+                    .map(|r| unwrapped_text(r, self.src, &mut self.call_starts))
                     .filter(|p| is_type_path(p))
                 {
                     // A type path, `API.PackageController.GetRoute.query(on:)`:
@@ -1439,14 +1525,15 @@ impl<'t> Walker<'t> {
             // Raw func text: bare `helper`, `Foo` (constructor = plain call),
             // `arr` (subscript reads!), `m[i]`, `defer`, `.make`, tuple
             // callees (conv-regex below), array-literal callees (bump delta 8).
-            callee_name = self.text(func).to_string();
+            // The raw callee of `x + supplier()()` is just `supplier()`.
+            callee_name = self.src[start.start_byte().max(func.start_byte())..func.end_byte()].to_string();
         }
 
         if !callee_name.is_empty() {
             if let Some(c) = util::paren_conversion().captures(&callee_name) {
                 callee_name = c[1].to_string();
             }
-            self.push_ref_at(caller, &callee_name.clone(), edge_kind_index("calls").unwrap(), node);
+            self.push_ref_at(caller, &callee_name.clone(), edge_kind_index("calls").unwrap(), start);
         }
     }
 
