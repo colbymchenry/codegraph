@@ -9,10 +9,9 @@
  * the constant. The agent then grepped the name and opened every hit to name
  * its function: more tokens than not having codegraph at all.
  *
- * This answer is the definition's source and every line that depends on it,
- * each with the symbol it sits in and the line's text, so neither the grep nor
- * the Reads have anything left to find. It is as long as the symbol's use is,
- * not as long as the budget.
+ * This answer shows the definition and groups its reference sites by relation.
+ * It includes source excerpts where available and limits listings to fit the
+ * answer budget.
  */
 import type CodeGraph from '../index';
 import type { Edge, Node, NodeKind } from '../types';
@@ -397,7 +396,7 @@ function compose(
   const perDefCaps = collected.length === 1 ? caps : halve(caps);
 
   if (collected.length > 1) {
-    out.push(`**${collected.length} definitions named \`${name}\`** — each with every place that depends on it.`, '');
+    out.push(`**${collected.length} definitions named \`${name}\`**`, '');
   }
   for (const [i, { def, refs }] of collected.entries()) {
     if (i > 0) out.push('---', '');
@@ -433,10 +432,8 @@ function renderDefinition(
   const summary = usageSites.length > 0
     ? `${plural(usageSites.length, 'site')} in ${plural(usageFiles.size, 'file')} ${usageSites.length === 1 ? 'depends' : 'depend'} on it${tests.length > 0 ? `, plus ${plural(tests.length, 'site')} in tests` : ''}`
     : tests.length > 0
-      ? `no references outside tests; ${plural(tests.length, 'site')} in tests`
-      : refs.unlinkedTotal > 0
-        ? `no reference the index could tie to it; same-named ones it could not tie to any definition are listed below`
-        : 'nothing in the index refers to it';
+      ? `usage found only in tests (${plural(tests.length, 'site')})`
+      : 'no usage sites found for this definition';
   let memberNames = new Set<string>();
   if (MEMBER_CONTAINER_KINDS.has(def.kind)) {
     try { memberNames = new Set(cg.getChildren(def.id).map((c) => c.name)); } catch { /* none */ }
@@ -464,6 +461,7 @@ function renderDefinition(
 
   // Production sites, by relation.
   const listed = usageSites.slice(0, caps.sites);
+  let sourceExcerpts = 0;
   let holders = 0;
   for (const relation of ['extends', 'implements', 'overrides', 'instantiates', 'calls', 'uses'] as const) {
     const group = listed.filter((s) => s.relation === relation);
@@ -473,7 +471,9 @@ function renderDefinition(
     out.push(`**${RELATION_TITLE[relation]}** (${plural(total, 'site')}, ${plural(groupFiles, 'file')})`);
     for (const site of group) {
       files.add(site.filePath);
-      out.push(`- ${siteLine(ctx, site)}${redefinedNote(cg, site, memberNames)}`);
+      const excerpt = site.line > 0 ? siteText(ctx.readLines(site.filePath), site.line) : null;
+      if (excerpt !== null) sourceExcerpts++;
+      out.push(`- ${siteLine(ctx, site, excerpt)}${redefinedNote(cg, site, memberNames)}`);
       if (holders < caps.holders && site.owner && HOLDER_KINDS.has(site.owner.kind) && site.owner.id !== def.id) {
         const next = holderLine(ctx, memo, site.owner, caps.holderSites, files);
         if (next) { out.push(`  - ${next}`); holders++; }
@@ -562,12 +562,9 @@ function renderDefinition(
   }
 
   const total = usageSites.length + tests.length;
-  const unlinkedPart = refs.unlinkedTotal > 0 ? ', plus the same-named references it could not tie to a definition' : '';
-  out.push(total === 0 && refs.unlinkedTotal === 0
-    ? `> The index holds no reference to \`${def.name}\` anywhere in the code.`
-    : total === 1
-      ? `> This is the one place the index holds that refers to \`${def.name}\`, with its line${unlinkedPart}. Treat this as the grep for the name and a Read of the site.`
-      : `> These are all ${total} places the index holds that refer to \`${def.name}\`, each with its line${unlinkedPart}. Treat this as the grep for the name and a Read of every site.`, '');
+  if (total > 0) {
+    out.push(`> Source excerpts shown for ${sourceExcerpts} of ${plural(total, 'usage site')} found for this definition.`, '');
+  }
 }
 
 /**
@@ -587,10 +584,9 @@ function redefinedNote(cg: CodeGraph, site: ReferenceSite, memberNames: Readonly
 }
 
 /** `ModelAdmin._changeform_view` — `options.py:2070`: `if to_field and not …` */
-function siteLine(ctx: OneSymbolContext, site: ReferenceSite): string {
+function siteLine(ctx: OneSymbolContext, site: ReferenceSite, text: string | null): string {
   const where = `\`${site.filePath}${site.line > 0 ? `:${site.line}` : site.owner ? `:${site.owner.startLine}` : ''}\``;
   const who = site.owner ? `\`${displayName(site.owner)}\` — ` : '';
-  const text = site.line > 0 ? siteText(ctx.readLines(site.filePath), site.line) : null;
   const synth = site.edge ? ctx.synthNote(site.edge) : null;
   return `${who}${where}${text ? `: ${inlineCode(text)}` : ''}${synth ? ` [${synth}]` : ''}`;
 }
