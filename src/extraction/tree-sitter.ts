@@ -25,7 +25,8 @@ import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDe
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import {
-  findRubyQuotedAppend, mayHaveRubyQuotedAppend, rubyQuotedAppendIsShift, RUBY_QUOTED_APPEND_RETRIES,
+  findRubyQuotedAppend, mayHaveRubyQuotedAppend, rubyQuotedAppendInRootError, rubyQuotedAppendIsShift,
+  RUBY_QUOTED_APPEND_RETRIES,
   RubyBlockParameters, rubyHeredocBindings,
 } from './languages/ruby';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
@@ -1435,24 +1436,27 @@ export class TreeSitterExtractor {
         let rubySource = parsed;
         const visibleSites = new Map<number, string>();
         let tentative: Tree | null = null;
+        const rootErrorAppend = rubyQuotedAppendInRootError(this.tree.rootNode, parsed, rubyDeadline, visibleSites);
         try {
           for (let attempt = 0; Date.now() < rubyDeadline; attempt++) {
-            const append = findRubyQuotedAppend(
+            const append = attempt === 0 && rootErrorAppend ? rootErrorAppend : findRubyQuotedAppend(
               (tentative ?? this.tree).rootNode, rubySource, rubyDeadline, visibleSites, tentative !== null,
+              rootErrorAppend ?? undefined,
             );
             if (append === null && tentative && Date.now() < rubyDeadline) {
               this.tree.delete();
               this.tree = tentative;
               tentative = null;
             }
-            if (!append || attempt === RUBY_QUOTED_APPEND_RETRIES || Date.now() >= rubyDeadline) break;
+            if (!append || attempt === RUBY_QUOTED_APPEND_RETRIES ||
+              (rootErrorAppend && attempt > 0) || Date.now() >= rubyDeadline) break;
             const { operator } = append;
             // Move one ASCII space or tab. Keep the first tree until the whole repair is proved.
             const corrected = rubySource.slice(0, operator - 1) + '<<' +
               rubySource.charAt(operator - 1) + rubySource.slice(operator + 2);
             const retry = parseBeforeDeadline(parser, corrected, rubyDeadline);
             if (!retry) break;
-            if (!rubyQuotedAppendIsShift(retry.rootNode, append)) {
+            if ((rootErrorAppend && retry.rootNode.hasError) || !rubyQuotedAppendIsShift(retry.rootNode, append)) {
               retry.delete();
               break;
             }

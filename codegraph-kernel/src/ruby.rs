@@ -394,6 +394,7 @@ pub struct Walker<'t> {
 const RUBY_QUOTED_APPEND_RETRIES: usize = 4;
 const RUBY_QUOTED_APPEND_MENTION_LIMIT: usize = 4;
 
+#[derive(Clone, Copy)]
 struct QuotedAppend {
     start: usize,
     operator: usize,
@@ -437,6 +438,97 @@ fn may_have_quoted_append(source: &str, tree: &Tree) -> bool {
         .is_match(source)
 }
 
+fn quoted_append_span(
+    source: &str, call: Node<'_>, name: Node<'_>, args: Node<'_>, opener: Node<'_>,
+) -> Option<QuotedAppend> {
+    let bytes = source.as_bytes();
+    let start = name.start_byte();
+    let operator = opener.start_byte();
+    let end = opener.end_byte();
+    let quote = *bytes.get(operator + 2)?;
+    let position = name.start_position();
+    let line_start = start.checked_sub(position.column)?;
+    if args.named_child_count() != 1 || call.end_byte() != end
+        || end - operator <= 4 || !matches!(quote, b'"' | b'\'')
+        || bytes.get(end - 1) != Some(&quote) || position.row != opener.end_position().row
+        || !quoted_append_pattern().is_match(source.get(line_start..operator + 3)?)
+    {
+        return None;
+    }
+    Some(QuotedAppend { start, operator, end })
+}
+
+// An unterminated heredoc can consume both closing ends, leaving a
+// top-level ERROR with the apparent command and heredoc as siblings.
+// There is no method body to prove a binding until after a tentative parse.
+fn quoted_append_in_root_error(
+    root: Node<'_>, source: &str, visible_sites: &mut HashMap<usize, &'static str>,
+) -> Option<QuotedAppend> {
+    if !root.is_error() {
+        return None;
+    }
+    let body = root.named_child(root.named_child_count().checked_sub(1)?)?;
+    let marker = body.named_child(body.named_child_count().checked_sub(1)?)?;
+    let mut statement = body.prev_named_sibling()?;
+    if statement.kind() == "comment" {
+        let before = statement.prev_named_sibling()?;
+        if source.as_bytes().get(statement.start_byte()) != Some(&b'#')
+            || before.end_position().row != statement.start_position().row
+            || !source.get(before.end_byte()..statement.start_byte())?
+                .bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            return None;
+        }
+        statement = before;
+    }
+    // A trailing semicolon can wrap the command and preceding statements in a body_statement.
+    let call = if statement.kind() == "body_statement" {
+        let call = statement.named_child(statement.named_child_count().checked_sub(1)?)?;
+        let suffix = source.get(call.end_byte()..statement.end_byte())?
+            .trim_start_matches([' ', '\t']).strip_prefix(';')?;
+        if !suffix.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+            return None;
+        }
+        call
+    } else {
+        statement
+    };
+    if body.kind() != "heredoc_body" || marker.kind() != "heredoc_end"
+        || marker.start_byte() != source.len() || marker.end_byte() != source.len()
+        || call.kind() != "call" || call.child_by_field_name("receiver").is_some()
+    {
+        return None;
+    }
+    let name = call.child_by_field_name("method")?;
+    let args = call.child_by_field_name("arguments")?;
+    let opener = args.named_child(0)?;
+    let gap = source.get(name.end_byte()..opener.start_byte())?;
+    if name.kind() != "identifier" || name.start_byte() != call.start_byte()
+        || args.kind() != "argument_list" || opener.kind() != "heredoc_beginning"
+        || gap.is_empty() || !gap.bytes().all(|c| matches!(c, b' ' | b'\t'))
+    {
+        return None;
+    }
+    let append = quoted_append_span(source, call, name, args, opener)?;
+
+    // Preserve intact declarations already exposed before the apparent opener.
+    // Other direct children can be fragments of the lost class or method.
+    let mut cursor = root.walk();
+    for (visited, child) in root.named_children(&mut cursor).enumerate() {
+        if child.start_byte() >= append.start {
+            break;
+        }
+        if visited & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return None;
+        }
+        let kind = child.kind();
+        if matches!(kind, "class" | "module" | "method" | "singleton_method") && !child.has_error() {
+            visible_sites.insert(child.start_byte(), kind);
+        }
+    }
+    Some(append)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WalkScope {
     File,
@@ -467,12 +559,53 @@ fn local_binding(node: Node, parent: Node) -> bool {
     parent.child_by_field_name(field).is_some_and(|n| n.id() == node.id())
 }
 
+// In recovery, only actual parameter names prove a binding. In particular,
+// do not visit keyword defaults or descend into blocks within those defaults.
+fn root_append_has_parameter(method: Node<'_>, name: &str, source: &str) -> bool {
+    let Some(parameters) = method.child_by_field_name("parameters") else { return false };
+    let mut cursor = parameters.walk();
+    let mut visited = 0;
+    loop {
+        if visited & 255 == 0 && crate::parse_budget::deadline_reached() {
+            return false;
+        }
+        visited += 1;
+        let node = cursor.node();
+        match node.kind() {
+            "method_parameters" | "destructured_parameter" => {
+                if cursor.goto_first_child() {
+                    continue;
+                }
+            }
+            kind => {
+                let binding = match kind {
+                    "identifier" => Some(node),
+                    "optional_parameter" | "keyword_parameter" | "splat_parameter"
+                    | "hash_splat_parameter" | "block_parameter" => node.child_by_field_name("name"),
+                    _ => None,
+                };
+                if binding.is_some_and(|binding| {
+                    binding.kind() == "identifier" && source.get(binding.byte_range()) == Some(name)
+                }) {
+                    return true;
+                }
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
+    }
+}
+
 // In sync with findRubyQuotedAppend in src/extraction/languages/ruby.ts.
 fn find_quoted_append(
     root: Node<'_>,
     source: &str,
     visible_sites: &mut HashMap<usize, &'static str>,
     retry: bool,
+    root_error_append: Option<&QuotedAppend>,
 ) -> Result<Option<QuotedAppend>, ()> {
     let mut locals_by_body = HashMap::from([(root.id(), HashSet::new())]);
     // Only explicit parameters prove an append receiver in a block body.
@@ -491,6 +624,7 @@ fn find_quoted_append(
     let mut bound_until: HashMap<(usize, &str), usize> = HashMap::new();
     let mut header_end = 0;
     let mut candidate = None;
+    let mut verified_root_append = root_error_append.is_none();
     loop {
         if visited & 255 == 0 && crate::parse_budget::deadline_reached() {
             return Err(());
@@ -571,6 +705,9 @@ fn find_quoted_append(
         }
         if candidate.is_some() && visible {
             visible_sites.insert(node.start_byte(), kind);
+        }
+        if root_error_append.is_some() && visible && visible_sites.get(&node.start_byte()) == Some(&kind) {
+            visible_sites.remove(&node.start_byte());
         }
         if retry && !visible && visible_sites.get(&node.start_byte()) == Some(&kind) && node.is_named() {
             // A shadowed identifier in the repaired tree is a variable read.
@@ -664,6 +801,23 @@ fn find_quoted_append(
                     }
                 }
             }
+            "binary" if root_error_append.is_some_and(|append| {
+                node.start_byte() == append.start && node.end_byte() == append.end
+            }) => {
+                let [.., owner, _, method, body] = ancestors.as_slice() else { return Err(()) };
+                let name = node.child_by_field_name("left")
+                    .and_then(|left| source.get(left.byte_range())).ok_or(())?;
+                if scope != WalkScope::Method
+                    || !matches!(owner.kind(), "class" | "module")
+                    || !matches!(method.kind(), "method" | "singleton_method")
+                    || method.child_by_field_name("body").is_none_or(|node| node.id() != body.id())
+                    || (!locals_by_body.get(&body.id()).is_some_and(|locals| locals.contains(name))
+                        && !root_append_has_parameter(*method, name, source))
+                {
+                    return Err(());
+                }
+                verified_root_append = true;
+            }
             "assignment" => {
                 if let Some(locals) = ancestors.last().and_then(|p| locals_by_body.get_mut(&p.id())) {
                     if let Some(left) = node.child_by_field_name("left").filter(|n| n.kind() == "identifier") {
@@ -704,8 +858,6 @@ fn find_quoted_append(
                         }
                         let locals = outer.last().and_then(|p| locals_by_body.get(&p.id()));
                         let start = name.start_byte();
-                        let end = node.end_byte();
-                        let quote = *bytes.get(operator + 2).ok_or(())?;
                         let p = name.start_position();
                         let line_start = start.checked_sub(p.column).ok_or(())?;
                         let word = source.get(name.byte_range()).ok_or(())?;
@@ -739,17 +891,8 @@ fn find_quoted_append(
                             if words.get(word) != Some(&start) {
                                 return Err(());
                             }
-                        } else if args.named_child_count() != 1
-                            || call.end_byte() != end
-                            || end - operator <= 4
-                            || !matches!(quote, b'"' | b'\'')
-                            || bytes.get(end - 1) != Some(&quote)
-                            || p.row != node.end_position().row
-                            || !quoted_append_pattern().is_match(source.get(line_start..operator + 3).ok_or(())?)
-                        {
-                            return Err(());
                         } else {
-                            candidate = Some(QuotedAppend { start, operator, end });
+                            candidate = Some(quoted_append_span(source, *call, name, *args, node).ok_or(())?);
                             if retry {
                                 return Ok(candidate);
                             }
@@ -780,7 +923,13 @@ fn find_quoted_append(
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
                 // The scanner can lose a terminator without producing an error node.
-                return if candidate.is_some() || open_heredocs == 0 { Ok(candidate) } else { Err(()) };
+                return if candidate.is_some() || (verified_root_append && open_heredocs == 0
+                    && (root_error_append.is_none() || visible_sites.is_empty()))
+                {
+                    Ok(candidate)
+                } else {
+                    Err(())
+                };
             }
             if ancestors.pop() == bindings.last().map(|&(node, _)| node) {
                 bindings.pop();
@@ -816,14 +965,21 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         let mut parsed = Cow::Borrowed(source);
         let mut tentative: Option<crate::tree::Tree> = None;
         let mut visible_sites = HashMap::new();
+        let root_error_append = quoted_append_in_root_error(tree.root_node(), source, &mut visible_sites);
         for attempt in 0..=RUBY_QUOTED_APPEND_RETRIES {
             if crate::parse_budget::deadline_reached() {
                 break;
             }
             let current = tentative.as_ref().unwrap_or(&tree);
-            let found = find_quoted_append(current.root_node(), &parsed, &mut visible_sites, tentative.is_some());
+            let found = match (&root_error_append, attempt) {
+                (Some(append), 0) => Ok(Some(*append)),
+                _ => find_quoted_append(
+                    current.root_node(), &parsed, &mut visible_sites, tentative.is_some(), root_error_append.as_ref(),
+                ),
+            };
             let append = match found {
-                Ok(Some(append)) if attempt < RUBY_QUOTED_APPEND_RETRIES => append,
+                Ok(Some(append)) if attempt < RUBY_QUOTED_APPEND_RETRIES
+                    && (root_error_append.is_none() || attempt == 0) => append,
                 Ok(None) if !crate::parse_budget::deadline_reached() => {
                     if let Some(repaired) = tentative.take() {
                         tree = repaired;
@@ -845,7 +1001,9 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
                 Err(err) if err.starts_with("defer:") => return Err(err),
                 Err(_) => break,
             };
-            if !quoted_append_is_shift(retry.root_node(), &append) {
+            if (root_error_append.is_some() && retry.root_node().has_error())
+                || !quoted_append_is_shift(retry.root_node(), &append)
+            {
                 break;
             }
             tentative = Some(retry);
