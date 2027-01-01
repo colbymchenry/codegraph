@@ -19,6 +19,7 @@
 import type CodeGraph from '../index';
 import type { Edge, EdgeKind, Node, NodeKind, UnresolvedReference } from '../types';
 import { goPackageReaderFor } from './go-package';
+import { rulesOf } from '../rattle/rules';
 
 /** How a site depends on the definition, in the order an answer lists them. */
 export type ReferenceRelation =
@@ -174,7 +175,7 @@ function codeMentionLines(
   language: string | undefined,
   names: (code: string) => boolean = (code) => pattern.test(code),
 ): number[] {
-  const syntax = language ? SYNTAX[language] : undefined;
+  const syntax = language ? SYNTAX[rulesOf(language)] : undefined;
   const found: number[] = [];
   const state: { close: string | null } = { close: null };
   for (let ln = Math.max(1, from); ln <= Math.min(to, lines.length); ln++) {
@@ -258,7 +259,7 @@ function qualifierAt(code: string, at: number, language: string | undefined): st
   let operator = 0;
   let scope = false;
   if (two === '->' && ARROW_MEMBER_LANGUAGES.has(lang)) operator = 2;
-  else if (two === '::' && SCOPE_OPERATOR_LANGUAGES.has(lang)) { operator = 2; scope = true; }
+  else if (two === '::' && SCOPE_OPERATOR_LANGUAGES.has(rulesOf(lang))) { operator = 2; scope = true; }
   else if (one === ':' && two !== '::' && COLON_MEMBER_LANGUAGES.has(lang)) operator = 1;
   else if (one === '.' && two !== '..' && !DOT_IS_NOT_MEMBER_LANGUAGES.has(lang)) operator = 1;
   else if (one === '@' && lang === 'ruby') return '?';

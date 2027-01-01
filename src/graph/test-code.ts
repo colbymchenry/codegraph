@@ -17,6 +17,7 @@ import { validatePathWithinRoot } from '../utils';
 import { blankRustCode } from '../resolution/rust-scopes';
 import { isTestFile } from '../search/query-utils';
 import { isTestScope } from './dead-code';
+import { rulesOf } from '../rattle/rules';
 
 /** `#[cfg(test)]`, or `test` as one condition of `#[cfg(all(…))]`. `not(test)` is neither. */
 const CFG_TEST = /^#\[cfg\((?:test\)|all\((?:.*,\s*)?test\s*[,)])/;
@@ -28,7 +29,7 @@ export type SourceReader = (filePath: string) => string | undefined;
 export function isTestCode(node: Node, readSource?: SourceReader): boolean {
   if (isTestFile(node.filePath)) return true;
   if (node.qualifiedName && isTestScope(node.qualifiedName)) return true;
-  if (node.language !== 'rust' || !readSource) return false;
+  if (rulesOf(node.language) !== 'rust' || !readSource) return false;
   const source = readSource(node.filePath);
   if (source !== undefined && inCfgTestModule(source, node.startLine)) return true;
   return inCfgTestFile(node.filePath.replace(/\\/g, '/'), readSource);
@@ -70,16 +71,18 @@ export function testCodeReading(projectRoot: string): (node: Node) => boolean {
  * `#[path]` and modules declared inside inline blocks are not followed.
  */
 export function inCfgTestFile(filePath: string, readSource: SourceReader, depth = 0): boolean {
-  if (depth > 4 || !filePath.endsWith('.rs')) return false;
+  // Rattle's modules are Rust's in `.rt` files.
+  const ext = /\.r[st]$/.exec(filePath)?.[0];
+  if (depth > 4 || ext === undefined) return false;
   const parts = filePath.split('/');
   const base = parts.pop()!;
-  if (base === 'lib.rs' || base === 'main.rs') return false;
-  const name = base === 'mod.rs' ? parts.pop() : base.slice(0, -3);
+  if (base === `lib${ext}` || base === `main${ext}`) return false;
+  const name = base === `mod${ext}` ? parts.pop() : base.slice(0, -3);
   // Only a name Rust can declare is a module (`odd(name.rs` never is), and
   // only such a name is ever written into the declaration's pattern.
   if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || parts.length === 0) return false;
   const dir = parts.join('/');
-  for (const owner of [`${dir}.rs`, `${dir}/mod.rs`, `${dir}/lib.rs`, `${dir}/main.rs`]) {
+  for (const owner of [`${dir}${ext}`, `${dir}/mod${ext}`, `${dir}/lib${ext}`, `${dir}/main${ext}`]) {
     const source = readSource(owner);
     if (source === undefined) continue;
     const declared = rustModDeclaration(source, name);

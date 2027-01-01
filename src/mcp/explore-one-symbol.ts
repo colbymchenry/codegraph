@@ -27,6 +27,7 @@ import {
 } from '../graph/symbol-references';
 import type { CallSiteRow } from '../graph/traversal';
 import type { UnresolvedReference } from '../types';
+import { rulesOf } from '../rattle/rules';
 
 /**
  * Words a one-symbol question carries besides the name — what is asked about
@@ -287,7 +288,7 @@ const DOUBLE_COLON_LANGUAGES = new Set(['rust', 'cpp', 'c', 'php', 'perl']);
 /** `BaseModelAdmin.to_field_allowed` — a symbol the way its language spells a member path. */
 export function displayName(node: Node): string {
   const q = node.qualifiedName || node.name;
-  return DOUBLE_COLON_LANGUAGES.has(node.language) ? q : q.replace(/::/g, '.');
+  return DOUBLE_COLON_LANGUAGES.has(rulesOf(node.language)) ? q : q.replace(/::/g, '.');
 }
 
 /** `text` as inline code, whatever backticks it holds. */

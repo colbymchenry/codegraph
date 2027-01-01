@@ -26,6 +26,7 @@
 
 import type { Node } from '../types';
 import type { GoPackageOf } from './go-package';
+import { rulesOf } from '../rattle/rules';
 
 /** Rust path prefixes that name no directory (`crate::x`, `super::y`). */
 export const RUST_PATH_PREFIXES = new Set(['crate', 'super', 'self']);
@@ -134,7 +135,7 @@ export function matchesSymbol(node: Node, symbol: string, goPackageOf?: GoPackag
   const scope = canonicalNode.split('.').slice(0, -1);
   const pathCanName =
     !TYPE_MEMBER_KINDS.has(node.kind) ||
-    PATH_MODULE_LANGUAGES.has(node.language) ||
+    PATH_MODULE_LANGUAGES.has(rulesOf(node.language)) ||
     scope.length === 0 ||
     scope[scope.length - 1] === containerHints[containerHints.length - 1];
   if (pathCanName && containerHints.every(inPath)) return true;

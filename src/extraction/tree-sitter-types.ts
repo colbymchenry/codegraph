@@ -45,6 +45,15 @@ export interface ExtractorContext {
    * here: the walk captured those candidates already.
    */
   walkInitializer(node: SyntaxNode, functionId?: string): void;
+  /**
+   * Visit the items of a module that is a namespace and no scope: each is
+   * contained by the module, and is otherwise extracted as it would be at the
+   * top of the file (a function stays a function, its qualified name has no
+   * module in it, and the file's references stay the file's).
+   */
+  visitModuleItems(body: SyntaxNode, moduleId: string): void;
+  /** Reference the types a type annotation names, as a signature's are. */
+  referenceTypes(type: SyntaxNode, fromNodeId: string): void;
   /** Add an unresolved reference */
   addUnresolvedReference(ref: UnresolvedReference): void;
   /** Push a node ID onto the scope stack (for containment/qualified name building) */
@@ -108,6 +117,12 @@ export interface LanguageExtractor {
    * Such a file is read by the wasm extractor instead (kernel/index.ts).
    */
   standInStored?: (stored: Buffer) => boolean;
+
+  /**
+   * Fill in what the shared paths leave out of a node they just made: a
+   * trait's visibility, an alias's signature.
+   */
+  completeNode?: (created: Node, node: SyntaxNode, source: string) => void;
 
   // --- Node type mappings ---
 

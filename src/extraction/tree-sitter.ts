@@ -29,6 +29,7 @@ import {
   RUBY_QUOTED_APPEND_RETRIES,
   RubyBlockParameters, rubyHeredocBindings,
 } from './languages/ruby';
+import { rulesOf } from '../rattle/rules';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
 import { joinSwiftCommentRuns } from './languages/swift';
@@ -1305,7 +1306,12 @@ export class TreeSitterExtractor {
   }
 
   private filePath: string;
+  /** The language whose rules read the file: Rust for a dialect of it (see ../rattle/rules). */
   private language: Language;
+  /** The language the file is written in, which its nodes carry. */
+  private writtenLanguage: Language;
+  /** The module whose items are being visited, and the scope around it (visitModuleItems). */
+  private moduleScope: { scopeId: string | undefined; moduleId: string } | null = null;
   private source: string;
   private cfmlQueryBounds?: readonly CfmlQuerySpan[];
   private cfmlQueryExpressions: CfmlQuerySite[] = [];
@@ -1456,8 +1462,9 @@ export class TreeSitterExtractor {
   ) {
     this.filePath = filePath;
     this.source = source;
-    this.language = language || detectLanguage(filePath, source);
-    this.extractor = EXTRACTORS[this.language] || null;
+    this.writtenLanguage = language || detectLanguage(filePath, source);
+    this.language = rulesOf(this.writtenLanguage);
+    this.extractor = EXTRACTORS[this.writtenLanguage] || null;
     this.fnRefSpec = FN_REF_SPECS[this.language];
     this.sourceIsPreParsed = options?.sourceIsPreParsed === true;
     if (options?.sourceAsWritten !== undefined && options.sourceAsWritten !== source) {
@@ -1487,14 +1494,14 @@ export class TreeSitterExtractor {
   extract(parseBudgetMs?: number): ExtractionResult {
     const startTime = Date.now();
 
-    if (!isLanguageSupported(this.language)) {
+    if (!isLanguageSupported(this.writtenLanguage)) {
       return {
         nodes: [],
         edges: [],
         unresolvedReferences: [],
         errors: [
           {
-            message: `Unsupported language: ${this.language}`,
+            message: `Unsupported language: ${this.writtenLanguage}`,
             filePath: this.filePath,
             severity: 'error',
             code: 'unsupported_language',
@@ -1504,7 +1511,7 @@ export class TreeSitterExtractor {
       };
     }
 
-    const parser = getParser(this.language);
+    const parser = getParser(this.writtenLanguage);
     if (!parser) {
       return {
         nodes: [],
@@ -1512,7 +1519,7 @@ export class TreeSitterExtractor {
         unresolvedReferences: [],
         errors: [
           {
-            message: `Failed to get parser for language: ${this.language}`,
+            message: `Failed to get parser for language: ${this.writtenLanguage}`,
             filePath: this.filePath,
             severity: 'error',
             code: 'parser_error',
@@ -1649,7 +1656,7 @@ export class TreeSitterExtractor {
         name: path.basename(this.filePath),
         qualifiedName: this.filePath,
         filePath: this.filePath,
-        language: this.language,
+        language: this.writtenLanguage,
         startLine: 1,
         endLine: this.source.split('\n').length,
         startColumn: 0,
@@ -2789,7 +2796,7 @@ export class TreeSitterExtractor {
       name,
       qualifiedName: this.buildQualifiedName(name),
       filePath: this.filePath,
-      language: this.language,
+      language: this.writtenLanguage,
       startLine: node.startPosition.row + 1,
       endLine,
       startColumn: node.startPosition.column,
@@ -2806,6 +2813,7 @@ export class TreeSitterExtractor {
     if (mods && mods.length > 0) {
       newNode.decorators = [...(newNode.decorators ?? []), ...mods];
     }
+    this.extractor?.completeNode?.(newNode, node, this.source);
 
     this.nodes.push(newNode);
     if (!this.nodesById.has(newNode.id)) this.nodesById.set(newNode.id, newNode);
@@ -2818,7 +2826,7 @@ export class TreeSitterExtractor {
       const parentId = this.nodeStack[this.nodeStack.length - 1];
       if (parentId) {
         this.edges.push({
-          source: parentId,
+          source: this.moduleScope?.scopeId === parentId ? this.moduleScope.moduleId : parentId,
           target: id,
           kind: 'contains',
         });
@@ -2950,6 +2958,15 @@ export class TreeSitterExtractor {
         (ctx.walked ??= new Set()).add(node.id);
         self.visitFunctionBody(node, functionId);
       },
+      visitModuleItems: (body, moduleId) => {
+        const outer = self.moduleScope;
+        self.moduleScope = { scopeId: self.nodeStack[self.nodeStack.length - 1], moduleId };
+        for (const child of body.namedChildren) {
+          if (child) self.visitNode(child);
+        }
+        self.moduleScope = outer;
+      },
+      referenceTypes: (type, fromNodeId) => self.extractTypeRefsFromSubtree(type, fromNodeId),
       addUnresolvedReference: (ref) => self.unresolvedReferences.push(ref),
       pushScope: (nodeId) => self.nodeStack.push(nodeId),
       popScope: () => self.nodeStack.pop(),
