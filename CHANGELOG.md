@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- When `codegraph serve --path` points inside a linked Git worktree, answers now warn you if they use the parent checkout’s index.
 - After cleaning up an interrupted rebuild, `codegraph index` now retries briefly if the system blocks creation of the new lock.
 - `codegraph index` now retries briefly when the system temporarily prevents cleanup after an interrupted rebuild.
 - CodeGraph now reports a rebuilt project as ready only once searches can use its index again.

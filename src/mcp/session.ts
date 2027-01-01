@@ -165,6 +165,19 @@ function fileUriToPath(uri: string): string {
   }
 }
 
+/**
+ * A client root takes precedence over --path. Only use an eligible project
+ * for worktree warnings, including when the proxy serves calls in-process.
+ */
+export function resolveSessionProject(clientUri?: string, launchPath?: string | null) {
+  const explicitPath = clientUri ? fileUriToPath(clientUri) : launchPath;
+  const indexed = resolveServerRoot(explicitPath ?? process.cwd()).root !== null;
+  // A supplied client root takes precedence even when it has no index.
+  // In that case the launch directory cannot describe the client's worktree.
+  const worktreeStart = indexed && explicitPath ? explicitPath : clientUri ? null : undefined;
+  return { explicitPath, indexed, worktreeStart };
+}
+
 /** First usable filesystem path from a `roots/list` result, or null. */
 function firstRootPath(result: unknown): string | null {
   if (!result || typeof result !== 'object') return null;
@@ -195,6 +208,8 @@ export class MCPSession {
   private rootsAttempted = false;
   private resolvePromise: Promise<void> | null = null;
   private explicitProjectPath: string | null;
+  /** Kept on this session because other clients can share the same index. */
+  private worktreeStart?: string | null;
   /**
    * What `codegraph_explore` has already returned to THIS client, per project
    * (CG-17). Owned by the session, not the engine: the daemon shares one engine
@@ -306,19 +321,6 @@ export class MCPSession {
       };
     }
 
-    // Explicit project signal, strongest first: client-provided rootUri /
-    // workspaceFolders (LSP-style), else the --path the server was launched
-    // with. cwd is NOT used here — we defer it so a roots/list answer can
-    // win over it. See issue #196.
-    let explicitPath: string | null = null;
-    if (params?.rootUri) {
-      explicitPath = fileUriToPath(params.rootUri);
-    } else if (params?.workspaceFolders?.[0]?.uri) {
-      explicitPath = fileUriToPath(params.workspaceFolders[0].uri);
-    } else if (this.explicitProjectPath) {
-      explicitPath = this.explicitProjectPath;
-    }
-
     // Pick the instructions variant by the root's index state — synchronous
     // and bounded (an existsSync walk-up plus, when that misses, the depth- and
     // count-bounded workspace down-scan; no DB open, so the #172 respond-fast
@@ -337,7 +339,11 @@ export class MCPSession {
     // pending), cwd is the best predictor of where the default will resolve.
     // A root in a sensitive folder resolves to null here as in the engine, so
     // that session gets the no-default-project variant too.
-    const indexed = resolveServerRoot(explicitPath ?? process.cwd()).root !== null;
+    // Keep cwd out of explicitPath so a later roots/list can still win (#196).
+    const { explicitPath, indexed, worktreeStart } = resolveSessionProject(
+      params?.rootUri || params?.workspaceFolders?.[0]?.uri, this.explicitProjectPath,
+    );
+    this.worktreeStart = worktreeStart;
 
     // Respond to the handshake BEFORE doing any heavy init — see issue #172.
     this.transport.sendResult(request.id, {
@@ -415,6 +421,7 @@ export class MCPSession {
       toolArgs,
       this.exploreSession,
       this.indexVersionWarnings,
+      { worktreeStart: this.worktreeStart },
     );
     if (process.env.CODEGRAPH_MCP_DEBUG) process.stderr.write(`[mcp-debug] toolsCall ${toolName} id=${String(request.id)} done\n`);
     this.transport.sendResult(request.id, result);

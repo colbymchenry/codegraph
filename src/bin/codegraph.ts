@@ -2907,7 +2907,9 @@ program
   .option('--no-watch', 'Disable the file watcher (no auto-sync; useful on slow filesystems like WSL2 /mnt drives)')
   .option('--no-telemetry', 'Send no usage telemetry from this server (same as CODEGRAPH_TELEMETRY=0)')
   .action(async (options: { path?: string; mcp?: boolean; watch?: boolean; telemetry?: boolean }) => {
-    const projectPath = options.path ? resolveProjectPath(options.path) : undefined;
+    // Keep the starting directory for worktree warnings. The server resolves
+    // the index root separately for the engine and the shared daemon.
+    const projectPath = options.path ? path.resolve(options.path) : undefined;
 
     // Commander sets watch=false when --no-watch is passed. Route it through
     // the same env-var chokepoint the watcher and MCP server already honor.
