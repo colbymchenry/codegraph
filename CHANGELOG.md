@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Ruby caller searches now show the right calls when a method with a heredoc default argument follows a quoted string append.
 - Swift indexing can now continue past thousands of consecutive single-line block comments between simple function calls.
 - Swift caller searches now find both functions in expressions such as `subtotal() + tax()`.
 - ColdFusion now keeps later calls when an unfinished expression interrupts a nested SQL query.

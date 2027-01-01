@@ -859,6 +859,8 @@ fn find_quoted_append(
                     "array" => matches!(separator, Some(b'[' | b',')),
                     "assignment" => separator == Some(b'=')
                         && args.child_by_field_name("right").is_some_and(|right| right.id() == node.id()),
+                    "optional_parameter" => separator == Some(b'=')
+                        && args.child_by_field_name("value").is_some_and(|value| value.id() == node.id()),
                     _ => false,
                 };
                 if !explicit_operand {
