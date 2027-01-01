@@ -236,17 +236,13 @@ function probeSchema(dbPath: string, forRemoval = false): 'schema' | 'no-schema'
     const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get();
     if (row === undefined) return 'no-schema';
     if (forRemoval) {
-      // Legacy core columns identify the index without relying on migrations,
-      // FTS, or indexes that temporarily disappear during bulk loading.
-      const missing = db.prepare(`
-        WITH required(table_name, column_name) AS (VALUES
-          ('schema_versions', 'version'), ('schema_versions', 'applied_at'),
-          ('nodes', 'id'), ('nodes', 'qualified_name'), ('nodes', 'file_path'), ('nodes', 'start_line'),
-          ('files', 'path'), ('files', 'content_hash'), ('files', 'indexed_at'),
-          ('edges', 'source'), ('edges', 'target'), ('edges', 'kind'),
-          ('unresolved_refs', 'from_node_id'), ('unresolved_refs', 'reference_name'),
-          ('unresolved_refs', 'reference_kind')
-        )
+      // Core columns identify the index without relying on migrations, FTS, or
+      // indexes that temporarily disappear during bulk loading. Edges and
+      // references are either the tables `edges` and `unresolved_refs`, or
+      // `edge_rows`, `unresolved_ref_rows` and `ref_names` (with those two
+      // names as views, which are not checked).
+      const lacks = (required: string): boolean => db.prepare(`
+        WITH required(table_name, column_name) AS (VALUES ${required})
         SELECT table_name, column_name FROM required
         EXCEPT
         SELECT schema.name, column_info.name
@@ -255,8 +251,20 @@ function probeSchema(dbPath: string, forRemoval = false): 'schema' | 'no-schema'
         WHERE schema.type = 'table' AND schema.rootpage > 0
           AND schema.name IN (SELECT table_name FROM required)
         LIMIT 1
-      `).get();
-      if (missing !== undefined) return 'unverified';
+      `).get() !== undefined;
+      if (lacks(`
+        ('schema_versions', 'version'), ('schema_versions', 'applied_at'),
+        ('nodes', 'id'), ('nodes', 'qualified_name'), ('nodes', 'file_path'), ('nodes', 'start_line'),
+        ('files', 'path'), ('files', 'content_hash'), ('files', 'indexed_at')
+      `) || (lacks(`
+        ('edges', 'source'), ('edges', 'target'), ('edges', 'kind'),
+        ('unresolved_refs', 'from_node_id'), ('unresolved_refs', 'reference_name'),
+        ('unresolved_refs', 'reference_kind')
+      `) && lacks(`
+        ('edge_rows', 'source'), ('edge_rows', 'target'), ('edge_rows', 'kind'),
+        ('unresolved_ref_rows', 'from_node'), ('unresolved_ref_rows', 'name_id'),
+        ('unresolved_ref_rows', 'reference_kind'), ('ref_names', 'reference_name')
+      `))) return 'unverified';
     }
     return 'schema';
   } catch (error) {
