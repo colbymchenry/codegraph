@@ -436,10 +436,12 @@ function* scanInterpolationRanges(
     }
     if (character === '#' && (commentDepth || context === '//' || context === '/*')) commentHash = i;
     if (queryQuote && (character === '#' || character === "'" || character === '"')) {
-      // An unmatched #bad(# can leave SQL in a speculative operand.
-      // Shield only argument quotes inside that operand's own group.
+      // A speculative #bad(# operand must open its own group first. After
+      // #inner()# in #host(#outer(#inner()#, "x")#)#, the continuation still belongs
+      // to the enclosing operand when it isn't a standalone fragment.
+      const inOperand = groups.length > 0 && (open.operand ? groups[groups.length - 1]?.open === open : !standalone);
       const argument = maskScript !== 'comments' && character === queryQuote &&
-        ((open.operand && groups[groups.length - 1]?.open === open) || quotedGroups[quotedGroups.length - 1]?.closers.length) &&
+        (inOperand || quotedGroups[quotedGroups.length - 1]?.closers.length) &&
         !(context === character && text[i + 1] === character);
       const comment = commentDepth > 0 || context === '//' || context === '/*';
       if (queryHasCalleeTrivia && context && character === queryQuote) {
