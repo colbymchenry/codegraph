@@ -24,6 +24,7 @@ import { moduleReferenceKeys, moduleTail } from '../db/reference-tail';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { loadWebRoot } from '../project-config';
 import { underWebRoot } from './php-web-root';
+import { resolvePhpPathConstantInclude } from './php-path-constants';
 import {
   resolveMethodOnType,
   resolveObjectLiteralMember,
@@ -2329,6 +2330,10 @@ function resolvePhpIncludePath(
   context: ResolutionContext
 ): string | null {
   const projectRoot = context.getProjectRoot();
+  // `MY_PATH . 'inc/a.php'` and the theme folder functions: the folder the
+  // constant's `define()`s agree on (php-path-constants.ts).
+  const fromConstant = resolvePhpPathConstantInclude(includePath, fromFile, context);
+  if (fromConstant !== undefined) return fromConstant;
   // The web server's root is in its own configuration, not the project's
   // code (#3298): a `codegraph.json` `webRoot` names it, or the project's own
   // includes show it clearly enough (php-web-root.ts). A guess at the project

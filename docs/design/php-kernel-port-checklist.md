@@ -498,7 +498,18 @@ extractImport, hook-first (:3176). Four php shapes:
    `subscript_expression` of exactly two named children, the `variable_name`
    `$_SERVER` and a pure literal `DOCUMENT_ROOT`, either quote) takes the same
    appended path, written behind PHP_DOCUMENT_ROOT:
-   `$_SERVER['DOCUMENT_ROOT']/inc/c.php`, no shadow check. Other dynamic forms
+   `$_SERVER['DOCUMENT_ROOT']/inc/c.php`, no shadow check. **A path built from
+   a constant**: a head that is a `name` matching `^[A-Z][A-Z0-9_]*$`, other
+   than `DIRECTORY_SEPARATOR` and the WordPress core folders (`ABSPATH`,
+   `WPINC`, `WP_CONTENT_DIR`, `WP_PLUGIN_DIR`, `WPMU_PLUGIN_DIR`,
+   `WP_LANG_DIR`), or a `function_call_expression` whose function text (`\`
+   stripped, ASCII-lowercased) is `get_stylesheet_directory` or
+   `get_template_directory` with an `arguments` node of zero named children
+   (read as `STYLESHEETPATH` / `TEMPLATEPATH`), takes the parts after it
+   joined as literals and `DIRECTORY_SEPARATOR` with NO slash rule (non-empty,
+   not ending in `/`), written `constant('NAME')` + that text. Consumed by
+   resolvePhpPathConstantInclude (php-path-constants.ts), which evaluates the
+   project's `define()`s. Other dynamic forms
    (variables, interpolation, `$_ENV[…]`, `$GLOBALS['_SERVER'][…]`) → hook
    null → falls THROUGH the php grouped branch (include nodes never match it)
    → `if (this.extractor.extractImport) return;` (:3350) → **nothing

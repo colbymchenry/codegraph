@@ -46,6 +46,7 @@ import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
+import { clearPhpPathConstantMemos } from './php-path-constants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isShopifyThemeMarkerFile } from '../extraction/grammars';
@@ -944,6 +945,7 @@ export class ReferenceResolver {
       clearCppIncluderMemos(this.context);
       clearCMacroRenames(this.context);
       clearCFeatureVariantMemos(this.context);
+      clearPhpPathConstantMemos(this.context);
       clearAmbientModuleMemos(this.context);
       clearPythonOverloadMemos(this.context);
       clearDeclaredDependencies(this.context);
