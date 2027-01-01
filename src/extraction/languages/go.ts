@@ -141,13 +141,20 @@ export function goAliasTypeNames(node: SyntaxNode, source: string): SyntaxNode[]
  * struct's own type parameters, the predeclared types, and its own name
  * written bare, which a linked list's `next *node` names.
  */
-export function goStructFieldTypeNames(node: SyntaxNode, source: string): SyntaxNode[] {
+export function goStructFieldTypeNames(
+  node: SyntaxNode, source: string, onJsonName?: (name: string, tag: SyntaxNode) => void
+): SyntaxNode[] {
   const fields = getChildByField(node, 'type')?.namedChildren.find((c: SyntaxNode) => c.type === 'field_declaration_list');
   const names: SyntaxNode[] = [];
   if (!fields) return names;
   const declared = goDeclaredNames(node, source);
   for (const field of fields.namedChildren) {
     if (field.type !== 'field_declaration') continue;
+    const tag = getChildByField(field, 'tag');
+    if (tag?.type === 'raw_string_literal' && onJsonName) {
+      const name = /(?:^`| )json:"([a-zA-Z_$][a-zA-Z0-9_$]*)(?:,[^"]*)?"(?: |`$)/.exec(getNodeText(tag, source));
+      if (name) onJsonName(name[1]!, tag);
+    }
     let type = getChildByField(field, 'type');
     // Embedded: no field name (extractInheritance's test).
     if (type && !field.namedChildren.some((c: SyntaxNode) => c.type === 'field_identifier')) {

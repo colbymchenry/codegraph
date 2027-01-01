@@ -16,6 +16,19 @@ use crate::buffers::edge_kind_index;
 use std::collections::HashSet;
 use crate::tree::Node;
 
+impl ObjectMemberList {
+    pub(crate) fn add(&mut self, name: &str, member: Node) {
+        Walker::list_object_member(self, name, member);
+    }
+
+    pub(crate) fn extra_json(&self) -> Option<String> {
+        // Both strings are of letters, digits and ` . _ $ { } # + -`: nothing JSON escapes.
+        (!self.names.is_empty()).then(|| format!(
+            r#"{{"objectMembers":{{"names":"{}","lines":"{}"}}}}"#, self.names, self.lines
+        ))
+    }
+}
+
 /// What `constructor_member` finds (#2966): the owner's row, kind and name,
 /// the method's name, and whether it is static (`Ctor.m`, not `Ctor.prototype.m`).
 pub(super) struct ConstructorMember {
@@ -1089,8 +1102,7 @@ impl<'t> Walker<'t> {
 
     /// Write a list onto its owner's row, as the `objectMembers` of its extraJson.
     pub(super) fn set_object_members(&mut self, row: u32, list: &ObjectMemberList) {
-        // Both strings are of letters, digits and ` . _ $ { } # + -`: nothing JSON escapes.
-        let extra = format!(r#"{{"objectMembers":{{"names":"{}","lines":"{}"}}}}"#, list.names, list.lines);
+        let Some(extra) = list.extra_json() else { return };
         let extra_ref = self.arena.put(&extra);
         self.tables.set_node_extra_json(row, extra_ref);
     }

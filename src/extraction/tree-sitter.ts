@@ -5741,7 +5741,14 @@ export class TreeSitterExtractor {
         // the struct: Go fields mint no nodes, and impact never climbs from a
         // member to its container (Dart's fields are the same, #2327).
         if (this.language === 'go') {
-          for (const type of goStructFieldTypeNames(node, this.source)) {
+          const tags: ObjectMemberList = { names: [], lines: [], line: 0, newline: -1, newlineFrom: Infinity };
+          const types = goStructFieldTypeNames(node, this.source, (name, tag) => {
+            this.listObjectMember(tags, name, tag, tag.endIndex);
+          });
+          if (tags.names.length) {
+            aggregateNode.objectMembers = { names: tags.names.join(' '), lines: tags.lines.join(' ') };
+          }
+          for (const type of types) {
             this.unresolvedReferences.push({
               fromNodeId: aggregateNode.id,
               referenceName: getNodeText(type, this.source),

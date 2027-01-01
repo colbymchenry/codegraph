@@ -27,6 +27,7 @@ use crate::buffers::{
 };
 use crate::docstring::preceding_go_doc_comment;
 use crate::ids;
+use crate::tsjs::ObjectMemberList;
 use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -49,6 +50,10 @@ fn receiver_re() -> &'static Regex {
 fn simple_ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap())
+}
+fn json_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?:^`| )json:"([a-zA-Z_$][a-zA-Z0-9_$]*)(?:,[^"]*)?"(?: |`$)"#).unwrap())
 }
 fn go_two_hop_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -620,9 +625,13 @@ impl<'t> Walker<'t> {
                 // The types its fields are declared with are the struct's
                 // references: Go fields mint no nodes.
                 let references = edge_kind_index("references").unwrap();
-                for ty in self.struct_field_type_names(node) {
+                let mut tags = ObjectMemberList::default();
+                for ty in self.struct_field_type_names(node, &mut tags) {
                     let text = self.text(ty).to_string();
                     self.push_ref_at(row, &text, references, ty);
+                }
+                if let Some(extra) = tags.extra_json() {
+                    self.tables.set_node_extra_json(row, self.arena.put(&extra));
                 }
                 let body = type_child.child_by_field_name("body").unwrap_or(type_child);
                 for c in body.named_children(&mut body.walk()) {
@@ -1053,7 +1062,7 @@ impl<'t> Walker<'t> {
     /// alias_type_names. An embedded field's type is a supertype
     /// (embedded_type_name), but the types it is instantiated with are not
     /// (`Pod` in client-go's `listers.ResourceIndexer[*v1.Pod]`).
-    fn struct_field_type_names(&self, node: Node<'t>) -> Vec<Node<'t>> {
+    fn struct_field_type_names(&self, node: Node<'t>, tags: &mut ObjectMemberList) -> Vec<Node<'t>> {
         let mut names = Vec::new();
         let fields = node.child_by_field_name("type").and_then(|ty| {
             (0..ty.named_child_count())
@@ -1065,6 +1074,12 @@ impl<'t> Walker<'t> {
         for field in (0..fields.named_child_count()).filter_map(|i| fields.named_child(i)) {
             if field.kind() != "field_declaration" {
                 continue;
+            }
+            // Index explicit JSON names on the struct, without making field nodes (#3845).
+            if let Some(tag) = field.child_by_field_name("tag").filter(|t| t.kind() == "raw_string_literal") {
+                if let Some(name) = json_tag_re().captures(self.text(tag)) {
+                    tags.add(&name[1], tag);
+                }
             }
             let mut ty = field.child_by_field_name("type");
             // Embedded: no field name (extract_inheritance's test).

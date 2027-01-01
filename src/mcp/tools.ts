@@ -8,6 +8,7 @@ import type CodeGraph from '../index';
 import type { QueryPool } from './query-pool';
 import { findNearestCodeGraphRoot, isSameIndexRoot } from '../directory';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
+import { LISTED_MEMBER_WHOLE_NAME_SCORE } from '../db/queries';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
 // Lazy-load the heavy CodeGraph chain off the MCP startup path — see the same
@@ -4760,11 +4761,16 @@ export class ToolHandler {
    * `getExploreOutputBudget` — see #185 for why a fixed 35k cap was a
    * tax on small projects while earning its keep on large ones.
    */
-  /** Whether an object literal lists a member of exactly this name (#3408): it is then in the index, though no node has the name. */
+  /** A listed name is indexed even when it has no node (#3408, #3845). */
   private isListedMemberName(cg: CodeGraph, name: string): boolean {
     try {
       const lower = name.toLowerCase();
-      return cg.findObjectMembers(name, { limit: 1 }).some((r) => r.node.name.toLowerCase() === lower);
+      return cg.findObjectMembers(name, { limit: 1 }).some(({ node, score }) =>
+        // A Go JSON name matches its struct, whose own name is different.
+        node.language === 'go' && node.kind === 'struct'
+          ? score === LISTED_MEMBER_WHOLE_NAME_SCORE
+          : node.name.toLowerCase() === lower
+      );
     } catch {
       return false;
     }
