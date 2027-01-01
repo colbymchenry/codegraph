@@ -70,6 +70,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - CodeGraph now keeps later methods visible when a Ruby class or module method appends a quoted string to a local variable or parameter.
 - CodeGraph now finds Ruby singleton methods defined inside other methods and attributes calls in their bodies to the nested methods.
 - Calls and constant reads in delayed Ruby default arguments stay with the method that declares the default when the heredoc appears in a later method.
+- Ruby reference searches no longer list a nested method for a constant used only in the outer method’s receiver heredoc.
 - When Cursor or OpenCode is already configured, `codegraph install` now says so even if it can’t remove old instructions.
 - After an upgrade, sync clears stale theme links for deleted Shopify templates that Git still lists.
 - A comment before a ColdFusion query’s SQL string no longer makes the query itself appear as a function call.

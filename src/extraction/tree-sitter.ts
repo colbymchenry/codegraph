@@ -1986,8 +1986,14 @@ export class TreeSitterExtractor {
         const n = stack.pop()!;
         visited++;
         if (relocatedBodies?.has(n.id)) continue;
+        if (rubyHeredocs && this.rubyMovedHeredocs.has(n.id)) {
+          // A receiver heredoc can land inside a later ordinary method.
+          // Keep the broad reads of enclosing methods that contain its opener.
+          if (rubySingleton) continue;
+          const opener = rubyHeredocs.openers.get(n.id);
+          if (opener !== undefined && opener < scope.node.startIndex) continue;
+        }
         if (rubySingleton) {
-          if (this.rubyMovedHeredocs.has(n.id)) continue;
           const children = this.rubyHeredocs?.singletonValueChildren.get(n.id);
           if (children) {
             pushAll(stack, children);
