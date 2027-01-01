@@ -126,3 +126,19 @@ describe('isTestFile', () => {
     expect(isTestFile('okhttp/src/commonJvmAndroid/kotlin/okhttp3/OkHttpClient.kt')).toBe(false);
   });
 });
+
+describe('isTestFile and *Tester file names (#4098)', () => {
+  it('does NOT flag production files whose name ends in Tester', () => {
+    expect(isTestFile('src/HitTester.swift')).toBe(false);
+    expect(isTestFile('src/HitTester.kt')).toBe(false);
+    expect(isTestFile('src/HitTester.java')).toBe(false);
+    expect(isTestFile('src/HitTester.cs')).toBe(false);
+  });
+
+  it('still flags CamelCase Test, Tests, TestCase and Spec files', () => {
+    expect(isTestFile('src/HitTest.swift')).toBe(true);
+    expect(isTestFile('src/HitTests.swift')).toBe(true);
+    expect(isTestFile('src/HitTestCase.java')).toBe(true);
+    expect(isTestFile('src/HitSpec.kt')).toBe(true);
+  });
+});
