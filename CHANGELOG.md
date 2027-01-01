@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- ColdFusion caller searches now find calls after array lookups, arithmetic and string concatenation in nested queries.
 - `codegraph index` can now recover from an interrupted rebuild even when the system briefly holds the cleanup lock open.
 - When `codegraph serve --path` points inside a linked Git worktree, answers now warn you if they use the parent checkout’s index.
 - After cleaning up an interrupted rebuild, `codegraph index` now retries briefly if the system blocks creation of the new lock.
