@@ -159,6 +159,7 @@ pub fn extensions(language: &str) -> &'static [&'static str] {
         "csharp" => &[".cs"],
         "php" => &[".php"],
         "ruby" => &[".rb"],
+        "crystal" => &[".cr"],
         "objc" => &[".h", ".m", ".mm"],
         "nix" => &[".nix", "/default.nix"],
         _ => &[],
@@ -166,8 +167,8 @@ pub fn extensions(language: &str) -> &'static [&'static str] {
 }
 
 /// The languages `EXTENSION_RESOLUTION` has a list for, in its order (the test holds it to the TypeScript table).
-pub const EXTENSION_LANGUAGES: [&str; 19] =
-    ["typescript", "arkts", "javascript", "tsx", "jsx", "svelte", "vue", "astro", "python", "go", "rust", "java", "c", "cpp", "csharp", "php", "ruby", "objc", "nix"];
+pub const EXTENSION_LANGUAGES: [&str; 20] =
+    ["typescript", "arkts", "javascript", "tsx", "jsx", "svelte", "vue", "astro", "python", "go", "rust", "java", "c", "cpp", "csharp", "php", "ruby", "crystal", "objc", "nix"];
 
 /// `ESM_IMPORT_LANGUAGES`.
 pub const ESM_IMPORT_LANGUAGES: [&str; 8] = ["typescript", "tsx", "javascript", "jsx", "arkts", "svelte", "vue", "astro"];
@@ -477,6 +478,15 @@ fn resolve_relative_import(run: &Run, import_path: &str, from_dir: &[u16], langu
             }
         }
         let candidate = if relative_path.is_empty() { ext[1..].to_string() } else { format!("{relative_path}{ext}") };
+        if ctx.file_exists(&candidate) {
+            return Ok(Some(candidate));
+        }
+    }
+    // Crystal's second lookup: `require "./store"` is `store.cr`, else the
+    // directory's own `store/store.cr`.
+    if language == "crystal" && !relative_path.is_empty() {
+        let base = relative_path.rsplit('/').next().unwrap_or(&relative_path);
+        let candidate = format!("{relative_path}/{base}.cr");
         if ctx.file_exists(&candidate) {
             return Ok(Some(candidate));
         }
