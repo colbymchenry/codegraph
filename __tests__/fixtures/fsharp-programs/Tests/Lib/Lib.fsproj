@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Assert.fs" /><Compile Include="Cart.fs" /><Compile Include="CartTests.fs" /></ItemGroup><ItemGroup></ItemGroup></Project>

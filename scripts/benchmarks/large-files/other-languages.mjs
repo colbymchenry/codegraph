@@ -56,6 +56,8 @@ const namesakes = (extension, file) => {
   }
   return { files, main: `test/t0.${extension}` };
 };
+/** An F# project of the one file `text`: what no project compiles has no order its names are known in. */
+const fsharp = (text) => ({ files: { 'src/Big.fsproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Big.fs" /></ItemGroup></Project>', 'src/Big.fs': text }, main: 'src/Big.fs' });
 const hex = () => '0f3a'.repeat(Math.floor(bytes / 4));
 // A Go package with a method Add and a method Done on T, for the cases that call them.
 const GO_MOD = 'module example.com/big\n\ngo 1.22\n';
@@ -102,6 +104,30 @@ const CASES = {
   'solidity/members': () => one('src/Big.sol', fill((i) => `  function thing${i}(uint name) public pure returns (uint) {\n    uint value = helper(name);\n    return thing${p(i)}(value);\n  }\n\n`, 'pragma solidity ^0.8.0;\n\ncontract Big {\n  function helper(uint x) internal pure returns (uint) { return x; }\n\n', '}\n')),
   'terraform/resources': () => one('main.tf', fill((i) => `variable "name${i}" {\n  type = string\n}\n\nresource "null_resource" "thing${i}" {\n  triggers = {\n    value = var.name${i}\n    prev  = null_resource.thing${p(i)}.id\n  }\n}\n\n`)),
   'nix/bindings': () => one('default.nix', fill((i) => `  thing${i} = name: let value = helper name; in thing${p(i)} value;\n`, '{ pkgs }:\nlet\n  helper = x: x;\n', 'in { inherit thing0; }\n')),
+  'fsharp/functions': () => fsharp(fill((i) => `let${i ? '' : ' rec'} thing${i} (name: string) =\n    let value = helper name\n    match value with\n    | "" -> thing${p(i)} name\n    | text when text.Length > ${i} -> thing${p(i)} (text.Trim())\n    | _ -> value\n\n`, 'module Big\n\nlet helper (x: string) = x\n\n')),
+  'fsharp/members': () => fsharp(fill((i) => `    member this.Thing${i}(name: string) : string =\n        let value = this.Helper(name)\n        this.Thing${p(i)}(value)\n\n`, 'module Big\n\ntype Big(size: int) =\n    let mutable held = size\n    member _.Helper(x: string) : string = x\n\n')),
+  'fsharp/types': () => fsharp(fill((i) => `type Row${i} =\n    { Name: string\n      Before: Row${p(i)} option }\n    member row.Label = helper row.Name\n\ntype Shape${i} =\n    | Dot${i}\n    | Line${i} of length: int\n    | Held${i} of Row${i}\n\nlet label${i} shape =\n    match shape with\n    | Dot${i} -> helper "dot"\n    | Line${i} length -> string length\n    | Held${i} row -> row.Label\n\n`, 'module Big\n\nlet helper (x: string) = x\n\n')),
+  // Records that share their field names, as `Name` and `Id` are shared in a real project, each built by its labels alone.
+  'fsharp/records': () => fsharp(fill((i) => `type Rec${i} = { Name: string; Age: int }\n\ntype Box${i}(size: int) =\n    let held = helper size\n    member _.Held = held\n    member this.Add(n: int) = { Name = ""; Age = this.Held + n }\n    member this.Add(n: string) = this.Add(n.Length)\n\n`, 'module Big\n\nlet helper (x: int) = x\n\n')),
+  'fsharp/computation': () => fsharp(fill((i) => `let${i ? '' : ' rec'} load${i} (key: int) =\n    async {\n        let! value = fetch key\n        do! Async.Sleep ${i}\n        if value > ${i} then\n            return! load${p(i)} (value - 1)\n        else\n            use! held = Async.OnCancel(fun () -> ())\n            return value\n    }\n\n`, 'module Big\n\nlet fetch (key: int) = async { return key }\n\n')),
+  'fsharp/conditional': () => fsharp(fill((i) => `#if NET8_0\nlet pick${i} (x: int) = helper x\n#else\nlet${i ? '' : ' rec'} pick${i} (x: int) = pick${p(i)} (helper x)\n#endif\nlet use${i} (x: int) = pick${i} x\n\n`, 'module Big\n\nlet helper (x: int) = x\n\n')),
+  'fsharp/pipeline': () => fsharp(fill((i) => `let total${i} (rows: Row list) =\n    rows\n    |> List.filter (fun row -> row.Size > ${i})\n    |> List.map (fun row -> { row with Name = helper row.Name })\n    |> List.sortBy (fun row -> row.Name)\n    |> List.groupBy _.Size\n    |> List.map (fun (size, held) -> size * List.length held)\n    |> List.sum\n\n`, 'module Big\n\ntype Row = { Name: string; Size: int }\nlet helper (x: string) = x\n\n')),
+  // One expression that is the whole file, as a suite of tests or a table of rows is.
+  'fsharp/list': () => fsharp(fill((i) => `        testCase "adds ${i}" <| fun _ ->\n            let value = helper ${i}\n            Expect.equal value ${i} "the same"\n\n`, 'module Big\n\nlet helper (x: int) = x\nlet testCase (name: string) (run: unit -> unit) = name, run\nlet testList (name: string) tests = name, tests\n\nmodule Expect =\n    let equal (actual: int) (expected: int) (message: string) = ()\n\nlet tests =\n    testList "big" [\n', '    ]\n')),
+  // Overloads, chosen by the type of what each call passes.
+  'fsharp/overloads': () => fsharp(fill((i) => `let write${i} (name: string) =\n    let size = name.Length\n    Log.Write name\n    Log.Write size\n    Log.Write(name, size + ${i})\n\n`, 'module Big\n\ntype Log =\n    static member Write(x: string) = ()\n    static member Write(x: int) = ()\n    static member Write(x: string, y: int) = ()\n\n')),
+  // A project of many files of some 12 KB, as real ones are, each of which opens the one before.
+  'fsharp/project': () => {
+    const [parts, n] = [40, Math.max(2, count(40 * 300))];
+    const part = (f, i) => {
+      const before = i > 0 ? i - 1 : f > 0 ? parts - 1 : 0;
+      const of = i > 0 || f === 0 ? f : f - 1;
+      return `type Row${f}_${i} = { Name: string; Size: int }\n\nlet make${f}_${i} (name: string) : Row${f}_${i} =\n    { Name = name; Size = ${i} }\n\nlet show${f}_${i} (row: Row${f}_${i}) =\n    row.Name + string row.Size\n\nlet run${f}_${i} () =\n    make${of}_${before} "x" |> show${of}_${before} |> ignore\n    make${f}_${i} "y" |> show${f}_${i}\n\n`;
+    };
+    const files = Object.fromEntries(Array.from({ length: n }, (_, f) => [`src/Part${f}.fs`, `module Big.Part${f}\n\n${f > 0 ? `open Big.Part${f - 1}\n\n` : ''}${Array.from({ length: parts }, (_, i) => part(f, i)).join('')}`]));
+    files['src/Big.fsproj'] = `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n  <ItemGroup>\n${Array.from({ length: n }, (_, f) => `    <Compile Include="Part${f}.fs" />\n`).join('')}  </ItemGroup>\n</Project>\n`;
+    return { files, main: 'src/Part1.fs' };
+  },
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),
@@ -117,6 +143,7 @@ const CASES = {
   'erlang/hex': () => one('src/big.erl', `-module(big).\n-export([use/0]).\n\nblob() -> "${hex()}".\n\nuse() -> length(blob()).\n`),
   'terraform/hex': () => one('main.tf', `locals {\n  blob = "${hex()}"\n}\n\noutput "n" {\n  value = length(local.blob)\n}\n`),
   'nix/hex': () => one('default.nix', `{ pkgs }:\nlet\n  blob = "${hex()}";\nin { inherit blob; }\n`),
+  'fsharp/hex': () => fsharp(`module Big\n\nlet blob = "${hex()}"\nlet size () = blob.Length\n`),
   'cobol/comments': () => one('src/BIG.cbl', '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BIG.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           STOP RUN.\n' + fill((i) => `      * a line of commentary, number ${i}\n`)),
   'pascal/comments': () => one('src/Big.pas', 'unit Big;\ninterface\nfunction Helper(X: string): string;\nimplementation\nfunction Helper(X: string): string;\nbegin\n  Result := X;\nend;\n' + fill((i) => `// a line of commentary, number ${i}\n`) + 'end.\n'),
   'vbnet/comments': () => one('src/Big.vb', 'Public Module Big\n  Public Function Use() As Integer\n    Return 1\n  End Function\nEnd Module\n' + fill((i) => `' a line of commentary, number ${i}\n`)),
@@ -124,6 +151,7 @@ const CASES = {
   'erlang/comments': () => one('src/big.erl', '-module(big).\n-export([use/0]).\n\nuse() -> 1.\n' + fill((i) => `% a line of commentary, number ${i}\n`)),
   'solidity/comments': () => one('src/Big.sol', 'pragma solidity ^0.8.0;\ncontract Big {\n  function use() public pure returns (uint) { return 1; }\n}\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
   'terraform/comments': () => one('main.tf', 'variable "name" {\n  type = string\n}\n' + fill((i) => `# a line of commentary, number ${i}\n`)),
+  'fsharp/comments': () => fsharp('module Big\n\nlet first () = 1\n' + fill((i) => `// a line of commentary, number ${i}\n`) + 'let last () = first ()\n'),
   'nix/comments': () => one('default.nix', '{ pkgs }:\n' + fill((i) => `# a line of commentary, number ${i}\n`) + '{ x = 1; }\n'),
 
   // --- many small files that reuse the same type names --------------------------------------------

@@ -19,7 +19,7 @@ Each row is something that was in the code. The left column is what to look for 
 | `text.slice(0, i).split('\n').length`, `(text.substring(0, i).match(/\n/g) \|\| []).length`, or a loop counting newlines up to an offset | A pass over the text for each match. It was in more than fifty route and handler scans. | `lineAt(text, i)` in `src/resolution/synth-utils.ts`. In an extractor class, a table of line starts built once (see `LiquidExtractor.lineStarts`). |
 | `content.split('\n')` or `split(/\r?\n/)` inside something called for each reference | The file is split again for each call. | `linesOf(text)` in `synth-utils.ts`. |
 | `context.getNodesInFile(f).filter(n => n.startLine <= line && n.endLine >= line …)`, also with `find`, `some` or a `for` loop | Every node of the file, for each reference, and a reference asks several such questions. Nearly forty places. | `nodesAroundLine(context, f, line)` in `src/resolution/nodes-around.ts`, then the same test as before. With the nodes already in hand, `nodesAroundLineIn(nodes, line)`. |
-| `getNodesInFile(f).find(n => n.name === x …)` | The same, by name. A routes file did it to its controller once per route. | `nodesNamed(context, f, x)` then the same test. Also `nodesNamedIn`, `nodesNamedLower`, `nodesUnder`, and `context.getNodesInFileNamed`. |
+| `getNodesInFile(f).find(n => n.name === x …)` | The same, by name. A routes file did it to its controller once per route. | `nodesNamed(context, f, x)` then the same test. Also `nodesNamedIn`, `nodesNamedLower`, `nodesQualifiedIn`, `nodesUnder`, and `context.getNodesInFileNamed`. |
 | `imports.find(m => m.localName === name)` or `imports.filter(m => m.source === s)` for each reference | Every import of the file, for each reference. | `importsBoundTo`, `importsFrom`, `importsReadBy`, `pythonMemberImports` in `src/resolution/import-lookup.ts`. |
 | `this.nodes.find(n => n.id === id)` in the extractor | Every node extracted so far, for each member. | The extractor's `nodesById` map. |
 | `for (let i = 0; i < node.childCount; i++) node.child(i)` and the `namedChild(i)` form; in the kernel `node.child(i)` and `named_child(i)` | Tree-sitter reaches child `i` by stepping from the first child when the children are a flat run, as a thousand comment lines or a thousand statements are. The loop is the square of the run. | Reading every child: `for (const c of node.namedChildren)`. Leaving early: `childrenOf(node)` or `namedChildrenOf(node)` in `src/extraction/tree-sitter-helpers.ts`. Kernel: `for c in node.named_children(&mut node.walk())`. |
@@ -156,6 +156,7 @@ Then the tests. Four files pin this, and a fix adds to the one that fits:
 |---|---|
 | `__tests__/large-file-indexing.test.ts` | The kernel's languages: shapes of real large files at 1 to 3.9 MB, each bounded in time and checked for what the faster path decides. |
 | `__tests__/large-file-frameworks.test.ts` | The other languages, routes files and bridges, the same way. |
+| `__tests__/large-file-fsharp.test.ts` | F#, alone and beside C#, the same way. |
 | `__tests__/kernel-large-file-parity.test.ts` | The kernel and the wasm extractor agree on files of some thousand declarations. |
 | `__tests__/large-file-lookups.test.ts` | Each lookup against the expression it replaced, on both sides of the size where it starts keeping an index. |
 

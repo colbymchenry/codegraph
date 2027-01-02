@@ -1,0 +1,47 @@
+Lib/First.fs	4	Write	(n: int)
+Lib/First.fs	5	Write	(s: string)
+Lib/First.fs	9	port	= 80
+Lib/First.fs	10	host	= "localhost"
+Lib/First.fs	11	read	(text: string)
+Lib/First.fs	12	Port	int
+Lib/First.fs	16	Found	= 200
+Lib/First.fs	19	Missing	= 404
+Lib/First.fs	21	(|Success|Failure|)	code
+Lib/First.fs	26	Other	string
+Lib/First.fs	28	Parse	(text: string)
+Lib/First.fs	41	all	= [ Get; Post ]
+Lib/First.fs	42	parse	text
+Lib/Fourth.fs	4	host	= Log.Write host
+Lib/Fourth.fs	5	port	= Log.Write port
+Lib/Fourth.fs	6	status	= Log.Write Codes.Found
+Lib/Fourth.fs	7	verb	= Method.Get
+Lib/Fourth.fs	8	verb2	= Method.Post.Name
+Lib/Fourth.fs	9	routed	= Route("a").With 2
+Lib/Fourth.fs	11	send	method'
+Lib/Second.fs	5	port	= "8080"
+Lib/Second.fs	6	read	(count: int)
+Lib/Second.fs	7	Secure	bool
+Lib/Second.fs	7	Port	string
+Lib/Second.fs	9	Route	(path: string)
+Lib/Second.fs	11	With	(n: int)
+Lib/Second.fs	12	With	(text: string)
+Lib/Second.fs	13	Join	(a: Route, b: Route)
+Lib/Second.fs	14	Join	(other: Route)
+Lib/Third.fs	5	where	= Log.Write port
+Lib/Third.fs	6	on	= Log.Write host
+Lib/Third.fs	7	counted	= Log.Write(read 1)
+Lib/Third.fs	8	settings	= { Port = "1"; Secure = true }
+Lib/Third.fs	9	first	= { Port = 1 }
+Lib/Third.fs	10	shown	= Log.Write first.Port
+Lib/Third.fs	11	shown2	= Log.Write settings.Port
+Lib/Third.fs	13	answer	code
+Lib/Third.fs	21	judge	code
+Lib/Third.fs	26	route	= Route "/"
+Lib/Third.fs	28	build	()
+Lib/Third.fs	40	port	= 1
+Lib/Third.fs	41	used	= Log.Write port
+Lib/Third.fs	43	same	= Log.Write port
+Lib/Third.fs	47	changed	= Log.Write port
+Lib/Third.fs	49	handler	(port: int)
+Lib/Third.fs	54	host	= 5
+Lib/Third.fs	55	other	= Log.Write host

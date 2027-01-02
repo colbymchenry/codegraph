@@ -45,6 +45,11 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
+import * as fsharpModules from './fsharp-modules';
+import { isFsharpName, matchFsharpReference } from './fsharp-scope';
+import { clearDotnetLookupCaches, prepareDotnetLookup } from './dotnet-lookup';
+import { declareLoneCases, reopenMovedReferences, settleReferences } from './fsharp-sync';
+import { dotnetProjectDigestText, dotnetProjectFiles, isDotnetProjectFile } from './dotnet-projects';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -62,6 +67,7 @@ import { clearDeclaredDependencies } from './frameworks/package-deps';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
+import { FSHARP_NAMING_LANGUAGES } from '../extraction/languages/fsharp-store';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
@@ -386,6 +392,7 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
+    : isDotnetProjectFile(file) ? dotnetProjectDigestText(abs)
     : aliasConfigFields(abs) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
 }
@@ -439,7 +446,9 @@ export function changedModuleConfigs(was: ModuleConfigSnapshot, now: ModuleConfi
 /**
  * The languages whose imports a changed config file governs: the ES-module
  * family for a tsconfig / jsconfig, Go for a go.mod, Rust for a Cargo manifest,
- * C and C++ for a compile database.
+ * C and C++ for a compile database, and F#, C# and Razor for any file an
+ * MSBuild project is read from: together they say which project compiles a
+ * file, and which projects it sees.
  */
 export function moduleConfigLanguages(changed: readonly string[]): Set<Language> {
   const languages = new Set<Language>();
@@ -448,6 +457,7 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else if (rel === PROJECT_CONFIG_FILENAME) languages.add('php');
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
+    else if (isDotnetProjectFile(rel)) for (const language of FSHARP_NAMING_LANGUAGES) languages.add(language);
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
   return languages;
@@ -807,6 +817,37 @@ export class ReferenceResolver {
   }
 
   /**
+   * Loads what resolution reads that only loads asynchronously, before the
+   * references are resolved, which is synchronous: the C# grammar, where a
+   * C# or Razor name may mean an F# declaration (see ./dotnet-lookup).
+   */
+  async prepare(): Promise<void> {
+    await prepareDotnetLookup(this.context);
+  }
+
+  /** What `prepare` does, and F#'s declarations as the whole project makes them, which a full index then resolves by. */
+  private async declareFsharp(): Promise<void> {
+    await this.prepare();
+    if (this.queries.getFilePathsByLanguage('fsharp').length > 0 && declareLoneCases(this.queries, this.context)) this.clearCaches();
+  }
+
+  /** After a sync has stored its files: declare what F# reads otherwise now, and resolve every reference that may have moved, wherever it is. */
+  async syncFsharp(): Promise<void> {
+    await this.declareFsharp();
+    if (this.queries.getFilePathsByLanguage('fsharp').length === 0) return;
+    const settled = reopenMovedReferences(this.queries, this.context);
+    if (!settled) return;
+    this.clearCaches();
+    this.resolveAndPersist(this.queries.getUnresolvedReferencesByFiles(FSHARP_NAMING_LANGUAGES.flatMap((language) => this.queries.getFilePathsByLanguage(language))));
+    settled();
+  }
+
+  /** After a full index has resolved every reference: the next sync re-opens none of F#'s for what the files hold now. */
+  settleFsharp(): void {
+    settleReferences(this.queries, this.projectRoot);
+  }
+
+  /**
    * Pre-build lightweight caches for resolution.
    * Node lookups are now handled by indexed SQLite queries instead of
    * loading all nodes into memory (which caused OOM on large codebases).
@@ -931,6 +972,7 @@ export class ReferenceResolver {
     if (this.context) {
       clearImportResolverMemos(this.context);
       clearNameMatcherMemos(this.context);
+      clearDotnetLookupCaches(this.context);
       clearRubyConstantPathMemos(this.context);
       clearCppMacroVisibility(this.context);
       clearSwiftTypeVisibility(this.context);
@@ -1184,6 +1226,7 @@ export class ReferenceResolver {
    */
   private createContext(): ResolutionContext {
     return {
+      fsharpRules: Object.values(fsharpModules),
       // A C or C++ `#include` the import resolver can't place is linked by the
       // end of its path, as resolveOneInner's name matching does: protobuf's
       // `google/protobuf/descriptor.upb.h`, which two generated copies end in.
@@ -1412,6 +1455,8 @@ export class ReferenceResolver {
       getAllFiles: () => {
         return this.queries.getAllFilePaths();
       },
+
+      getFilePathsByLanguage: (language) => this.queries.getFilePathsByLanguage(language).sort(),
 
       listDirectories: (relativePath: string) => {
         const target = relativePath === '.' || relativePath === ''
@@ -1986,6 +2031,13 @@ export class ReferenceResolver {
   }
 
   private resolveOneIn(ref: UnresolvedRef): ResolvedRef | null {
+    // What an F# name means, and which F# declaration a C# or Razor one does, F#'s and C#'s own
+    // rules of lookup say. No strategy below guesses at the one, or takes an F# declaration for the other.
+    if (isFsharpName(ref, this.context)) return matchFsharpReference(ref, this.context);
+    for (const { fromOtherLanguages } of this.context.fsharpRules ?? []) {
+      const intoFsharp = fromOtherLanguages?.meant(ref, this.context);
+      if (intoFsharp) return intoFsharp;
+    }
     if (ref.referenceKind === 'function_ref' && ref.language === 'rust' && ref.referenceName.includes('::')) {
       return this.resolveRustPathValue(ref);
     }
@@ -2844,6 +2896,7 @@ export class ReferenceResolver {
     refs: UnresolvedReference[],
     warmCaches = true,
   ): Promise<ResolutionResult> {
+    await this.prepare();
     const prerequisites = refs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < refs.length) {
       const first = await this.resolveAndPersistListYielding(prerequisites, warmCaches);
@@ -3268,6 +3321,7 @@ export class ReferenceResolver {
     const lp = (k: string, t0: number): void => { if (loopProf) loopProf[k] = (loopProf[k] ?? 0) + (Date.now() - t0); };
     let tLp = 0;
 
+    await this.declareFsharp();
     await this.warmCachesYielding(maybeYield);
 
     const total = this.queries.getUnresolvedReferencesCount();
@@ -3915,6 +3969,7 @@ export class ReferenceResolver {
     }
     const files = new Set<string>(this.moduleConfigFiles);
     for (const name of MODULE_CONFIG_ROOT_FILES) files.add(path.join(this.projectRoot, name));
+    for (const rel of dotnetProjectFiles(this.context)) files.add(path.join(this.projectRoot, rel));
     for (const rel of Object.keys(was)) files.add(path.join(this.projectRoot, rel));
     return moduleConfigSnapshot(this.projectRoot, files, was);
   }
@@ -4563,6 +4618,7 @@ export class ReferenceResolver {
     const found = new Map<string, Node>();
     for (const ns of usings) {
       for (const cand of this.context.getNodesByQualifiedName(`${ns}::${ref.referenceName}`)) {
+        if (cand.language === 'fsharp') continue;
         found.set(cand.id, cand);
       }
     }

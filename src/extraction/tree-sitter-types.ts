@@ -7,6 +7,7 @@
  */
 
 import { Node as SyntaxNode } from 'web-tree-sitter';
+import type { FileKept } from './languages/fsharp-store';
 import {
   Node,
   NodeKind,
@@ -53,6 +54,8 @@ export interface ExtractorContext {
   popScope(): void;
   /** Current file path */
   readonly filePath: string;
+  /** Give `facts` with the file's nodes, for F#'s own store. */
+  keepFsharpFacts(facts: FileKept): void;
   /** Current source text */
   readonly source: string;
   /** Stack of parent node IDs (current scope) */

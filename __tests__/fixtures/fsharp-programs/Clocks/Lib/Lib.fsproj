@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Own.fs" /><Compile Include="Later.fs" /><Compile Include="Earlier.fs" /><Compile Include="Middle.fs" /><Compile Include="Quoted.fs" /></ItemGroup><ItemGroup></ItemGroup></Project>

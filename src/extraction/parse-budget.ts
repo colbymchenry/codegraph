@@ -66,6 +66,15 @@ export function indexParseBudgetMs(contentLength: number): number {
 export const PARSE_CHUNK_UNITS = (10 * 1024 - 2) / 2;
 
 /**
+ * The most units a read returns for a grammar whose external scanner asks for
+ * the column of nearly every token (F#'s offside rule): each ask walks the read
+ * from its start, which over the largest reads is quadratic. Real F# parses
+ * about three times as fast this way.
+ */
+export const COLUMN_ASKING_CHUNK_UNITS = 128;
+const COLUMN_ASKING_GRAMMARS: ReadonlySet<string> = new Set(['fsharp']);
+
+/**
  * `parser.parse(source)`, or null when it runs past the budget. A cancelled
  * parse is reset: the parser would otherwise resume it on its next parse,
  * of whatever file that is.
@@ -89,10 +98,11 @@ export function parseWithinBudget(parser: Parser, source: string, budgetMs = REQ
 export function parseBeforeDeadline(parser: Parser, source: string, deadline: number): Tree | null {
   // The runtime hands the callback's return value to the parser: `true` cancels.
   const cancel = (() => Date.now() > deadline) as unknown as () => void;
+  const chunkUnits = COLUMN_ASKING_GRAMMARS.has(parser.language?.name ?? '') ? COLUMN_ASKING_CHUNK_UNITS : PARSE_CHUNK_UNITS;
   let parsing = true;
   const read = (index: number): string => {
     if (!parsing) return source.slice(index);
-    let end = index + PARSE_CHUNK_UNITS;
+    let end = index + chunkUnits;
     if (end < source.length) {
       const last = source.charCodeAt(end - 1);
       if (last >= 0xd800 && last <= 0xdbff) end--;

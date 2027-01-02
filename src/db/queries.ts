@@ -6055,6 +6055,17 @@ export class QueryBuilder {
     return changed;
   }
 
+  /** Return a language's parked refs to the pending set: those `wanted` tells by the name and the file of each. */
+  requeueFailedReferences(language: Language, wanted: (name: string, file: string) => boolean): void {
+    const parked = this.db
+      .prepare("SELECT id, reference_name AS name, file_path AS file FROM unresolved_refs WHERE status = 'failed' AND language = ?")
+      .all(language) as Array<{ id: number; name: string; file: string }>;
+    const requeue = this.db.prepare("UPDATE unresolved_refs SET status = 'pending' WHERE id = ?");
+    this.db.transaction(() => {
+      for (const ref of parked) if (wanted(ref.name, ref.file)) requeue.run(ref.id);
+    })();
+  }
+
   /** Return parked references from the named files to the pending set. */
   requeueFailedReferencesInFiles(filePaths: string[]): void {
     if (filePaths.length === 0) return;

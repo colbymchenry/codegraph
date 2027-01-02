@@ -1,0 +1,22 @@
+module Fx.Twice1
+type Base() = class end
+type Exact() = inherit Base()
+type Sink =
+    static member Two(x: 'a, y: 'a, m: Exact) = 1
+    static member Two(x: 'a, y: 'b, m: Base) = 2
+    static member Pair(((a: 'm, x: 't), (b: 'm, y: 't)), m: Exact) = 1
+    static member Pair((x, y), m: Base) = 2
+    static member Listed(x: 'a list, y: 'a list, m: Exact) = 1
+    static member Listed(x: 'a list, y: 'b list, m: Base) = 2
+let viaDifferent (x: int) (y: string) = Sink.Two(x, y, Exact())
+let viaSame (x: int) (y: int) = Sink.Two(x, y, Exact())
+let viaNamed (x: 'T) (y: 'U) = Sink.Two(x, y, Exact())
+let viaNamedSame (x: 'T) (y: 'T) = Sink.Two(x, y, Exact())
+let viaListsOfDifferent (x: int list) (y: string list) = Sink.Listed(x, y, Exact())
+let viaListsOfSame (x: int list) (y: int list) = Sink.Listed(x, y, Exact())
+let viaPairsOfDifferent (x: int * int) (y: int * string) = Sink.Pair((x, y), Exact())
+let viaPairsOfSame (x: int * string) (y: int * string) = Sink.Pair((x, y), Exact())
+type Holder =
+    static member OfNamed (x: 'M * 'T, y: 'M * 'U) = Sink.Pair((x, y), Exact())
+    static member OfNamedSame (x: 'M * 'T, y: 'M * 'T) = Sink.Pair((x, y), Exact())
+    static member inline OfNamedInline (x: 'M * 'T, y: 'M * 'U) = Sink.Pair((x, y), Exact())

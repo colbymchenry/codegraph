@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Ast.fs" /><Compile Include="Reader.fs" /><Compile Include="Parser.fs" /></ItemGroup><ItemGroup></ItemGroup></Project>

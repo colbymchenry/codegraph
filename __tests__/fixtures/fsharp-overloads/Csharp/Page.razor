@@ -1,0 +1,14 @@
+@using Domain
+
+<p>@PageNumber()</p>
+
+@code {
+    public static string PageNumber() => Service.Put(1); // 7
+    public static string PageText() => Service.Put("a"); // 8
+    public static string PageSwapped() => Service.Swap(1); // 10
+    public static string PageMoney() => Service.Pay(new Money(1)); // 25
+    public static string PageInherited() => new Child().Put(1); // 48
+    public static string PageGives() => Cupboard.At("a").Line(); // 77
+    public static string WideNearer() => new Child().Wide(1); // 62
+    public static string PageExtends() => new Money(1).Line(); // 198
+}

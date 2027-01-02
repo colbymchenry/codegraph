@@ -114,6 +114,7 @@ export const LANGUAGES = [
   'r',
   'solidity',
   'nix',
+  'fsharp',
   'yaml',
   'twig',
   'xml',
@@ -365,6 +366,9 @@ export interface ExtractionResult {
     arena: Uint8Array;
   };
   kernelCounts?: { nodes: number; edges: number; refs: number };
+
+  /** What F#'s own store keeps of the file, beside its nodes and edges. */
+  fsharpFacts?: import('./extraction/languages/fsharp-store').FileKept;
 }
 
 /**

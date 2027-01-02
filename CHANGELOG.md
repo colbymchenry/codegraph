@@ -14,6 +14,15 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- CodeGraph now indexes **F#** (`.fs` and `.fsx`, not `.fsi` signature files), so its namespaces, modules, functions, unions, records and classes with their members are searchable, and `codegraph_explore` can trace F# code.
+- A `.fs` file that reads as a GLSL shader or as Forth is left out, so those repositories index as before, and `"extensions": { ".fs": "fsharp" }` in `codegraph.json` treats every `.fs` file as F#.
+- In F#, calls through pipes, operators and qualified names, `inherit`, `interface ... with`, `open` and `#load` now link, so callers, impact and `codegraph_explore` follow F# code across files.
+- In F#, a name now links to what the F# compiler binds it to, following `open`s and the compile order of the `.fsproj` and what it imports, so a same-named function elsewhere no longer draws its calls.
+- In F#, the types, record labels, union cases, attributes and operators a file writes now link to their declarations, a call to an overloaded method links to the overload its arguments choose, and code under `#if` is indexed for every branch, with each name linked to the declaration its own build has.
+- In F#, a member read on a value whose type the code does not write now links to its declaration, with the type worked out from the code around it, FSharp.Core and .NET as the compiler works it out, so pipelines, lambdas, extension methods and computation expressions connect.
+- In F#, `type A = B` is indexed as another name of the type `B` where one is in scope and as a union of the one case `B` otherwise, as the compiler reads it, so an alias no longer adds a case the program does not have.
+- In a solution that mixes C# or Razor with F#, a name written in C# or Razor now reaches the F# module, type, member or `[<Extension>]` method it means, with an overload chosen by the arguments the call writes, so `codegraph callers` on F# code lists its C# and Razor callers too.
+- In such a solution, an F# call to an overloaded C# method links to the overload its arguments choose, reading the C# side's `implicit operator`s, nullable value types, `where` constraints, generic base classes, `protected` and `internal` members, `in` parameters and extension methods.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.

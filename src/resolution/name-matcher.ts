@@ -214,6 +214,8 @@ const CODE_FAMILY: Record<string, string> = {
   python: 'python', go: 'go', rust: 'rust', php: 'php', ruby: 'ruby', dart: 'dart',
   lua: 'lua', luau: 'lua', r: 'r', erlang: 'erlang', pascal: 'pascal', solidity: 'solidity',
   nix: 'nix', cobol: 'cobol',
+  // Not of `dotnet`: what an F# name means in C#, and a C# one in F#, their own lookups say, never a name match.
+  fsharp: 'fsharp',
 };
 
 export function crossesCodeBoundary(a: string, b: string): boolean {

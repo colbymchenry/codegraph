@@ -1323,6 +1323,7 @@ export class TreeSitterExtractor {
   }
 
   private filePath: string;
+  private fsharpFacts: ExtractionResult['fsharpFacts'];
   private language: Language;
   private source: string;
   private cfmlQueryBounds?: readonly CfmlQuerySpan[];
@@ -1764,6 +1765,7 @@ export class TreeSitterExtractor {
       unresolvedReferences: this.unresolvedReferences,
       errors: this.errors,
       durationMs: Date.now() - startTime,
+      ...(this.fsharpFacts ? { fsharpFacts: this.fsharpFacts } : {}),
     };
   }
 
@@ -2972,6 +2974,7 @@ export class TreeSitterExtractor {
       pushScope: (nodeId) => self.nodeStack.push(nodeId),
       popScope: () => self.nodeStack.pop(),
       get filePath() { return self.filePath; },
+      keepFsharpFacts: (facts) => { self.fsharpFacts = facts; },
       get source() { return self.source; },
       get nodeStack() { return self.nodeStack; },
       get nodes() { return self.nodes; },

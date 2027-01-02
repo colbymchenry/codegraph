@@ -569,4 +569,44 @@ describe('a sync follows a module-config change (#2977)', () => {
     expect(stateOf(tsRoot, ts)).toEqual(tsBefore);
     expect(stateOf(goRoot, go)).toEqual(goBefore);
   }, 120_000);
+
+  const FSHARP_BEFORE: Files = {
+    'App.fsproj': '<Project><ItemGroup><Compile Include="Util.fs" /><Compile Include="Use.fs" /></ItemGroup></Project>',
+    'Util.fs': 'module Util\n\nlet helper () = 1\n',
+    'Use.fs': 'module Use\n\nlet run () = Util.helper ()\n',
+  };
+
+  it('an .fsproj that compiles a file later hides what it declares from the files before it', async () => {
+    const { root, graph, full } = await syncEdit(FSHARP_BEFORE, {
+      'App.fsproj': '<Project><ItemGroup><Compile Include="Use.fs" /><Compile Include="Util.fs" /></ItemGroup></Project>',
+    });
+    expect(callTargets(graph, 'Use::run')).toEqual([]);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('an .fsproj whose import moves past an item compiles the imported file later', async () => {
+    const source = {
+      'Items.props': '<Project><ItemGroup><Compile Include="Util.fs" /></ItemGroup></Project>',
+      'App.fsproj': '<Project><Import Project="Items.props" /><ItemGroup><Compile Include="Use.fs" /></ItemGroup></Project>',
+    };
+    const { root, graph, full } = await syncEdit({ ...FSHARP_BEFORE, ...source }, {
+      'App.fsproj': '<Project><ItemGroup><Compile Include="Use.fs" /></ItemGroup><Import Project="Items.props" /></Project>',
+    });
+    expect(callTargets(graph, 'Use::run')).toEqual([]);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('F# under an extension codegraph.json maps to it is followed like `.fs`', async () => {
+    const { root, graph, full } = await syncEdit({
+      'codegraph.json': JSON.stringify({ extensions: { '.fsl': 'fsharp' } }),
+      'App.fsproj': '<Project><ItemGroup><Compile Include="Util.fsl" /><Compile Include="Use.fsl" /></ItemGroup></Project>',
+      'Util.fsl': 'module Util\n\nlet helper () = 1\n',
+      'Use.fsl': 'module Use\n\nlet run () = Util.helper ()\n',
+    }, {
+      'App.fsproj': '<Project><ItemGroup><Compile Include="Use.fsl" /><Compile Include="Util.fsl" /></ItemGroup></Project>',
+    });
+    expect(callTargets(graph, 'Use::run')).toEqual([]);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
 });

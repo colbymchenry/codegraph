@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="tools.fs" /><Compile Include="Records.fs" /><Compile Include="main.fs" /></ItemGroup><ItemGroup></ItemGroup></Project>

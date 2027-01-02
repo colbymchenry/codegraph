@@ -1,0 +1,3298 @@
+diff --git a/common/scanner.h b/common/scanner.h
+index 4438ce3..140e978 100644
+--- a/common/scanner.h
++++ b/common/scanner.h
+@@ -45,6 +45,12 @@ enum TokenType {
+   PREPROC_INACTIVE,
+   ELEM_SEP,
+   BRACE_INDENT,
++  RULE_INDENT,
++  RULES_INDENT,
++  VALUE_INDENT,
++  BAR_BEFORE_NULL,
++  OPERAND_INDENT,
++  ADJACENT_PREFIX,
+   ERROR_SENTINEL
+ };
+ 
+@@ -77,7 +83,28 @@ typedef enum {
+ // declaration, not a continuation, so the midline-anchor dedent guard must
+ // not apply.
+ #define INDENT_KIND_STRANDED_LINE_FLAG 0x40
+-#define INDENT_KIND_FLAGS_MASK 0xC0
++// OR-ed into the indent_kinds byte of the block after a match rule's arrow
++// (RULE_INDENT). A '|' cannot be part of an expression, so one on the same
++// line ends every block open inside the nearest rule's, and that block too:
++// `A -> 1 | B -> 2`.
++#define INDENT_KIND_RULE_FLAG 0x20
++// OR-ed into the indent_kinds byte of the block that holds the rules of a
++// `match` or a `function` (RULES_INDENT). Its lines start with '|', so a line
++// at its column that starts with anything else is not in it: F# ends the
++// rules there, as it does at any line left of them.
++//   let k = function
++//   | A -> 1
++//   | B -> 2
++//   k x
++#define INDENT_KIND_RULES_FLAG 0x10
++// OR-ed into the indent_kinds byte of the block that holds the value of an
++// assignment (VALUE_INDENT). F# opens no block for a value that starts on
++// the line of its `<-`, so a line left of the value's first token, and deeper
++// than the statement, continues the value whether or not it is complete:
++//   x.Total <- add first
++//       second
++#define INDENT_KIND_VALUE_FLAG 0x08
++#define INDENT_KIND_FLAGS_MASK 0xF8
+ 
+ // How an open `#if` directive entered the parse. STRUCTURED directives were
+ // handed to the grammar (preproc_if rules) and both branches parse as syntax.
+@@ -106,6 +133,9 @@ typedef struct {
+   // next scan to emit the NEWLINE the enclosing block owes as an item
+   // separator. See the emit site in the found_end_of_line handling.
+   uint8_t stranded_dedent;
++  // Set when a '|' on the line of a rule's block closed that block: the '|'
++  // starts the next rule, and closes nothing more. Lives for one scan.
++  bool rule_closed_by_pipe;
+ } Scanner;
+ 
+ static inline void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
+@@ -257,9 +287,172 @@ static inline bool peek_is_try_indent(Scanner *scanner) {
+   return peek_indent_kind(scanner) == INDENT_TRY;
+ }
+ 
++// Whether a rule's block is open with nothing but indentation blocks inside
++// it: no paren, bracket or brace scope, which only its own closer ends.
++static inline bool rule_block_is_open(Scanner *scanner) {
++  for (uint32_t i = scanner->indent_kinds.size; i > 0; i--) {
++    uint8_t byte = *array_get(&scanner->indent_kinds, i - 1);
++    uint8_t kind = byte & (uint8_t)~INDENT_KIND_FLAGS_MASK;
++    if (kind == INDENT_PAREN || kind == INDENT_TYPE_APP || kind == INDENT_BRACE) return false;
++    if ((byte & INDENT_KIND_RULE_FLAG) != 0) return true;
++  }
++  return false;
++}
++
++// The same for the body of a `try`.
++static inline bool try_body_is_open(Scanner *scanner) {
++  for (uint32_t i = scanner->indent_kinds.size; i > 0; i--) {
++    uint8_t kind = *array_get(&scanner->indent_kinds, i - 1) & (uint8_t)~INDENT_KIND_FLAGS_MASK;
++    if (kind == INDENT_PAREN || kind == INDENT_TYPE_APP || kind == INDENT_BRACE) return false;
++    if (kind == INDENT_TRY) return true;
++  }
++  return false;
++}
++
++// Whether a '|' that starts a line at `column`, left of the innermost block,
++// still belongs to that block. F# lets the '|' of a union case or of a match
++// rule be offside of its block by its own width plus one, which is how the
++// first case comes to be written without one:
++//   type Json = JString of string
++//             | JNumber of float
++// A '|' that is left of an open rule's block starts the next rule of that
++// rule's set instead, so it ends every block inside it.
++static inline bool bar_stays_in_block(Scanner *scanner, uint32_t column) {
++  uint32_t size = scanner->indents.size;
++  if (size < 2) return false;
++  uint8_t top = *array_back(&scanner->indent_kinds);
++  if ((top & (uint8_t)~INDENT_KIND_FLAGS_MASK) != INDENT_NORMAL ||
++      (top & INDENT_KIND_RULE_FLAG) != 0) {
++    return false;
++  }
++  uint32_t block = peek_indent_length(scanner);
++  if (column >= block || column + 2 < block) return false;
++  for (uint32_t i = size - 1; i > 0; i--) {
++    uint8_t byte = *array_get(&scanner->indent_kinds, i - 1);
++    uint8_t kind = byte & (uint8_t)~INDENT_KIND_FLAGS_MASK;
++    if (kind == INDENT_PAREN || kind == INDENT_TYPE_APP || kind == INDENT_BRACE) break;
++    if ((byte & INDENT_KIND_RULE_FLAG) != 0 &&
++        *array_get(&scanner->indents, i - 1) > column) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// Whether a line at `column`, left of the innermost block's first token,
++// may still continue that block's expression: the block is anchored
++// mid-line, and the line is deeper than the enclosing level. The call sites
++// say when it does.
++static inline bool midline_anchor_reaches(Scanner *scanner, uint32_t column) {
++  if (!top_indent_is_midline_anchor(scanner) ||
++      top_indent_is_stranded_line(scanner) || scanner->indents.size <= 2) {
++    return false;
++  }
++  uint8_t below_kind_raw =
++      *array_get(&scanner->indent_kinds, scanner->indents.size - 2);
++  IndentKind below_kind =
++      (IndentKind)(below_kind_raw & ~INDENT_KIND_FLAGS_MASK);
++  return (below_kind == INDENT_NORMAL || below_kind == INDENT_TRY) &&
++         column > *array_get(&scanner->indents, scanner->indents.size - 2);
++}
++
++static inline bool top_indent_is_value_block(Scanner *scanner) {
++  return scanner->indent_kinds.size > 0 &&
++         (*array_back(&scanner->indent_kinds) & INDENT_KIND_VALUE_FLAG) != 0;
++}
++
++// Consume the rest of a double-backtick identifier, called with the lookahead
++// on the second backtick of the opening pair. The name runs to the next ``
++// on the same line and holds at least one character (the `identifier` token).
++static inline bool skip_backtick_identifier_tail(TSLexer *lexer) {
++  advance(lexer);
++  bool has_content = false;
++  for (;;) {
++    int32_t c = lexer->lookahead;
++    if (c == '\n' || c == '\r' || c == '\t' || lexer->eof(lexer)) {
++      return false;
++    }
++    advance(lexer);
++    if (c == '`' && lexer->lookahead == '`' && has_content) {
++      advance(lexer);
++      return true;
++    }
++    has_content = true;
++  }
++}
++
++// Consume an identifier, plain or double-backticked. False when the lookahead
++// starts neither.
++static inline bool skip_identifier(TSLexer *lexer) {
++  if (lexer->lookahead == '`') {
++    advance(lexer);
++    return lexer->lookahead == '`' && skip_backtick_identifier_tail(lexer);
++  }
++  if (!is_word_char(lexer->lookahead)) {
++    return false;
++  }
++  while (is_word_char(lexer->lookahead)) {
++    advance(lexer);
++  }
++  return true;
++}
++
++// Called with the lookahead just past a '|'. Reports whether the next token
++// on the line is the keyword `null`. FSC's lexer turns such a '|' into its
++// own token (BAR_JUST_BEFORE_NULL), which only a nullable type `T | null`
++// takes; a '|' before anything else stays the rule / case / alternative bar.
++static inline bool null_keyword_follows(TSLexer *lexer) {
++  while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
++    advance(lexer);
++  }
++  const char *keyword = "null";
++  for (uint32_t i = 0; keyword[i] != 0; i++) {
++    if (lexer->lookahead != keyword[i]) {
++      return false;
++    }
++    advance(lexer);
++  }
++  return !is_word_char(lexer->lookahead);
++}
++
++// Called with the lookahead on the '"' that opens a string. Moves past the
++// literal (`"..."` with backslash escapes, or `"""..."""`) and reports whether
++// it was closed.
++static inline bool skip_string_literal(TSLexer *lexer) {
++  advance(lexer);
++  bool triple = false;
++  if (lexer->lookahead == '"') {
++    advance(lexer);
++    if (lexer->lookahead != '"') {
++      return true;  // the empty string
++    }
++    advance(lexer);
++    triple = true;
++  }
++  unsigned quotes = 0;
++  while (!lexer->eof(lexer)) {
++    int32_t c = lexer->lookahead;
++    advance(lexer);
++    if (triple) {
++      quotes = c == '"' ? quotes + 1 : 0;
++      if (quotes == 3) {
++        return true;
++      }
++    } else if (c == '\\') {
++      if (!lexer->eof(lexer)) {
++        advance(lexer);
++      }
++    } else if (c == '"') {
++      return true;
++    }
++  }
++  return false;
++}
++
+ // Peek forward from after a '<' to its matching '>' and check that the content
+-// is type-arg-shaped per F# spec Section 15.3 (identifiers, whitespace, and
+-// ',', '*', '->', '(', ')', '[', ']', '<', '>', '^', '#', ':', '{|', '|}').
++// is type-arg-shaped per F# spec Section 15.3 (identifiers, constants,
++// whitespace, and ',', '*', '->', '(', ')', '[', ']', '<', '>', '^', '#', ':',
++// '{|', '|}', and the '|' of a nullable type `T | null`).
+ // If `out_saw_newline` is non-NULL, also reports whether a newline appeared
+ // before the close — used to distinguish multi-line type apps where the first
+ // arg sits on the same line as '<' (which `found_end_of_line` alone misses).
+@@ -272,11 +465,15 @@ static inline bool is_type_application_open_ex(TSLexer *lexer,
+   // spelling of a negative measure exponent may relax the '-' rule below, so
+   // this is per-character state, not "a caret appeared somewhere".
+   bool prev_was_caret = false;
++  // Likewise whether it was a '{': the `{|` that opens an anonymous record.
++  bool prev_was_open_brace = false;
+ 
+   while (!lexer->eof(lexer) && angle_depth > 0) {
+     int32_t c = lexer->lookahead;
+     bool after_caret = prev_was_caret;
+     prev_was_caret = false;
++    bool after_open_brace = prev_was_open_brace;
++    prev_was_open_brace = false;
+ 
+     if (c == '\n' || c == '\r') {
+       saw_newline = true;
+@@ -284,13 +481,39 @@ static inline bool is_type_application_open_ex(TSLexer *lexer,
+       continue;
+     }
+ 
++    // A double-backtick identifier is one name whatever it holds: the brackets
++    // and operators of '``Arrow<('T * 'V),('U * 'V)>`` are not type syntax.
++    // (`0.95m<``Risk %``>` is one too.)
++    if (c == '`') {
++      if (!skip_identifier(lexer)) {
++        return false;
++      }
++      continue;
++    }
++
++    if (c == '"') {
++      // A string as a static argument: `Provider<"conn", 5>`.
++      if (!skip_string_literal(lexer)) return false;
++      continue;
++    }
++
++    if (c == '|') {
++      // Only the bars a type is written with: `{|` and `|}` around an
++      // anonymous record, and the one before `null`. Any other is an
++      // operator (`a<b || c>d`), which rules out type args.
++      advance(lexer);
++      if (after_open_brace || lexer->lookahead == '}' ||
++          null_keyword_follows(lexer)) {
++        continue;
++      }
++      return false;
++    }
++
+     if (is_word_char(c) || c == ' ' || c == '\t' || c == ',' || c == '*' ||
+-        c == '.' || c == ':' || c == '#' || c == '^' || c == '/' || c == '|' ||
+-        c == '{' || c == '}' || c == '[' || c == ']' ||
+-        // Backtick-quoted measure/type names may contain '%' and '`',
+-        // e.g. 0.95m<``Risk %``>.
+-        c == '`' || c == '%') {
++        c == '.' || c == ':' || c == '#' || c == '^' || c == '/' ||
++        c == '{' || c == '}' || c == '[' || c == ']') {
+       prev_was_caret = (c == '^');
++      prev_was_open_brace = (c == '{');
+       advance(lexer);
+       continue;
+     }
+@@ -339,30 +562,50 @@ static inline bool is_type_application_open(TSLexer *lexer) {
+   return is_type_application_open_ex(lexer, NULL);
+ }
+ 
+-// Peek the body of a parenthesised multi-typar group that opens an SRTP trait
+-// call: `^a or ^b) : (` / `'T1 or 'T2) : (`, as in
++// Peek the body of a parenthesised group that opens an SRTP trait call:
++// `^a or ^b) : (` / `'T1 or 'T2) : (`, as in
+ // `((^a or ^b) : (static member op_Implicit: ^a -> ^b) x)`. Called with the
+ // lookahead on the first typar — the group's '(' has already been passed,
+-// either by the parser or by one of scan()'s own probes. At least two typars
+-// joined by `or`, then the group's ')' and the following `: (`, are required,
+-// so the body of a parenthesised expression can never match.
++// either by the parser or by one of scan()'s own probes. The group's ')' and
++// the following `: (` are required.
++//
++// No expression starts with '^', so a group opened by one is a group whatever
++// it holds: one typar alone, `((^a) : ...)`, or types after the first,
++// `((^a or Zero) : ...)`, `(^a or Other<int>)`. A quote also starts a
++// character literal, and `('a') : (char)` and `('a' or b) : (bool)` are
++// expressions: such a group needs two typars joined by `or` and only typars.
+ static inline bool is_srtp_typar_group_ahead(TSLexer *lexer) {
+-  unsigned typars = 0;
++  unsigned alternatives = 0;
++  bool opened_by_caret = lexer->lookahead == '^';
+   for (;;) {
+     while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+       advance(lexer);
+     }
+-    if (lexer->lookahead != '^' && lexer->lookahead != '\'') {
++    bool is_typar = lexer->lookahead == '^' || lexer->lookahead == '\'';
++    if (is_typar) {
++      advance(lexer);
++    } else if (!opened_by_caret || alternatives == 0) {
+       return false;
+     }
+-    advance(lexer);
+-    if (!is_word_char(lexer->lookahead)) {
++    if (!skip_identifier(lexer)) {
+       return false;
+     }
+-    while (is_word_char(lexer->lookahead)) {
+-      advance(lexer);
++    if (!is_typar) {
++      while (lexer->lookahead == '.') {
++        advance(lexer);
++        if (!skip_identifier(lexer)) {
++          return false;
++        }
++      }
++      if (lexer->lookahead == '<') {
++        advance(lexer);
++        if (!is_type_application_open(lexer)) {
++          return false;
++        }
++        advance(lexer);
++      }
+     }
+-    typars++;
++    alternatives++;
+     while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+       advance(lexer);
+     }
+@@ -378,7 +621,7 @@ static inline bool is_srtp_typar_group_ahead(TSLexer *lexer) {
+       return false;  // an identifier starting with "or", not the keyword
+     }
+   }
+-  if (typars < 2 || lexer->lookahead != ')') {
++  if ((alternatives < 2 && !opened_by_caret) || lexer->lookahead != ')') {
+     return false;
+   }
+   advance(lexer);
+@@ -400,46 +643,309 @@ static inline bool is_multiline_type_app_ahead(TSLexer *lexer) {
+   return is_type_application_open_ex(lexer, &saw_newline) && saw_newline;
+ }
+ 
+-static inline bool scan_n_chars(TSLexer *lexer, char ch, uint8_t count) {
+-  lexer->mark_end(lexer);
+-  for (uint8_t i = 0; i < count; i++) {
+-    if (lexer->lookahead != ch) {
+-      return false;
+-    }
++// Passes at most `limit` of the character and says how many there were.
++static inline uint32_t advance_run(TSLexer *lexer, char ch, uint32_t limit) {
++  uint32_t length = 0;
++  while (length < limit && lexer->lookahead == ch) {
+     advance(lexer);
++    length++;
+   }
+-  lexer->mark_end(lexer);
+-  return true;
++  return length;
+ }
+ 
+-static inline bool scan_block_comment(TSLexer *lexer) {
++typedef enum { TEXT_HOLE, TEXT_QUOTES, TEXT_EOF } TextFollowedBy;
++
++typedef struct {
++  bool is_empty;
++  TextFollowedBy followed_by;
++} TripleQuotedText;
++
++// The text of a triple-quoted string from here to its next hole or its closing
++// quotes. The token ends after the text, and the lexer is left behind the
++// braces or the quotes that end it. A string with one `$` writes a brace as
++// two and opens a hole with one; with more, a hole takes as many braces as
++// there are dollars, fewer are text, and of a longer run the last ones open the
++// hole. A string without a `$` has no holes.
++static TripleQuotedText scan_triple_quoted_text(TSLexer *lexer, uint8_t dollars) {
++  TripleQuotedText text = {true, TEXT_EOF};
+   lexer->mark_end(lexer);
+-  if (lexer->lookahead != '(')
+-    return false;
++  while (!lexer->eof(lexer)) {
++    if (lexer->lookahead == '"') {
++      if (advance_run(lexer, '"', 3) == 3) {
++        text.followed_by = TEXT_QUOTES;
++        return text;
++      }
++    } else if (lexer->lookahead == '{' && dollars > 0) {
++      bool opens_hole = dollars == 1 ? advance_run(lexer, '{', 2) == 1
++                                     : advance_run(lexer, '{', UINT32_MAX) >= dollars;
++      if (opens_hole) {
++        text.followed_by = TEXT_HOLE;
++        return text;
++      }
++    } else {
++      advance(lexer);
++    }
++    text.is_empty = false;
++    lexer->mark_end(lexer);
++  }
++  return text;
++}
+ 
+-  advance(lexer);
+-  if (lexer->lookahead != '*')
+-    return false;
++// Where a comment would end if the quote of a string in it were text: the
++// reading given to a string that is left open, which F# does not accept.
++typedef struct {
++  uint32_t depth;
++  enum { IN_TEXT, PAST_PAREN, PAST_OPENER, PAST_STAR } state;
++  bool closed;
++} QuoteAsText;
++
++static inline void quote_as_text_step(QuoteAsText *text, int32_t c) {
++  if (text->closed) return;
++  if (text->state == PAST_OPENER) {
++    text->state = IN_TEXT;
++    if (c == ')') return;
++    text->depth++;
++  }
++  if (text->state == PAST_STAR && c == ')') {
++    text->state = IN_TEXT;
++    if (--text->depth == 0) text->closed = true;
++    return;
++  }
++  if (text->state == PAST_PAREN && c == '*') {
++    text->state = PAST_OPENER;
++    return;
++  }
++  text->state = c == '(' ? PAST_PAREN : c == '*' ? PAST_STAR : IN_TEXT;
++}
+ 
++// Reads one character of a string in a comment, keeping track of where the
++// comment would end if the string's quote were text.
++static inline int32_t advance_in_comment_string(TSLexer *lexer, bool mark,
++                                                QuoteAsText *text) {
++  int32_t c = lexer->lookahead;
++  if (mark && !text->closed && c == '*') lexer->mark_end(lexer);
++  quote_as_text_step(text, c);
+   advance(lexer);
++  return c;
++}
+ 
+-  while (true) {
+-    switch (lexer->lookahead) {
+-    case '(':
+-      scan_block_comment(lexer);
+-      break;
+-    case '*':
++// Moves over the text of a block comment, from just past its "(*" to just
++// past the "*)" that closes it, and reports whether it was closed (false: the
++// text ran to the end of the file). F#'s lexer reads a comment as text with
++// four things in it that are not text (lex.fsl, `comment`):
++//  - "(*" opens a comment inside the comment and "*)" closes the innermost,
++//    while "(*)" is the operator's name: `(* the (*) operator *)`;
++//  - a string literal ("...", @"...", """...""") is read as a string, so a
++//    "*)" or a "(*" in it is neither: `(* printf "*)" *)`. One left open
++//    runs to the end of the file, which F# reports (FS0517). The comment is
++//    then read as if that quote were text, so that it ends where it was
++//    meant to and the code after it is still read;
++//  - a character literal ('x', or an escape such as '\"') is read as one, so
++//    the quote in '"' opens no string. A lone apostrophe is text: `don't`.
++// When `mark`, the token is made to end just before the closing "*)", or at
++// the end of the file.
++static inline bool skip_block_comment_text(TSLexer *lexer, bool mark) {
++  uint32_t depth = 1;
++  // A character read as the content of a character literal that turned out
++  // not to be one: it is still to be read as itself. 0 when there is none.
++  int32_t held = 0;
++  for (;;) {
++    int32_t c;
++    if (held != 0) {
++      c = held;
++      held = 0;
++    } else {
++      if (lexer->eof(lexer)) {
++        if (mark) lexer->mark_end(lexer);
++        return false;
++      }
++      c = lexer->lookahead;
++      if (c == '*' && mark) lexer->mark_end(lexer);
+       advance(lexer);
++    }
++    switch (c) {
++    case '*':
+       if (lexer->lookahead == ')') {
+         advance(lexer);
+-        return true;
++        if (--depth == 0) return true;
++      }
++      break;
++    case '(':
++      if (lexer->lookahead == '*') {
++        advance(lexer);
++        if (lexer->lookahead == ')') {
++          advance(lexer);
++        } else {
++          depth++;
++        }
++      }
++      break;
++    case '"': {
++      bool triple = false;
++      if (lexer->lookahead == '"') {
++        advance(lexer);
++        if (lexer->lookahead != '"') break; // the empty string
++        advance(lexer);
++        triple = true;
++      }
++      uint32_t quotes = 0;
++      QuoteAsText text = {depth, IN_TEXT, false};
++      for (;;) {
++        if (lexer->eof(lexer)) {
++          if (mark && !text.closed) lexer->mark_end(lexer);
++          return false;
++        }
++        int32_t in_string = advance_in_comment_string(lexer, mark, &text);
++        if (triple) {
++          quotes = in_string == '"' ? quotes + 1 : 0;
++          if (quotes == 3) break;
++        } else if (in_string == '\\') {
++          if (!lexer->eof(lexer)) {
++            advance_in_comment_string(lexer, mark, &text);
++          }
++        } else if (in_string == '"') {
++          break;
++        }
++      }
++      break;
++    }
++    case '@':
++      if (lexer->lookahead == '"') {
++        advance(lexer);
++        // In a verbatim string "" is a quote, and one '"' the end.
++        QuoteAsText text = {depth, IN_TEXT, false};
++        for (;;) {
++          if (lexer->eof(lexer)) {
++            if (mark && !text.closed) lexer->mark_end(lexer);
++            return false;
++          }
++          bool quote = advance_in_comment_string(lexer, mark, &text) == '"';
++          if (quote) {
++            if (lexer->lookahead != '"') break;
++            advance(lexer);
++          }
++        }
+       }
+       break;
+-    case '\0':
++    case '\'':
++      if (lexer->lookahead == '\\') {
++        advance(lexer);
++        int32_t escaped = lexer->lookahead;
++        if (escaped == '\\' || escaped == '"' || escaped == '\'' ||
++            escaped == 'a' || escaped == 'f' || escaped == 'v' ||
++            escaped == 'n' || escaped == 't' || escaped == 'b' ||
++            escaped == 'r') {
++          advance(lexer);
++          if (lexer->lookahead == '\'') {
++            advance(lexer);
++          } else if (escaped == '"' || escaped == '\'') {
++            held = escaped;
++          }
++        }
++      } else if (lexer->lookahead != '\'' && lexer->lookahead != '\n' &&
++                 lexer->lookahead != '\r' && lexer->lookahead != '\t' &&
++                 lexer->lookahead != '\b' && !lexer->eof(lexer)) {
++        int32_t content = lexer->lookahead;
++        if (content == '*' && mark) lexer->mark_end(lexer);
++        advance(lexer);
++        if (lexer->lookahead == '\'') {
++          advance(lexer);
++        } else {
++          held = content;
++        }
++      }
++      break;
++    default:
++      break;
++    }
++  }
++}
++
++// Lookahead only. Called just past a '(*' opener, for a comment that starts
++// its line. A comment is not a token, so the offside rule is judged by the
++// first code after it: when the comment ends its line and code follows on a
++// later line, sets *column to that code's column (0 at end of file) and
++// returns true. Further comments and blank lines in between are passed over.
++// Returns false when code follows the comment on its last line, and when
++// that code is a closing bracket, which ends its blocks wherever it stands.
++static inline bool code_column_after_block_comment(TSLexer *lexer,
++                                                   uint32_t *column) {
++  bool in_comment = true;
++  bool crossed_line = false;
++  uint32_t current = 0;
++  for (;;) {
++    if (in_comment) {
++      if (!skip_block_comment_text(lexer, false)) {
++        *column = 0;
++        return true;
++      }
++      in_comment = false;
++      crossed_line = false;
++    }
++    if (lexer->eof(lexer)) {
++      *column = 0;
+       return true;
++    }
++    switch (lexer->lookahead) {
++    case '\n':
++      crossed_line = true;
++      current = 0;
++      advance(lexer);
++      continue;
++    case ' ':
++      current++;
++      advance(lexer);
++      continue;
++    case '\t':
++      current += 8;
++      advance(lexer);
++      continue;
++    case '\r':
++    case '\f':
++      current = 0;
++      advance(lexer);
++      continue;
+     default:
++      break;
++    }
++    if (!crossed_line) {
++      return false;
++    }
++    if (lexer->lookahead == '/') {
+       advance(lexer);
++      if (lexer->lookahead == '/') {
++        while (lexer->lookahead != '\n' && !lexer->eof(lexer)) {
++          advance(lexer);
++        }
++        continue;
++      }
++      *column = current;
++      return true;
++    }
++    if (lexer->lookahead == '(') {
++      advance(lexer);
++      if (lexer->lookahead == '*') {
++        advance(lexer);
++        if (lexer->lookahead != ')') {
++          in_comment = true;
++          continue;
++        }
++      }
++      *column = current;
++      return true;
+     }
++    if (lexer->lookahead == ')' || lexer->lookahead == ']' ||
++        lexer->lookahead == '}') {
++      return false;
++    }
++    if (lexer->lookahead == '|') {
++      advance(lexer);
++      if (lexer->lookahead == ']' || lexer->lookahead == '}') {
++        return false;
++      }
++    }
++    *column = current;
++    return true;
+   }
+ }
+ 
+@@ -495,6 +1001,33 @@ static inline bool is_infix_op_start(TSLexer *lexer) {
+   }
+ }
+ 
++// The length of the operator that starts a line at `line_column`, of which
++// the lexer may have read the first characters. An operator is a run of
++// F#'s operator characters; `or` and ',' are told by where the lexer stands.
++// UINT32_MAX when the column cannot be compared (a tab in the indentation).
++static inline uint32_t line_operator_length(TSLexer *lexer,
++                                            uint32_t line_column) {
++  uint32_t column = lexer->get_column(lexer);
++  if (column < line_column) {
++    return UINT32_MAX;
++  }
++  uint32_t length = column - line_column;
++  for (;;) {
++    switch (lexer->lookahead) {
++    case '!': case '%': case '&': case '*': case '+': case '-': case '.':
++    case '/': case '<': case '=': case '>': case '?': case '@': case '^':
++    case '|': case '~': case ':': case '$':
++      advance(lexer);
++      length++;
++      continue;
++    default:
++      break;
++    }
++    break;
++  }
++  return length > 0 ? length : 1;
++}
++
+ static inline bool is_bracket_end(TSLexer *lexer) {
+   switch (lexer->lookahead) {
+   case ')':
+@@ -548,12 +1081,279 @@ static inline bool is_bracket_end(TSLexer *lexer) {
+     return false;
+   }
+ 
++// The directives F#'s lexer consumes on its own, so that the parser and the
++// offside rule never see their line: a line directive (`#line 12 "f.fs"`,
++// or `# 12 "f.fs"` as fslex and fsyacc write it) and `#light`, and a warning
++// scope (`#nowarn`, `#warnon`).
++typedef enum {
++  NOT_A_LEXER_DIRECTIVE = 0,
++  LINE_DIRECTIVE,
++  WARN_DIRECTIVE,
++} LexerDirective;
++
++// Which of them the name just past a '#' is. Advances over what it matched.
++static inline LexerDirective lexer_directive_name(TSLexer *lexer) {
++  if (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
++    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
++      advance(lexer);
++    }
++    return lexer->lookahead >= '0' && lexer->lookahead <= '9'
++               ? LINE_DIRECTIVE
++               : NOT_A_LEXER_DIRECTIVE;
++  }
++  if (lexer->lookahead >= '0' && lexer->lookahead <= '9') {
++    return LINE_DIRECTIVE;
++  }
++  if (lexer->lookahead == 'l') {
++    advance(lexer);
++    if (lexer->lookahead != 'i') return NOT_A_LEXER_DIRECTIVE;
++    advance(lexer);
++    const char *rest = lexer->lookahead == 'n'   ? "ne"
++                       : lexer->lookahead == 'g' ? "ght"
++                                                 : NULL;
++    return rest != NULL && match_keyword_rest(lexer, rest)
++               ? LINE_DIRECTIVE
++               : NOT_A_LEXER_DIRECTIVE;
++  }
++  const char *rest = lexer->lookahead == 'n'   ? "nowarn"
++                     : lexer->lookahead == 'w' ? "warnon"
++                                               : NULL;
++  return rest != NULL && match_keyword_rest(lexer, rest)
++             ? WARN_DIRECTIVE
++             : NOT_A_LEXER_DIRECTIVE;
++}
++
++static inline void skip_to_line_end(TSLexer *lexer) {
++  while (lexer->lookahead != '\n' && !lexer->eof(lexer)) {
++    advance(lexer);
++  }
++}
++
++// Where the next line of code starts, seen from the end of a line. What
++// F#'s lexer drops is not there for the offside rule: blank lines, line
++// comments and the directives of lexer_directive_name. So the line after
++// such lines, not the column they happen to stand at, says where an open
++// block ends.
++typedef struct {
++  // False when the reading stopped at something it does not judge: a
++  // conditional directive, a block comment.
++  bool found;
++  bool at_eof;
++  uint32_t indent;
++  // The line starts with a '(' that opens no comment. The lookahead is then
++  // past it, so the line is known not to start with a closer or an operator.
++  bool starts_with_paren;
++} CodeLine;
++
++static inline CodeLine next_line_of_code(TSLexer *lexer) {
++  CodeLine line = {false, false, 0, false};
++  for (;;) {
++    uint32_t indent = 0;
++    for (;;) {
++      if (lexer->lookahead == '\n' || lexer->lookahead == '\r' ||
++          lexer->lookahead == '\f') {
++        indent = 0;
++        advance(lexer);
++      } else if (lexer->lookahead == ' ') {
++        indent++;
++        advance(lexer);
++      } else if (lexer->lookahead == '\t') {
++        indent += 8;
++        advance(lexer);
++      } else {
++        break;
++      }
++    }
++    line.indent = indent;
++    if (lexer->eof(lexer)) {
++      line.found = true;
++      line.at_eof = true;
++      return line;
++    }
++    if (lexer->lookahead == '/') {
++      advance(lexer);
++      if (lexer->lookahead != '/') return line; // an operator
++      skip_to_line_end(lexer);
++      continue;
++    }
++    if (lexer->lookahead == '#') {
++      advance(lexer);
++      if (lexer_directive_name(lexer) == NOT_A_LEXER_DIRECTIVE) return line;
++      skip_to_line_end(lexer);
++      continue;
++    }
++    if (lexer->lookahead == '(') {
++      advance(lexer);
++      if (lexer->lookahead == '*') {
++        advance(lexer);
++        // "(*)" is the operator, and code.
++        if (lexer->lookahead != ')') return line;
++      }
++      line.starts_with_paren = true;
++    }
++    line.found = true;
++    return line;
++  }
++}
++
++// Whether the line next_line_of_code found closes the innermost open block,
++// by the rules the end of scan() applies to a line that follows directly.
++// The lookahead is at the line's first character.
++static inline bool code_line_closes_block(Scanner *scanner, TSLexer *lexer,
++                                          const bool *valid_symbols,
++                                          CodeLine line) {
++  if (!valid_symbols[DEDENT] || scanner->indents.size <= 1 || !line.found) {
++    return false;
++  }
++  if (line.at_eof) {
++    return true;
++  }
++  if (!line.starts_with_paren) {
++    if (is_bracket_end(lexer)) {
++      return true;
++    }
++    if (lexer->lookahead == '|') {
++      advance(lexer);
++      int32_t after_pipe = lexer->lookahead;
++      if (after_pipe == ']' || after_pipe == '}') {
++        return true;
++      }
++      // A rule or a union case; any other '|…' is an operator and continues.
++      if (!(after_pipe == ' ' || after_pipe == '"' || after_pipe == '(' ||
++            after_pipe == '[' || after_pipe == '`' ||
++            is_word_char(after_pipe))) {
++        return false;
++      }
++    } else if (is_infix_op_start(lexer)) {
++      return false;
++    }
++  }
++  uint32_t indent = line.indent;
++  if (indent >= (uint32_t)peek_indent_length(scanner)) {
++    return false;
++  }
++  if ((peek_is_paren_indent(scanner) || peek_is_brace_indent(scanner)) &&
++      indent != 0) {
++    return false;
++  }
++  if (valid_symbols[TUPLE_MARKER] && !valid_symbols[ERROR_SENTINEL]) {
++    return false;
++  }
++  if (scanner->preprocessor_indents.size > 0 &&
++      *array_back(&scanner->preprocessor_indents) >= indent) {
++    return false;
++  }
++  if (top_indent_is_midline_anchor(scanner) &&
++      !top_indent_is_stranded_line(scanner) && scanner->indents.size > 2) {
++    IndentKind below_kind =
++        (IndentKind)(*array_get(&scanner->indent_kinds,
++                                scanner->indents.size - 2) &
++                     ~INDENT_KIND_FLAGS_MASK);
++    if ((below_kind == INDENT_NORMAL || below_kind == INDENT_TRY) &&
++        indent > *array_get(&scanner->indents, scanner->indents.size - 2)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// Closes the innermost block for the line of code that follows lines the
++// offside rule does not see. As at the end of scan(): a line left between
++// two open levels is owed a separator, which the scan that reaches the line
++// emits (the tokens in between hand the flag on).
++static inline bool dedent_for_code_line(Scanner *scanner, TSLexer *lexer,
++                                        CodeLine line) {
++  pop_indent(scanner);
++  if (scanner->indents.size > 1 && !line.at_eof &&
++      line.indent > peek_indent_length(scanner)) {
++    scanner->stranded_dedent = true;
++  }
++  lexer->result_symbol = DEDENT;
++  return true;
++}
++
++// The rest of a keyword that makes F# open a block for the operand of `lazy`
++// or `assert` when it starts the operand on their line, given the keyword's
++// first character: `try`, `match` (and `match!`), `if`, `let`, `use`, `for`,
++// `while`. NULL for a character that starts none of them.
++static inline const char *block_operand_keyword_rest(int32_t first) {
++  switch (first) {
++  case 't': return "ry";
++  case 'm': return "atch";
++  case 'i': return "f";
++  case 'l': return "et";
++  case 'u': return "se";
++  case 'f': return "or";
++  case 'w': return "hile";
++  default: return NULL;
++  }
++}
++
++static inline bool is_adjacent_prefix_start(TSLexer *lexer) {
++  return lexer->lookahead == '-' || lexer->lookahead == '+' ||
++         lexer->lookahead == '%' || lexer->lookahead == '&';
++}
++
++// Moves over `+`, `-`, `+.`, `-.`, `%`, `%%`, `&` or `&&`; true for a sign.
++static inline bool advance_adjacent_prefix(TSLexer *lexer) {
++  int32_t first = lexer->lookahead;
++  bool is_sign = first == '-' || first == '+';
++  advance(lexer);
++  if (is_sign ? lexer->lookahead == '.' : lexer->lookahead == first) {
++    advance(lexer);
++  }
++  return is_sign;
++}
++
++// Whether what follows such an operator touches it and is what a prefix
++// stands on: not a blank, not what ends an expression, not more of an
++// operator, and not the digit a sign belongs to.
++static inline bool touches_operand(TSLexer *lexer, bool is_sign) {
++  int32_t next = lexer->lookahead;
++  if (lexer->eof(lexer)) {
++    return false;
++  }
++  switch (next) {
++  case ' ': case '\t': case '\n': case '\r': case '\f':
++  case ')': case ']': case '}': case ',': case ';':
++  case '!': case '%': case '&': case '*': case '+': case '.': case '/':
++  case '<': case '=': case '>': case '@': case '^': case '|': case '~':
++  case '?': case '-': case ':':
++    return false;
++  default:
++    return !(is_sign && next >= '0' && next <= '9');
++  }
++}
++
++// Whether one of the tokens that open a block, and keep its column, may come.
++static inline bool may_open_block(const bool *valid_symbols) {
++  return !valid_symbols[ERROR_SENTINEL] &&
++         (valid_symbols[INDENT] || valid_symbols[RULE_INDENT] ||
++          valid_symbols[RULES_INDENT] || valid_symbols[VALUE_INDENT] ||
++          valid_symbols[TRY_INDENT] || valid_symbols[OPERAND_INDENT] ||
++          valid_symbols[PAREN_INDENT] || valid_symbols[BRACE_INDENT] ||
++          valid_symbols[TYPE_APP_INDENT]);
++}
++
++// Whether the `else` or `elif` the lexer has just read closes the innermost
++// block: it stands left of it. Not a paren-kind scope: an if/else inside a
++// call's parens may sit at any indentation; ')' closes that scope.
++static inline bool else_closes_block(Scanner *scanner, TSLexer *lexer) {
++  return scanner->indents.size > 0 && !peek_is_paren_indent(scanner) &&
++         lexer->get_column(lexer) - 3 < peek_indent_length(scanner);
++}
++
++// Tree-sitter finds a column by reading the line again from its start, so a
++// column asked for at every token costs the square of the line's length: ask
++// for it (`get_column`) only where it decides something.
+ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+   // A stranded-dedent flag lives for exactly one scan: capture it and clear
+   // the persistent copy up front so it is consumed by the immediately
+   // following scan (the NEWLINE emit below) and never leaks further.
+   bool prev_stranded_dedent = scanner->stranded_dedent;
+   scanner->stranded_dedent = false;
++  bool rule_closed_by_pipe = scanner->rule_closed_by_pipe;
++  scanner->rule_closed_by_pipe = false;
+ 
+   if (valid_symbols[ERROR_SENTINEL]) {
+     // During error recovery, all valid_symbols are true. Tree-sitter's error
+@@ -600,10 +1400,28 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     // the enum but is a structural indent token like INDENT, so it must count
+     // here — otherwise a state where only BRACE_INDENT is valid (right after a
+     // record/CE '{') bails out and the token is never emitted.
+-    if (valid_symbols[BRACE_INDENT]) {
++    if (valid_symbols[BRACE_INDENT] || valid_symbols[RULE_INDENT] ||
++        valid_symbols[RULES_INDENT] || valid_symbols[VALUE_INDENT] ||
++        valid_symbols[OPERAND_INDENT]) {
+       any_structural_valid = true;
+     }
+     if (!any_structural_valid) {
++      if (valid_symbols[BAR_BEFORE_NULL]) {
++        // Only the nullable-type marker is wanted here: it is zero-width and
++        // sits right before the '|', on the line of the type it follows.
++        while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
++          skip(lexer);
++        }
++        if (lexer->lookahead == '|') {
++          lexer->mark_end(lexer);
++          advance(lexer);
++          if (null_keyword_follows(lexer)) {
++            lexer->result_symbol = BAR_BEFORE_NULL;
++            return true;
++          }
++          return false;
++        }
++      }
+       while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+              lexer->lookahead == '\n' || lexer->lookahead == '\r' ||
+              lexer->lookahead == '\f') {
+@@ -689,117 +1507,41 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     return false;
+   }
+ 
+-  if (!valid_symbols[ERROR_SENTINEL] && scanner->multi_dollar_count > 1) {
+-    if (valid_symbols[MULTI_DOLLAR_INTERP_START] && lexer->lookahead == '{') {
+-      if (scan_n_chars(lexer, '{', scanner->multi_dollar_count)) {
+-        lexer->result_symbol = MULTI_DOLLAR_INTERP_START;
+-        return true;
+-      }
+-    }
+-
+-    if (valid_symbols[MULTI_DOLLAR_INTERP_END] && lexer->lookahead == '}') {
+-      if (scan_n_chars(lexer, '}', scanner->multi_dollar_count)) {
+-        lexer->result_symbol = MULTI_DOLLAR_INTERP_END;
+-        return true;
+-      }
++  // After a hole the parser accepts what continues either kind of string: the
++  // number of dollars says which one is open.
++  if (!valid_symbols[ERROR_SENTINEL] && scanner->multi_dollar_count > 1 &&
++      (valid_symbols[MULTI_DOLLAR_TRIPLE_QUOTED_CONTENT] ||
++       valid_symbols[MULTI_DOLLAR_INTERP_START] ||
++       valid_symbols[MULTI_DOLLAR_TRIPLE_QUOTE_END])) {
++    TripleQuotedText text = scan_triple_quoted_text(lexer, scanner->multi_dollar_count);
++    if (!text.is_empty) {
++      lexer->result_symbol = MULTI_DOLLAR_TRIPLE_QUOTED_CONTENT;
++      return true;
+     }
+-
+-    if (valid_symbols[MULTI_DOLLAR_TRIPLE_QUOTE_END] && lexer->lookahead == '"') {
+-      if (scan_n_chars(lexer, '"', 3)) {
+-        scanner->multi_dollar_count = 0;
+-        lexer->result_symbol = MULTI_DOLLAR_TRIPLE_QUOTE_END;
+-        return true;
+-      }
++    lexer->mark_end(lexer);
++    switch (text.followed_by) {
++    case TEXT_HOLE:
++      lexer->result_symbol = MULTI_DOLLAR_INTERP_START;
++      return true;
++    case TEXT_QUOTES:
++      scanner->multi_dollar_count = 0;
++      lexer->result_symbol = MULTI_DOLLAR_TRIPLE_QUOTE_END;
++      return true;
++    case TEXT_EOF:
++      return false;
+     }
+   }
+ 
+   if (!valid_symbols[ERROR_SENTINEL] &&
+-      (valid_symbols[TRIPLE_QUOTE_CONTENT] || valid_symbols[FORMAT_TRIPLE_QUOTE_CONTENT] ||
+-       valid_symbols[MULTI_DOLLAR_TRIPLE_QUOTED_CONTENT])) {
++      (valid_symbols[TRIPLE_QUOTE_CONTENT] || valid_symbols[FORMAT_TRIPLE_QUOTE_CONTENT])) {
+     bool is_format = valid_symbols[FORMAT_TRIPLE_QUOTE_CONTENT];
+-    bool is_multi_dollar = valid_symbols[MULTI_DOLLAR_TRIPLE_QUOTED_CONTENT];
+-    bool has_content = false;
+-    lexer->mark_end(lexer);
+-    while (true) {
+-      if (lexer->lookahead == '\0') {
+-        break;
+-      }
+-      if ((is_format || is_multi_dollar) && lexer->lookahead == '{') {
+-        // In format triple-quoted strings, stop at '{' to allow interpolation.
+-        // Multi-dollar interpolated strings require N braces, where N is the
+-        // number of leading '$' characters.
+-        uint8_t brace_count = is_multi_dollar ? scanner->multi_dollar_count : 1;
+-        lexer->mark_end(lexer);
+-
+-        if (!is_multi_dollar) {
+-          advance(lexer);
+-          if (lexer->lookahead == '{') {
+-            advance(lexer);
+-            lexer->mark_end(lexer);
+-            has_content = true;
+-            continue;
+-          }
+-          if (!has_content) {
+-            return false;
+-          }
+-          break;
+-        }
+-
+-        bool matches_interp_start = true;
+-        for (uint8_t i = 0; i < brace_count; i++) {
+-          if (lexer->lookahead != '{') {
+-            matches_interp_start = false;
+-            break;
+-          }
+-          advance(lexer);
+-        }
+-        if (matches_interp_start) {
+-          if (!has_content) {
+-            return false;
+-          }
+-          break;
+-        }
+-        has_content = true;
+-        lexer->mark_end(lexer);
+-        continue;
+-      }
+-      if (lexer->lookahead != '"') {
+-        advance(lexer);
+-        has_content = true;
+-      } else {
+-        if (is_multi_dollar) {
+-          advance(lexer);
+-          if (lexer->lookahead == '"') {
+-            advance(lexer);
+-            if (lexer->lookahead == '"') {
+-              break;
+-            }
+-          }
+-          has_content = true;
+-          lexer->mark_end(lexer);
+-        } else {
+-          lexer->mark_end(lexer);
+-          skip(lexer);
+-          if (lexer->lookahead == '"') {
+-            skip(lexer);
+-            if (lexer->lookahead == '"') {
+-              skip(lexer);
+-              break;
+-            }
+-          }
+-        }
+-        has_content = true;
+-        lexer->mark_end(lexer);
+-      }
+-    }
+-    if (is_multi_dollar) {
+-      lexer->result_symbol = MULTI_DOLLAR_TRIPLE_QUOTED_CONTENT;
+-    } else {
+-      lexer->result_symbol = is_format ? FORMAT_TRIPLE_QUOTE_CONTENT : TRIPLE_QUOTE_CONTENT;
+-    }
+-    return true;
++    TripleQuotedText text = scan_triple_quoted_text(lexer, is_format ? 1 : 0);
++    lexer->result_symbol = is_format ? FORMAT_TRIPLE_QUOTE_CONTENT : TRIPLE_QUOTE_CONTENT;
++    return !text.is_empty || text.followed_by != TEXT_HOLE;
+   }
+ 
++  bool crossed_line_in_type_decl_probe = false;
++  uint32_t type_decl_probe_indent = 0;
+   if (valid_symbols[TYPE_DECL_NEWLINE] && !valid_symbols[ERROR_SENTINEL]) {
+     // Only fire at EOF or newline; if the current character is something else
+     // (e.g. '=' during GLR exploration), fall through to general scanning —
+@@ -841,13 +1583,23 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+       uint32_t scope_indent = (scanner->indents.size > 0)
+         ? (uint32_t)*array_back(&scanner->indents)
+         : 0;
+-      if (next_indent <= scope_indent) {
++      // Where the parser would also take a block (after the comment that
++      // follows a type's `=`), a line that starts with '|' is the type's
++      // first case even at the column of `type`.
++      if (next_indent <= scope_indent &&
++          !(valid_symbols[INDENT] && lexer->lookahead == '|')) {
+         // Next line is at same or lower indentation — bare type declaration
+         lexer->result_symbol = TYPE_DECL_NEWLINE;
+         return true;
+       }
+       // else: next line is more indented — type has a body, don't fire
+-      return false;
++      if (!valid_symbols[INDENT]) {
++        return false;
++      }
++      // The body's block opens at that line: go on to the scan below, which
++      // is now past the line break.
++      crossed_line_in_type_decl_probe = true;
++      type_decl_probe_indent = next_indent;
+     }
+   }
+ 
+@@ -869,44 +1621,40 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+       return false;
+     }
+     lexer->mark_end(lexer);
+-    while (true) {
+-      if (lexer->lookahead == '\0') {
+-        break;
+-      }
+-      if (lexer->lookahead != '(' && lexer->lookahead != '*') {
+-        advance(lexer);
+-      } else if (lexer->lookahead == '*') {
+-        lexer->mark_end(lexer);
+-        advance(lexer);
+-        if (lexer->lookahead == ')') {
+-          break;
+-        }
+-      } else if (scan_block_comment(lexer)) {
+-        lexer->mark_end(lexer);
+-        advance(lexer);
+-        if (lexer->lookahead == '*') {
+-          break;
+-        }
+-      }
+-    }
++    skip_block_comment_text(lexer, true);
+     lexer->result_symbol = BLOCK_COMMENT_CONTENT;
+     return true;
+   }
+ 
+-  lexer->mark_end(lexer);
++  if (!crossed_line_in_type_decl_probe) {
++    lexer->mark_end(lexer);
++  }
+ 
+-  bool found_end_of_line = false;
++  bool found_end_of_line = crossed_line_in_type_decl_probe;
+   bool found_end_of_line_semi_colon = false;
+   bool found_start_of_infix_op = false;
+   bool found_same_line_pipe_infix = false;
++  // The line starts with the '|' of a rule or of a union case.
++  bool found_line_bar = false;
+   bool found_bracket_end = false;
+   bool found_preprocessor_end = false;
++  bool found_directive_decl = false;
+   bool found_preproc_if = false;
+   bool found_preproc_else = false;
+   bool found_comment_start = false;
+   bool advanced_in_ws_walk = false;
+   bool skipped_open_paren = false;
+-  uint32_t indent_length = lexer->get_column(lexer);
++  bool probed_past_pipe = false;
++  // Once a line break is crossed, the column of the code after it. Until then
++  // only a block that opens on this line has a use for it.
++  uint32_t indent_length = crossed_line_in_type_decl_probe
++                               ? type_decl_probe_indent
++                           : may_open_block(valid_symbols)
++                               ? lexer->get_column(lexer)
++                               : 0;
++  uint32_t walk_start_column = indent_length;
++  // Where a prefix operator that starts this line ends, when it is one.
++  uint32_t line_prefix_end_column = UINT32_MAX;
+ 
+   for (;;) {
+     if (lexer->lookahead == '\n') {
+@@ -1114,7 +1862,9 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+             indent_length = content_indent;
+             continue;
+           }
+-          if ((valid_symbols[NEWLINE] || valid_symbols[INDENT]) &&
++          if ((valid_symbols[NEWLINE] || valid_symbols[INDENT] ||
++               valid_symbols[RULE_INDENT] || valid_symbols[RULES_INDENT] ||
++               valid_symbols[VALUE_INDENT] || valid_symbols[OPERAND_INDENT]) &&
+               !valid_symbols[PREPROC_IF]) {
+             while (lexer->lookahead != '\n' && !lexer->eof(lexer)) {
+               skip(lexer);
+@@ -1215,27 +1965,46 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+       } else {
+         if (found_end_of_line) {
+           if (valid_symbols[NEWLINE_NO_ALIGNED]) {
++            // A directive's terminator is not the "next scan" a pending
++            // stranded dedent waits for: the line after the directive is.
++            scanner->stranded_dedent = prev_stranded_dedent;
+             lexer->result_symbol = NEWLINE_NO_ALIGNED;
+             return true;
+           }
+-          // '#line N' / '#N' / '#light' are extras, transparent for
+-          // indentation. Returning false resets the lexer to the scan start
+-          // (chars advanced past mark_end are returned to the input), so the
+-          // internal lexer re-reads and consumes the directive in place.
+-          if (lexer->lookahead == 'l') {
+-            advance(lexer);
+-            if (lexer->lookahead == 'i') {
+-              return false;
++          // '#line N' / '# N' / '#light' / '#nowarn' / '#warnon' are extras:
++          // F#'s lexer consumes the line itself, so it may stand wherever a
++          // line break may, at any column, and the offside rule never sees
++          // it. Declining resets the lexer to the scan start (chars advanced
++          // past mark_end are returned to the input), so the internal lexer
++          // re-reads and consumes the directive in place, inside whatever
++          // is open. A warning directive left of the open block is kept
++          // outside it when the next line of code closes the block: the
++          // block is closed first, zero-width (`let f x =` / its body /
++          // `#nowarn "40"` / `let g …` leaves the directive between the two
++          // declarations).
++          LexerDirective directive = lexer_directive_name(lexer);
++          if (directive == LINE_DIRECTIVE) {
++            return false;
++          }
++          if (directive == WARN_DIRECTIVE) {
++            if (scanner->indents.size > 0 &&
++                indent_length < (uint32_t)peek_indent_length(scanner)) {
++              skip_to_line_end(lexer);
++              CodeLine code = next_line_of_code(lexer);
++              if (code_line_closes_block(scanner, lexer, valid_symbols,
++                                         code)) {
++                return dedent_for_code_line(scanner, lexer, code);
++              }
+             }
+-          } else if (lexer->lookahead >= '0' && lexer->lookahead <= '9') {
+             return false;
+           }
+-          // Other directive lines (#r, #load, #nowarn, ...) are real syntax
++          // Other directive lines (#r, #load, #time, ...) are real syntax
+           // nodes: fall through so an open indented block can DEDENT before
+           // the directive token is lexed internally. Flag like a preproc line
+           // so INDENT/NEWLINE stay suppressed (INDENT must fire at the next
+           // real line instead).
+           found_preprocessor_end = true;
++          found_directive_decl = true;
+           break;
+         }
+         return false;
+@@ -1245,6 +2014,36 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     }
+   }
+ 
++  // `f -a b`: an operator `+`, `-`, `+.`, `-.`, `%`, `%%`, `&` or `&&` with
++  // a blank before it and none after it is a prefix on the argument it
++  // touches, as FSC's lexer filter makes it (ADJACENT_PREFIX_OP), not an
++  // operator between `f` and `a`. A sign before a digit is the literal's
++  // own. Reading it moves the lexer: where it declines, the parser's own lexer
++  // reads the operator, and nothing else this scanner emits stands between an
++  // expression and an operator on its line.
++  if (valid_symbols[ADJACENT_PREFIX] && !valid_symbols[ERROR_SENTINEL] &&
++      !found_end_of_line && !advanced_in_ws_walk &&
++      indent_length > walk_start_column && is_adjacent_prefix_start(lexer)) {
++    bool is_sign = advance_adjacent_prefix(lexer);
++    if (!touches_operand(lexer, is_sign)) {
++      return false;
++    }
++    lexer->mark_end(lexer);
++    lexer->result_symbol = ADJACENT_PREFIX;
++    return true;
++  }
++
++  if (valid_symbols[MULTI_DOLLAR_INTERP_END] && !valid_symbols[ERROR_SENTINEL] &&
++      scanner->multi_dollar_count > 1 && lexer->lookahead == '}') {
++    if (advance_run(lexer, '}', scanner->multi_dollar_count) <
++        scanner->multi_dollar_count) {
++      return false;
++    }
++    lexer->mark_end(lexer);
++    lexer->result_symbol = MULTI_DOLLAR_INTERP_END;
++    return true;
++  }
++
+   // We crossed onto a new line: it is not (yet) known to be stranded. The
+   // stranded-NEWLINE emission below re-sets the flag in the same scan when
+   // this line does hang between levels.
+@@ -1290,13 +2089,46 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     lexer->mark_end(lexer);
+   }
+ 
++  // The operand of `lazy` or `assert`. F# opens a block for it when it starts
++  // on a later line, which the block logic below sees to, or on their line
++  // with a keyword of block_operand_keyword_rest:
++  //   let v = lazy let a = f ()
++  //                a + 1
++  // Any other operand on their line is an expression with no block of its
++  // own, so that `lazy 1, lazy 2` is a pair. Nothing else this scanner emits
++  // can stand right after `lazy` on its line at a word in those letters, so
++  // a word that is not such a keyword is left to the parser's own lexer.
++  if (valid_symbols[OPERAND_INDENT] && !valid_symbols[ERROR_SENTINEL] &&
++      !found_end_of_line && !advanced_in_ws_walk) {
++    const char *rest = block_operand_keyword_rest(lexer->lookahead);
++    if (rest != NULL) {
++      advance(lexer);
++      if (!match_keyword_rest(lexer, rest)) {
++        return false;
++      }
++      uint8_t operand_flags = INDENT_KIND_MIDLINE_FLAG;
++      if (scanner->line_stranded) {
++        operand_flags |= INDENT_KIND_STRANDED_LINE_FLAG;
++      }
++      push_indent(scanner, indent_length,
++                  (IndentKind)(INDENT_NORMAL | operand_flags));
++      lexer->result_symbol = OPERAND_INDENT;
++      return true;
++    }
++  }
++
+   // Handle @> and @@> as external tokens to prevent them from being
+   // tokenized as infix operators inside quotation expressions.
+   // If a dedent is pending for a same-line expression block (e.g. fun x -> x),
+   // emit the dedent first and leave the quote closer for the next scan.
+   bool failed_at_sign_match = false;
+   if (!valid_symbols[ERROR_SENTINEL] && lexer->lookahead == '@') {
+-    lexer->mark_end(lexer);
++    // The token's end stays where the scan started: a DEDENT emitted below
++    // for a line that starts with the operator '@' must not take the line
++    // break with it, or the blocks that line also closes stay open:
++    //   match x with
++    //   | _ -> []
++    //   @ [ y ]
+     advance(lexer);
+     if (lexer->lookahead == '@') {
+       advance(lexer);
+@@ -1366,7 +2198,8 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+         advance(lexer);
+         dollar_count++;
+       }
+-      if (dollar_count > 1 && scan_n_chars(lexer, '"', 3)) {
++      if (dollar_count > 1 && advance_run(lexer, '"', 3) == 3) {
++        lexer->mark_end(lexer);
+         scanner->multi_dollar_count = dollar_count;
+         lexer->result_symbol = MULTI_DOLLAR_TRIPLE_QUOTE_START;
+         return true;
+@@ -1394,7 +2227,8 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+   }
+ 
+   bool failed_block_opener = false;
+-  {
++  // Not at the name of a directive: the lookahead is then past its '#'.
++  if (!found_directive_decl) {
+     for (size_t i = 0; i < sizeof(block_openers) / sizeof(block_openers[0]); i++) {
+       const BlockOpener *op = &block_openers[i];
+       if (valid_symbols[op->token] && lexer->lookahead == op->first_char) {
+@@ -1402,7 +2236,6 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+         // leave the token end at the scan start so a later zero-width DEDENT
+         // doesn't consume the newline (which the next scan still needs for
+         // NEWLINE/DEDENT decisions). The success path marks below.
+-        indent_length = lexer->get_column(lexer);
+         advance(lexer);
+         if (match_keyword_rest(lexer, op->rest)) {
+           lexer->mark_end(lexer);
+@@ -1428,6 +2261,9 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+         (!peek_is_paren_indent(scanner) || indent_length == 0 ||
+          lexer->eof(lexer));
+     if (!dedent_first) {
++      // See the other NEWLINE_NO_ALIGNED above: hand a pending stranded
++      // dedent on to the line after the directive.
++      scanner->stranded_dedent = prev_stranded_dedent;
+       lexer->result_symbol = NEWLINE_NO_ALIGNED;
+       return true;
+     }
+@@ -1435,6 +2271,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+ 
+   if (!failed_block_opener && !failed_at_sign_match) {
+ 
++  bool semi_stopped_in_directive = false;
+   if (valid_symbols[NEWLINE] && lexer->lookahead == ';') {
+     advance(lexer);
+     // `;;` is the fsi-style spelling of the same thing; consume both
+@@ -1472,6 +2309,17 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+         }
+         break;  // a lone '/' is an operator, not a comment
+       }
++      // A line F#'s lexer consumes itself (`# 12 "f.fs"`, `#nowarn 44`) is
++      // not there for the offside rule: the line after it says what the ';'
++      // is followed by.
++      if (lexer->lookahead == '#' && saw_newline) {
++        advance(lexer);
++        if (lexer_directive_name(lexer) != NOT_A_LEXER_DIRECTIVE) {
++          skip_to_line_end(lexer);
++          continue;
++        }
++        semi_stopped_in_directive = true;
++      }
+       break;
+     }
+     if (saw_newline) {
+@@ -1514,7 +2362,9 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     }
+   }
+ 
+-  if (lexer->lookahead == 't' &&
++  if (semi_stopped_in_directive) {
++    // The lookahead is inside a directive's name, which starts no keyword.
++  } else if (lexer->lookahead == 't' &&
+       (valid_symbols[THEN] || valid_symbols[DEDENT])) {
+     advance(lexer);
+     if (lexer->lookahead == 'h') {
+@@ -1640,10 +2490,15 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+             // If 'with' sits at the same indent as the current scope and the
+             // grammar isn't yet expecting WITH, emit NEWLINE first so the
+             // preceding statement closes before the augmentation opens.
++            // Not where that scope is the rules of a `match`: no rule starts
++            // with 'with', so it ends them (a `match` that is the whole body
++            // of a `try`, written at the column of the `try`).
+             if (valid_symbols[NEWLINE] && found_end_of_line &&
+                 !valid_symbols[WITH] &&
+                 scanner->indents.size > 0 &&
+-                indent_length == (uint32_t)peek_indent_length(scanner)) {
++                indent_length == (uint32_t)peek_indent_length(scanner) &&
++                (*array_back(&scanner->indent_kinds) &
++                 INDENT_KIND_RULES_FLAG) == 0) {
+               lexer->result_symbol = NEWLINE;
+               return true;
+             }
+@@ -1721,7 +2576,6 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+              (valid_symbols[ELSE] || valid_symbols[ELIF] ||
+               valid_symbols[END] || valid_symbols[DEDENT])) {
+     advance(lexer);
+-    int16_t token_indent_level = lexer->get_column(lexer);
+     if (lexer->lookahead == 'l') {
+       advance(lexer);
+       if (lexer->lookahead == 's' &&
+@@ -1731,11 +2585,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+           advance(lexer);
+           if (!is_word_char(lexer->lookahead)) {
+             if (valid_symbols[ELSE]) {
+-              // Don't pop paren-kind scopes: an if/else inside a call's
+-              // parens may sit at any indentation; ')' closes that scope.
+-              if (scanner->indents.size > 0 &&
+-                  !peek_is_paren_indent(scanner) &&
+-                  token_indent_level < peek_indent_length(scanner)) {
++              if (else_closes_block(scanner, lexer)) {
+                 pop_indent(scanner);
+                 lexer->result_symbol = DEDENT;
+                 return true;
+@@ -1780,9 +2630,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+           advance(lexer);
+           if (!is_word_char(lexer->lookahead)) {
+             if (valid_symbols[ELIF]) {
+-              if (scanner->indents.size > 0 &&
+-                  !peek_is_paren_indent(scanner) &&
+-                  token_indent_level < peek_indent_length(scanner)) {
++              if (else_closes_block(scanner, lexer)) {
+                 pop_indent(scanner);
+                 lexer->result_symbol = DEDENT;
+                 return true;
+@@ -1819,11 +2667,63 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     }
+   } else if (is_bracket_end(lexer)) {
+     found_bracket_end = true;
++  } else if (lexer->lookahead == 'f' && valid_symbols[DEDENT] &&
++             !valid_symbols[ERROR_SENTINEL] && !found_end_of_line &&
++             try_body_is_open(scanner)) {
++    // `try f () finally g ()` on one line: `finally` is a keyword, so it
++    // ends every block open inside the try body, and the body.
++    const char *rest = "finally";
++    bool matched = true;
++    for (uint32_t i = 0; rest[i] != 0; i++) {
++      if (lexer->lookahead != rest[i]) { matched = false; break; }
++      advance(lexer);
++    }
++    if (matched && !is_word_char(lexer->lookahead)) {
++      pop_indent(scanner);
++      lexer->result_symbol = DEDENT;
++      return true;
++    }
++  } else if (found_end_of_line && !valid_symbols[ERROR_SENTINEL] &&
++             is_adjacent_prefix_start(lexer)) {
++    // The same operator at the start of a line. Touching what follows, it
++    // is a prefix on it, so the line starts as one with an operand does: at
++    // the column of the block it is the next item, and deeper it is one more
++    // argument of the line above, given at the end of this scan:
++    //   f a
++    //     -b
++    // With a blank after it, it goes on with the line above as any operator.
++    bool is_sign = lexer->lookahead == '-' || lexer->lookahead == '+';
++    int32_t first = lexer->lookahead;
++    advance(lexer);
++    // A sign before a digit is the literal's own, and starts no operator.
++    if (!(is_sign && lexer->lookahead >= '0' && lexer->lookahead <= '9')) {
++      if (is_sign ? lexer->lookahead == '.' : lexer->lookahead == first) {
++        advance(lexer);
++      }
++      if (touches_operand(lexer, is_sign)) {
++        line_prefix_end_column = lexer->get_column(lexer);
++      } else {
++        found_start_of_infix_op = true;
++      }
++    }
+   } else if (is_infix_op_start(lexer)) {
+     found_start_of_infix_op = true;
+   } else if (lexer->lookahead == '|') {
+     skip(lexer);
+     int32_t after_pipe = lexer->lookahead;
++    if (valid_symbols[BAR_BEFORE_NULL] && !valid_symbols[ERROR_SENTINEL] &&
++        !found_end_of_line && !found_end_of_line_semi_colon &&
++        (after_pipe == ' ' || after_pipe == 'n')) {
++      // `T | null` on the line of the type: the '|' belongs to the type, so
++      // it must not close a rule's block below. Zero-width, like DEDENT. The
++      // probe moves the lexer past `after_pipe`; nothing below may read the
++      // lookahead again when it declines.
++      probed_past_pipe = true;
++      if (null_keyword_follows(lexer)) {
++        lexer->result_symbol = BAR_BEFORE_NULL;
++        return true;
++      }
++    }
+     if (after_pipe == ']' || after_pipe == '}') {
+       found_bracket_end = true;
+     } else if (after_pipe == '>') {
+@@ -1836,10 +2736,28 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+                // infix treatment below.
+                after_pipe == '"' || after_pipe == '(' || after_pipe == '[' ||
+                after_pipe == '`' || is_word_char(after_pipe)) {
++      if (!found_end_of_line && valid_symbols[DEDENT] &&
++          !valid_symbols[ERROR_SENTINEL] && !rule_closed_by_pipe &&
++          rule_block_is_open(scanner)) {
++        // `A -> 1 | B -> 2`: the '|' starts the next rule. Zero-width: the
++        // next scan closes the next block, until the rule's own is closed.
++        scanner->rule_closed_by_pipe =
++            (*array_back(&scanner->indent_kinds) & INDENT_KIND_RULE_FLAG) != 0;
++        pop_indent(scanner);
++        lexer->result_symbol = DEDENT;
++        return true;
++      }
+       if (!found_end_of_line) {
+         found_start_of_infix_op = true;
+         found_same_line_pipe_infix = true;
+       } else {
++        found_line_bar = true;
++        // Not where a block is about to open: there the '|' is the first
++        // thing in it, and anchors it.
++        if (!valid_symbols[ERROR_SENTINEL] && !may_open_block(valid_symbols) &&
++            bar_stays_in_block(scanner, indent_length)) {
++          indent_length = peek_indent_length(scanner);
++        }
+         if (indent_length == 0) {
+           indent_length = 1;
+         }
+@@ -1848,6 +2766,33 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+           if (found_end_of_line && indent_length == current_indent_length &&
+               indent_length > 0 && !found_start_of_infix_op &&
+               !found_bracket_end) {
++            // The '|' stands at the column of a rule's body. A rule's body
++            // needs nothing to close it, so F# takes the '|' for the next
++            // rule of the innermost rules there are:
++            //   match x with
++            //   | A ->
++            //       let y = f x
++            //       y
++            //       | B -> 0
++            // Rules written in the body at that column are the innermost,
++            // and they are a block of their own (RULES_INDENT), so that a
++            // '|' of theirs finds that block, not the body, at its column:
++            //   | A ->
++            //       match y with
++            //       | P -> 1
++            //       | Q -> 2
++            if (!valid_symbols[ERROR_SENTINEL] && valid_symbols[DEDENT] &&
++                (*array_back(&scanner->indent_kinds) & INDENT_KIND_RULE_FLAG) !=
++                    0 &&
++                !may_open_block(valid_symbols)) {
++              pop_indent(scanner);
++              if (scanner->indents.size > 1 &&
++                  indent_length > peek_indent_length(scanner)) {
++                scanner->stranded_dedent = true;
++              }
++              lexer->result_symbol = DEDENT;
++              return true;
++            }
+             if (valid_symbols[NEWLINE] && !found_preprocessor_end) {
+               lexer->result_symbol = NEWLINE;
+               return true;
+@@ -1900,7 +2845,18 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+           break;
+         }
+       }
+-      if (!has_matching_level) {
++      // Not every block keeps such a line. A brace block does: it never
++      // ends on indentation, so the ';' separates its items. So does the
++      // value of an assignment that the line continues. Any other block
++      // ends before a line that is left of it, and the DEDENT logic below
++      // leaves the separator owed to the block the line lands in (the
++      // stranded dedent):
++      //   (c1 <- stream.SkipAndPeek();
++      //       c1 <= '9')
++      if (!has_matching_level &&
++          (valid_symbols[ERROR_SENTINEL] || peek_is_brace_indent(scanner) ||
++           (top_indent_is_value_block(scanner) &&
++            midline_anchor_reaches(scanner, indent_length)))) {
+         needs_dedent = false;
+       }
+     }
+@@ -1920,8 +2876,18 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     return true;
+   }
+ 
+-  if (valid_symbols[INDENT] && !valid_symbols[ERROR_SENTINEL] &&
+-      !found_bracket_end && !found_preprocessor_end &&
++  if ((valid_symbols[INDENT] || valid_symbols[RULE_INDENT] ||
++       valid_symbols[RULES_INDENT] || valid_symbols[VALUE_INDENT] ||
++       // The operand of `lazy` or `assert` that starts on a later line.
++       (valid_symbols[OPERAND_INDENT] && found_end_of_line)) &&
++      !valid_symbols[ERROR_SENTINEL] &&
++      !found_bracket_end &&
++      // A directive that is a declaration is the first of a module's body
++      // when it is the first line of it.
++      (!found_preprocessor_end ||
++       (found_directive_decl && valid_symbols[INDENT] &&
++        scanner->indents.size > 0 &&
++        indent_length > (uint32_t)peek_indent_length(scanner))) &&
+       !found_same_line_pipe_infix &&
+       // A block comment trailing the current line must not anchor the new
+       // block: without this, `let f x = (* c *)` + an indented body pushes
+@@ -1929,6 +2895,15 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+       // out. Decline instead; after the comment is consumed as an extra, the
+       // re-scan crosses the newline and INDENT anchors to the body line.
+       !(found_comment_start && !found_end_of_line)) {
++    // Nor does a block comment on lines of its own anchor it: the block
++    // starts at its first token, wherever the comment before it sits
++    // (`module M =`, a column-0 `(** text *)`, then the indented body).
++    if (found_comment_start) {
++      uint32_t code_column;
++      if (code_column_after_block_comment(lexer, &code_column)) {
++        indent_length = code_column;
++      }
++    }
+     uint8_t indent_flags = 0;
+     if (!found_end_of_line) {
+       indent_flags |= INDENT_KIND_MIDLINE_FLAG;
+@@ -1936,9 +2911,22 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+         indent_flags |= INDENT_KIND_STRANDED_LINE_FLAG;
+       }
+     }
++    enum TokenType indent_token = INDENT;
++    if (valid_symbols[RULE_INDENT]) {
++      indent_flags |= INDENT_KIND_RULE_FLAG;
++      indent_token = RULE_INDENT;
++    } else if (valid_symbols[RULES_INDENT]) {
++      indent_flags |= INDENT_KIND_RULES_FLAG;
++      indent_token = RULES_INDENT;
++    } else if (valid_symbols[VALUE_INDENT]) {
++      indent_flags |= INDENT_KIND_VALUE_FLAG;
++      indent_token = VALUE_INDENT;
++    } else if (valid_symbols[OPERAND_INDENT] && !valid_symbols[INDENT]) {
++      indent_token = OPERAND_INDENT;
++    }
+     push_indent(scanner, indent_length,
+                 (IndentKind)(INDENT_NORMAL | indent_flags));
+-    lexer->result_symbol = INDENT;
++    lexer->result_symbol = indent_token;
+     return true;
+   }
+ 
+@@ -2002,6 +2990,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     // '>' closes a TYPE_APP_INDENT the same way ')' closes a PAREN_INDENT —
+     // gated on the type-app bit so we don't pop ordinary paren scopes here.
+     bool found_type_app_close = peek_is_type_app_indent(scanner) &&
++                                !probed_past_pipe &&
+                                 lexer->lookahead == '>' &&
+                                 valid_symbols[DEDENT];
+ 
+@@ -2017,10 +3006,21 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+       // dedenting out — the '}' is what closes the block.
+       bool brace_separator =
+           is_brace_indent && indent_length < current_indent_length;
++      // See INDENT_KIND_RULES_FLAG. Not at a comment or a directive, which
++      // are not what the line holds.
++      bool ends_rules =
++          indent_length == current_indent_length && !found_line_bar &&
++          (*array_back(&scanner->indent_kinds) & INDENT_KIND_RULES_FLAG) != 0 &&
++          valid_symbols[DEDENT] && !valid_symbols[ERROR_SENTINEL] &&
++          !found_start_of_infix_op && !found_bracket_end &&
++          !found_comment_start && !found_preprocessor_end &&
++          !found_preproc_if && !found_preproc_else && !lexer->eof(lexer);
+       if ((indent_length == current_indent_length || brace_separator) &&
++          !ends_rules &&
+           indent_length > 0 &&
+           !found_start_of_infix_op && !found_bracket_end) {
+-        if (valid_symbols[NEWLINE] && !found_preprocessor_end &&
++        if (valid_symbols[NEWLINE] &&
++            (!found_preprocessor_end || found_directive_decl) &&
+             !found_comment_start) {
+           lexer->result_symbol = NEWLINE;
+           return true;
+@@ -2067,6 +3067,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+       }
+ 
+       bool can_dedent_infix_op;
++      bool infix_ends_rules = false;
+ 
+       if (found_start_of_infix_op) {
+         // A continuation line that starts with an infix operator is part of the
+@@ -2074,6 +3075,50 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+         // even when it sits several columns left of the expression it continues
+         // (e.g. an `&&` line under a multi-line `if`/`elif` condition).
+         can_dedent_infix_op = false;
++        // But F# lets such a line stand left of the block it continues by no
++        // more than the operator's length plus one:
++        //   let x =
++        //         a
++        //      |> f
++        // Further left than that the block has ended. Where the line is also
++        // not deeper than the enclosing block, it cannot be read any other
++        // way: it goes on with what that block holds. After a `let` that is
++        // the body, which an operator may start:
++        //   let mutable value = read ()
++        //   &&value |> NativePtr.toNativeInt
++        // and after the last rule of a `match`, or an `else`, or a lambda, it
++        // applies to the whole of it:
++        //   match x with
++        //   | A -> 1
++        //   | B -> 2
++        //   |> f
++        // The value of an assignment is not a block in F# (see
++        // INDENT_KIND_VALUE_FLAG), and a bracket's contents end at the
++        // bracket.
++        //
++        // The rules of a `match` have no margin: once the last rule's block
++        // is closed, an operator at their column or left of it applies to the
++        // `match`, wherever the enclosing block stands.
++        if (valid_symbols[DEDENT] && !valid_symbols[ERROR_SENTINEL] &&
++            scanner->indents.size >= 2 && !is_paren_indent &&
++            !is_brace_indent) {
++          if ((*array_back(&scanner->indent_kinds) & INDENT_KIND_RULES_FLAG) !=
++              0) {
++            if (indent_length <= current_indent_length) {
++              can_dedent_infix_op = true;
++              infix_ends_rules = true;
++            }
++          } else if (!top_indent_is_value_block(scanner) &&
++                     indent_length < current_indent_length &&
++                     indent_length <= *array_get(&scanner->indents,
++                                                 scanner->indents.size - 2)) {
++            uint32_t length = line_operator_length(lexer, indent_length);
++            if (length != UINT32_MAX &&
++                indent_length + length + 1 < current_indent_length) {
++              can_dedent_infix_op = true;
++            }
++          }
++        }
+       } else {
+         can_dedent_infix_op = true;
+       }
+@@ -2100,25 +3145,49 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+       // NOT opened on a stranded line (a stranded declaration like
+       // `let c = ()` at col 8 under a col-4 block is followed by sibling
+       // declarations at its own column, which must still dedent).
++      //
++      // And only while the block's expression is incomplete, which is when
++      // the parser cannot take a DEDENT: the line is the operand of a
++      // trailing operator. After a complete expression F# ends the block at
++      // any line left of its first token, as here, where the `let` is the
++      // operand of `&&` and so itself deeper than the enclosing level:
++      //   &&
++      //     let d = sqrt (s1 / s2)
++      //     d * 2.0 < m
++      // The value of an assignment is the one block F# does not have (see
++      // INDENT_KIND_VALUE_FLAG). A '|' is never an operand: it ends the
++      // expression it follows. A comment is not a token, so it ends nothing:
++      // the code after it does.
+       bool can_dedent_midline_anchor = true;
+-      if (top_indent_is_midline_anchor(scanner) &&
+-          !top_indent_is_stranded_line(scanner) &&
+-          scanner->indents.size > 2) {
+-        uint8_t below_kind_raw =
+-            *array_get(&scanner->indent_kinds, scanner->indents.size - 2);
+-        IndentKind below_kind =
+-            (IndentKind)(below_kind_raw & ~INDENT_KIND_FLAGS_MASK);
+-        if ((below_kind == INDENT_NORMAL || below_kind == INDENT_TRY) &&
+-            indent_length >
+-                *array_get(&scanner->indents, scanner->indents.size - 2)) {
+-          can_dedent_midline_anchor = false;
+-        }
++      if (midline_anchor_reaches(scanner, indent_length) &&
++          (valid_symbols[ERROR_SENTINEL] || found_comment_start ||
++           (!found_line_bar &&
++            (!valid_symbols[DEDENT] || top_indent_is_value_block(scanner))))) {
++        can_dedent_midline_anchor = false;
+       }
+ 
+-      if (indent_length < current_indent_length && !found_bracket_end &&
++      if ((indent_length < current_indent_length || ends_rules ||
++           infix_ends_rules) &&
++          !found_bracket_end &&
+           can_dedent_preproc && can_dedent_infix_op &&
+           can_dedent_midline_anchor &&
+           (!valid_symbols[TUPLE_MARKER] || valid_symbols[ERROR_SENTINEL]) && can_dedent_paren_indent) {
++        // A comment is not a token, so it is never offside: a block comment
++        // on lines of its own, left of the open block, closes the block only
++        // if the code after it does (a literate script's column-0
++        // `(** text *)` between two members of an indented module body
++        // closes nothing). When that code stays inside the block, decline:
++        // the comment is consumed as an extra and the re-scan judges the
++        // code line. A comment with code after it on its last line keeps
++        // the old reading, by the comment's own column.
++        if (found_comment_start && !valid_symbols[TYPE_APP_INDENT] &&
++            !valid_symbols[ERROR_SENTINEL]) {
++          uint32_t code_column;
++          if (code_column_after_block_comment(lexer, &code_column) &&
++              code_column >= current_indent_length) {
++            return false;
++          }
++        }
+         pop_indent(scanner);
+         // If this line closed a nested block but still sits above the enclosing
+         // block's own indent (e.g. dedenting from a nested module body back to
+@@ -2143,14 +3212,34 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     }
+   }
+ 
++  if (valid_symbols[ADJACENT_PREFIX] && line_prefix_end_column != UINT32_MAX &&
++      lexer->get_column(lexer) == line_prefix_end_column) {
++    lexer->mark_end(lexer);
++    lexer->result_symbol = ADJACENT_PREFIX;
++    return true;
++  }
++
+   return false;
+ }
+ 
++// Columns in the serialized state: two bytes each, the lower one first.
++static inline size_t write_column(char *buffer, size_t size, uint16_t column) {
++  buffer[size++] = (char)(column & 0xFF);
++  buffer[size++] = (char)(column >> 8);
++  return size;
++}
++
++static inline uint16_t read_column(const char *buffer, size_t size) {
++  return (uint16_t)((uint8_t)buffer[size] | ((uint8_t)buffer[size + 1] << 8));
++}
++
+ static unsigned serialize(Scanner *scanner, char *buffer) {
+   size_t size = 0;
+ 
+   buffer[size++] = (char)scanner->multi_dollar_count;
+-  buffer[size++] = (char)scanner->stranded_dedent;
++  // Two flags in one byte: bit 0 stranded_dedent, bit 1 rule_closed_by_pipe.
++  buffer[size++] = (char)((scanner->stranded_dedent ? 1 : 0) |
++                          (scanner->rule_closed_by_pipe ? 2 : 0));
+   buffer[size++] = (char)scanner->line_stranded;
+ 
+   size_t preprocessor_count = scanner->preprocessor_indents.size;
+@@ -2161,10 +3250,10 @@ static unsigned serialize(Scanner *scanner, char *buffer) {
+   buffer[size++] = (char)preprocessor_count;
+ 
+   for (size_t iter = 0; iter < preprocessor_count &&
+-                        size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++                        size + 1 < TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+        iter++) {
+-    char e = *array_get(&scanner->preprocessor_indents, iter);
+-    buffer[size++] = e;
++    size = write_column(buffer, size,
++                        *array_get(&scanner->preprocessor_indents, iter));
+   }
+ 
+   size_t indent_count = scanner->indents.size > 0 ? scanner->indents.size - 1 : 0;
+@@ -2174,8 +3263,8 @@ static unsigned serialize(Scanner *scanner, char *buffer) {
+   buffer[size++] = (char)indent_count;
+ 
+   uint32_t iter = 1;
+-  for (; iter <= indent_count && size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE; ++iter) {
+-    buffer[size++] = (char)*array_get(&scanner->indents, iter);
++  for (; iter <= indent_count && size + 1 < TREE_SITTER_SERIALIZATION_BUFFER_SIZE; ++iter) {
++    size = write_column(buffer, size, *array_get(&scanner->indents, iter));
+   }
+ 
+   // One byte per indent kind. Stack depth is bounded by source nesting (~10),
+@@ -2213,13 +3302,16 @@ static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
+   array_clear(&scanner->preproc_kinds);
+   scanner->multi_dollar_count = 0;
+   scanner->stranded_dedent = false;
++  scanner->rule_closed_by_pipe = false;
+   scanner->line_stranded = false;
+   if (length > 0) {
+     size_t size = 0;
+     scanner->multi_dollar_count = (uint8_t)buffer[size++];
+ 
+     if (size >= length) return;
+-    scanner->stranded_dedent = (uint8_t)buffer[size++];
++    uint8_t scan_flags = (uint8_t)buffer[size++];
++    scanner->stranded_dedent = (scan_flags & 1) != 0;
++    scanner->rule_closed_by_pipe = (scan_flags & 2) != 0;
+ 
+     if (size >= length) return;
+     scanner->line_stranded = (uint8_t)buffer[size++];
+@@ -2227,18 +3319,18 @@ static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
+     if (size >= length) return;
+     size_t preprocessor_count = (uint8_t)buffer[size++];
+ 
+-    size_t preproc_end = size + preprocessor_count;
++    size_t preproc_end = size + 2 * preprocessor_count;
+     if (preproc_end > length) preproc_end = length;
+-    for (; size < preproc_end; size++) {
+-      array_push(&scanner->preprocessor_indents, (unsigned char)buffer[size]);
++    for (; size + 1 < preproc_end; size += 2) {
++      array_push(&scanner->preprocessor_indents, read_column(buffer, size));
+     }
+ 
+     if (size >= length) return;
+     size_t indent_count = (uint8_t)buffer[size++];
+-    size_t indent_bytes_end = size + indent_count;
++    size_t indent_bytes_end = size + 2 * indent_count;
+     if (indent_bytes_end > length) indent_bytes_end = length;
+-    for (; size < indent_bytes_end; size++) {
+-      array_push(&scanner->indents, (unsigned char)buffer[size]);
++    for (; size + 1 < indent_bytes_end; size += 2) {
++      array_push(&scanner->indents, read_column(buffer, size));
+     }
+ 
+     size_t actual_indent_count = scanner->indents.size > 0 ? scanner->indents.size - 1 : 0;
+diff --git a/fsharp/grammar.js b/fsharp/grammar.js
+index 09d9585..27dcc0f 100644
+--- a/fsharp/grammar.js
++++ b/fsharp/grammar.js
+@@ -103,6 +103,12 @@ module.exports = grammar({
+     $.preproc_inactive, // extra: an inactive `#else`..`#endif` region (or dangling `#endif`) of a directive whose `#if` line was skipped as trivia because the grammar has no preproc rule at that position
+     $._elem_separator, // fires at a column-0 line while only the base indent level is open: separates top-level module elements so an application expression cannot absorb the next element
+     $._brace_indent, // opens a '{...}' record/CE field block: closed by '}', under-indented lines still emit NEWLINE so items keep separating
++    $._rule_indent, // like _indent, but opens the block after a rule's arrow, which a '|' on the same line closes: `A -> 1 | B -> 2`
++    $._rules_indent, // like _indent, but opens the block of a match's or a function's rules, which a line at its own column that is not another '|' closes
++    $._value_indent, // like _indent, but opens the value of an assignment, which a line left of its first token still continues
++    $._bar_before_null, // zero-width, before a '|' whose next token is the keyword `null` (FSC's BAR_JUST_BEFORE_NULL): the '|' of a nullable type `string | null`, never the start of a rule, a union case or a pattern alternative
++    $._operand_indent, // like _indent, but opens the operand of `lazy` or `assert`, and only when F# opens a block for it: the operand starts on a later line, or with `try`, `match`, `if`, `let`, `use`, `for` or `while`
++    $._adjacent_prefix_op, // `-` of `f -a`: an operator of + - % & with a blank before it and none after, which is a prefix on the argument it touches (FSC's ADJACENT_PREFIX_OP)
+ 
+     $._error_sentinel, // unused token to detect parser errors in external parser.
+   ],
+@@ -131,6 +137,10 @@ module.exports = grammar({
+     // Singleton: a separator after a namespace body could continue that
+     // namespace's element repeat or lead the next namespace in the file.
+     [$.namespace],
++    // A directive that opens the file is an element of a file without a
++    // header, or stands before the header: the `module`/`namespace` line,
++    // and whether an '=' follows it, decide.
++    [$._header_directive, $._module_elem],
+   ],
+ 
+   word: ($) => $.identifier,
+@@ -190,11 +200,17 @@ module.exports = grammar({
+     // repeat at the same position.
+     file: ($) =>
+       choice(
+-        repeat1($.namespace),
++        seq(repeat($._header_directive), repeat1($.namespace)),
+         prec(-1, repeat(choice($._module_elem, $._elem_separator))),
+-        prec(1, $.named_module),
++        prec(1, seq(repeat($._header_directive), $.named_module)),
+       ),
+ 
++    // What may stand before the file's `module M` / `namespace N` line: a
++    // conditional section (`#if INTERACTIVE` / `#r "..."` / `#endif`), which
++    // the compiler drops before it parses, and the script directives such a
++    // section holds, for a reader of one configuration of the file.
++    _header_directive: ($) => choice($.preproc_if, $.fsi_directive_decl),
++
+     // The optional leading _elem_separator matters when the file opens with
+     // an extra (e.g. a doc comment) before the header keyword: the scanner
+     // fires the separator after the extra's newline, and if only the plain
+@@ -217,6 +233,9 @@ module.exports = grammar({
+         optional($._elem_separator),
+         optional($.attributes),
+         "module",
++        // Attributes may also sit between `module` and the name, before
++        // the access modifier: `module [<AutoOpen>] private M`.
++        optional($.attributes),
+         optional($.access_modifier),
+         optional("rec"),
+         field("name", $.long_identifier),
+@@ -227,6 +246,9 @@ module.exports = grammar({
+       seq(
+         optional($.attributes),
+         "module",
++        // Attributes may also sit between `module` and the name, before
++        // the access modifier: `module [<AutoOpen>] private M`.
++        optional($.attributes),
+         optional($.access_modifier),
+         optional("rec"),
+         field("name", $.long_identifier),
+@@ -278,6 +300,7 @@ module.exports = grammar({
+         $.tuple_expression,
+         $.application_expression,
+         $.dot_expression,
++        $.dynamic_expression,
+         $.srtp_call_expression,
+         // (static-typars : (member-sig) expr)
+       ),
+@@ -315,6 +338,8 @@ module.exports = grammar({
+         seq(
+           optional($.attributes),
+           "module",
++          // `module [<AutoOpen>] private rec M =`
++          optional($.attributes),
+           optional($.access_modifier),
+           optional("rec"),
+           $.identifier,
+@@ -412,15 +437,34 @@ module.exports = grammar({
+     function_declaration_left: ($) =>
+       prec.left(
+         3,
+-        seq(
+-          optional("inline"),
+-          optional($.access_modifier),
+-          prec(100, $._identifier_or_op),
+-          optional($.type_arguments),
+-          $.argument_patterns,
++        choice(
++          seq(
++            choice(
++              seq(optional("inline"), optional($.access_modifier)),
++              $._attributes_before_inline,
++              seq($.attributes, $.access_modifier),
++            ),
++            prec(100, $._identifier_or_op),
++            optional($.type_arguments),
++            $.argument_patterns,
++          ),
++          // `let [<A>] f<'T> (x: 'T) = …`. Without type parameters the
++          // attributes and the function are one attribute_pattern, read as
++          // a value_declaration_left; that pattern cannot hold `<'T>`.
++          seq(
++            $.attributes,
++            prec(100, $._identifier_or_op),
++            $.type_arguments,
++            $.argument_patterns,
++          ),
+         ),
+       ),
+ 
++    // Attributes written after `let` come before `inline`, `mutable` and the
++    // access modifier: `let [<A>] inline private f x = …`.
++    _attributes_before_inline: ($) =>
++      seq($.attributes, "inline", optional($.access_modifier)),
++
+     value_declaration_left: ($) =>
+       prec.left(
+         2,
+@@ -436,6 +480,16 @@ module.exports = grammar({
+           // arguments) may follow the keyword, so `let inline f x` stays a
+           // function and `let inline (a, b) = …` is not accepted.
+           seq("inline", optional($.access_modifier), alias($._inline_value_name, $.identifier_pattern), optional($.type_arguments)),
++          // `let [<A>] mutable private x = …`, `let [<Literal>] private X = …`.
++          // With no keyword after the attributes they belong to the pattern
++          // (an attribute_pattern), as before.
++          seq(
++            $.attributes,
++            choice(seq("mutable", optional($.access_modifier)), $.access_modifier),
++            $._pattern,
++            optional($.type_arguments),
++          ),
++          seq($._attributes_before_inline, alias($._inline_value_name, $.identifier_pattern), optional($.type_arguments)),
+         ),
+       ),
+ 
+@@ -510,7 +564,8 @@ module.exports = grammar({
+     paren_pattern: ($) => prec(1, seq("(", $._pattern, ")")),
+ 
+     as_pattern: ($) => prec.left(0, seq($._pattern, "as", $.identifier)),
+-    cons_pattern: ($) => prec.left(0, seq($._pattern, "::", $._pattern)),
++    // `::` binds tighter than `,` and `:`, and to the right: `a, b :: c :: d` is `a, (b :: (c :: d))`.
++    cons_pattern: ($) => prec.right(3, seq($._pattern, "::", $._pattern)),
+     disjunct_pattern: ($) => prec.left(0, seq($._pattern, "|", $._pattern)),
+     conjunct_pattern: ($) => prec.left(0, seq($._pattern, "&", $._pattern)),
+     typed_pattern: ($) =>
+@@ -596,9 +651,10 @@ module.exports = grammar({
+         seq("(", $.named_field, repeat(seq($._newline, $.named_field)), ")"),
+       ),
+ 
++    // A case applied to its arguments binds tighter than any operator between patterns: `Some a :: rest` is `(Some a) :: rest`.
+     identifier_pattern: ($) =>
+       prec.left(
+-        1,
++        4,
+         seq(
+           $.long_identifier_or_op,
+           optional($._pattern),
+@@ -624,7 +680,9 @@ module.exports = grammar({
+ 
+     _paren_expression_block: ($) => seq($._paren_indent, $._expression, $._dedent),
+ 
+-    _mutable_expression: ($) => choice($.long_identifier_or_op, $.index_expression, $.dot_expression),
++    _value_expression_block: ($) => seq($._value_indent, $._expression, $._dedent),
++
++    _mutable_expression: ($) => choice($.long_identifier_or_op, $.index_expression, $.dot_expression, $.dynamic_expression),
+ 
+     _expression: ($) =>
+       choice(
+@@ -663,8 +721,25 @@ module.exports = grammar({
+         $.tuple_expression,
+         $.application_expression,
+         $.dot_expression,
++        $.dynamic_expression,
+         alias($.preproc_if_in_expression, $.preproc_if),
+         $.srtp_call_expression,
++        $.inline_il_expression,
++      ),
++
++    // Inline IL: `(# "il instructions" type (T) operands : resultType #)`.
++    // The operands are written as an application writes its arguments, so one
++    // ends where the next expression starts and at the ':' of the result type:
++    // ending it outranks continuing it as an application or a type annotation.
++    inline_il_expression: ($) =>
++      seq(
++        token(/\([ \t]*#/),
++        field("instructions", choice($.string, $.verbatim_string, $.triple_quoted_string)),
++        optional(seq("type", "(", field("type_argument", $._type), ")")),
++        repeat(field("operand", prec(PREC.NEW_OBJ + 1, $._expression))),
++        optional(seq(":", field("result", choice($._type, $.unit)))),
++        "#",
++        ")",
+       ),
+ 
+     literal_expression: ($) =>
+@@ -680,9 +755,11 @@ module.exports = grammar({
+         ),
+       ),
+ 
++    // What follows the member is the argument up to the closing paren, a tuple
++    // included: `((^a or ^b) : (static member M: _ * _ -> _) x, y)`.
+     srtp_call_expression: ($) =>
+       prec.right(
+-        PREC.PAREN_EXPR,
++        PREC.SEQ_EXPR,
+         seq(
+           // A support constraint over several typars is written parenthesized:
+           // `((^a or ^b) : (static member op_Implicit: ^a -> ^b) x)`. The
+@@ -692,16 +769,34 @@ module.exports = grammar({
+           // is_srtp_typar_group_ahead).
+           choice(
+             alias($._srtp_type_argument, $.type_argument),
+-            seq("(", alias($._srtp_type_argument, $.type_argument), ")"),
++            seq("(", alias($._srtp_type_alternatives, $.type_argument), ")"),
+           ),
+           ":",
+           "(",
+-          $.trait_member_constraint,
++          choice(
++            $.trait_member_constraint,
++            alias($._trait_constructor_constraint, $.trait_member_constraint),
++          ),
+           ")",
+           $._expression,
+         ),
+       ),
+ 
++    // The group of a trait call opens with a type variable; the alternatives
++    // after it are types, a type variable being one: `((^a or Zero) : ...)`.
++    _srtp_type_alternatives: ($) =>
++      prec(
++        10,
++        seq(
++          "^",
++          $.identifier,
++          repeat(seq("or", choice(seq("^", $.identifier), $._named_type_alternative))),
++        ),
++      ),
++
++    // A constructor as the member a trait call asks for: `(^R : (new : seq<'t> -> ^R) x)`.
++    _trait_constructor_constraint: ($) => seq("new", ":", $._type),
++
+     // Like type_argument but restricted to ^-prefixed identifiers (not '-prefixed)
+     // to avoid ambiguity with char literals in expression context.
+     _srtp_type_argument: ($) =>
+@@ -730,6 +825,14 @@ module.exports = grammar({
+       ),
+ 
+     brace_expression: ($) =>
++      choice(
++        $._brace_record_expression,
++        // `{ 1 .. 10 }`: a sequence written without `seq`. After a builder
++        // (`seq { 1 .. 10 }`) the braces are a computation expression's.
++        prec(-1, seq("{", scoped($.range_expression, $._brace_indent, $._dedent), "}")),
++      ),
++
++    _brace_record_expression: ($) =>
+       prec(
+         PREC.CE_EXPR + 1,
+         seq(
+@@ -798,21 +901,37 @@ module.exports = grammar({
+       ),
+ 
+     prefixed_expression: ($) =>
+-      seq(
+-        choice(
+-          "return",
+-          "return!",
+-          "yield",
+-          "yield!",
+-          "lazy",
+-          "assert",
+-          "upcast",
+-          "downcast",
+-          "new",
+-          "fixed",
+-          $.prefix_op,
++      choice(
++        seq(
++          choice(
++            "return",
++            "return!",
++            "yield",
++            "yield!",
++            "lazy",
++            "assert",
++            "upcast",
++            "downcast",
++            "new",
++            "fixed",
++            $.prefix_op,
++          ),
++          prec.right(PREC.PREFIX_EXPR, $._expression),
++        ),
++        // The operand of `lazy` and of `assert` is a block of its own, as
++        // the body of a `do` is, when it starts on a later line or with a
++        // control-flow keyword (the scanner tells, see _operand_indent):
++        // its lines are a sequence, and the line that ends the block ends
++        // the operand.
++        //   lazy
++        //       let a = f ()
++        //       a + 1
++        seq(
++          choice("lazy", "assert"),
++          $._operand_indent,
++          $._expression,
++          $._dedent,
+         ),
+-        prec.right(PREC.PREFIX_EXPR, $._expression),
+       ),
+ 
+     // `new 'T()` / `new 'T(args)`: constructing a value of a generic type
+@@ -831,10 +950,28 @@ module.exports = grammar({
+         ),
+       ),
+ 
++    // The type after the operator is a whole type: FSC reads `e : typ`, so
++    // whatever can continue a type does — `x : int list`, `f : A -> B`,
++    // `x :?> int * string` — and never starts an argument or an operand of
++    // the expression. The type's own (lowest) precedence on the last step is
++    // what makes every such continuation win over ending the expression.
++    // An annotation (`:` only) may go on with the constraints of the type
++    // variables it names: `Seq.max xs : 'T when 'T : comparison`.
+     typecast_expression: ($) =>
+       prec.right(
+         PREC.SPECIAL_INFIX,
+-        seq($._expression, choice(":", ":>", ":?", ":?>"), $._type),
++        choice(
++          // The type must be the production's last step for its precedence
++          // to be the one the expression ends with, hence two alternatives
++          // and no optional() after it.
++          seq($._expression, choice(":", ":>", ":?", ":?>"), prec(-1, $._type)),
++          seq(
++            $._expression,
++            ":",
++            $._type,
++            field("constraints", $.type_argument_constraints),
++          ),
++        ),
+       ),
+ 
+     for_expression: ($) =>
+@@ -845,7 +982,9 @@ module.exports = grammar({
+           choice(
+             seq($._pattern, "in", $._expression_or_range),
+             seq(
+-              $.identifier,
++              // The variable of a `for … to` loop is a name or `_`
++              // (`for _ = 1 to n do`); FSC rejects any other pattern there.
++              choice($.identifier, alias("_", $.wildcard_pattern)),
+               "=",
+               $._expression,
+               choice("to", "downto"),
+@@ -900,7 +1039,17 @@ module.exports = grammar({
+           "try",
+           seq($._try_indent, $._expression, $._dedent),
+           optional($._newline),
+-          choice(seq("with", $.rules), seq("finally", $._expression_block)),
++          choice(
++            seq(
++              "with",
++              // The handlers are a block of their own, as the rules of a
++              // `match` are: a '|' at their column is theirs, whatever else
++              // stands at that column (the body of the rule the `try` is
++              // written in).
++              $._rules_block,
++            ),
++            seq("finally", $._expression_block),
++          ),
+         ),
+       ),
+ 
+@@ -911,8 +1060,12 @@ module.exports = grammar({
+         optional($._newline),
+         "with",
+         choice(
+-          seq($._newline, $.rules),
+-          scoped($.rules, $._indent, $._dedent),
++          // The rules are a block of their own wherever they stand (F#'s
++          // context for the clauses of a `match`): at the column of the
++          // block the `match` is in, where a line break comes first, as
++          // well as deeper than it.
++          seq($._newline, $._rules_block),
++          scoped($.rules, $._rules_indent, $._dedent),
+           $.rules,
+         ),
+       ),
+@@ -926,8 +1079,8 @@ module.exports = grammar({
+           // scope, follow a newline, or share the line (e.g. `|> function | A -> ...`,
+           // where the mid-line '| ' suppresses the zero-width INDENT).
+           choice(
+-            seq($._newline, $.rules),
+-            scoped($.rules, $._indent, $._dedent),
++            seq($._newline, $._rules_block),
++            scoped($.rules, $._rules_indent, $._dedent),
+             $.rules,
+           ),
+         ),
+@@ -939,7 +1092,7 @@ module.exports = grammar({
+         seq(
+           field("assignee", $._mutable_expression),
+           "<-",
+-          field("value", choice(prec(1, $._expression_block), $._expression)),
++          field("value", choice(prec(1, $._value_expression_block), $._expression)),
+         ),
+       ),
+ 
+@@ -948,7 +1101,8 @@ module.exports = grammar({
+         PREC.INDEX_EXPR,
+         seq(
+           $._expression,
+-          ".[",
++          // `xs.[i]`, and `xs[i]`: an opening bracket straight after what it indexes.
++          choice(".[", token.immediate("[")),
+           choice(field("index", $._expression), $.slice_ranges),
+           "]",
+         ),
+@@ -1022,9 +1176,9 @@ module.exports = grammar({
+         PREC.DOTDOT,
+         seq(
+           $._expression,
+-          "..",
++          token(prec(PREC.DOTDOT, "..")),
+           $._expression,
+-          optional(seq("..", $._expression)),
++          optional(seq(token(prec(PREC.DOTDOT, "..")), $._expression)),
+         ),
+       ),
+ 
+@@ -1036,10 +1190,15 @@ module.exports = grammar({
+           field("pattern", $._pattern),
+           optional(seq("when", field("guard", $._expression))),
+           arrow(),
+-          field("block", $._expression_block),
++          field("block", seq($._rule_indent, $._expression, $._dedent)),
+         ),
+       ),
+ 
++    // Rules in the block the scanner opens for them, and rules it opens
++    // none for: those that start with a '|' on the line of their `with`.
++    _rules_block: ($) =>
++      choice(seq($._rules_indent, $.rules, $._dedent), $.rules),
++
+     rules: ($) =>
+       seq(
+         optional("|"),
+@@ -1062,14 +1221,28 @@ module.exports = grammar({
+         seq(
+           $._expression,
+           choice(
+-            $.unit,
++            alias($._immediate_unit, $.unit),
+             seq(token.immediate(prec(10000, "(")), $._paren_expression_block, ")"),
+           ),
+         ),
+       ),
+ 
+     _low_prec_app: ($) =>
+-      prec.left(PREC.APP_EXPR, seq($._expression, $._expression)),
++      prec.left(
++        PREC.APP_EXPR,
++        seq(
++          $._expression,
++          choice($._expression, alias($._adjacent_prefixed, $.prefixed_expression)),
++        ),
++      ),
++
++    // `f -a b` is `f (-a) b`: the operator takes the argument it touches, with
++    // what is read off that (`-a.B`, `-g(x)`), and no more.
++    _adjacent_prefixed: ($) =>
++      prec(
++        PREC.SPECIAL_PREFIX,
++        seq(alias($._adjacent_prefix_op, $.prefix_op), $._expression),
++      ),
+ 
+     application_expression: ($) => choice($._high_prec_app, $._low_prec_app),
+ 
+@@ -1077,12 +1250,36 @@ module.exports = grammar({
+       prec.right(
+         PREC.DOT,
+         seq(
+-          field("base", $._expression),
++          field(
++            "base",
++            choice($._expression, alias($._member_typar, $.type_argument)),
++          ),
+           ".",
+           field("field", $.long_identifier_or_op),
+         ),
+       ),
+ 
++    // `doc?title`, `doc?(key)`: the operator (?) given what is before it and the name after
++    // it as a string, or the value in the parentheses. It binds as a dot does, so
++    // `doc?title.Trim()` calls Trim on what the operator gives.
++    dynamic_expression: ($) =>
++      prec.left(
++        PREC.DOT,
++        seq(
++          field("target", $._expression),
++          "?",
++          field("member", choice($.identifier, $.paren_expression)),
++        ),
++      ),
++
++    // `'T.TryParse(s)`, `'T.Zero`: a static member of a type variable (F# 7).
++    // FSC accepts a type variable in an expression only before a '.', and
++    // only spelled with a quote (`^T.Name` is error FS3534). This quote is a
++    // token of its own, without the lexical precedence of the one that opens
++    // a type variable in a type: there a char literal cannot follow, here
++    // `'a'` must keep lexing as one, which the longer match gives it.
++    _member_typar: ($) => seq("'", $.identifier),
++
+     infix_expression: ($) =>
+       choice(
+         prec.left(
+@@ -1314,33 +1511,54 @@ module.exports = grammar({
+     //     repeat(seq("|", $.comp_rule)),
+     //   )),
+ 
+-    slice_ranges: ($) => seq($.slice_range, repeat(seq(",", $.slice_range))),
++    // `m.[0, *]`, `m.[i, 1..]`: the items read before the first range are
++    // written as a tuple's are, so they are taken one by one, as a tuple takes
++    // them, and nothing is decided until a range shows. Each is an expression
++    // of its own, not a `slice_range`.
++    slice_ranges: ($) =>
++      choice(
++        seq(alias($._slice_cut, $.slice_range), repeat(seq(",", $.slice_range))),
++        prec.right(PREC.TUPLE_EXPR, seq($._expression, ",", $._slice_rest)),
++      ),
++
++    _slice_rest: ($) =>
++      choice(
++        seq(alias($._slice_cut, $.slice_range), repeat(seq(",", $.slice_range))),
++        prec.right(PREC.TUPLE_EXPR, seq($._expression, ",", $._slice_rest)),
++      ),
++
++    _slice_cut: ($) => choice($._slice_range_special, "*", $.from_end),
++
++    // `xs.[^1]`: an index counted from the end. No expression starts with
++    // '^', so it is written only where an index or a bound of a range is, and
++    // one alone makes the brackets a `slice_ranges` as a range does.
++    from_end: ($) => prec(PREC.DOTDOT_SLICE + 1, seq("^", $._expression)),
+ 
+     _slice_range_special: ($) =>
+       prec.left(
+         PREC.DOTDOT_SLICE,
+         choice(
+-          seq(field("from", $._expression), token(prec(PREC.DOTDOT, ".."))),
++          seq(field("from", choice($._expression, $.from_end)), token(prec(PREC.DOTDOT, ".."))),
+           seq(
+             token(prec(PREC.DOTDOT + 100000, "..")),
+-            field("to", $._expression),
++            field("to", choice($._expression, $.from_end)),
+           ),
+           seq(
+-            field("from", $._expression),
++            field("from", choice($._expression, $.from_end)),
+             token(prec(PREC.DOTDOT, "..")),
+-            field("to", $._expression),
++            field("to", choice($._expression, $.from_end)),
+           ),
+           seq(
+-            field("from", $._expression),
++            field("from", choice($._expression, $.from_end)),
+             token(prec(PREC.DOTDOT, "..")),
+             field("step", $._expression),
+             token(prec(PREC.DOTDOT, "..")),
+-            field("to", $._expression),
++            field("to", choice($._expression, $.from_end)),
+           ),
+         ),
+       ),
+ 
+-    slice_range: ($) => choice($._slice_range_special, $._expression, "*"),
++    slice_range: ($) => choice($._slice_range_special, $._expression, "*", $.from_end),
+ 
+     //
+     // Computation expression (END)
+@@ -1355,6 +1573,7 @@ module.exports = grammar({
+         choice(
+           $.simple_type,
+           $.generic_type,
++          $.nested_type,
+           $.paren_type,
+           $.function_type,
+           $.compound_type,
+@@ -1367,6 +1586,7 @@ module.exports = grammar({
+           $.flexible_type,
+           $.anon_record_type,
+           $.struct_type,
++          $.nullable_type,
+         ),
+       ),
+ 
+@@ -1380,6 +1600,7 @@ module.exports = grammar({
+         choice(
+           $.simple_type,
+           $.generic_type,
++          $.nested_type,
+           $.paren_type,
+           $.postfix_type,
+           $.list_type,
+@@ -1389,6 +1610,7 @@ module.exports = grammar({
+           $.flexible_type,
+           $.anon_record_type,
+           $.struct_type,
++          $.nullable_type,
+         ),
+       ),
+ 
+@@ -1402,6 +1624,7 @@ module.exports = grammar({
+         choice(
+           $.simple_type,
+           $.generic_type,
++          $.nested_type,
+           $.paren_type,
+           $.compound_type,
+           $.postfix_type,
+@@ -1412,6 +1635,7 @@ module.exports = grammar({
+           $.flexible_type,
+           $.anon_record_type,
+           $.struct_type,
++          $.nullable_type,
+         ),
+       ),
+ 
+@@ -1465,7 +1689,8 @@ module.exports = grammar({
+       prec.left(
+         5,
+         seq(
+-          choice(
++          // `</s>`: nothing stands before the first '/', and the unit only divides.
++          optional(choice(
+             $._measure_operand,
+             $.measure_product,
+             // `kg m` is indistinguishable from a postfix type until a
+@@ -1475,7 +1700,7 @@ module.exports = grammar({
+             // general operand it would also make a plain `type T = A.B`
+             // abbreviation ambiguous with a measure.
+             $.postfix_type,
+-          ),
++          )),
+           // `m / s s`: the same postfix-type reading of `s s` applies on the right.
+           repeat1(seq("/", choice($._measure_operand, $.measure_product, $.postfix_type))),
+         ),
+@@ -1494,10 +1719,31 @@ module.exports = grammar({
+       ),
+ 
+     simple_type: ($) => choice($.long_identifier, $._static_type_identifier),
++    // After an expression's `:` / `:>` the scanner cannot tell a type's '<'
++    // from a type application's and hands over the latter's token; in a type
++    // both open the arguments of the name they follow.
+     generic_type: ($) =>
+       prec.right(
+         5,
+-        seq($.long_identifier, "<", optional($.type_attributes), ">"),
++        seq(
++          $.long_identifier,
++          choice("<", alias($._tyapp_open, "<")),
++          optional($.type_attributes),
++          ">",
++        ),
++      ),
++    // `Dictionary<int, string>.Enumerator`, `Outer<int>.Inner<string>`: a type
++    // declared inside a generic one, written after the outer type's arguments
++    // (FSC's `atomType DOT path`). Unread, the '.' was an error and the name
++    // after it the name of a postfix type.
++    nested_type: ($) =>
++      prec.left(
++        6,
++        seq(
++          choice($.generic_type, $.nested_type),
++          token.immediate("."),
++          choice($.long_identifier, $.generic_type),
++        ),
+       ),
+     paren_type: ($) => seq("(", $._type, ")"),
+     function_type: ($) => prec.right(seq($._type, arrow(), $._type)),
+@@ -1505,6 +1751,14 @@ module.exports = grammar({
+       prec.right(seq($._type, repeat1(prec.right(seq("*", $._type))))),
+     struct_type: ($) => seq("struct", $.paren_type),
+     postfix_type: ($) => prec.left(4, seq($._type, $.long_identifier)),
++    // F# 9 nullable reference type: `string | null`. FSC's lexer marks a '|'
++    // whose next token is `null` (BAR_JUST_BEFORE_NULL) and its grammar reads
++    // `appType BAR_JUST_BEFORE_NULL NULL` at the level of a postfix type, so
++    // the suffix binds tighter than '*' and '->': `A -> B | null` is
++    // `A -> (B | null)`. The scanner's zero-width marker plays that token's
++    // part; without it the '|' keeps starting a rule, a case or an alternative.
++    nullable_type: ($) =>
++      prec.left(4, seq($._type, $._bar_before_null, "|", "null")),
+     // '[]', '[,]', '[,,]', ... — multidimensional array suffixes share the
+     // token so 'float[,]' lexes as one postfix rather than index syntax.
+     // Interior whitespace is permitted ('int[ ]', 'float[ , ]').
+@@ -1517,8 +1771,24 @@ module.exports = grammar({
+     flexible_type: ($) => prec.right(seq("#", $._type)),
+     anon_record_type: ($) =>
+       seq(optional("struct"), "{|", scoped($.record_fields, $._indent, $._dedent), "|}"),
++    // The arguments of a type application in an expression. FSC reads a
++    // constant where a type argument is written (a static argument, as a type
++    // provider or a type-level number takes): `Matrix.Col<2>`,
++    // `Provider<"conn", 5>`.
+     types: ($) =>
+-      seq($._type, repeat(prec.left(PREC.COMMA - 1, seq(",", $._type)))),
++      seq(
++        $._type_or_static_argument,
++        repeat(prec.left(PREC.COMMA - 1, seq(",", $._type_or_static_argument))),
++      ),
++
++    _type_or_static_argument: ($) =>
++      choice($._type, alias($._static_argument, $.static_parameter_value)),
++
++    // A lone `1` between the angle brackets lexes as the dimensionless
++    // measure's token (see `measure`), never as an int, so that token is a
++    // constant here too. `f<1>` alone stays the measure it has always been.
++    _static_argument: ($) => choice($.const, alias($._const_one, $.const)),
++    _const_one: ($) => prec(-1, alias("1", $.int)),
+ 
+     _static_type_identifier: ($) =>
+       prec(10, seq(choice("^", token(prec(100, "'"))), $.identifier)),
+@@ -1544,37 +1814,28 @@ module.exports = grammar({
+       ),
+ 
+ 
+-    _multiline_generic_type: ($) =>
+-      prec.right(
+-        5,
+-        seq($.long_identifier, "<", $._indent, optional($.type_attributes), ">", $._dedent),
+-      ),
+-
+-    _multiline_generic_type_head: ($) =>
+-      prec.right(5, seq($.long_identifier, "<", $._indent, optional($.type_attributes), ">")),
+-
++    // An abbreviation that opens with a generic type whose arguments span
++    // lines, then goes on as a function or tuple type. The arguments sit in
++    // their own scope, opened only when they do span lines and closed at the
++    // '>' (see _inline_multiline_generic_type). A generic type written on one
++    // line opens no scope and is an ordinary _type, whatever follows it:
++    // `A<'T> list`, `A<'T>[]`, `seq<'T> | null`.
+     _multiline_generic_function_type: ($) =>
+       prec.right(
+         6,
+         seq(
+-          alias($._multiline_generic_type_head, $.generic_type),
++          alias($._inline_multiline_generic_type, $.generic_type),
+           arrow(),
+           $._type,
+-          $._dedent,
+         ),
+       ),
+ 
+-    // A tuple/compound type abbreviation whose first operand is a generic type,
+-    // e.g. `type T = Foo<'a> * Bar`. The generic head opens an indent scope at
+-    // '<' (see _multiline_generic_type_head); the matching _dedent is deferred
+-    // until after the whole compound so the single-line form composes correctly.
+     _multiline_generic_compound_type: ($) =>
+       prec.right(
+         6,
+         seq(
+-          alias($._multiline_generic_type_head, $.generic_type),
++          alias($._inline_multiline_generic_type, $.generic_type),
+           repeat1(prec.right(seq("*", $._type))),
+-          $._dedent,
+         ),
+       ),
+ 
+@@ -1585,7 +1846,15 @@ module.exports = grammar({
+           $.type_argument,
+           seq("(", $._type, ")"),
+           $.long_identifier,
+-          seq($.long_identifier, "<", $.type_attributes, ">"),
++          // The scanner hands over a type application's '<' wherever a nested type
++          // could start; here it opens the arguments of the name all the same.
++          seq(
++            $.long_identifier,
++            choice("<", alias($._tyapp_open, "<")),
++            $.type_attributes,
++            ">",
++          ),
++          $.nested_type,
+         ),
+       ),
+ 
+@@ -1598,7 +1867,9 @@ module.exports = grammar({
+           seq(
+             // `when (^t or ^u or ^v) : (static member M : string)` — a
+             // support constraint over several typars parenthesizes them.
+-            choice($.type_argument, seq("(", $.type_argument, ")")),
++            // The group holds types, a type variable being one:
++            // `when (Zero or ^Monoid) : (static member Zero : ...)`.
++            choice($.type_argument, seq("(", alias($._type_alternatives, $.type_argument), ")")),
+             ":",
+             "(",
+             choice(
+@@ -1635,8 +1906,11 @@ module.exports = grammar({
+         ),
+       ),
+ 
++    // Right-associative: an `and` after a constraint goes on with the
++    // constraints, also where the clause ends an expression's annotation and
++    // an `and` could otherwise start the next declaration of the group.
+     type_argument_constraints: ($) =>
+-      seq("when", $.constraint, repeat(seq("and", $.constraint))),
++      prec.right(seq("when", $.constraint, repeat(seq("and", $.constraint)))),
+ 
+     type_argument: ($) =>
+       prec(
+@@ -1650,6 +1924,20 @@ module.exports = grammar({
+         ),
+       ),
+ 
++    _type_alternatives: ($) =>
++      prec(
++        10,
++        seq($._type_alternative, repeat(seq("or", $._type_alternative))),
++      ),
++
++    _type_alternative: ($) => choice($._static_type_identifier, $._named_type_alternative),
++
++    // A named type among the alternatives of a group, read as it is anywhere
++    // else: `Zero` is a simple_type, `Other<int>` a generic_type.
++    _named_type_alternative: ($) => choice(alias($._type_name, $.simple_type), $.generic_type),
++
++    _type_name: ($) => $.long_identifier,
++
+     type_argument_defn: ($) => seq(optional($.attributes), $.type_argument),
+ 
+     type_arguments: ($) =>
+@@ -1657,17 +1945,37 @@ module.exports = grammar({
+         "<",
+         $.type_argument_defn,
+         repeat(prec.left(PREC.COMMA, seq(",", $.type_argument_defn))),
++        // `let inline f<'T, .. > x`: the declared parameters are not all of
++        // them, the rest are inferred.
++        optional(seq(",", token(prec(PREC.DOTDOT, "..")))),
+         optional($.type_argument_constraints),
+         ">",
+       ),
+ 
+     trait_member_constraint: ($) =>
+-      seq(optional("static"), "member", $._identifier_or_op, ":", $._type),
++      seq(
++        optional("static"),
++        "member",
++        $._identifier_or_op,
++        ":",
++        $._type,
++        // A property's accessors, as a member signature names them:
++        // `(^a : (member Length : int with get) x)`.
++        optional(
++          choice(
++            seq("with", "get"),
++            seq("with", "set"),
++            seq("with", "get", ",", "set"),
++            seq("with", "set", ",", "get"),
++          ),
++        ),
++      ),
+ 
+     member_signature: ($) =>
+       prec.left(
+         seq(
+-          $.identifier,
++          // `abstract ( ++ ): string -> string`: an operator is a member's name as any other.
++          choice($.identifier, $.op_identifier),
+           optional($.type_arguments),
+           ":",
+           $.curried_spec,
+@@ -1709,6 +2017,8 @@ module.exports = grammar({
+       seq(
+         optional($.attributes),
+         "exception",
++        // `exception [<Obsolete>] private E of string`
++        optional($.attributes),
+         optional($.access_modifier),
+         field("exception_name", $.long_identifier),
+         optional(
+@@ -1734,7 +2044,9 @@ module.exports = grammar({
+               "and",
+               choice(
+                 seq(optional($.attributes), $._type_defn_body),
+-                seq($._indent, optional($.attributes), $._type_defn_body, $._dedent),
++                // A declaration that starts on the line after `and` is a block of its own. One on the line of
++                // `and` opens none: its header may go on below it, right of `and` (`and A` / `    (args) =`).
++                seq($._operand_indent, optional($.attributes), $._type_defn_body, $._dedent),
+               ),
+             ),
+           ),
+@@ -1784,8 +2096,17 @@ module.exports = grammar({
+     _type_extension_with: ($) =>
+       seq("with", scoped($._type_extension_inner, $._indent, $._dedent)),
+ 
++    // The `=` of a type definition, with the comment that may follow it on
++    // its line. The comment is a token of its own there, not an extra, for the
++    // sake of the class whose whole body it is (anon_type_defn), so every
++    // other body has to take it too:
++    //   type Tree<'T> = // the root
++    //       | Nil
++    _type_defn_eq: ($) =>
++      seq("=", optional(alias($.inline_line_comment, $.line_comment))),
++
+     delegate_type_defn: ($) =>
+-      seq($.type_name, "=", scoped($.delegate_signature, $._indent, $._dedent)),
++      seq($.type_name, $._type_defn_eq, scoped($.delegate_signature, $._indent, $._dedent)),
+ 
+     // `delegate of arg1:int * arg2:int -> int` — parameters may be named, which
+     // is the member-signature shape rather than a plain function type.
+@@ -1794,7 +2115,7 @@ module.exports = grammar({
+     type_abbrev_defn: ($) =>
+       seq(
+         $.type_name,
+-        "=",
++        $._type_defn_eq,
+         field(
+           "block",
+           seq(
+@@ -1804,7 +2125,7 @@ module.exports = grammar({
+               alias($._multiline_generic_compound_type, $.compound_type),
+               $._type,
+               $.measure,
+-              alias($._multiline_generic_type, $.generic_type),
++              alias($._inline_multiline_generic_type, $.generic_type),
+             ),
+             $._dedent,
+           ),
+@@ -1833,7 +2154,7 @@ module.exports = grammar({
+       prec.left(
+         seq(
+           $.type_name,
+-          "=",
++          $._type_defn_eq,
+           scoped($._record_type_defn_inner, $._indent, $._dedent),
+         ),
+       ),
+@@ -1857,7 +2178,7 @@ module.exports = grammar({
+     enum_type_defn: ($) =>
+       seq(
+         $.type_name,
+-        "=",
++        $._type_defn_eq,
+         choice(
+           scoped($.enum_type_cases, $._indent, $._dedent),
+           $.enum_type_cases,
+@@ -1880,7 +2201,7 @@ module.exports = grammar({
+       prec.left(
+         seq(
+           $.type_name,
+-          "=",
++          $._type_defn_eq,
+           choice(
+             scoped($._union_type_defn_inner, $._indent, $._dedent),
+             $._union_type_defn_inner,
+@@ -1921,7 +2242,7 @@ module.exports = grammar({
+         1,
+         seq(
+           $.type_name,
+-          "=",
++          $._type_defn_eq,
+           seq(
+             alias($._interface_begin, "interface"),
+             // An interface body may open with base interfaces:
+@@ -1941,19 +2262,28 @@ module.exports = grammar({
+         seq(
+           $.type_name,
+           optional($.primary_constr_args),
+-          "=",
+           choice(
+-            alias($.inline_line_comment, $.line_comment),
+-            scoped($._class_type_body, $._indent, $._dedent),
+-            seq(
+-              choice("begin", "class"),
+-              scoped(optional(seq(optional($._newline), optional($._class_type_body))), $._indent, $._dedent),
+-              "end",
+-            ),
++            // The comment is the whole body: the next line is no deeper than
++            // the type, which is what _type_decl_newline says.
++            seq("=", alias($.inline_line_comment, $.line_comment), $._type_decl_newline),
+             seq(
+-              alias($._struct_begin, "struct"),
+-              scoped(repeat($._type_defn_elements), $._indent, $._dedent),
+-              "end",
++              $._type_defn_eq,
++              choice(
++                scoped($._class_type_body, $._indent, $._dedent),
++                seq(
++                  choice("begin", "class"),
++                  scoped(optional(seq(optional($._newline), optional($._class_type_body))), $._indent, $._dedent),
++                  "end",
++                  // Members may follow the closed body, as after a record's braces.
++                  optional($.type_extension_elements),
++                ),
++                seq(
++                  alias($._struct_begin, "struct"),
++                  scoped(repeat($._type_defn_elements), $._indent, $._dedent),
++                  "end",
++                  optional($.type_extension_elements),
++                ),
++              ),
+             ),
+           ),
+         ),
+@@ -2182,7 +2512,12 @@ module.exports = grammar({
+       seq(
+         optional($.attributes),
+         "extern",
+-        field("return_type", $._type),
++        // `extern [<MarshalAs(UnmanagedType.Bool)>] bool F()`
++        optional($.attributes),
++        field("return_type", $._extern_type),
++        // The access modifier follows the return type:
++        // `extern void* private GetStdHandle(int n)`.
++        optional($.access_modifier),
+         field("name", $.identifier),
+         "(",
+         field(
+@@ -2194,12 +2529,27 @@ module.exports = grammar({
+         ")",
+       ),
+ 
++    // A type in an extern declaration is written the C way (FSC's `cType`):
++    // a dotted name followed by any number of `[]`, `*` and `&`. Nothing else
++    // is a type there — no type arguments, no postfix application, no tuple —
++    // so `int* p` is a pointer and a name, never the tuple type `int * p`.
++    _extern_type: ($) =>
++      choice(
++        $.simple_type,
++        alias($._extern_array_type, $.list_type),
++        alias($._extern_byref_type, $.byref_type),
++        $.pointer_type,
++      ),
++    _extern_array_type: ($) =>
++      seq($._extern_type, alias(token(/\[[ \t]*(,[ \t]*)*\]/), "[]")),
++    _extern_byref_type: ($) => seq($._extern_type, token.immediate("&")),
++    // `int*`, `void*`, `byte* *`
++    pointer_type: ($) => seq($._extern_type, "*"),
++
+     extern_param: ($) =>
+-      // prec: with the name optional, `_type identifier` could also be a postfix
+-      // type (`int option`) — prefer reading the identifier as the name.
+       prec(1, seq(
+         optional($.attributes),
+-        field("type", $._type),
++        field("type", $._extern_type),
+         // `bool & bFailIfExists` — a byref written with a space (the glued
+         // `bool&` is a byref_type).
+         optional("&"),
+@@ -2391,6 +2741,10 @@ module.exports = grammar({
+ 
+     unit: (_) => token(prec(100000, /\([ \t]*\)/)),
+ 
++    // `x()`, with nothing between: the application that binds tighter than
++    // any other, as `x(1)` is. `f x ()` passes `f` two arguments.
++    _immediate_unit: (_) => token.immediate(prec(100001, /\([ \t]*\)/)),
++
+     const: ($) =>
+       choice(
+         $.sbyte,
+@@ -2440,11 +2794,12 @@ module.exports = grammar({
+       prec(
+         1000,
+         seq(
+-          "(|",
++          // `( |Positive|_| )`: the parentheses may stand apart from the bars.
++          choice("(|", seq("(", "|")),
+           alias($.identifier, $.active_pattern_op_name),
+           repeat(seq("|", alias($.identifier, $.active_pattern_op_name))),
+           optional(seq("|", alias("_", $.wildcard_active_pattern_op))),
+-          "|)",
++          choice("|)", seq("|", ")")),
+         ),
+       ),
+ 
+@@ -2473,7 +2828,9 @@ module.exports = grammar({
+ 
+     prefix_op: ($) =>
+       prec.left(
+-        choice($._infix_or_prefix_op, "&&", "%%", repeat1("~"), /[!?][!%&*+./<=>@^|~?-]*/),
++        // A `?` alone is the prefix of an optional argument (`M(?size = given)`). An operator that goes on after
++        // a `?` is an infix one, of the precedence of what follows the `?`: `x ?>= 1`.
++        choice($._infix_or_prefix_op, "&&", "%%", /~+/, /![!%&*+./<=>@^|~?-]*|\?/),
+       ),
+ 
+     infix_op: ($) =>
+@@ -2493,7 +2850,6 @@ module.exports = grammar({
+           ":=",
+           "::",
+           "$",
+-          "?",
+           "?<-",
+           "?->",
+         ),
+@@ -2522,12 +2878,19 @@ module.exports = grammar({
+     ieee32: ($) =>
+       choice(
+         seq($.float, token.immediate(/[fF]/)),
++        // `1f`: a float32 needs no decimal point.
++        seq($.int, token.immediate(/[fF]/)),
+         seq($.xint, token.immediate("lf")),
++        seq($._mantissa, $._exponent_single),
+       ),
+     ieee64: ($) => seq($.xint, token.immediate("LF")),
+ 
+     bignum: ($) => seq($.int, token.immediate(/[QRZING]/)),
+-    decimal: ($) => seq(choice($.float, $.int), token.immediate(/[Mm]/)),
++    decimal: ($) =>
++      choice(
++        seq(choice($.float, $.int), token.immediate(/[Mm]/)),
++        seq($._mantissa, $._exponent_decimal),
++      ),
+ 
+     float: ($) =>
+       prec.right(
+@@ -2535,25 +2898,38 @@ module.exports = grammar({
+           choice(
+             seq(
+               $.int,
+-              token.immediate("."),
++              // F# reads `3.` as a number before it looks for an operator: in
++              // `[|1. .. 3.|]` the `.|` is no dotted operator.
++              token.immediate(prec(1, ".")),
+               optional(token.immediate(/([0-9]_?)+/)),
++              optional($._exponent),
+             ),
+-            seq(
+-              $.int,
+-              optional(
+-                seq(
+-                  token.immediate("."),
+-                  token.immediate(/([0-9]_?)+/),
+-                ),
+-              ),
+-              token.immediate(/[eE][+-]?/),
+-              token.immediate(/([0-9]_?)+/),
+-            ),
++            seq($.int, $._exponent),
+           ),
+           "float",
+         ),
+       ),
+ 
++    // `1e3`: the exponent is one token with its digits. In two, the `e`
++    // alone lost to the longer name `e3`, and the number was applied to it.
++    // A suffix after the digits is part of the token for the same reason:
++    // `e3f` is a name too.
++    _exponent: (_) => token.immediate(/[eE][+-]?([0-9]_?)+/),
++    _exponent_single: (_) => token.immediate(/[eE][+-]?([0-9]_?)+[fF]/),
++    _exponent_decimal: (_) => token.immediate(/[eE][+-]?([0-9]_?)+[Mm]/),
++
++    // What a number with an exponent is written with before the exponent.
++    _mantissa: ($) =>
++      seq(
++        $.int,
++        optional(
++          seq(
++            token.immediate(prec(1, ".")),
++            optional(token.immediate(/([0-9]_?)+/)),
++          ),
++        ),
++      ),
++
+     //
+     // Constants (END)
+     //
+@@ -2586,12 +2962,15 @@ module.exports = grammar({
+       prec(
+         100000,
+         choice(
++          // Both take one or more warnings, each written as a number, a
++          // string or an identifier: `#nowarn 44 "45" FS0046`.
+           seq(
+-            "#nowarn",
+-            repeat1(choice(alias($._string_literal, $.string), $.int)),
++            choice("#nowarn", "#warnon"),
++            repeat1(
++              choice(alias($._string_literal, $.string), $.int, $.identifier),
++            ),
+             $._newline_not_aligned,
+           ),
+-          seq("#warnon", $.int, $._newline_not_aligned),
+           // `#light` also takes an explicit argument: `#light "off"` selects
+           // the legacy verbose syntax, `#light "on"` the default. The string
+           // is optional so bare `#light` keeps working.
+@@ -2603,10 +2982,37 @@ module.exports = grammar({
+         ),
+       ),
+ 
++    // `#ident arg…` is a declaration whatever the identifier: the compiler
++    // parses a directive it does not know (`#pragma warning restore 44`) and
++    // only then warns about it. An argument is a string, a number or a name
++    // (`#load "a.fsx" "b.fsx"`, `#time on`, `#help List.map`).
+     fsi_directive_decl: ($) =>
+       seq(
+-        choice("#r", "#load", "#time", "#I", "#help", "#quit"),
+-        optional(choice(alias($._string_literal, $.string), $.verbatim_string)),
++        choice(
++          "#r",
++          "#load",
++          "#time",
++          "#I",
++          "#help",
++          "#quit",
++          // Any other name. A directive that is a string in this grammar
++          // wins over this pattern where both are valid; the names left out
++          // are the ones that must never be read as a declaration: the
++          // conditional directives, which the scanner places, and `#line`,
++          // whose own token is a pattern too.
++          alias(
++            hashNameExcept(["if", "else", "endif", "line"]),
++            "#directive",
++          ),
++        ),
++        repeat(
++          choice(
++            alias($._string_literal, $.string),
++            $.verbatim_string,
++            $.int,
++            $.long_identifier,
++          ),
++        ),
+         // _newline_not_aligned instead of a literal /\n/ so the directive can
+         // close right before '#endif' (the scanner eats the raw newline while
+         // peeking at '#') and at EOF. Also gives extras a definite ending.
+@@ -2704,6 +3110,51 @@ module.exports = grammar({
+   },
+ });
+ 
++/**
++ * A token for `#` and the name of a directive. Written together, the name is
++ * any identifier but the given ones, which F#'s lexer reads as tokens of
++ * their own (`#if`, `#line`). With blanks between them F# reads the '#' and
++ * then an identifier, whichever it is: `# time "on"` is the directive
++ * `#time "on"`, and `# line 5` is a directive named `line`.
++ *
++ * A regular expression has no "but not this word", so the pattern is spelled
++ * out: at each letter of an excluded word, either the identifier ends here,
++ * or goes on with another character, or follows the word one letter further.
++ *
++ * @param {string[]} excluded
++ *
++ * @return {Rule}
++ */
++function hashNameExcept(excluded) {
++  const head = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
++  const tail = head + "0123456789";
++  /**
++   * @param {string[]} rests what is left of each excluded word still matched
++   * @param {string} allowed the characters an identifier may have here
++   * @return {string}
++   */
++  const after = (rests, allowed) => {
++    const next = [...new Set(rests.filter((r) => r !== "").map((r) => r[0]))];
++    const other = [...allowed].filter((c) => !next.includes(c)).join("");
++    const paths = [
++      `[${other}][${tail}]*`,
++      ...next.map(
++        (c) =>
++          c +
++          after(
++            rests.filter((r) => r[0] === c).map((r) => r.slice(1)),
++            tail,
++          ),
++      ),
++    ];
++    const mayEndHere = allowed === tail && !rests.includes("");
++    return `(${paths.join("|")})${mayEndHere ? "?" : ""}`;
++  };
++  return token(
++    new RegExp(`#(${after(excluded, head)}|[ \\t]+[${head}][${tail}]*)`),
++  );
++}
++
+ /**
+  *
+  * @param {Rule} rule

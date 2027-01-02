@@ -25,6 +25,7 @@ import { StoreWriter, StoreBundle, finalizeStoreBundle } from './store-writer';
 import { materializeKernelResult } from './kernel';
 import { detectGeneratedFile } from './generated-detection';
 import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure, createShopifyJsonClassifier, type ShopifyJsonClassification } from './grammars';
+import { holdsFsharp, isNotFsharp } from './fsharp-detection';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
@@ -35,6 +36,7 @@ import { declaredDependencies } from '../resolution/frameworks/package-deps';
 import type { ResolutionContext } from '../resolution/types';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
+import { keepFsharpFacts } from '../resolution/fsharp-sync';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
@@ -214,16 +216,18 @@ export function hashContent(content: string): string {
 /**
  * What change detection hashes for a file: its text when it is under the size
  * limit, the size stamp when it is over — an oversize file is never decoded.
- * Returns `null` for directories and MPEG transport streams named `.ts`
- * (#1910). The stream check uses the bytes already read and runs only for new,
- * changed or retried files, avoiding a read per `.ts` file at discovery.
+ * Returns `null` for directories, and where the bytes show the file is not the
+ * language its extension names (a `.ts` MPEG transport stream, #1910, or a
+ * `.fs` GLSL shader or Forth file). The check uses the bytes already read and
+ * runs only for new, changed or retried files, avoiding a read per file at
+ * discovery.
  */
-function readSourceOrStamp(fullPath: string, initialStats = fs.statSync(fullPath)): string | null {
+function readSourceOrStamp(fullPath: string, overrides: Record<string, Language>, initialStats = fs.statSync(fullPath)): string | null {
   // Git can still name a source file that has been replaced by a directory.
   if (initialStats.isDirectory()) return null;
   const { stats, bytes } = readBoundedSourceSync(fullPath, initialStats);
   if (bytes === null) return oversizeStamp(stats.size);
-  return isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8');
+  return isForeignBytes(fullPath, bytes, overrides) ? null : bytes.toString('utf8');
 }
 
 /**
@@ -252,6 +256,11 @@ function isMpegTsBytes(filePath: string, bytes: Buffer): boolean {
   if (!hasMpegTsExtension(filePath) || !isMpegTransportStream(bytes.subarray(0, MPEG_TS_SNIFF_BYTES))) return false;
   logDebug('Skipping MPEG transport stream named .ts — not TypeScript', { filePath });
   return true;
+}
+
+/** Whether these bytes, read from `filePath`, are not the language its extension names, so it is no source file. */
+function isForeignBytes(filePath: string, bytes: Buffer, overrides: Record<string, Language>): boolean {
+  return isMpegTsBytes(filePath, bytes) || isNotFsharp(filePath, bytes, overrides);
 }
 
 /**
@@ -1169,6 +1178,8 @@ export function preloadLanguagesForFiles(
   shopifyLiquidJson?: (filePath: string) => boolean | undefined,
 ): Language[] {
   const languages = [...new Set(files.map((f) => detectLanguage(f, undefined, overrides, rootDir, shopifyLiquidJson?.(f))))];
+  // A `.fs` file may be a shader, which is skipped when read and needs no grammar.
+  if (languages.includes('fsharp') && !holdsFsharp(files, rootDir ?? '', overrides)) languages.splice(languages.indexOf('fsharp'), 1);
   // A Flow-typed `.js` is read with the TSX grammar (see detectLanguage).
   if ((languages.includes('javascript') || languages.includes('jsx')) && !languages.includes('tsx')) languages.push('tsx');
   if (languages.includes('c')) {
@@ -3201,6 +3212,7 @@ export class ExtractionOrchestrator {
             ...(result.unresolvedReferences.length > 0 ? { extraRefs: result.unresolvedReferences } : {}),
           });
         } else {
+          keepFsharpFacts(this.rootDir, filePath, result, []);
           storeWriter.send(this.buildFreshStoreBundle(filePath, content, language, stats, result));
         }
         await storeWriter.waitBelow(STORE_WRITER_WINDOW);
@@ -3342,9 +3354,9 @@ export class ExtractionOrchestrator {
               return { filePath: fp, content: oversizeStamp(stats.size), stats, error: null as Error | null };
             }
             // Read bytes, not text: a `.ts` that is really an MPEG transport
-            // stream (#1910) is recognised from its head here, at no extra I/O,
-            // and never decoded or parsed.
-            if (isMpegTsBytes(fp, bytes)) {
+            // stream (#1910) or a `.fs` that is a GLSL shader is recognised from
+            // its head here, at no extra I/O, and never decoded or parsed.
+            if (isForeignBytes(fp, bytes, overrides)) {
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: null as Error | null, skipped: true };
             }
             const content = bytes.toString('utf-8');
@@ -3713,8 +3725,8 @@ export class ExtractionOrchestrator {
       if (forceStore && read.bytes === null) {
         fs.closeSync(fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)));
       }
-      // An MPEG transport stream named `.ts` is not TypeScript (#1910).
-      if (read.bytes !== null && isMpegTsBytes(relativePath, read.bytes)) {
+      // An MPEG transport stream named `.ts` is not TypeScript (#1910), nor a GLSL shader named `.fs` F#.
+      if (read.bytes !== null && isForeignBytes(relativePath, read.bytes, loadExtensionOverrides(this.rootDir))) {
         return { nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: 0 };
       }
       content = read.bytes === null ? oversizeStamp(stats.size) : read.bytes.toString('utf8');
@@ -3857,6 +3869,8 @@ export class ExtractionOrchestrator {
     // content hash, which no hash-based sync revisits. Keep whatever the index
     // has; the stale (or missing) row makes the next sync retry the file.
     if (hasGrammarLoadFailure(result.errors)) return;
+
+    if (result.fsharpFacts) keepFsharpFacts(this.rootDir, filePath, result, this.queries.getNodesByFile(filePath));
 
     // A kernel result can arrive as an undecoded buffer transport (empty
     // node/edge arrays, tables riding in kernelBuffers). Decode it before
@@ -4824,6 +4838,7 @@ export class ExtractionOrchestrator {
     }
 
     // Adds / modifications.
+    const extensionOverrides = loadExtensionOverrides(this.rootDir);
     for (const filePath of currentFiles) {
       // Same cooperative yield as the removals loop — this is the other O(files)
       // synchronous-stat loop that wedges the main thread on a large repo (#905).
@@ -4905,7 +4920,7 @@ export class ExtractionOrchestrator {
       // (An oversize file hashes as its size stamp, unread — #1910.)
       let content: string | null;
       try {
-        content = readSourceOrStamp(fullPath, initialStat);
+        content = readSourceOrStamp(fullPath, extensionOverrides, initialStat);
       } catch (error) {
         // Git can still list an unstaged deletion. If no indexed row remains,
         // a missing path has no work to retry.
@@ -4923,8 +4938,9 @@ export class ExtractionOrchestrator {
         continue;
       }
       if (retrySynthesisInput) synthesisRetry?.onReadable();
-      // A directory or an MPEG transport stream named `.ts` (#1910) can
-      // replace an indexed source file. Apply the normal graph removal.
+      // A directory, an MPEG transport stream named `.ts` (#1910) or a GLSL
+      // shader named `.fs` can replace an indexed source file. Apply the
+      // normal graph removal.
       if (content === null) {
         shopifyOwners.delete(filePath);
         if (tracked) {
@@ -5246,7 +5262,7 @@ export class ExtractionOrchestrator {
           continue;
         }
         let content: string | null;
-        try { content = readSourceOrStamp(fullPath, status); }
+        try { content = readSourceOrStamp(fullPath, overrides, status); }
         catch (error) {
           logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
           continue;
@@ -5318,7 +5334,7 @@ export class ExtractionOrchestrator {
       const tracked = trackedMap.get(filePath);
       let content: string | null;
       try {
-        content = readSourceOrStamp(fullPath);
+        content = readSourceOrStamp(fullPath, overrides ??= loadExtensionOverrides(this.rootDir));
       } catch (error) {
         // Git keeps listing a tracked file until its deletion is staged.
         if (tracked && isMissingPathError(error)) {
@@ -5329,7 +5345,7 @@ export class ExtractionOrchestrator {
         continue;
       }
 
-      // Directories and MPEG transport streams named `.ts` (#1910) are ineligible.
+      // Directories, MPEG transport streams named `.ts` (#1910) and shaders named `.fs` are ineligible.
       if (content === null) {
         if (tracked) removed.push(filePath);
         continue;

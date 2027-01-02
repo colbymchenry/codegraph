@@ -4,6 +4,7 @@
  * Types for the reference resolution system.
  */
 
+import type { FsharpRules } from './fsharp-rules';
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
 
 /**
@@ -93,6 +94,8 @@ export interface ResolutionResult {
  * Context for resolution - provides access to the graph
  */
 export interface ResolutionContext {
+  /** The rules of F# beyond its core that its names are resolved with; none where it is left out. */
+  fsharpRules?: readonly FsharpRules[];
   /** Get all nodes in a file */
   getNodesInFile(filePath: string): Node[];
   /** Whether any node in the file is exported (`getNodesInFile(f).some(n => n.isExported)`), as one indexed probe. */
@@ -163,6 +166,8 @@ export interface ResolutionContext {
   getProjectRoot(): string;
   /** Get all files */
   getAllFiles(): string[];
+  /** The paths of the files indexed as `language`, by the files table's language index. */
+  getFilePathsByLanguage?(language: Language): string[];
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */
   getNodesByLowerName(lowerName: string): Node[];
   /**

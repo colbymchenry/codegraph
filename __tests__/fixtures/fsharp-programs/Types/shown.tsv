@@ -1,0 +1,42 @@
+Lib/Units.fs	13	Area	float
+Lib/Units.fs	16	Write	(n: int)
+Lib/Units.fs	17	Write	(s: string)
+Lib/Units.fs	18	Write	(shape: IShape)
+Lib/Units.fs	19	Write	(items: IShape list)
+Lib/Units.fs	20	Write	(f: float)
+Lib/Units.fs	22	Held	(value: float<'u>)
+Lib/Units.fs	24	(+)	(a: Held<'u>, b: Held<'u>)
+Lib/Units.fs	26	Box	(value: 'T)
+Lib/Units.fs	28	Map	(f: 'T -> 'U)
+Lib/Units.fs	29	Of	(value: 'T)
+Lib/Units.fs	31	Square	(side: float)
+Lib/Units.fs	36	Key	'K
+Lib/Units.fs	36	Value	'V
+Lib/Units.fs	41	Id	int
+Lib/Units.fs	42	Items	Lines
+Lib/Units.fs	42	Run	int -> string -> unit
+Lib/Use.fs	7	length	= 3.0<m>
+Lib/Use.fs	8	time	= 2.0<s>
+Lib/Use.fs	9	measured	()
+Lib/Use.fs	18	area	(shape: #IShape)
+Lib/Use.fs	19	first	(items: 'T list)
+Lib/Use.fs	20	compare'	(a: 'a when 'a: comparison) (b: 'a)
+Lib/Use.fs	21	empty	= null
+Lib/Use.fs	22	shapes	()
+Lib/Use.fs	30	box'	= Box.Of 1
+Lib/Use.fs	31	mapped	= box'.Map(fun n -> string n).Value
+Lib/Use.fs	32	boxes	()
+Lib/Use.fs	38	pair	= { Key = 1; Value = "a" }
+Lib/Use.fs	39	lines	= [ "a" ]
+Lib/Use.fs	40	handler	= Log.Write
+Lib/Use.fs	41	change	= Change(fun n text -> Log.Write n; Log.Write text)
+Lib/Use.fs	42	fired	= change.Invoke(1, "a")
+Lib/Use.fs	43	table	= Dictionary<string, Box<int>>()
+Lib/Use.fs	44	found	()
+Lib/Use.fs	49	taken	(Id n)
+Lib/Use.fs	50	callback	= { Run = (fun n s -> Log.Write n; Log.Write s); Items = lines }
+Lib/Use.fs	51	called	= callback.Run 1 "a"
+Lib/Use.fs	52	nested	(items: (int * string) list) (more: int[]) (maybe: string option) (rows: int[,])
+Lib/Use.fs	59	swap	(a: byref<int>)
+Lib/Use.fs	60	swapped	()
+Lib/Use.fs	64	typeName	= typeof<Square>.Name
