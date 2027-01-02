@@ -297,8 +297,11 @@ ghost limit: { ℕ } = { 3 };
       withoutContracts(text);
       return performance.now() - start;
     };
-    time(2000);
-    expect(time(20000)).toBeLessThan(Math.max(200, time(2000) * 40));
+    // Ten times the text: ten times the time, where the square would be a hundred. Work
+    // beside the test only ever adds to a run, so the least of some says what it takes.
+    const least = (n: number): number => Math.min(...[1, 2, 3, 4, 5].map(() => time(n)));
+    least(2000);
+    expect(least(20000)).toBeLessThan(Math.max(200, least(2000) * 40));
     expect(withoutContracts('fn f() requires { '.repeat(5000)).length).toBeGreaterThan(0);
   });
 });
