@@ -118,6 +118,13 @@ function targetsAt(a: Analysis, ref: UnresolvedRef): CallTarget[] {
   return body ? callsIn(a, file, body).get(offset)?.filter((c) => c.name === name) ?? [] : [];
 }
 
+/** The other files that the types of what the calls are made on were read from. */
+function readFrom(targets: readonly CallTarget[], ref: UnresolvedRef): string[] | undefined {
+  const from = new Set<string>();
+  for (const t of targets) for (const f of t.from) if (f !== ref.filePath) from.add(f);
+  return from.size > 0 ? [...from].sort() : undefined;
+}
+
 /**
  * Where a Go call goes: the function's node; null for a call that leaves the
  * project or goes through a value; undefined where the types don't say.
@@ -126,6 +133,9 @@ export function resolveGoCall(ref: UnresolvedRef, context: ResolutionContext): R
   if (ref.language !== 'go' || ref.referenceKind !== 'calls') return undefined;
   const a = analysisOf(context);
   const targets = targetsAt(a, ref);
+  // A sync reads the call again when one of these changes, whatever comes of it now.
+  const from = readFrom(targets, ref);
+  ref.typeFrom = from;
   if (targets.length === 0 || targets.some((t) => untold(a, t, context))) return undefined;
   // `b.Step().Step()`: one place and one name, and each link may have a type of its own.
   const found: Array<{ node: Node; how: CallTarget['how'] }> = [];
@@ -137,12 +147,14 @@ export function resolveGoCall(ref: UnresolvedRef, context: ResolutionContext): R
   const first = found[0];
   // One that isn't in the graph is known all the same.
   if (!first) return null;
+  const read = from && { metadata: { typeFrom: from } };
   return {
     original: ref,
     targetNodeId: first.node.id,
     confidence: 0.9,
     resolvedBy: first.how === 'method' ? 'instance-method' : first.how === 'package' ? 'import' : 'exact-match',
-    ...(found.length > 1 ? { alsoTargets: found.slice(1).map((f) => ({ targetNodeId: f.node.id })) } : {}),
+    ...read,
+    ...(found.length > 1 ? { alsoTargets: found.slice(1).map((f) => ({ targetNodeId: f.node.id, ...read })) } : {}),
   };
 }
 
@@ -180,5 +192,6 @@ export function doubtGoGuess(guess: ResolvedRef | null, context: ResolutionConte
   // The tests of two packages are never built together.
   if (node && isTest(node.filePath) && isTest(guess.original.filePath) && dirOf(node.filePath) !== dirOf(guess.original.filePath)) return null;
   if (node && asked.every((t) => t.fn && 'of' in t.fn && t.fn.of && !implementsAll(a, t.fn.of, node))) return null;
-  return { ...guess, confidence: Math.min(guess.confidence, GUESSED) };
+  const from = readFrom(targets, guess.original);
+  return { ...guess, confidence: Math.min(guess.confidence, GUESSED), ...(from && { metadata: { ...guess.metadata, typeFrom: from } }) };
 }

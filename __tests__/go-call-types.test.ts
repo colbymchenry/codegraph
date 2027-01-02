@@ -10,6 +10,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { CodeGraph } from '../src';
+import { goDeclarations } from '../src/resolution/go/syntax';
 
 let root = '';
 let cg: CodeGraph | undefined;
@@ -391,5 +392,87 @@ describe('a Go import', () => {
       'use/use.go': 'package use\nimport (\n\t"example.com/app/store"\n\t"example.org/other/kit"\n)\nfunc run() { store.Open(); kit.Start() }\n',
     });
     expect(calls(graph, 'run', true)).toEqual(['store/store.go:Open', 'vendor/example.org/other/kit/kit.go:Start']);
+  });
+});
+
+describe('a sync', () => {
+  const FILES = {
+    'store/open.go': 'package store\nfunc Open() *Disk { return nil }\n',
+    'store/store.go': 'package store\ntype Disk struct{}\nfunc (d *Disk) Save() {}\ntype Memory struct{}\nfunc (m *Memory) Save() {}\n',
+    'use/use.go': 'package use\nimport "example.com/app/store"\nfunc run() { s := store.Open(); s.Save() }\n',
+  };
+
+  it('reads a call again when what its receiver was typed by changes', async () => {
+    const graph = await index(FILES);
+    expect(calls(graph, 'run')).toEqual(['Disk::Save', 'Open']);
+    write({ 'store/open.go': 'package store\nfunc Open() *Memory { return nil }\n' });
+    await graph.sync();
+    expect(calls(graph, 'run')).toEqual(['Memory::Save', 'Open']);
+  });
+
+  it('does so in an index that was made before it kept what files declare', async () => {
+    const graph = await index(FILES);
+    (graph as unknown as { queries: { setMetadata(key: string, value: string): void } }).queries.setMetadata('go_declarations', '{}');
+    write({ 'store/open.go': 'package store\nfunc Open() *Memory { return nil }\n' });
+    await graph.sync();
+    expect(calls(graph, 'run')).toEqual(['Memory::Save', 'Open']);
+  });
+
+  it('links a call that left the project when it no longer does', async () => {
+    const graph = await index({ ...FILES, 'store/open.go': 'package store\nimport "example.org/other/disk"\nfunc Open() *disk.Disk { return nil }\n' });
+    expect(calls(graph, 'run')).toEqual(['Open']);
+    write({ 'store/open.go': FILES['store/open.go'] });
+    await graph.sync();
+    expect(calls(graph, 'run')).toEqual(['Disk::Save', 'Open']);
+    // What it was typed by can itself have changed since.
+    const outside = (fn: string) => `package store\nimport "example.org/other/disk"\nfunc ${fn}() *disk.Disk { return nil }\n`;
+    write({ 'store/open.go': outside('Open') });
+    await graph.sync();
+    write({ 'store/open.go': 'package store\nvar Open = later\n', 'store/later.go': outside('later') });
+    await graph.sync();
+    expect(calls(graph, 'run')).not.toContain('Disk::Save');
+    write({ 'store/later.go': 'package store\nfunc later() *Disk { return nil }\n' });
+    await graph.sync();
+    expect(calls(graph, 'run')).toContain('Disk::Save');
+  });
+
+  it('tells a guess for what it is as its type comes to be known, and back', async () => {
+    const opaque = 'package store\nimport "example.org/other/lru"\nvar cache lru.Cache[string, *Disk]\nfunc Open() *Disk { return nil }\nvar Last, _ = cache.Get("b")\n';
+    const graph = await index({
+      'store/open.go': opaque,
+      'store/store.go': 'package store\ntype Disk struct{}\nfunc (d *Disk) Save() {}\n',
+      'use/use.go': 'package use\nimport "example.com/app/store"\nfunc run() { s := store.Last; s.Save() }\n',
+    });
+    expect(calls(graph, 'run')).toEqual(['Disk::Save?']);
+    write({ 'store/open.go': opaque.replace('var Last, _ = cache.Get("b")', 'var Last = Open()') });
+    await graph.sync();
+    expect(calls(graph, 'run')).toEqual(['Disk::Save']);
+    write({ 'store/open.go': opaque });
+    await graph.sync();
+    expect(calls(graph, 'run')).toEqual(['Disk::Save?']);
+  });
+
+  it('reads a call again when a nearer method, or a field of another type, takes its place', async () => {
+    const files = {
+      'store/disk.go': 'package store\ntype Disk struct{}\nfunc (d *Disk) Save() {}\ntype Memory struct{}\nfunc (m *Memory) Save() {}\n',
+      'store/cached.go': 'package store\ntype Cached struct{ *Disk }\n',
+      'store/app.go': 'package store\ntype App struct{ Main *Disk }\n',
+      'use/use.go': 'package use\nimport "example.com/app/store"\nfunc embedded(c *store.Cached) { c.Save() }\nfunc field(a *store.App) { a.Main.Save() }\n',
+    };
+    const graph = await index(files);
+    expect([calls(graph, 'embedded'), calls(graph, 'field')]).toEqual([['Disk::Save'], ['Disk::Save']]);
+    write({ 'store/cached.go': `${files['store/cached.go']}func (c *Cached) Save() {}\n`, 'store/app.go': 'package store\ntype App struct{ Main *Memory }\n' });
+    await graph.sync();
+    expect([calls(graph, 'embedded'), calls(graph, 'field')]).toEqual([['Cached::Save'], ['Memory::Save']]);
+  });
+
+  it('takes an edit inside a function for no change of what its file declares', () => {
+    const src = '//go:build linux\n\npackage store\n\n// Open opens.\nfunc Open() *Disk { return nil }\n\ntype Disk struct{}\n';
+    const parts = (text: string) => goDeclarations(text).sort();
+    expect(parts(src.replace('return nil', 'd := Disk{}\n\treturn &d').replace('opens', 'opens one'))).toEqual(parts(src));
+    expect(parts(`${src}\nfunc Close() {}\n`)).toEqual(expect.arrayContaining(parts(src)));
+    for (const [from, to] of [['*Disk {', 'Disk {'], ['struct{}', 'struct{ n int }'], ['linux', 'darwin'], ['package store', 'package disk']] as const) {
+      expect(parts(src.replace(from, to))).not.toEqual(expect.arrayContaining(parts(src)));
+    }
   });
 });

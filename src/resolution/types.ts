@@ -32,6 +32,12 @@ export interface UnresolvedRef {
   /** The tail a ref that failed to resolve is parked under, when it is not
    * the one its name gives (see `importBindingTail`). */
   nameTail?: string;
+  /**
+   * The other files that the type of what a method is called on was read from,
+   * where no link came of it: one of them may change that. Kept with the
+   * parked row, as an edge keeps its own (`metadata.typeFrom`).
+   */
+  typeFrom?: string[];
 }
 
 /**

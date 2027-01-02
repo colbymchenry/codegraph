@@ -880,6 +880,25 @@ function linesOf(src: string): Int32Array {
   return Int32Array.from(starts);
 }
 
+/**
+ * What a file declares, part by part, without the bodies of its functions and
+ * its comments: what the types of other files' values can be read from.
+ */
+export function goDeclarations(src: string): string[] {
+  const parts: string[] = [];
+  let rest = '';
+  let past = 0;
+  for (const fn of parseGoFile(src).funcs) {
+    const end = fn.body?.[0] ?? (src.indexOf('\n', fn.at) + 1 || src.length);
+    parts.push(src.slice(fn.at, end).trim());
+    rest += src.slice(past, fn.at);
+    past = fn.body?.[1] ?? end;
+  }
+  rest += src.slice(past);
+  parts.push(rest.split('\n').map((l) => l.trim()).filter((l) => l !== '' && !/^\/\/(?!go:build)/.test(l)).join('\n'));
+  return parts;
+}
+
 export const parseGoFile = (src: string): FileSyntax => new Reader(src, 0, src.length).file();
 /** What the function whose `func` is at `at` is declared with. */
 export const parseGoHead = (src: string, at: number): FuncHead | null => new Reader(src, at, src.length).funcHead();

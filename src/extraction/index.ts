@@ -131,10 +131,10 @@ const DEFERRED_CALLER_REBINDS = 'deferred_caller_rebinds';
 
 /**
  * Files a resolution answer's receiver type can be read from (`typeFrom`):
- * python modules and stubs, and TS/JS modules, whose signatures type the
- * callbacks other files pass them.
+ * python modules and stubs, Go files, and TS/JS modules, whose signatures type
+ * the callbacks other files pass them.
  */
-const TYPE_FROM_FILE = /\.(?:pyi?|[mc]?[jt]sx?)$/;
+const TYPE_FROM_FILE = /\.(?:pyi?|go|[mc]?[jt]sx?)$/;
 
 /**
  * Result of a sync operation
@@ -4324,8 +4324,11 @@ export class ExtractionOrchestrator {
       refs.push(ref);
       files.add(e.sourceFilePath);
     }
-    if (refs.length === 0) return [];
-    this.queries.replaceResolutionEdgesWithUnresolvedRefs(edgeIds, refs);
+    // A Go call that links nothing keeps what its receiver's type was read from too.
+    const failed = [...touched].some((f) => f.endsWith('.go')) ? this.queries.getFailedGoCallsTypedFrom(touched) : [];
+    for (const call of failed) files.add(call.filePath);
+    this.queries.reopenFailedReferences(failed.map((call) => call.id));
+    if (refs.length > 0) this.queries.replaceResolutionEdgesWithUnresolvedRefs(edgeIds, refs);
     return [...files];
   }
 
