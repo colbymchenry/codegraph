@@ -2205,6 +2205,14 @@ export class TreeSitterExtractor {
         this.inSwiftClosure = true;
         pending.push(() => { this.inSwiftClosure = false; });
       }
+      if (this.language === 'swift' && next.type === 'init_declaration') {
+        const ownerId = this.nodeStack[this.nodeStack.length - 1];
+        if (ownerId) {
+          for (const pc of next.namedChildren) {
+            if (pc.type === 'parameter') this.extractTypeRefsFromSubtree(pc, ownerId);
+          }
+        }
+      }
       const children = this.dispatchNode(next);
       if (!children) continue;
       for (let i = children.length - 1; i >= 0; i--) {
@@ -3857,6 +3865,13 @@ export class TreeSitterExtractor {
 
       if (memberTypes?.includes(child.type)) {
         const member = this.extractEnumMembers(child);
+        if (member && this.language === 'swift') {
+          for (const pc of child.namedChildren) {
+            if (pc?.type === 'enum_type_parameters') {
+              this.extractTypeRefsFromSubtree(pc, member.id);
+            }
+          }
+        }
         // Java's `PLUS { int apply(…) { … } }`, Kotlin's `NewBuffer { override
         // fun pipe() … }`: the constant's own body declares members of its own.
         const entryBody = member ? child.namedChildren.find((c) => c.type === 'class_body') : undefined;
@@ -10109,6 +10124,10 @@ export class TreeSitterExtractor {
     if (this.language === 'scala') {
       for (const pc of node.namedChildren) {
         if (pc.type === 'parameters') this.extractTypeRefsFromSubtree(pc, nodeId);
+      }
+    } else if (this.language === 'swift') {
+      for (const pc of node.namedChildren) {
+        if (pc.type === 'parameter') this.extractTypeRefsFromSubtree(pc, nodeId);
       }
     } else {
       const params = getChildByField(node, this.extractor.paramsField || 'parameters');

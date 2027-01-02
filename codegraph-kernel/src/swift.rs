@@ -857,6 +857,13 @@ impl<'t> Walker<'t> {
             self.extract_import(node);
         } else if kind == "call_expression" {
             self.extract_call(node);
+        } else if kind == "init_declaration" {
+            let owner = self.stack.last().map(|s| s.row).unwrap_or(0);
+            for child in node.named_children(&mut node.walk()) {
+                if child.kind() == "parameter" {
+                    self.extract_type_refs_from_subtree(child, owner);
+                }
+            }
         }
         // init/deinit/subscript declarations, macro_invocation, directive,
         // diagnostic, operator/precedence declarations, protocol function
@@ -1134,6 +1141,11 @@ impl<'t> Walker<'t> {
                 // with the member pushed. The grammar gives an enum_entry
                 // none; kept as the reference's text.
                 if let Some((row, name)) = member {
+                    for pc in child.named_children(&mut child.walk()) {
+                        if pc.kind() == "enum_type_parameters" {
+                            self.extract_type_refs_from_subtree(pc, row);
+                        }
+                    }
                     let entry_body = child.named_children(&mut child.walk()).find(|c| c.kind() == "class_body");
                     if let Some(entry_body) = entry_body {
                         self.stack.push(Scope { row, kind: "enum_member", name });
@@ -1611,13 +1623,13 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// extractTypeAnnotations — generic path: the 'parameter' field NEVER
-    /// resolves (zero param refs), 'return_type' DOES; the direct
-    /// type_annotation find is null for functions.
+    /// extractTypeAnnotations — walks Swift `parameter` named children,
+    /// `return_type` field, and direct `type_annotation` child.
     fn extract_type_annotations(&mut self, node: Node<'t>, from_row: u32) {
-        if let Some(params) = node.child_by_field_name("parameter") {
-            // Unreachable (field never resolves) — mirrored for shape.
-            self.extract_type_refs_from_subtree(params, from_row);
+        for child in node.named_children(&mut node.walk()) {
+            if child.kind() == "parameter" {
+                self.extract_type_refs_from_subtree(child, from_row);
+            }
         }
         if let Some(ret) = node.child_by_field_name("return_type") {
             self.extract_type_refs_from_subtree(ret, from_row);
