@@ -59,6 +59,7 @@ import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
+import { clearGoCalls, doubtGoGuess, resolveGoCall } from './go/calls';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
@@ -945,6 +946,7 @@ export class ReferenceResolver {
       clearCMacroRenames(this.context);
       clearCFeatureVariantMemos(this.context);
       clearAmbientModuleMemos(this.context);
+      clearGoCalls(this.context);
       clearPythonOverloadMemos(this.context);
       clearDeclaredDependencies(this.context);
     }
@@ -2000,6 +2002,10 @@ export class ReferenceResolver {
       const resolved = this.resolveOneIn(byName);
       return resolved && { ...resolved, original: ref };
     }
+    // A Go call is first settled by the types of the values where it is written
+    // (./go/calls); what they don't say goes by names.
+    const typed = resolveGoCall(ref, this.context);
+    if (typed !== undefined) return typed && this.throughAlias(typed, ref);
     // A C/C++ "call" whose name is a function-like macro visible in this
     // translation unit is a macro expansion, not a call — it must never bind
     // to a same-named function in another file (#1838).
@@ -2070,9 +2076,12 @@ export class ReferenceResolver {
     // A Pascal call to data runs only a routine the data holds, in scope, and
     // one to a routine nested in another comes only from inside that one (see
     // gatePascalCall).
-    const call = ref.language === 'pascal' ? gatePascalCall(resolved, ref, this.context) : resolved;
-    if (!call) return null;
+    const call = ref.language === 'pascal' ? gatePascalCall(resolved, ref, this.context) : doubtGoGuess(resolved, this.context);
+    return call && this.throughAlias(call, ref);
+  }
 
+  /** A call that lands on an alias binding goes to the callable the alias names (see ./alias-binding). */
+  private throughAlias(call: ResolvedRef, ref: UnresolvedRef): ResolvedRef | null {
     const target = this.nodeById(call.targetNodeId);
     if (!target) return call;
 

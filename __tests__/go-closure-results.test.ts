@@ -229,11 +229,11 @@ describe.each(['default', 'wasm'])('a Go local given what a local closure return
     expect(pathCalls('laterLink')).toEqual(ROUTER);
   });
 
-  // The local holds what the call returns and nothing reads that: no type,
-  // rather than the type of the literal's parameter on the same line.
-  it('leaves a local untyped when its call can\'t be read, whatever else declares the name', () => {
-    expect(pathCalls('calledWhereWritten')).toEqual([]);
-    expect(pathCalls('namedFuncType')).toEqual([]);
+  // The local holds what the call returns, and not the literal's parameter on
+  // the same line.
+  it('reads a literal called where it is written, and a named func type', () => {
+    expect(pathCalls('calledWhereWritten')).toEqual(ROUTER);
+    expect(pathCalls('namedFuncType')).toEqual(ROUTER);
   });
 
   // Go's `:=` declares the names that are new and assigns the ones its block
@@ -247,7 +247,7 @@ describe.each(['default', 'wasm'])('a Go local given what a local closure return
   // In an inner block the same `:=` declares a new variable, a `*Router`
   // here, which the parameter `r *Route` of the function does not type.
   it('does not give a new variable the type of the one it shadows', () => {
-    expect(pathCalls('declaredInInnerBlock')).toEqual([]);
+    expect(pathCalls('declaredInInnerBlock')).toEqual(ROUTER);
   });
 
   it('still types a local by the literal, the `var` or the parameter that declares it', () => {

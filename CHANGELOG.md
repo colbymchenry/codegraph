@@ -78,6 +78,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Swift caller searches now find the right method when a comment appears before or after the dot in a call.
 - A direct server that has resumed answering after an interrupted rebuild keeps serving when the operating system reuses the old process ID.
 - CodeGraph now finds calls that supply values to a Swift tuple declared at file scope.
+- Callers and callees in Go projects now follow the types of the values in the code, so a method call reaches the method it means through fields, closures, type switches, embedded types, generics and packages, and a call to another module's function no longer lands on a project function that only shares its name.
 - Go calls that write their type arguments, such as `Map[int, string](xs)`, are now linked to the function they call.
 - ColdFusion queries with quoted arguments after a nested interpolation no longer gain an extra `queryExecute` call.
 - ColdFusion caller searches now find calls after array lookups, arithmetic and string concatenation in nested queries.

@@ -301,16 +301,11 @@ describe('Go standard method names on a receiver nothing types', () => {
 
   it.each([
     ['memberText', 'types/id.go::ID::String instance-method@0.9'],
+    // `for _, id := range ids`
+    ['idsText', 'types/id.go::ID::String instance-method@0.9'],
     // Not `StringIter::Err` or `symbolsIter::Err`, by the word "iter".
     ['iterErr', 'chunks/iterator.go::Iterator::Err instance-method@0.9'],
   ])('links %s through the type its parameter is declared as', (fn, target) => {
-    expect(calls(fn)).toEqual([target]);
-  });
-
-  it.each([
-    // `for _, id := range ids`
-    ['idsText', 'types/id.go::ID::String instance-method@0.65'],
-  ])('still guesses for %s through a receiver named after the owner type', (fn, target) => {
     expect(calls(fn)).toEqual([target]);
   });
 

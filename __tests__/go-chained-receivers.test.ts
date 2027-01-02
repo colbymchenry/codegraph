@@ -360,14 +360,15 @@ func Check(v *int, probes []Probe) int {
 }
 `,
     });
-    // `Identity`'s result is its type parameter, not the type `lib` has of
-    // that name; `Pick`'s has the methods of its constraint.
+    // `Identity[A]`'s result is an A, and not the type that `lib` has of its
+    // type parameter's name; `Pick`'s is the Probe it is given.
     expect(callees(graph, 'Check').filter((e) => e.startsWith('calls method'))).toEqual([
+      'calls method A::Run',
       'calls method Box::Size',
       'calls method ErrorList::MarkShortCircuit',
       'calls method List::Len',
+      'calls method Probe::Validate',
       'calls method Report::Mark',
-      'calls method Validator::Validate',
     ]);
   });
 
@@ -393,7 +394,7 @@ func main() { walk(&A{}) }
     expect(callees(graph, 'walk')).toEqual(['calls method A::Next', 'calls method B::Next']);
   });
 
-  it("links nothing when the receiver's type can't be read, rather than guess by name", async () => {
+  it('reads the type a func-typed field or a struct written in place declares', async () => {
     const graph = await index({
       'main.go': `package main
 
@@ -421,6 +422,6 @@ func main() { use(holder{}); useLiteral() }
     });
     // A func-typed field's call gives the result its type declares: `h.get()` is an A.
     expect(callees(graph, 'use')).toEqual(['calls method A::Run']);
-    expect(callees(graph, 'useLiteral')).toEqual([]);
+    expect(callees(graph, 'useLiteral')).toEqual(['calls method A::Run']);
   });
 });
