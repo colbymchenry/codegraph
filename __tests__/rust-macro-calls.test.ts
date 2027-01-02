@@ -2,7 +2,9 @@
  * A call written in the arguments of a Rust expression macro — `format!`,
  * `assert_eq!`, `vec!`, `write!`, `println!`, `json!` — links as it does
  * outside one, and a variant path in a `matches!` pattern references its enum
- * (#3251). A macro with a syntax of its own is left alone.
+ * (#3251). So do the calls in any other macro's arguments (`select!`,
+ * `debug!`, one of the project's other files), but for a macro that quotes code
+ * and one with a syntax of its own.
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
@@ -149,5 +151,73 @@ fn main() { let _ = guarded(None); untouched(); }
 `);
     expect(outOf(graph, 'guarded')).toEqual(['calls other']);
     expect(outOf(graph, 'untouched')).toEqual([]);
+  });
+});
+
+describe('Rust: calls in the arguments of any other macro', () => {
+  it('links those in another crate\'s macro that takes code', async () => {
+    const graph = await index(`use tokio::select;
+pub struct Inbox;
+impl Inbox {
+    pub async fn next(&self) -> u8 { 1 }
+    async fn run(&self) {
+        select! {
+            n = self.next() => { store(n); }
+            _ = wait() => {}
+        }
+    }
+    fn log(&self) { tracing::debug!(size = measure(), "stored"); }
+}
+fn store(_n: u8) {}
+async fn wait() {}
+fn measure() -> u8 { 1 }
+`);
+    expect(outOf(graph, 'run')).toEqual(['calls Inbox::next', 'calls store', 'calls wait']);
+    expect(outOf(graph, 'log')).toEqual(['calls measure']);
+  });
+
+  it('links those in a macro inside another, and through a path', async () => {
+    const graph = await index(`fn helper() -> Option<u8> { None }
+fn size() -> u8 { 2 }
+fn nested() { assert_eq!(ready!(helper()), 1); }
+fn through() { let _ = lib::tri!(size()); }
+`);
+    expect(outOf(graph, 'nested')).toEqual(['calls helper']);
+    expect(outOf(graph, 'through')).toEqual(['calls size']);
+  });
+
+  it('links nothing where a macro quotes code', async () => {
+    const graph = await index(`fn helper() {}
+fn one() { let _ = quote! { helper() }; }
+fn two() { let _ = syn::parse_quote!(helper()); }
+fn three() { let _ = stringify!(helper()); }
+fn four() { println!("{}", quote::quote!(helper())); }
+`);
+    for (const fn of ['one', 'two', 'three', 'four']) expect(outOf(graph, fn), fn).toEqual([]);
+  });
+
+  it('reads no value or path there, only calls', async () => {
+    const graph = await index(`pub enum Mode { On, Off }
+fn handler() {}
+fn build() { let _ = markup!(div class=Mode::On click=handler); }
+`);
+    expect(outOf(graph, 'build')).toEqual([]);
+  });
+
+  it('leaves a macro in braces alone: most have a syntax of their own', async () => {
+    const graph = await index(`fn title() -> u8 { 1 }
+fn page() { let _ = markup! { h1 { title() } }; }
+fn inside() { println!("{}", markup! { h1 { title() } }); }
+`);
+    expect(outOf(graph, 'page')).toEqual([]);
+    expect(outOf(graph, 'inside')).toEqual([]);
+  });
+
+  it('goes by the rules of a macro that the file declares', async () => {
+    const graph = await index(`macro_rules! words { ($($t:tt)*) => { stringify!($($t)*) }; }
+fn helper() {}
+fn own() { let _ = words!(helper()); }
+`);
+    expect(outOf(graph, 'own')).toEqual([]);
   });
 });
