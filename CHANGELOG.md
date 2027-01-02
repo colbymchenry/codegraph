@@ -256,6 +256,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
 - Looking up a function again right after an edit no longer shows another function’s code under its name.
 - Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
+- Ruby calls now link to methods defined inside `Struct.new`, `Data.define` and `Class.new` blocks assigned to constants.
 
 ## [1.6.7] - 2026-11-30
 

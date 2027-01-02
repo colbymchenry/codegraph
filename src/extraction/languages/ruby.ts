@@ -648,6 +648,21 @@ export function rubyBoundReads(root: SyntaxNode, source: string): Set<number> | 
   return bindings;
 }
 
+function rubyClassFactory(node: SyntaxNode) {
+  const name = node.childForFieldName('left');
+  const call = node.childForFieldName('right');
+  if (name?.type !== 'constant' || call?.type !== 'call') return;
+  const body = call.childForFieldName('block')?.childForFieldName('body');
+  if (!body) return;
+  const receiver = call.childForFieldName('receiver')?.text;
+  const method = call.childForFieldName('method')?.text;
+  if ((method === 'new' && (receiver === 'Struct' || receiver === 'Class')) ||
+      (method === 'define' && receiver === 'Data')) {
+    return { name, body };
+  }
+  return undefined;
+}
+
 export const rubyExtractor: LanguageExtractor = {
   functionTypes: ['method'],
   classTypes: ['class'],
@@ -698,18 +713,17 @@ export const rubyExtractor: LanguageExtractor = {
       }
     }
 
-    if (node.type !== 'module') return false;
+    // A constant assigned a class factory owns the methods in its block.
+    const factory = node.type === 'assignment' ? rubyClassFactory(node) : undefined;
+    if (!factory && node.type !== 'module') return false;
 
-    const nameNode = node.childForFieldName('name');
+    const nameNode = factory?.name ?? node.childForFieldName('name');
     if (!nameNode) return false;
-    const name = nameNode.text;
+    const owner = ctx.createNode(factory ? 'class' : 'module', nameNode.text, node);
+    if (!owner) return false;
 
-    const moduleNode = ctx.createNode('module', name, node);
-    if (!moduleNode) return false;
-
-    // Push module onto scope stack so children get proper qualified names
-    ctx.pushScope(moduleNode.id);
-    const body = node.childForFieldName('body');
+    ctx.pushScope(owner.id);
+    const body = factory?.body ?? node.childForFieldName('body');
     if (body) {
       for (const child of body.namedChildren) {
         if (child) ctx.visitNode(child);

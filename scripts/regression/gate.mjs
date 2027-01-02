@@ -81,6 +81,12 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/sidekiq-api',
+    why: '#4091: the methods inside the State = Struct.new block belong to State',
+    url: 'https://raw.githubusercontent.com/sidekiq/sidekiq/db3a06ee152973b885abeac2c5d8045e3d12c58c/lib/sidekiq/api.rb',
+    sha256: '8a15bea90454380be173730f8daf0d6699d45e41b94bf4c6b19041c528925df4',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
