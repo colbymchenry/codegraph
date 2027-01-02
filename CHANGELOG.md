@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Ruby caller searches no longer count reads of simple named regular expression captures as method calls.
 - ColdFusion caller searches keep calls that follow a quoted argument inside a query interpolation.
 - C++ searches now show type aliases instead of unrelated variables in single declarations with C or C++ language linkage.
 - Swift call searches no longer list tuple positions such as `.0` as function names in method bodies.
