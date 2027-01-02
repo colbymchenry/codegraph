@@ -152,7 +152,7 @@ describe('the issue\'s workspace (#2836)', () => {
   it('a call on a method call\'s value keeps the path up to that call, and reaches what it returns', () => {
     expect(callsAt('issue', 'app/src/lib.rs', 21)).toEqual([
       'Store::put instance-method self.store().put',
-      'Svc::store qualified-name self.store',
+      'Svc::store instance-method self.store',
     ]);
   });
 

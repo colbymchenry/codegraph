@@ -1975,9 +1975,6 @@ const RUST_EXPRESSION_MACROS: &[&str] = &[
 /// Macros whose arguments are code written down, not run (RUST_QUOTING_MACROS).
 const RUST_QUOTING_MACROS: &[&str] = &["quote", "quote_spanned", "parse_quote", "parse_quote_spanned", "stringify"];
 
-/// Macros whose arguments are written in braces and are code (CODE_IN_BRACES).
-const MACRO_CODE_IN_BRACES: &[&str] = &["select"];
-
 /// Keywords a token tree writes as an `identifier` (KEYWORDS).
 const MACRO_ARG_KEYWORDS: &[&str] = &[
     "as", "async", "await", "box", "break", "const", "continue", "dyn", "else", "enum", "extern", "false", "fn",
@@ -2112,8 +2109,8 @@ fn macro_method_call_name(base: &MExpr, method: &str) -> Option<String> {
 
 /// rustMacroArgRefs: all of them for one of RUST_EXPRESSION_MACROS, or one of
 /// `declared`, the file's own that take code, written bare or through
-/// `crate::` or `self::`; none for the file's others and for
-/// RUST_QUOTING_MACROS; the calls alone for any other.
+/// `crate::` or `self::`; none for RUST_QUOTING_MACROS; the calls alone for
+/// any other.
 fn rust_macro_arg_refs<'t>(mac: Node<'t>, src: &'t str, declared: &HashMap<String, bool>) -> Vec<MacroRef<'t>> {
     let mut out = Vec::new();
     let name_node = mac.named_child(0);
@@ -2127,13 +2124,9 @@ fn rust_macro_arg_refs<'t>(mac: Node<'t>, src: &'t str, declared: &HashMap<Strin
 /// readMacro: read the macro a path names, `own` when the path can name one the file declares.
 fn macro_read<'t>(tree: Node<'t>, segments: &[&str], own: bool, src: &'t str, declared: &HashMap<String, bool>, out: &mut Vec<MacroRef<'t>>) {
     let name = segments[segments.len() - 1];
-    let is_code = if own { declared.get(name).copied() } else { None };
-    if RUST_EXPRESSION_MACROS.contains(&name) || is_code == Some(true) {
+    if RUST_EXPRESSION_MACROS.contains(&name) || (own && declared.get(name) == Some(&true)) {
         macro_scan_macro(tree, name, src, declared, out);
-    } else if is_code.is_none()
-        && !RUST_QUOTING_MACROS.contains(&name)
-        && (tree.child(0).map(|c| c.kind()) != Some("{") || MACRO_CODE_IN_BRACES.contains(&name))
-    {
+    } else if !RUST_QUOTING_MACROS.contains(&name) {
         let mut read = Vec::new();
         macro_scan_group(tree, false, false, src, declared, &mut read);
         out.extend(read.into_iter().filter(|r| r.kind == "calls"));

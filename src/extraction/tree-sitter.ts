@@ -8852,8 +8852,8 @@ export class TreeSitterExtractor {
    * (rustMacroArgRefs), and the functions those arguments pass as values
    * (#3484), which join the file's other candidates, behind them, for the
    * gate at its end (flushFnRefCandidates). A macro the file declares to
-   * take Rust code is read like the listed ones, and the calls alone in one
-   * declared elsewhere. Mirrored by the kernel's
+   * take Rust code is read like the listed ones, and the calls alone in any
+   * other. Mirrored by the kernel's
    * extract_rust_macro_refs.
    */
   private extractRustMacroCalls(node: SyntaxNode): void {

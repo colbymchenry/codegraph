@@ -76,6 +76,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Swift caller searches now find both functions in expressions such as `subtotal() + tax()`.
 - ColdFusion now keeps later calls when an unfinished expression interrupts a nested SQL query.
 - Callers and callees in Rust projects now include the calls written inside macros such as `select!`, `debug!`, `assert_ok!` and your own, where the macro takes ordinary code.
+- Callers and callees in Rust projects now follow the types of the values in the code, so a method call reaches the type, trait or implementation it means through locals, closures, builder chains, fields, generics and derives, and a call to another crate's function no longer lands on a project function that only shares its name.
+- Where CodeGraph can't tell the type of the value a Rust method is called on, the link is now marked as uncertain rather than shown as a sure one.
 - Swift caller searches now find the right method when a comment appears before or after the dot in a call.
 - A direct server that has resumed answering after an interrupted rebuild keeps serving when the operating system reuses the old process ID.
 - CodeGraph now finds calls that supply values to a Swift tuple declared at file scope.

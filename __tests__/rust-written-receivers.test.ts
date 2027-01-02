@@ -469,6 +469,6 @@ describe('a Rust path through a type from outside the project', () => {
   it('still reaches the project\'s own impls for that type, or of that trait', () => {
     expect(callsAt('keeps', 'src/main.rs', 37)).toEqual(['PathBuf::from qualified-name']);
     expect(callsAt('keeps', 'src/main.rs', 41)).toEqual(['Value::blank qualified-name']);
-    expect(callsAt('keeps', 'src/main.rs', 45)).toEqual(['Sink::flush instance-method']);
+    expect(callsAt('keeps', 'src/main.rs', 45)).toEqual(['Sink::flush qualified-name']);
   });
 });

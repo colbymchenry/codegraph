@@ -10,12 +10,12 @@
  * path's receiver, each at the place the call extractor would put it: where
  * its expression starts.
  *
- * Another macro of another file or crate (`debug!`, `ready!`, `select!`, one
- * the project declares elsewhere) may take plain code or a syntax of its own,
- * which the call alone doesn't say. Its calls are read, and nothing else. A
- * macro that writes code down rather than runs it is left alone, and so is one
- * called with braces (`html! { … }`, `lazy_static! { … }`), which is how a
- * syntax of its own is mostly written, but for `select!`.
+ * Any other macro (`select!`, `debug!`, `html!`, one the project declares) may
+ * take plain code or a syntax of its own, which the call alone doesn't say.
+ * Its calls are read, and nothing else, and it is for resolution to keep the
+ * ones that are code, by the macro's own rules where the project has them
+ * (src/resolution/rust). Only the macros that write code down rather than run
+ * it are left alone.
  *
  * The functions those arguments pass as values are read too (#3484), at the
  * places the value capture has in plain code (function-ref.ts): a call's arguments
@@ -46,9 +46,6 @@ export const RUST_EXPRESSION_MACROS: ReadonlySet<string> = new Set([
 
 /** Macros whose arguments are code written down, not run. */
 export const RUST_QUOTING_MACROS: ReadonlySet<string> = new Set(['quote', 'quote_spanned', 'parse_quote', 'parse_quote_spanned', 'stringify']);
-
-/** Macros whose arguments are written in braces and are code. */
-const CODE_IN_BRACES: ReadonlySet<string> = new Set(['select']);
 
 /** Words a token tree writes as an `identifier` that are Rust keywords: never a name to call or a path's head. */
 const KEYWORDS: ReadonlySet<string> = new Set([
@@ -156,8 +153,8 @@ function methodCallName(base: Expr, method: string): string | null {
 /**
  * The references the arguments of `macro`, a `macro_invocation`, make: all of
  * them for one of RUST_EXPRESSION_MACROS, or one of `declared`, the file's own
- * that take code, written bare or through `crate::` or `self::`; none for the
- * file's others and for RUST_QUOTING_MACROS; the calls alone for any other.
+ * that take code, written bare or through `crate::` or `self::`; none for
+ * RUST_QUOTING_MACROS; the calls alone for any other.
  */
 export function rustMacroArgRefs(macro: SyntaxNode, source: string, declared: DeclaredMacros = NO_MACROS): RustMacroRef[] {
   const out: RustMacroRef[] = [];
@@ -169,15 +166,11 @@ export function rustMacroArgRefs(macro: SyntaxNode, source: string, declared: De
   return out;
 }
 
-/**
- * Read the macro a path names, `own` when the path can name one the file
- * declares: that one's rules say whether its arguments are code.
- */
+/** Read the macro a path names, `own` when the path can name one the file declares. */
 function readMacro(tree: SyntaxNode, segments: readonly string[], own: boolean, source: string, declared: DeclaredMacros, out: RustMacroRef[]): void {
   const name = segments[segments.length - 1]!;
-  const isCode = own ? declared.get(name) : undefined;
-  if (RUST_EXPRESSION_MACROS.has(name) || isCode) scanMacro(tree, name, source, declared, out);
-  else if (isCode === undefined && !RUST_QUOTING_MACROS.has(name) && (delimiter(tree) !== '{' || CODE_IN_BRACES.has(name))) {
+  if (RUST_EXPRESSION_MACROS.has(name) || (own && declared.get(name))) scanMacro(tree, name, source, declared, out);
+  else if (!RUST_QUOTING_MACROS.has(name)) {
     const read: RustMacroRef[] = [];
     scanGroup(tree, false, false, source, declared, read);
     for (const r of read) if (r.kind === 'calls') out.push(r);
@@ -497,7 +490,8 @@ const CODE_FRAGMENTS: ReadonlySet<string> = new Set(['expr', 'expr_2021', 'liter
  * arguments of an expression macro there (`eprintln!($($arg)+)`). A `tt` a
  * rule hands to any other macro (`stringify!`, the macro itself) or drops
  * (`($($t:tt)*) => {}`) may be anything, and so may an `ident`, a `ty` or a
- * `pat`: such a macro has a syntax of its own and is left alone.
+ * `pat`: such a macro may have a syntax of its own, and has its
+ * calls read alone.
  *
  * `root` is the file's tree. The declarations are found by their keyword in
  * the text, so a file with none costs one search.

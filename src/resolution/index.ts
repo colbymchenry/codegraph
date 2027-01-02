@@ -21,6 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
+import { clearRustCalls, doubtRustGuess, resolveRustCall } from './rust/calls';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, pythonExplicitParentCallUsesFiles, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
@@ -947,6 +948,7 @@ export class ReferenceResolver {
       clearAmbientModuleMemos(this.context);
       clearPythonOverloadMemos(this.context);
       clearDeclaredDependencies(this.context);
+      clearRustCalls(this.context);
     }
   }
 
@@ -1790,6 +1792,11 @@ export class ReferenceResolver {
     return imports.length > 0 && importsReadBy(imports, ref.referenceName).length > 0;
   }
 
+  /** Let go of what calls were resolved by, until the next sync: nothing else asks for it. */
+  releaseCallTypes(): void {
+    clearRustCalls(this.context);
+  }
+
   /**
    * Resolve a single reference.
    *
@@ -1988,6 +1995,15 @@ export class ReferenceResolver {
   }
 
   private resolveOneIn(ref: UnresolvedRef): ResolvedRef | null {
+    // A Rust call is first settled by the types of the values where it is
+    // written (./rust/calls), as is a function named by its path; what they
+    // don't say goes by names, and is as doubtful as that.
+    const typed = resolveRustCall(ref, this.context);
+    if (typed !== undefined) return typed;
+    return doubtRustGuess(this.resolveOneByRules(ref), this.context);
+  }
+
+  private resolveOneByRules(ref: UnresolvedRef): ResolvedRef | null {
     if (ref.referenceKind === 'function_ref' && ref.language === 'rust' && ref.referenceName.includes('::')) {
       return this.resolveRustPathValue(ref);
     }
@@ -3381,8 +3397,10 @@ export class ReferenceResolver {
     // 255k-ref repo, all of it previously spent with the pool idle).
     // Sequential batches stay lazy: they run on the main thread at settle
     // time, where an early start would only contend with the persist.
+    // A small batch of Rust's goes to the workers too: they have read the
+    // project's declarations, which the main thread would have to read for it.
     const beginBatch = (batch: UnresolvedReference[]): InFlight => {
-      if (pool && poolReady && ResolverPool.worthParallel(batch.length)) {
+      if (pool && poolReady && (ResolverPool.worthParallel(batch.length) || batch.some((ref) => ref.language === 'rust'))) {
         return {
           mode: 'pool',
           settled: pool.resolveBatch(batch).then(
@@ -3741,6 +3759,7 @@ export class ReferenceResolver {
     // lives in the finally below, after synthesis, not at the end of the batch
     // loop. See docs/design/callback-edge-synthesis.md.
     const tSynth = Date.now();
+    clearRustCalls(this.context); // no pass asks for it
     try {
       if (synthesize) aggregateStats.byMethod['callback-synthesis'] = await synthesizeCallbackEdges(
         this.queries,

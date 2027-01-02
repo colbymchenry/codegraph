@@ -518,8 +518,8 @@ describe.each(['default', 'wasm'])('Rust: a function passed as a value inside a 
       expect(outOf('drops_its_tokens')).toEqual([]);
     });
 
-    it('one that matches an identifier, which may name anything', () => {
-      expect(outOf('names_an_identifier')).toEqual([]);
+    it('one that matches an identifier, which may name anything, but for the call it writes out', () => {
+      expect(outOf('names_an_identifier')).toEqual(['calls register']);
     });
 
     it('one that hands its tokens to itself', () => {

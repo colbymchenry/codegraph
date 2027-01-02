@@ -1341,7 +1341,7 @@ impl<T> Source for BufSource<T> {
       cg = await CodeGraph.init(tempDir, { index: true });
 
       expect(callsFrom('Target::run')).toEqual([
-        { target: 'Target::reset', resolvedBy: 'qualified-name', provenance: undefined },
+        { target: 'Target::reset', resolvedBy: 'instance-method', provenance: undefined },
       ]);
     });
 

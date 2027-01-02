@@ -2044,6 +2044,7 @@ export class CodeGraph {
           this.resolver.useIndexedShopifyJsonOwners(false);
           for (const file of this.resolver.finishCallerRebinds()) this.orchestrator.deferCallerRebind(file);
           this.orchestrator.finishCallerRecovery(syncComplete);
+          this.resolver.releaseCallTypes();
         } finally {
           // Mirror indexAll's teardown: stop the valve, then restore the
           // auto-checkpoint interval (runMaintenance above already folded the
