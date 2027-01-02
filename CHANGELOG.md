@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- CodeGraph now indexes **Zig** (`.zig`) — functions, structs, enums, unions, opaque types, error sets, constants, `test` blocks, relative `@import` and `build.zig` named-module resolution, and call/reference edges.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.
