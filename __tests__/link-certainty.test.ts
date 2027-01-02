@@ -48,9 +48,9 @@ describe('how sure a call link is', () => {
     }
   };
   /** What the calls of `caller` were chosen from: callee name → candidates and byName. */
-  const choices = (graph: CodeGraph, caller: string) => {
+  const choices = (graph: CodeGraph, caller: string, kind = 'calls') => {
     const from = graph.searchNodes(caller).map((r) => r.node).find((n) => n.name === caller && n.kind === 'function')!;
-    return Object.fromEntries(graph.getOutgoingEdges(from.id).filter((e) => e.kind === 'calls').map((e) => [
+    return Object.fromEntries(graph.getOutgoingEdges(from.id).filter((e) => e.kind === kind).map((e) => [
       graph.getNode(e.target)!.qualifiedName,
       { candidates: e.metadata?.candidates, byName: e.metadata?.byName },
     ]));
@@ -76,6 +76,62 @@ describe('how sure a call link is', () => {
     expect(choices(cg, 'keep')).toEqual({ 'Store::save': { candidates: 1, byName: true } });
     expect(choices(cg, 'load')).toEqual({ 'HttpClient::fetch': { candidates: 2, byName: true } });
     expect(choices(cg, 'Use')).toEqual({ Open: { candidates: 2, byName: true } });
+  });
+
+  it('counts only what could have answered the call', async () => {
+    write(dir, {
+      // A class without the method, and a function of another language.
+      'web/shelf.js': `export class Store {\n  load() { return 1; }\n}\n`,
+      'web/cart.js': `export class Store {\n  save(row) { return [row]; }\n}\n`,
+      'srv/open.py': `def Open():\n    return 3\n`,
+    });
+    await cg.sync();
+    expect(choices(cg, 'keep')).toEqual({ 'Store::save': { candidates: 2, byName: true } });
+    expect(choices(cg, 'Use')).toEqual({ Open: { candidates: 2, byName: true } });
+  });
+
+  it('counts the classes a construction was chosen from', async () => {
+    write(dir, {
+      'web/one/row.js': `class Row {}\n`,
+      'web/two/row.js': `class Row {}\n`,
+      'web/one/make.js': `function make() { return new Row(); }\n`,
+    });
+    await cg.sync();
+    expect(choices(cg, 'make', 'instantiates')).toEqual({ Row: { candidates: 2, byName: true } });
+  });
+
+  it('says nothing of a choice where the scope of a Pascal call then settles it', async () => {
+    write(dir, {
+      // By name the nearer Put is Near's, a unit that Host doesn't use.
+      'pas/Near.pas': `unit Near;
+interface
+procedure Put(N: Integer);
+implementation
+procedure Put(N: Integer); begin end;
+end.
+`,
+      'pas/lib/Far.pas': `unit Far;
+interface
+procedure Put(N: Integer);
+implementation
+procedure Put(N: Integer); begin end;
+end.
+`,
+      'pas/Host.pas': `unit Host;
+interface
+uses Far;
+procedure Run;
+implementation
+procedure Run;
+begin
+  Put(1);
+end;
+end.
+`,
+    });
+    await cg.sync();
+    expect(choices(cg, 'Run')).toEqual({ Put: { candidates: undefined, byName: undefined } });
+    expect(cg.getCallers(cg.getNodesByName('Put').find((n) => n.filePath === 'pas/lib/Far.pas')!.id).map((c) => c.node.name)).toEqual(['Run']);
   });
 
   it('counts again in files a sync leaves alone, as a fresh index does', async () => {
