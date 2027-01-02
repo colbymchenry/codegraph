@@ -53,6 +53,8 @@ const SQLITE_PARAM_CHUNK_SIZE = 500;
 
 /** The outgoing edges past which a walk reads only those to the kinds it keeps (getOutgoingEdgesToKinds). */
 const WIDE_NODE_EDGES = 256;
+/** project_metadata key for what a Dart file declares, in front of its path. */
+const DART_DECLARED_KEY = 'dart_declared:';
 /** Sorts after every id: the last character there is, twice. */
 const LAST_ID = '\u{10FFFF}\u{10FFFF}';
 
@@ -6093,15 +6095,16 @@ export class QueryBuilder {
    * `resurrectTypeDependentEdges`), with the source file context a
    * resurrection needs. One scan; only python attribute calls carry the key.
    */
-  getEdgesWithTypeFrom(): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+  getEdgesWithTypeFrom(files?: readonly string[]): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+    const naming = files && files.length <= 50 ? files.map((f) => JSON.stringify(f)) : [];
     const rows = this.db
       .prepare(
         `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
            FROM edges e
            JOIN nodes src ON src.id = e.source
-          WHERE e.metadata LIKE '%"typeFrom"%'`
+          WHERE e.metadata LIKE '%"typeFrom"%'${naming.length > 0 ? ` AND (${naming.map(() => 'instr(e.metadata, ?)').join(' OR ')})` : ''}`
       )
-      .all() as Array<EdgeRow & { source_file_path: string; source_language: Language }>;
+      .all(...naming) as Array<EdgeRow & { source_file_path: string; source_language: Language }>;
     return rows.map((row) => ({
       ...rowToEdge(row),
       edgeId: row.id,
@@ -6201,6 +6204,25 @@ export class QueryBuilder {
             AND c.name = substr(r.reference_name, 1, instr(r.reference_name, '.') - 1)
           LIMIT ?`
       ).all(...chunk, limit - ids.length) as Array<{ id: number }>;
+      for (const row of rows) ids.push(row.id);
+    }
+    return ids;
+  }
+
+  /** The failed Dart calls in `filePaths` of a name that some method of the project has, at most `limit`. */
+  getFailedDartMethodCallIds(filePaths: string[], limit: number): number[] {
+    const ids: number[] = [];
+    for (let i = 0; i < filePaths.length && ids.length < limit; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const rows = this.db
+        .prepare(
+          `SELECT id FROM unresolved_refs INDEXED BY idx_unresolved_file_path
+            WHERE file_path IN (${chunk.map(() => '?').join(',')})
+              AND +status = 'failed' AND language = 'dart' AND reference_kind = 'calls'
+              AND name_tail IN (SELECT name FROM nodes WHERE kind = 'method' AND language = 'dart')
+            LIMIT ?`
+        )
+        .all(...chunk, limit - ids.length) as Array<{ id: number }>;
       for (const row of rows) ids.push(row.id);
     }
     return ids;
@@ -6451,6 +6473,22 @@ export class QueryBuilder {
     this.db.prepare(
       'INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
     ).run(key, value, Date.now());
+  }
+
+  /** What a Dart file declared when its calls were linked last (see resolution/dart/declared.ts). */
+  getDartDeclarations(filePath: string): string | null {
+    return this.getMetadata(DART_DECLARED_KEY + filePath);
+  }
+
+  /** Keep what Dart files declare; null for one that is gone. */
+  keepDartDeclarations(declared: ReadonlyArray<readonly [filePath: string, declared: string | null]>): void {
+    if (declared.length === 0) return;
+    const gone = this.db.prepare('DELETE FROM project_metadata WHERE key = ?');
+    this.db.transaction(() => {
+      for (const [filePath, text] of declared) {
+        if (text === null) gone.run(DART_DECLARED_KEY + filePath); else this.setMetadata(DART_DECLARED_KEY + filePath, text);
+      }
+    })();
   }
 
   getShopifyJsonOwners(): Map<string, string | null> {

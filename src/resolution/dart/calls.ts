@@ -7,7 +7,8 @@
  * the call leaves the project or goes through a value; or not told, which
  * leaves the call to the strategies that go by names.
  */
-import type { Language, Node } from '../../types';
+import type { Edge, Language, Node } from '../../types';
+import { resurrectRefFromDroppedEdge } from '../resurrect-ref';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../types';
 import { Inference, type CallTarget } from './infer';
 import { DartProject, type Body, type Cls, type Fn, type Var } from './project';
@@ -116,6 +117,14 @@ function lineAt(starts: Int32Array, offset: number): number {
   return lo + 1;
 }
 
+/** The code that a place is in, of a function, an initializer or an enum constant's arguments, and the name that has; null where that isn't told. */
+export function dartBody(context: ResolutionContext, path: string, line: number, column: number): { from: number; name: string; text(): string } | null {
+  const { project } = analysisOf(context);
+  const file = project.file(path);
+  const body = file && project.bodyAt(file, (file.lineStarts[line - 1] ?? 0) + Math.max(0, column));
+  return body && { from: body.from, name: body.of?.n.name || body.cls?.d.name || '', text: () => context.readFile(path)?.slice(body.from, body.to) ?? '' };
+}
+
 /** The call a reference was made of: by where its arguments start, or for a constructor's where it starts. */
 function targetAt(a: Analysis, ref: UnresolvedRef, context: ResolutionContext): CallTarget | null {
   const file = a.project.file(ref.filePath);
@@ -172,4 +181,17 @@ export function doubtDartGuess(guess: ResolvedRef | null, context: ResolutionCon
   if (target && target.how !== 'method' && target.to !== undefined) return guess;
   if (target?.cascade || (target?.how === 'method' && OF_OBJECT.has(target.name))) return null;
   return !target || target.how === 'method' ? { ...guess, confidence: GUESSED, ...readFrom(target) } : guess;
+}
+
+/** Whether linking the call that `e` was made of would make `e` again. */
+export function dartLinkStands(e: Edge & { sourceFilePath: string; sourceLanguage: Language }, context: ResolutionContext): boolean {
+  const ref = resurrectRefFromDroppedEdge(e) as UnresolvedRef | null;
+  if (!ref || !isDartCall(ref)) return false;
+  const now = resolveDartCall(ref, context);
+  if (now === null) return false;
+  const { confidence, resolvedBy, typeFrom } = e.metadata ?? {};
+  // A link by name stays while nothing more is told; its names are looked after as any other's.
+  const same = now ? now.targetNodeId === e.target && now.confidence === confidence && now.resolvedBy === resolvedBy : confidence === GUESSED;
+  const from = now ? now.metadata : readFrom(targetAt(analysisOf(context), ref, context)).metadata;
+  return same && String(from?.typeFrom) === String(typeFrom);
 }
