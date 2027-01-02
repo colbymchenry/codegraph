@@ -19,6 +19,9 @@ rust/ccpp checklists (format precedents). **Blocking findings: none** — the
 vendored wasm is table-identical to the crates.io 0.23.5 crate (below), so no
 grammar bump is needed; grammar prep is a Cargo pin + parity-test entry only.
 
+**Since then:** the grammar is vendored with a patch for pointer dereferences and the crate
+dependency is gone (`docs/grammars/tree-sitter-csharp.md`). The survey below is of 0.23.5 as released.
+
 **Grammar provenance (verified, not assumed):**
 
 - Vendored wasm landed in **PR #717** (commit `80db274e`, 2026-06-07 — the #237

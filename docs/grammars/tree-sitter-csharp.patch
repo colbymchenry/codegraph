@@ -1,0 +1,105 @@
+--- a/grammar.js
++++ b/grammar.js
+@@ -1396,7 +1396,8 @@
+     ),
+ 
+     assignment_expression: $ => seq(
+-      field('left', $.lvalue_expression),
++      // A call too: a method can return by reference (`Unsafe.Add(ref x, i) = v`).
++      field('left', choice($.lvalue_expression, $.invocation_expression)),
+       field('operator',
+         choice(
+           '=',
+@@ -1453,8 +1454,11 @@
+       )),
+     ),
+ 
++    // In this rule and in the invocation, element access and member access below, an
++    // lvalue operand lets the access continue after `*`: `*p++` is `*(p++)`, `*a.F(p)`
++    // is `*(a.F(p))`.
+     postfix_unary_expression: $ => prec(PREC.POSTFIX, seq(
+-      $.expression,
++      choice($.expression, $.lvalue_expression),
+       choice('++', '--', '!'),
+     )),
+ 
+@@ -1463,9 +1467,25 @@
+       $.expression,
+     )),
+ 
+-    _pointer_indirection_expression: $ => prec.right(PREC.UNARY, seq(
++    // The negative dynamic precedence outweighs `cast_expression`'s: `(a) * b` multiplies,
++    // it does not cast a dereference (C# spec, "Cast expressions").
++    _pointer_indirection_expression: $ => prec.dynamic(-2, prec.right(PREC.UNARY, seq(
+       '*',
+-      $.lvalue_expression,
++      pointerOperand($),
++    ))),
++
++    // Not a full `cast_expression`: `*(T*)p = x` assigns to the dereference, it does not
++    // cast `p = x`.
++    _pointer_cast_expression: $ => prec.right(PREC.CAST, seq(
++      '(',
++      field('type', $.pointer_type),
++      ')',
++      field('value', pointerOperand($)),
++    )),
++
++    _pointer_prefix_expression: $ => prec.right(PREC.UNARY, seq(
++      choice('++', '--', '&'),
++      pointerOperand($),
+     )),
+ 
+     query_expression: $ => seq($.from_clause, $._query_body),
+@@ -1585,7 +1605,7 @@
+     ),
+ 
+     invocation_expression: $ => prec(PREC.INVOCATION, seq(
+-      field('function', $.expression),
++      field('function', choice($.expression, $.lvalue_expression)),
+       field('arguments', $.argument_list),
+     )),
+ 
+@@ -1619,7 +1639,7 @@
+     throw_expression: $ => seq('throw', $.expression),
+ 
+     element_access_expression: $ => prec(PREC.POSTFIX, seq(
+-      field('expression', $.expression),
++      field('expression', choice($.expression, $.lvalue_expression)),
+       field('subscript', $.bracketed_argument_list),
+     )),
+ 
+@@ -1673,7 +1693,7 @@
+     interpolation_format_clause: _ => seq(':', /[^}"]+/),
+ 
+     member_access_expression: $ => prec(PREC.DOT, seq(
+-      field('expression', choice($.expression, $.predefined_type, $._name)),
++      field('expression', choice($.expression, $.lvalue_expression, $.predefined_type, $._name)),
+       choice('.', '->'),
+       field('name', $._simple_name),
+     )),
+@@ -2269,3 +2289,24 @@
+ function sep(rule, separator) {
+   return optional(sep1(rule, separator));
+ }
++
++/**
++ * What `*` can stand before: any unary expression with a pointer value, not only an
++ * lvalue. Listed rather than `$.expression`, which would take the assignment in
++ * `*p = x` for the operand.
++ *
++ * @param {GrammarSymbols<string>} $
++ *
++ * @returns {ChoiceRule}
++ */
++function pointerOperand($) {
++  return choice(
++    $.lvalue_expression,
++    $.parenthesized_expression,
++    $.invocation_expression,
++    $.postfix_unary_expression,
++    $.checked_expression,
++    alias($._pointer_prefix_expression, $.prefix_unary_expression),
++    alias($._pointer_cast_expression, $.cast_expression),
++  );
++}
