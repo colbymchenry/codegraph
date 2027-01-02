@@ -81,6 +81,12 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/sqlalchemy-directed-graph',
+    why: '#3917: a declarative base assigned by a factory must not inherit from an unrelated class named Base',
+    url: 'https://raw.githubusercontent.com/sqlalchemy/sqlalchemy/2f22510e534e46d6260074955fa6bbc3701dcf80/examples/graphs/directed_graph.py',
+    sha256: 'a4b3cd47d381de5fbaed84cfbf708220d7f548c42520a0a89833078d1f609a6b',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
