@@ -187,7 +187,8 @@ describe('a this.<field> call on a field a wrapper initializes', () => {
         '  run() {\n    this._onDidChange.fire();\n  }\n' +
         '}\n',
     });
-    expect(calls.filter((c) => c.includes('.fire'))).toEqual([]);
+    // (`replace` says it returns a Widget, whichever it is.)
+    expect(calls.filter((c) => c.includes('.fire'))).toEqual(['src/app/box.ts: this._widget.fire -> src/app/box.ts::Widget::fire']);
   }, 60_000);
 
   it("doesn't read the wrapped class when a member of what the wrapper returns is taken", async () => {

@@ -69,11 +69,11 @@ describe('call-expression receivers (#1683)', () => {
     expect(calleesOf('bucket', 'collect.js')).toEqual(['make']);
   });
 
-  it('encodes the receiver as `<inner>().<method>` and drops a receiver with no static callee', () => {
+  it('encodes the receiver as `<inner>().<method>` and leaves one with no static callee unnamed', () => {
     const r = extractFromSource('src/x.js', 'function f(d) { d.setdefault("k", []).append(1); make().run(); (0, make)().run(); arr[0]().go(); }');
     const names = r.unresolvedReferences.filter((u) => u.referenceKind === 'calls').map((u) => u.referenceName).sort();
-    // `(0, make)()` and `arr[0]()` call a value with no name; their chains are dropped too.
-    expect(names).toEqual(['d.setdefault', 'd.setdefault().append', 'make', 'make().run']);
+    // `(0, make)()` and `arr[0]()` call a value with no name: only the value's type can say whose method it is.
+    expect(names).toEqual(['().go', '().run', 'd.setdefault', 'd.setdefault().append', 'make', 'make().run']);
     const py = extractFromSource('x.py', 'def f(d):\n    d.setdefault("k", []).append(1)\n    d.items().get(2)\n');
     expect(py.unresolvedReferences.filter((u) => u.referenceKind === 'calls').map((u) => u.referenceName).sort())
       .toEqual(['d.items', 'd.items().get', 'd.setdefault', 'd.setdefault().append']);

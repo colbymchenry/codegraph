@@ -86,15 +86,14 @@ describe('a local holding a DOM value reached in more than one step (#3444)', ()
     write(root, { 'src/canvas.ts': edited });
     await graph.sync();
     const synced = methods(graph, 'run');
-    // `context` is now a project method's result on a call-valued local, which nothing types: the one `translate` by its name.
-    expect(synced).toEqual(['Surface::getContext 0.9', 'Viewport::translate 0.7']);
+    expect(synced).toEqual(['Surface::getContext 0.9', 'Viewport::translate 0.9']);
     const fresh = await index({ ...files, 'src/canvas.ts': edited });
     expect(methods(fresh.graph, 'run')).toEqual(synced);
   }, 90_000);
 });
 
-describe('a value the project may have had a hand in is read as before', () => {
-  it('keeps a typed project value, a project function\'s result and a member\'s', async () => {
+describe('a value the project may have had a hand in', () => {
+  it('reads a typed project value, a project function\'s result and a member\'s', async () => {
     const { graph } = await index({
       'src/a.ts': 'export class Viewport {\n  translate(x: number, y: number): number { return x + y; }\n  clone(): Viewport { return new Viewport(); }\n}\n' +
         'export function makeViewport(): Viewport { return new Viewport(); }\n' +
@@ -104,11 +103,10 @@ describe('a value the project may have had a hand in is read as before', () => {
     });
     expect(methods(graph, 'made')).toEqual(['Viewport::translate 0.9']);
     expect(methods(graph, 'returned')).toEqual(['Viewport::translate 0.9']);
-    // `copy` is filled in by a call on a local that is itself call-valued, which nothing types: the guess stays.
-    expect(methods(graph, 'member')).toEqual(['Viewport::clone 0.9', 'Viewport::translate 0.7']);
+    expect(methods(graph, 'member')).toEqual(['Viewport::clone 0.9', 'Viewport::translate 0.9']);
   });
 
-  it('keeps the guess where a link of the chain is handed a project class, or the value is reassigned', async () => {
+  it('reads a container\'s answer, and keeps the guess for one of a type unread', async () => {
     const { graph } = await index({
       'package.json': JSON.stringify({ name: 'app', dependencies: { 'some-di': '^1.0.0' } }),
       'src/a.ts': VIEWPORT +
@@ -125,7 +123,11 @@ describe('a value the project may have had a hand in is read as before', () => {
         'export interface Doc {\n  open(): unknown;\n}\n' +
         'export function ownDocument(document: Doc) {\n  const v = document.open();\n  v.translate(1, 2);\n}\n',
     });
-    for (const fn of ['lookedUp', 'reassigned', 'onWindow', 'withArguments']) {
+    // (A container gives an instance of the class it is asked for.)
+    expect(methods(graph, 'lookedUp')).toEqual(['Viewport::translate 0.9']);
+    // (A `let` stays what it was first given.)
+    expect(methods(graph, 'reassigned')).toEqual([]);
+    for (const fn of ['onWindow', 'withArguments']) {
       expect(methods(graph, fn), fn).toEqual(['Viewport::translate 0.7']);
     }
     expect(methods(graph, 'ownDocument')).toEqual(['Doc::open 0.9', 'Viewport::translate 0.7']);

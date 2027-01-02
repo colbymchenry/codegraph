@@ -21,7 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
-import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, pythonExplicitParentCallUsesFiles, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
+import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, pythonExplicitParentCallUsesFiles, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, isTsTypeInScope, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
@@ -49,6 +49,8 @@ import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isShopifyThemeMarkerFile } from '../extraction/grammars';
+import { UNNAMED_RECEIVER } from '../extraction/tree-sitter-helpers';
+import { jsLibraryAbove, typedJsCall } from './js-receiver-types';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
@@ -2067,6 +2069,11 @@ export class ReferenceResolver {
       if (target && !pythonSelfCallReaches(target, ref, this.context)) return null;
     }
     if (!resolved || ref.referenceKind !== 'calls') return resolved;
+    // A method the receiver's class has nowhere in the project, and a library's
+    // class above it may: what the name finds is no more than a guess.
+    if (resolved.confidence > 0.7 && !resolved.metadata?.typeFrom && jsLibraryAbove(ref, this.context)) {
+      return { ...resolved, confidence: 0.7 };
+    }
     // A Pascal call to data runs only a routine the data holds, in scope, and
     // one to a routine nested in another comes only from inside that one (see
     // gatePascalCall).
@@ -2206,14 +2213,19 @@ export class ReferenceResolver {
       if (chain !== undefined) return this.gateLanguage(chain, ref);
     }
 
+    // A call on an expression no name says (`items[0].run()`, `a().b().run()`)
+    // is to what the expression's type declares, or to nothing. So is one of a
+    // method named as a built-in is, `this.caches.byName.set(k, v)`.
+    if (ref.referenceName.startsWith(UNNAMED_RECEIVER)) {
+      return this.gateLanguage(typedJsCall(ref, this.context, isTsTypeInScope) ?? null, ref);
+    }
+
     // Skip built-in/external references — except a python call of a
     // builtin-named method through a local or a parameter its def types as a
     // project class (`reg = Registry(); reg.get(k)`, #2583): that reading,
     // by evidence only, is the one way back, and nothing guesses past it.
     if (this.isBuiltInOrExternal(ref)) {
-      return this.isPythonBuiltinNamedMethodCall(ref)
-        ? this.gateLanguage(matchPythonTypedLocalCall(ref, this.context), ref)
-        : null;
+      return this.gateLanguage(this.isPythonBuiltinNamedMethodCall(ref) ? matchPythonTypedLocalCall(ref, this.context) : typedJsCall(ref, this.context, isTsTypeInScope) ?? null, ref);
     }
 
     // CFML component paths in inheritance (#1152): `extends="coldbox.system.web.
@@ -2430,6 +2442,11 @@ export class ReferenceResolver {
         ? candidates.reduce((best, curr) => (curr.confidence > best.confidence ? curr : best))
         : null;
     }
+    // A TS/JS call whose receiver's type is written or plain to see is to a
+    // method of that type, or to none of the project's (see ./js-receiver-types).
+    const typedCall = typedJsCall(ref, this.context, isTsTypeInScope);
+    if (typedCall) return this.gateLanguage(typedCall, ref);
+    if (typedCall === null) return this.usedConstant(ref);
     // A retained untyped chain supplies effect/call-site evidence only. In
     // particular, importing its root does not make the root its call target.
     // A path through module namespaces is not untyped: `z.coerce.number()`
@@ -4305,6 +4322,14 @@ export class ReferenceResolver {
       }
     }
     return false;
+  }
+
+  /** A TS/JS call on an imported value that holds none of the project's types, `FLAGS.get(n)`: a use of the constant. */
+  private usedConstant(ref: UnresolvedRef): ResolvedRef | null {
+    if (!/^[A-Za-z_$][\w$]*\.[\w$]+$/.test(ref.referenceName)) return null;
+    const used = this.gateLanguage(resolveViaImport(ref, this.context), ref);
+    const kind = used && this.context.getNodeById?.(used.targetNodeId)?.kind;
+    return kind === 'constant' || kind === 'variable' ? used : null;
   }
 
   /** A python call `x.get(…)` of a method named like a builtin collection, string or file method. */

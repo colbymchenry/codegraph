@@ -122,7 +122,7 @@ describe.each(['js', 'ts'])('a super call reaches the parent class (#2497): %s',
       'Child::run -> Base::run [instance-method]',
       // Real recursion keeps its edge beside a super call on the same line.
       'Counter::run -> Base::run [instance-method]',
-      'Counter::run -> Counter::run [exact-match]',
+      'Counter::run -> Counter::run [instance-method]',
       // A grandparent's method, and a nearer ancestor's over it.
       'Leaf2::run -> Mid2::run [instance-method]',
       'Leaf::run -> Base::run [instance-method]',

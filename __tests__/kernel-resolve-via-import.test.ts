@@ -412,7 +412,8 @@ run('resolveViaImport in the native kernel', () => {
     it('host helpers cross for an imported value\'s member and an object literal\'s, and their answers are the reference\'s', async () => {
       const { cg, counts, helpers } = await indexed({
         'src/store.ts': 'export class ReproStore { notify(): number { return 1; } }\nexport const reproStore = new ReproStore();\nexport const api = { call() { return 2; } };\n',
-        'src/use.ts': "import { reproStore, api } from './store';\nexport function use() { return reproStore.notify() + api.call(); }\n",
+        // (A component's script: a module's own such calls are typed before the import route, see js-receiver-types.)
+        'src/Use.vue': '<script lang="ts">\nimport { reproStore, api } from "./store";\nexport function use() { return reproStore.notify() + api.call(); }\n</script>\n',
       });
       expect(counts?.differences ?? 0).toBe(0);
       expect(edges(cg, 'use')).toEqual(['call@src/store.ts', 'notify@src/store.ts']);

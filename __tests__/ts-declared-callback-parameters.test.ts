@@ -123,7 +123,7 @@ describe('a parameter typed by the function type its function is declared with (
     }
   });
 
-  it('reads nothing new where the function type does not say one type for the parameter', async () => {
+  it('reads what the function type says of the parameter, and nothing where it says nothing', async () => {
     const { graph } = await index({
       'package.json': JSON.stringify({ name: 'app', dependencies: { 'some-ui': '^1.0.0' } }),
       'src/scene.ts': SCENE,
@@ -161,11 +161,14 @@ describe('a parameter typed by the function type its function is declared with (
         'export const untyped = (x) => {\n  x.mutateElement(1);\n};\n' +
         'export const reassigned: Named = ({ scene: x }) => {\n  x = null as any;\n  x.mutateElement(1);\n};\n',
     });
-    // Two classes declare `mutateElement`, and `x` names neither.
-    for (const fn of ['either', 'many', 'generic', 'parameter', 'parameterProperty', 'nested', 'named', 'rest', 'afterRest', 'two',
-      'callable', 'beyond', 'outside', 'untyped', 'reassigned']) {
-      expect(methods(graph, fn), fn).toEqual([]);
-    }
+    const scene = 'Scene::mutateElement (src/scene.ts:2) 0.9';
+    const app = 'App::mutateElement (src/app.ts:2) 0.9';
+    const read = (names: string[]) => Object.fromEntries(names.map((fn) => [fn, methods(graph, fn)]));
+    expect(read(['either', 'many', 'generic', 'parameter', 'parameterProperty', 'nested', 'named', 'rest', 'afterRest', 'two',
+      'callable', 'beyond', 'outside', 'untyped', 'reassigned'])).toEqual({
+      either: [app, scene], many: [], generic: [], parameter: [scene], parameterProperty: [scene], nested: [scene], named: [scene], rest: [scene], afterRest: [scene], two: [app, scene],
+      callable: [scene], beyond: [], outside: [], untyped: [], reassigned: [scene],
+    });
   });
 
   it('a sync re-reads the call when the file declaring the function type changes it', async () => {
