@@ -173,6 +173,47 @@ end.
     });
   });
 
+  it('links a lower camel case accessor unless data shadows it (#3874)', async () => {
+    const lib = `unit MainModule;
+interface
+function dmMain: Integer;
+function clRed: Integer;
+implementation
+function dmMain: Integer; begin Result := 1; end;
+function clRed: Integer; begin Result := 2; end;
+end.
+`;
+    const client = `unit Client;
+interface
+uses MainModule;
+type
+  TColor = (clRed, clBlue);
+  TForm = class
+    dmMain: Integer;
+    function ReadField: Integer;
+  end;
+implementation
+function ReadModule: Integer;
+begin
+  Result := dmMain + Ord(clRed);
+end;
+function TForm.ReadField: Integer;
+begin
+  Result := dmMain;
+end;
+function ReadLocal(dmMain: Integer): Integer;
+begin
+  Result := dmMain;
+end;
+end.
+`;
+    await withIndex({ 'MainModule.pas': lib, 'Client.pas': client }, (cg) => {
+      expect(edgesFrom(cg, 'ReadModule')).toEqual(['calls dmMain']);
+      expect(edgesFrom(cg, 'TForm::ReadField')).toEqual([]);
+      expect(edgesFrom(cg, 'ReadLocal')).toEqual([]);
+    });
+  });
+
   it('never links a name that reads a field, property, variable, constant or parameter', async () => {
     const base = `unit Base;
 
