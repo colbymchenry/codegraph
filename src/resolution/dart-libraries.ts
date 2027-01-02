@@ -806,3 +806,93 @@ export function dartPrivateVisible(fromFile: string, declFile: string, context: 
   const library = libraryOf(fromFile, context, memo);
   return library !== null && membersOf(library, context, memo).has(declFile);
 }
+
+/** What the names written in a file can mean, before any is looked up. */
+export interface DartNamespace {
+  /** The files of its library, itself among them. */
+  readonly own: ReadonlySet<string>;
+  /** Whether everything else it imports was found: where it wasn't, a name found nowhere may be the project's. */
+  readonly whole: boolean;
+  /** The packages and `dart:` libraries it imports from outside, by URI. */
+  readonly foreign: ReadonlySet<string>;
+  /** Its import prefixes, '' among them. */
+  readonly prefixes: Iterable<string>;
+  /** The files an import prefix ('' for none) brings in, each with what lets a name of it through; null for no such prefix. */
+  from(prefix: string): ReadonlyArray<readonly [file: string, lets: (name: string) => boolean]> | null;
+}
+
+/**
+ * The names `file` can write: its library's own and what that imports. Unlike
+ * dartLibrarySees, which answers for one declaration, this lists where to look.
+ */
+export function dartNamespace(file: string, context: ResolutionContext): DartNamespace {
+  const memo = memoFor(context);
+  const library = libraryOf(file, context, memo);
+  const own = new Set(library === null ? [] : membersOf(library, context, memo));
+  own.add(file);
+  const packaged = packageOfDir(parentDir(file), context, memo) !== null;
+  const importers: string[] = [];
+  for (let f: string | undefined = file; f !== undefined && importers.length < 32; f = memo.parentOf.get(f)) {
+    importers.push(f);
+    if (f === library) break;
+  }
+  const libraries = new Map<string, Array<{ filter: NameFilter; library: string }>>();
+  const foreign = new Set<string>();
+  let whole = packaged && library !== null;
+  for (const f of own) {
+    for (const uri of directivesOf(f, context, memo)?.parts ?? []) {
+      if (!resolveDartUri(f, uri, context, memo).some((part) => directivesOf(part, context, memo) !== null)) whole = false;
+    }
+  }
+  const seen = new Set<string>();
+  /** What a library's exports bring from outside, or from a file that is not there. */
+  const follow = (from: string, directive: DartNamespaceDirective): string[] => {
+    const found: string[] = [];
+    for (const uri of directive.uris) {
+      const targets = resolveDartUri(from, uri, context, memo);
+      if (targets.length === 0) { foreign.add(uri); continue; }
+      for (const target of targets) {
+        const lib = libraryOf(target, context, memo);
+        if (lib === null) { if (uri === directive.uris[0]) whole = false; } else found.push(lib);
+      }
+    }
+    return found;
+  };
+  const exported = (lib: string): void => {
+    if (seen.has(lib)) return;
+    seen.add(lib);
+    for (const member of membersOf(lib, context, memo)) {
+      for (const directive of directivesOf(member, context, memo)?.exports ?? []) for (const inner of follow(member, directive)) exported(inner);
+    }
+  };
+  for (const importer of importers) {
+    for (const directive of directivesOf(importer, context, memo)?.imports ?? []) {
+      const key = directive.prefix ?? '';
+      const list = libraries.get(key) ?? [];
+      libraries.set(key, list);
+      for (const lib of follow(importer, directive)) {
+        list.push({ filter: directive.filter, library: lib });
+        exported(lib);
+      }
+    }
+  }
+  const listed = new Map<string, Array<readonly [string, (name: string) => boolean]>>();
+  return {
+    own, whole, foreign, prefixes: new Set(['', ...libraries.keys()]),
+    from(prefix) {
+      const hit = listed.get(prefix);
+      if (hit) return hit;
+      const from = libraries.get(prefix);
+      if (!from) return prefix === '' ? [] : null;
+      const through = new Map<string, NameFilter[]>();
+      for (const { filter, library: lib } of from) {
+        for (const [declFile, filters] of exportsOf(lib, context, memo)) {
+          for (const f of filters) addFilter(through, declFile, composeFilters(filter, f));
+        }
+      }
+      const out = [...through].map(([declFile, filters]) => [declFile, (name: string): boolean => !name.startsWith('_') && filters.some((f) => lets(f, name))] as const);
+      listed.set(prefix, out);
+      return out;
+    },
+  };
+}
