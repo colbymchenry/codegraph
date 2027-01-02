@@ -190,8 +190,8 @@ describe.each(['default', 'wasm'])('Dart calls through an import prefix (%s)', (
 
   it('never lands a prefixed call on another library', () => {
     expect(calls('lib/app.dart').filter((e) => e.includes('lib/legacy.dart'))).toEqual([]);
-    // `const kit.Box.named()` is no call of kit's top-level `named`.
-    expect(calls('lib/app.dart').filter((e) => e.startsWith('calls 19 '))).toEqual([]);
+    // `const kit.Box.named()` is no call of kit's top-level `named`, but of Box's constructor.
+    expect(calls('lib/app.dart').filter((e) => e.startsWith('calls 19 '))).toEqual(['calls 19 kit.named -> packages/kit/lib/src/impl.dart:Box::named']);
   });
 
   it('leaves a name a parameter shadows to the parameter', () => {

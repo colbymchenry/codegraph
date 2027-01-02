@@ -73,6 +73,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Swift indexing can now continue past thousands of consecutive single-line block comments between simple function calls.
 - Swift caller searches now find both functions in expressions such as `subtotal() + tax()`.
 - ColdFusion now keeps later calls when an unfinished expression interrupts a nested SQL query.
+- Callers and callees in Dart projects now follow the types of the values in the code, so a method call reaches the class, mixin or extension it means through locals, fields, getters, closures, generics, `await`, `is` checks, patterns and records, and a call to the SDK's or another package's function no longer lands on a project function that only shares its name.
+- Where CodeGraph can't tell the type of the value a Dart method is called on, the link is now marked as uncertain rather than shown as a sure one.
 - Callers and callees in Dart projects now include calls written in a cascade (`box..open()..fill(2)`), in a constructor's initializer list and in a top-level getter.
 - A Dart method that an abstract class declares now leads to the methods that implement it, so callers and call paths no longer stop at the abstract one.
 - Indexing a Dart project whose libraries export each other in a long ring no longer takes minutes.

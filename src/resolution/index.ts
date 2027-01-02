@@ -25,6 +25,7 @@ import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnres
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
+import { clearDartCalls, doubtDartGuess, resolveDartCall } from './dart/calls';
 import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
 import { isRefusedDeepThisTarget } from './name-matcher';
 import { isLexicalBindingOfJsThisCall } from './name-matcher';
@@ -944,6 +945,7 @@ export class ReferenceResolver {
       clearCppIncluderMemos(this.context);
       clearCMacroRenames(this.context);
       clearCFeatureVariantMemos(this.context);
+      clearDartCalls(this.context);
       clearAmbientModuleMemos(this.context);
       clearPythonOverloadMemos(this.context);
       clearDeclaredDependencies(this.context);
@@ -1914,7 +1916,13 @@ export class ReferenceResolver {
     const context = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
     this.lastResolved = { ref, context };
     // The native route's switches are read once for the whole reference.
-    return withRouteMode(() => this.resolveOneWith(context, ref));
+    return withRouteMode(() => {
+      // A Dart call is first settled by the types of the values where it is
+      // written (./dart/calls); what they don't say goes by names, and is as
+      // doubtful as that.
+      const typed = resolveDartCall(ref, context);
+      return typed !== undefined ? typed : doubtDartGuess(this.resolveOneWith(context, ref), context);
+    });
   }
 
   /** The reference resolveOne read last and the context it read it through, for parkable. */
