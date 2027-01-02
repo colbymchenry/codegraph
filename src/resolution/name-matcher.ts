@@ -12327,6 +12327,28 @@ function rustProjectCrates(context: ResolutionContext): Set<string> {
 }
 const RUST_USES = new WeakMap<ResolutionContext, Map<string, RustUses>>();
 
+/**
+ * Every `use` statement in Rust source whose comments and strings are already
+ * blanked, left to right: the match's start (the delimiter before `use`, what
+ * the regex's `m.index` gave), the `use` keyword's offset, and the tree up to
+ * its `;`. Scans from each `use` to the next `;` with no length cap and
+ * resumes past that `;`, so a long grouped `use` binds every item and a text
+ * with no `;` costs one scan rather than one per `use`.
+ */
+function scanRustUseStatements(text: string): Array<{ start: number; kw: number; tree: string }> {
+  const out: Array<{ start: number; kw: number; tree: string }> = [];
+  const re = /(?:^|[;{}\s])use\s+/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const from = m.index + m[0].length;
+    const semi = text.indexOf(';', from);
+    if (semi < 0) break;
+    if (semi > from) out.push({ start: m.index, kw: m.index + m[0].indexOf('use'), tree: text.slice(from, semi) });
+    re.lastIndex = semi + 1;
+  }
+  return out;
+}
+
 function rustUsesOf(filePath: string, context: ResolutionContext): RustUses {
   let memo = RUST_USES.get(context);
   if (!memo) {
@@ -12354,8 +12376,8 @@ function rustUsesOf(filePath: string, context: ResolutionContext): RustUses {
   // Option…"), a string's `"use crate::x;"` is no `use`.
   const text = blankRustCode(context.readFile(filePath) ?? '');
   const dependencies = rustDependencyCrates(context);
-  const matches = [...text.matchAll(/(?:^|[;{}\s])use\s+([^;]{1,2000});/g)];
-  const kws = matches.map((m) => m.index! + m[0].indexOf('use'));
+  const statements = scanRustUseStatements(text);
+  const kws = statements.map((s) => s.kw);
   // The braces are read for inline modules, and for the block a `use` is in
   // when one may be in a block: indented, or after a brace on its line.
   let braces: number[] | undefined;
@@ -12366,8 +12388,7 @@ function rustUsesOf(filePath: string, context: ResolutionContext): RustUses {
   // (Braces that don't pair say nothing: every `use` then counts for its module.)
   const nested = kws.some((kw) => /^\s|[{}]/.test(text.slice(text.lastIndexOf('\n', kw - 1) + 1, kw)));
   const scopes = nested ? rustUseScopes(text, kws, codeBraces(), new Set(layout.blocks.map((b) => b.open))) : null;
-  matches.forEach((m, i) => {
-    const tree = m[1]!;
+  statements.forEach(({ start, tree }, i) => {
     const root = /^\s*(?:::)?([A-Za-z_]\w*)/.exec(tree)?.[1] ?? '';
     // Outside: the standard library or a crate the manifests depend on — not a
     // module of the project's (`mod support { … }` inline in a test).
@@ -12380,7 +12401,7 @@ function rustUsesOf(filePath: string, context: ResolutionContext): RustUses {
     for (const { segs, local } of rustUseTreeBindings(tree)) {
       // A macro's own `use $crate::…` names no module of this file's.
       if (segs.length === 0 || segs[0]!.startsWith('$')) continue;
-      const path: RustUsePath = scope ? { segs, at: m.index!, pub, scope } : { segs, at: m.index!, pub };
+      const path: RustUsePath = scope ? { segs, at: start, pub, scope } : { segs, at: start, pub };
       // The standard library's: what its name means where the `use` reaches.
       if (RUST_STD_ROOTS.has(segs[0]!)) {
         if (local !== null) bind(uses.stdPaths, local, path);
@@ -15011,10 +15032,10 @@ function rustUseBindings(filePath: string, context: ResolutionContext): Map<stri
   if (hit) return hit;
   const bindings = new Map<string, RustUseBinding[]>();
   const scopes = rustScopesOf(filePath, context);
-  for (const m of (scopes?.code ?? '').matchAll(/(?:^|[;{}\s])use\s+([^;]{1,2000});/g)) {
+  for (const { start, tree } of scanRustUseStatements(scopes?.code ?? '')) {
     const bound = new Map<string, string[]>();
-    expandRustUse(m[1]!, [], bound);
-    const block = scopes ? rustInnerBlockAt(scopes, m.index!) : null;
+    expandRustUse(tree, [], bound);
+    const block = scopes ? rustInnerBlockAt(scopes, start) : null;
     for (const [name, path] of bound) {
       const list = bindings.get(name) ?? [];
       list.push({ path, from: block ? block[0] : -1, to: block ? block[1] : Infinity });
