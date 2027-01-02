@@ -71,8 +71,17 @@ describe('how sure a call link is', () => {
     expect(choices(cg, 'total')).toEqual({ money: { candidates: undefined, byName: undefined } });
   });
 
+  it('says nothing of a choice where the file itself defines the name', async () => {
+    expect(choices(cg, 'both')).toEqual({ total: { candidates: undefined, byName: undefined } });
+    write(dir, {
+      'api/own.py': `class Person:\n    pass\n\n\ndef person():\n    return Person()\n`,
+      'api/other.py': `class Person:\n    pass\n`,
+    });
+    await cg.sync();
+    expect(choices(cg, 'person', 'instantiates')).toEqual({ Person: { candidates: undefined, byName: undefined } });
+  });
+
   it('counts what a name left to choose among', () => {
-    expect(choices(cg, 'both')).toEqual({ total: { candidates: 1, byName: true } });
     expect(choices(cg, 'keep')).toEqual({ 'Store::save': { candidates: 1, byName: true } });
     expect(choices(cg, 'load')).toEqual({ 'HttpClient::fetch': { candidates: 2, byName: true } });
     expect(choices(cg, 'Use')).toEqual({ Open: { candidates: 2, byName: true } });

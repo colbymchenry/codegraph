@@ -17886,7 +17886,8 @@ export function matchByExactName(
       targetNodeId: candidates[0]!.id,
       confidence: isCrossLanguage ? 0.5 : 0.9,
       resolvedBy: 'exact-match',
-      choice: { candidates: 1, byName: true },
+      // The file's own definition is what the name means there.
+      ...(isDecisiveSameFileMatch(candidates[0]!, ref, candidates, context) ? {} : { choice: { candidates: 1, byName: true } }),
     };
   }
 
@@ -17950,7 +17951,8 @@ export function matchByExactName(
     const weighed = candidates.some((c) => sameRankingLanguage(c.language, ref.language))
       ? candidates.filter((c) => sameRankingLanguage(c.language, ref.language))
       : candidates;
-    const confidence = isDecisiveSameFileMatch(bestMatch, ref, candidates, context)
+    const ownFile = isDecisiveSameFileMatch(bestMatch, ref, candidates, context);
+    const confidence = ownFile
       ? 0.9
       : bestMatch.id !== ref.fromNodeId && closestCopy(ref, weighed) === bestMatch ? 0.8
       : proximity >= 30 ? 0.7 : 0.4;
@@ -17959,7 +17961,7 @@ export function matchByExactName(
       targetNodeId: bestMatch.id,
       confidence,
       resolvedBy: 'exact-match',
-      choice: { candidates: Math.min(pool.length, weighed.length), byName: !member },
+      ...(ownFile ? {} : { choice: { candidates: Math.min(pool.length, weighed.length), byName: !member } }),
     };
   }
 
