@@ -6780,6 +6780,25 @@ export class TreeSitterExtractor {
       }
     }
 
+    // Go: `Map[int, string](xs)` is parsed as a conversion to a generic type,
+    // which is written the same way: only the resolver can tell them apart.
+    // Any other conversion names no function. Mirrored in the kernel (go.rs).
+    if (this.language === 'go' && node.type === 'type_conversion_expression') {
+      const generic = getChildByField(node, 'type');
+      const name = generic?.type === 'generic_type' ? getChildByField(generic, 'type') : null;
+      const calleeName = name ? getNodeText(name, this.source).replace(/\s+/g, '') : '';
+      if (calleeName) {
+        this.unresolvedReferences.push({
+          fromNodeId: callerId,
+          referenceName: calleeName,
+          referenceKind: 'calls',
+          line: node.startPosition.row + 1,
+          column: node.startPosition.column,
+        });
+      }
+      return;
+    }
+
     // VB.NET: `foo(args)` is syntactically ambiguous between a call and an
     // index read, so the grammar parses non-empty parens as
     // array_access_expression (field `array`, not `function`) — even Roslyn
