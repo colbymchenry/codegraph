@@ -245,8 +245,9 @@ fn shapes(f: &mut Formatter, v: &Vis, x: Option<u8>) {
     assertParity('macros.rs', source);
     assertParity('macros.rs', source.replace(/\n/g, '\r\n'));
 
-    // Not vacuous: the kernel itself reads the macros' arguments, the
-    // expression macros' only, each where its expression starts.
+    // Not vacuous: the kernel itself reads the macros' arguments, each where
+    // its expression starts. (What an unknown macro's calls are is for
+    // resolution to say.)
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
     const viaKernel = tryKernelExtract('macros.rs', source, 'rust')!;
@@ -259,11 +260,11 @@ fn shapes(f: &mut Formatter, v: &Vis, x: Option<u8>) {
       'C ::std::mem::take@::std', 'C Foo::new().a@Foo', 'C b@Foo', 'C u8::max@u8', 'C size@size', 'C a@a', 'C b.c@b',
       'C v@v', 'C w@w', 'C y@x', 'R Mode@Mode', 'C n.ok@n', 'C inner@inner', 'C len@format', 'C v.get@v',
       'C v.get().put@v', 'C h@z', 'C q.r@q', 'C t@t', 'C Default::default@Default', 'C a.union@a', 'C x.default@x',
-      'C gen@gen',
+      'C gen@gen', 'C hidden@hidden', 'C other@other', 'C hidden2@hidden2',
     ]) {
       expect(got, ref).toContain(ref);
     }
-    for (const ref of ['C hidden@hidden', 'C other@other', 'C hidden2@hidden2', 'C Some@Some', 'C len@undefined', 'C s@1']) {
+    for (const ref of ['C Some@Some', 'C len@undefined', 'C s@1']) {
       expect(got, ref).not.toContain(ref);
     }
   });
@@ -309,7 +310,7 @@ fn shapes(items: Vec<u64>, opt: Option<u64>) -> bool {
     assertParity('macro-values.rs', source.replace(/\n/g, '\r\n'));
 
     // Not vacuous: the kernel itself reads the values, each at its name (a
-    // path's at its last segment), and the calls of a macro the file declares.
+    // path's at its last segment), and the calls in every macro's arguments.
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
     const viaKernel = tryKernelExtract('macro-values.rs', source, 'rust')!;
@@ -322,7 +323,7 @@ fn shapes(items: Vec<u64>, opt: Option<u64>) -> bool {
       'm::spaced@spaced', 'on_a@on_a', 'on_b@on_b', 'pred@pred', 'r#mod::r#fn@r', 'row@row', 'seen@seen', 'u8::max@max',
     ]);
     const calls = viaKernel.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
-    expect(calls.filter((c) => c === 'reg')).toHaveLength(3);
+    expect(calls.filter((c) => c === 'reg')).toHaveLength(12);
   });
 
   it('torture fixture: impl/trait quirks, use bindings, chains, fn-refs, value-refs, route macros', () => {

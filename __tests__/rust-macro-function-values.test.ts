@@ -518,8 +518,8 @@ describe.each(['default', 'wasm'])('Rust: a function passed as a value inside a 
       expect(outOf('drops_its_tokens')).toEqual([]);
     });
 
-    it('one that matches an identifier, which may name anything', () => {
-      expect(outOf('names_an_identifier')).toEqual([]);
+    it('one that matches an identifier, which may name anything, but for the call it writes out', () => {
+      expect(outOf('names_an_identifier')).toEqual(['calls register']);
     });
 
     it('one that hands its tokens to itself', () => {
@@ -530,9 +530,9 @@ describe.each(['default', 'wasm'])('Rust: a function passed as a value inside a 
       expect(outOf('another_crates_wrap')).toEqual([]);
     });
 
-    it('a macro declared elsewhere, as before: join! and select!', () => {
-      expect(outOf('in_join')).toEqual([]);
-      expect(outOf('in_select')).toEqual([]);
+    it('a macro declared elsewhere, join! and select!, but for the calls in its code', () => {
+      expect(outOf('in_join')).toEqual(['calls register']);
+      expect(outOf('in_select')).toEqual(['calls register']);
     });
 
     it('markup, alone or inside an expression macro', () => {

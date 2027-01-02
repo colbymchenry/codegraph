@@ -1972,6 +1972,9 @@ const RUST_EXPRESSION_MACROS: &[&str] = &[
     "vec", "matches", "dbg", "todo", "unimplemented", "unreachable", "json",
 ];
 
+/// Macros whose arguments are code written down, not run (RUST_QUOTING_MACROS).
+const RUST_QUOTING_MACROS: &[&str] = &["quote", "quote_spanned", "parse_quote", "parse_quote_spanned", "stringify"];
+
 /// Keywords a token tree writes as an `identifier` (KEYWORDS).
 const MACRO_ARG_KEYWORDS: &[&str] = &[
     "as", "async", "await", "box", "break", "const", "continue", "dyn", "else", "enum", "extern", "false", "fn",
@@ -2104,20 +2107,29 @@ fn macro_method_call_name(base: &MExpr, method: &str) -> Option<String> {
     })
 }
 
-/// rustMacroArgRefs: none unless `mac` is one of RUST_EXPRESSION_MACROS, or
-/// one of `declared`, the file's own, written bare or through `crate::` or
-/// `self::`.
+/// rustMacroArgRefs: all of them for one of RUST_EXPRESSION_MACROS, or one of
+/// `declared`, the file's own, written bare or through `crate::` or `self::`;
+/// the calls alone for any other.
 fn rust_macro_arg_refs<'t>(mac: Node<'t>, src: &'t str, declared: &HashSet<String>) -> Vec<MacroRef<'t>> {
     let mut out = Vec::new();
     let name_node = mac.named_child(0);
     let tree = (0..mac.named_child_count()).filter_map(|i| mac.named_child(i)).find(|c| c.kind() == "token_tree");
     let (Some(name_node), Some(tree)) = (name_node, tree) else { return out };
     let segments: Vec<&str> = macro_tok_text(name_node, src).split("::").map(util::js_trim).collect();
-    let name = segments[segments.len() - 1];
-    if RUST_EXPRESSION_MACROS.contains(&name) || (declared.contains(name) && macro_is_own_path(&segments)) {
-        macro_scan_macro(tree, name, src, declared, &mut out);
-    }
+    macro_read(tree, &segments, macro_is_own_path(&segments), src, declared, &mut out);
     out
+}
+
+/// readMacro: read the macro a path names, `own` when the path can name one the file declares.
+fn macro_read<'t>(tree: Node<'t>, segments: &[&str], own: bool, src: &'t str, declared: &HashSet<String>, out: &mut Vec<MacroRef<'t>>) {
+    let name = segments[segments.len() - 1];
+    if RUST_EXPRESSION_MACROS.contains(&name) || (own && declared.contains(name)) {
+        macro_scan_macro(tree, name, src, declared, out);
+    } else if !RUST_QUOTING_MACROS.contains(&name) {
+        let mut read = Vec::new();
+        macro_scan_group(tree, false, false, src, declared, &mut read);
+        out.extend(read.into_iter().filter(|r| r.kind == "calls"));
+    }
 }
 
 /// isOwnMacroPath: `wrap`, `crate::wrap`, `self::wrap`.
@@ -2495,14 +2507,8 @@ fn macro_parse_chain<'t>(tokens: &[Node<'t>], mut i: usize, in_pattern: bool, sr
             i += 1;
         }
         if tokens.get(i).map(|t| t.kind()) == Some("!") && tokens.get(i + 1).map(|t| t.kind()) == Some("token_tree") {
-            let name = segs[segs.len() - 1].0;
-            let own = declared.contains(name) && !leading && {
-                let texts: Vec<&str> = segs.iter().map(|s| s.0).collect();
-                macro_is_own_path(&texts)
-            };
-            if RUST_EXPRESSION_MACROS.contains(&name) || own {
-                macro_scan_macro(tokens[i + 1], name, src, declared, out);
-            }
+            let path: Vec<&str> = segs.iter().map(|s| s.0).collect();
+            macro_read(tokens[i + 1], &path, !leading && macro_is_own_path(&path), src, declared, out);
             expr = MExpr::Other;
             i += 2;
         } else if segs.len() == 1 && !leading {

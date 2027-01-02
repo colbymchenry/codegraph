@@ -286,13 +286,13 @@ describe('Rust: a call on an outside crate\'s value (#3483)', () => {
 
   it('keeps chains through code a dependency\'s name leads to in the project', async () => {
     const graph = await index('local');
-    expect(callsOf(graph, 'shared_chain')).toEqual(['Code::code_ok']);
-    expect(callsOf(graph, 'renamed_chain')).toEqual(['Kid::kid_ok']);
+    expect(callsOf(graph, 'shared_chain')).toEqual(['Code::code_ok', 'Resp::status']);
+    expect(callsOf(graph, 'renamed_chain')).toEqual(['CResp::kid', 'Kid::kid_ok']);
     // A path crate's value of another project crate's type.
-    expect(callsOf(graph, 'cross_chain')).toEqual(['Kid::kid_ok']);
-    expect(callsOf(graph, 'patched_chain')).toEqual(['PK::p_ok']);
+    expect(callsOf(graph, 'cross_chain')).toEqual(['Kid::kid_ok', 'Resp::other']);
+    expect(callsOf(graph, 'patched_chain')).toEqual(['PK::p_ok', 'PResp::pkid']);
     // …and a crate the patched one depends on.
-    expect(callsOf(graph, 'patched_cross')).toEqual(['Code::c_ok']);
-    expect(callsOf(graph, 'shadow_chain')).toEqual(['Shadowed::shadow_ok']);
+    expect(callsOf(graph, 'patched_cross')).toEqual(['Code::c_ok', 'PResp::code']);
+    expect(callsOf(graph, 'shadow_chain')).toEqual(['Response::status', 'Shadowed::shadow_ok']);
   });
 });

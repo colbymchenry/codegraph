@@ -8,9 +8,13 @@
  * reads the tokens back into the shapes the call extractor names — a bare
  * call, a path call, a method call and its receiver chain — and a variant
  * path's receiver, each at the place the call extractor would put it: where
- * its expression starts. Macros with a syntax of their own (a DSL: `select!`,
- * `quote!`, `html!`, logging fields) are left alone, and so is a nested macro
- * that isn't one of these.
+ * its expression starts.
+ *
+ * Any other macro (`tri!(self.parse())`, `ready!`, `debug!`, one the project
+ * declares in another file) may hold plain code or a syntax of its own, which
+ * this can't tell from the call. Its calls are read, and nothing else, and it
+ * is for resolution to keep the ones that are code (src/resolution/rust). Only
+ * the macros that quote code rather than run it are left alone.
  *
  * The functions those arguments pass as values are read too (#3484), at the
  * places the value capture has in plain code (function-ref.ts): a call's arguments
@@ -38,6 +42,9 @@ export const RUST_EXPRESSION_MACROS: ReadonlySet<string> = new Set([
   'assert', 'assert_eq', 'assert_ne', 'debug_assert', 'debug_assert_eq', 'debug_assert_ne',
   'vec', 'matches', 'dbg', 'todo', 'unimplemented', 'unreachable', 'json',
 ]);
+
+/** Macros whose arguments are code written down, not run. */
+export const RUST_QUOTING_MACROS: ReadonlySet<string> = new Set(['quote', 'quote_spanned', 'parse_quote', 'parse_quote_spanned', 'stringify']);
 
 /** Words a token tree writes as an `identifier` that are Rust keywords: never a name to call or a path's head. */
 const KEYWORDS: ReadonlySet<string> = new Set([
@@ -140,10 +147,10 @@ function methodCallName(base: Expr, method: string): string | null {
 }
 
 /**
- * The references the arguments of `macro`, a `macro_invocation`, make — none
- * unless it is one of RUST_EXPRESSION_MACROS, or one of `declared`, the
- * file's own (rustDeclaredExpressionMacros), written bare or through
- * `crate::` or `self::`.
+ * The references the arguments of `macro`, a `macro_invocation`, make: all of
+ * them for one of RUST_EXPRESSION_MACROS, or one of `declared`, the file's own
+ * (rustDeclaredExpressionMacros), written bare or through `crate::` or
+ * `self::`; the calls alone for any other.
  */
 export function rustMacroArgRefs(macro: SyntaxNode, source: string, declared: ReadonlySet<string> = NO_MACROS): RustMacroRef[] {
   const out: RustMacroRef[] = [];
@@ -151,10 +158,19 @@ export function rustMacroArgRefs(macro: SyntaxNode, source: string, declared: Re
   const tree = macro.namedChildren.find((c: SyntaxNode) => c.type === 'token_tree');
   if (!nameNode || !tree) return out;
   const segments = getNodeText(nameNode, source).split('::').map((s) => s.trim());
-  const name = segments[segments.length - 1]!;
-  if (RUST_EXPRESSION_MACROS.has(name)) scanMacro(tree, name, source, declared, out);
-  else if (declared.has(name) && isOwnMacroPath(segments)) scanMacro(tree, name, source, declared, out);
+  readMacro(tree, segments, isOwnMacroPath(segments), source, declared, out);
   return out;
+}
+
+/** Read the macro a path names, `own` when the path can name one the file declares. */
+function readMacro(tree: SyntaxNode, segments: readonly string[], own: boolean, source: string, declared: ReadonlySet<string>, out: RustMacroRef[]): void {
+  const name = segments[segments.length - 1]!;
+  if (RUST_EXPRESSION_MACROS.has(name) || (own && declared.has(name))) scanMacro(tree, name, source, declared, out);
+  else if (!RUST_QUOTING_MACROS.has(name)) {
+    const read: RustMacroRef[] = [];
+    scanGroup(tree, false, false, source, declared, read);
+    for (const r of read) if (r.kind === 'calls') out.push(r);
+  }
 }
 
 /** Whether a macro's path names one the file itself declares: `wrap`, `crate::wrap`, `self::wrap`. */
@@ -348,13 +364,10 @@ function parseChain(tokens: readonly SyntaxNode[], i: number, inPattern: boolean
       if (!isSegment(tokens[i + 1], source)) break;
       i++;
     }
-    // A macro of its own: read only when it is one of the expression macros,
-    // or one the file declares to take Rust code.
+    // A macro of its own.
     if (tokens[i]?.type === '!' && tokens[i + 1]?.type === 'token_tree') {
-      const name = segs[segs.length - 1]!.text;
-      if (RUST_EXPRESSION_MACROS.has(name) || (declared.has(name) && !leading && isOwnMacroPath(segs.map((s) => s.text)))) {
-        scanMacro(tokens[i + 1]!, name, source, declared, out);
-      }
+      const path = segs.map((s) => s.text);
+      readMacro(tokens[i + 1]!, path, !leading && isOwnMacroPath(path), source, declared, out);
       expr = { k: 'other' };
       i += 2;
     } else if (segs.length === 1 && !leading) {

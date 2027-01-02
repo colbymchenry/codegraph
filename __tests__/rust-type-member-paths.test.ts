@@ -81,8 +81,8 @@ describe('Rust calls through a type a path or a use names', () => {
     expect(calls('variant')).toEqual(['enum_member Mode::Fast src/models.rs:2']);
   });
 
-  it('reach a trait\'s own method through the trait', () => {
-    expect(calls('through_trait')).toEqual(['method Codec::encode src/codec.rs:2']);
+  it('reach the impl for the argument\'s type through the trait', () => {
+    expect(calls('through_trait')).toEqual(['method Bytes::encode src/codec.rs:8']);
   });
 
   it('link nothing for a standard library or dependency type', () => {
