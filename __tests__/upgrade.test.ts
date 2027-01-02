@@ -1288,6 +1288,19 @@ describe('index extraction-version stamp / isIndexStale', () => {
     cg.destroy();
   });
 
+  it('keeps the first sync current after indexing an empty project (#3887)', async () => {
+    const cg = await CodeGraph.init(dir, { index: true });
+    try {
+      const build = cg.getIndexBuildInfo();
+      expect(build).toEqual({ version: expect.any(String), extractionVersion: EXTRACTION_VERSION });
+
+      fs.writeFileSync(path.join(dir, 'example.rs'), 'pub fn demo() {}\n');
+      expect((await cg.sync()).filesAdded).toBe(1);
+      expect(cg.getIndexBuildInfo()).toEqual(build);
+      expect(cg.isIndexStale()).toBe(false);
+    } finally { cg.destroy(); }
+  });
+
   it('flags an index stamped by an older extraction version as stale', async () => {
     fs.writeFileSync(path.join(dir, 'a.ts'), 'export function hello() { return 1; }\n');
     const cg = await CodeGraph.init(dir, { index: false });
@@ -1298,6 +1311,11 @@ describe('index extraction-version stamp / isIndexStale', () => {
       'indexed_with_extraction_version',
       String(EXTRACTION_VERSION - 1)
     );
+    expect(cg.isIndexStale()).toBe(true);
+
+    // An empty scan can still leave previously indexed files in the database.
+    fs.unlinkSync(path.join(dir, 'a.ts'));
+    expect((await cg.indexAll()).filesDiscovered).toBe(0);
     expect(cg.isIndexStale()).toBe(true);
     cg.destroy();
   });
