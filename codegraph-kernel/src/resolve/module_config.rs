@@ -64,6 +64,8 @@ pub struct WorkspacePackages {
     pub entries_by_dir: Option<HashMap<String, PackageEntries>>,
     /// `scopedByName`: a directory's path dependencies in their order.
     pub scoped_by_name: Option<HashMap<String, Vec<(String, String)>>>,
+    /// `ownNames`: a manifest's directory → the name its package's files import it by.
+    pub own_names: Option<HashMap<String, String>>,
     pub nested_roots: Option<Vec<String>>,
 }
 
@@ -164,8 +166,12 @@ impl WorkspacePackages {
                     .collect::<Result<HashMap<_, _>, String>>()?,
             ),
         };
+        let own_names = match j.get("ownNames") {
+            None => None,
+            Some(m) => Some(map_pairs(m)?.into_iter().map(|(k, v)| Ok((k, str_of(v)?))).collect::<Result<HashMap<_, _>, String>>()?),
+        };
         let nested_roots = j.get("nestedRoots").map(strings_of).transpose()?;
-        Ok(WorkspacePackages { id, by_name, by_name_index, entry_by_name, entries_by_dir, scoped_by_name, nested_roots })
+        Ok(WorkspacePackages { id, by_name, by_name_index, entry_by_name, entries_by_dir, scoped_by_name, own_names, nested_roots })
     }
 
     fn by_name_get(&self, name: &str) -> Option<&str> {
@@ -326,14 +332,25 @@ pub fn resolve_workspace_import(import_path: &str, ws: &WorkspacePackages, from_
     let (name, dir) = match_package(import_path, ws, from_file)?;
     let subpath = &import_path[name.len()..];
     let ohpm = if subpath.is_empty() { ws.entry_by_name.as_ref().and_then(|m| m.get(&name)).cloned() } else { None };
-    Some(ohpm.unwrap_or_else(|| collapse_slashes(&format!("{dir}{subpath}"))))
+    Some(ohpm.unwrap_or_else(|| directory_of(&dir, subpath)))
+}
+
+/// `directoryOf(dir, subpath)`.
+fn directory_of(dir: &str, subpath: &str) -> String {
+    if !dir.is_empty() {
+        return collapse_slashes(&format!("{dir}{subpath}"));
+    }
+    match subpath.trim_start_matches('/') {
+        "" => ".".to_string(),
+        rest => rest.to_string(),
+    }
 }
 
 /// `workspaceImportTargets(importPath, ws, fromFile)`.
 pub fn workspace_import_targets(import_path: &str, ws: &WorkspacePackages, from_file: Option<&str>) -> Option<WorkspaceImportTargets> {
     let (name, dir) = match_package(import_path, ws, from_file)?;
     let subpath = &import_path[name.len()..];
-    let directory = collapse_slashes(&format!("{dir}{subpath}"));
+    let directory = directory_of(&dir, subpath);
     let ohpm = if subpath.is_empty() { ws.entry_by_name.as_ref().and_then(|m| m.get(&name)).cloned() } else { None };
     let entries = ws.entries_by_dir.as_ref().and_then(|m| m.get(&dir));
     let declared = match ohpm {
@@ -350,6 +367,11 @@ pub fn workspace_import_targets(import_path: &str, ws: &WorkspacePackages, from_
 
 /// `matchPackage`: (name, dir).
 fn match_package(import_path: &str, ws: &WorkspacePackages, from_file: Option<&str>) -> Option<(String, String)> {
+    if let Some((name, dir)) = own_package(ws, from_file) {
+        if longest_name(import_path, std::iter::once(name.as_str())).is_some() {
+            return Some((name, dir));
+        }
+    }
     if let Some(scoped) = scoped_package(import_path, ws, from_file) {
         return Some(scoped);
     }
@@ -377,6 +399,20 @@ pub fn leaves_workspace_root(file: &str, target: &str, ws: Option<&WorkspacePack
     let Some(roots) = ws.and_then(|w| w.nested_roots.as_ref()) else { return false };
     let root = workspace_root_of(&slashes(file), roots);
     !root.is_empty() && !slashes(target).starts_with(&format!("{root}/"))
+}
+
+/// `nearestOwnName(fromFile, ws.ownNames)`: (name, dir).
+fn own_package(ws: &WorkspacePackages, from_file: Option<&str>) -> Option<(String, String)> {
+    let own = ws.own_names.as_ref()?;
+    let file = slashes(from_file?);
+    let mut dir = file.as_str();
+    while !dir.is_empty() {
+        dir = dir.rfind('/').map_or("", |slash| &dir[..slash]);
+        if let Some(name) = own.get(dir) {
+            return (!name.is_empty()).then(|| (name.clone(), dir.to_string()));
+        }
+    }
+    None
 }
 
 /// `scopedPackage(importPath, ws, fromFile)`.

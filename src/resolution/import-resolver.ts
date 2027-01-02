@@ -1604,7 +1604,7 @@ export function isExternalImport(
   // Workspace-member imports (`@scope/ui`, `@scope/ui/widgets`) are LOCAL to
   // a monorepo even though they look like bare npm specifiers. Consult the
   // workspace map first so they aren't misclassified as external (#629). The
-  // map is null for single-package repos, so this is a no-op there.
+  // map is null for most single-package repos, so this is a no-op there.
   const workspaces = context?.getWorkspacePackages?.();
   if (workspaces && resolveWorkspaceImport(importPath, workspaces, options.fromFile)) {
     return false;

@@ -340,10 +340,13 @@ run('resolveImportPath in the native kernel', () => {
         entryByName: { $map: [['data', 'oh/data/Index.ets']] },
         entriesByDir: {
           $map: [
+            ['', { exports: { $map: [['.', ['index.ts']], ['./x/*', ['app/*.ts']]] } }],
+            ['js', { exports: { $map: [['./v2', ['js/v2.ts', 'js/v2.js']]] } }],
             ['packages/ui', { exports: { $map: [['.', ['packages/ui/dist/index.js']], ['./widgets/*', ['packages/ui/src/widgets/*.ts']], ['./empty', []]] }, browser: { $map: [['.', ['packages/ui/src/browser.ts']]] }, main: ['packages/ui/dist/esm/index.mjs'] }],
           ],
         },
         scopedByName: { $map: [['fixtures/a', { $map: [['left-pad', 'fixtures/stub']] }]] },
+        ownNames: { $map: [['', 'top'], ['js', '@acme/js'], ['js/example', '']] },
         nestedRoots: ['compiler'],
       };
       const data = {
@@ -351,7 +354,7 @@ run('resolveImportPath in the native kernel', () => {
         files: {
           'packages/ui/src/index.ts': '', 'packages/ui/src/widgets/button.ts': '', 'packages/ui/src/browser.ts': '', 'packages/core/index.ts': '',
           'oh/data/Index.ets': '', 'fixtures/stub/index.js': '', 'app/page.ts': 'const t = document.title;', 'app/server.ts': "const w = 'window.x'; // window.y",
-          'compiler/x.ts': '', 'index.ts': '',
+          'compiler/x.ts': '', 'index.ts': '', 'js/v2.ts': '', 'js/index.ts': '',
         },
         workspace: ws,
       };
@@ -368,6 +371,17 @@ run('resolveImportPath in the native kernel', () => {
         ['@acme/ui', 'compiler/x.ts', 'typescript'],
         ['root', 'app/page.ts', 'typescript'],
         ['root/x', 'app/page.ts', 'typescript'],
+        ['root/app/page', 'app/server.ts', 'typescript'],
+        ['top', 'app/page.ts', 'typescript'],
+        ['top', 'page.ts', 'typescript'],
+        ['top/x/page', 'app/server.ts', 'typescript'],
+        ['top/app/page', 'app/server.ts', 'typescript'],
+        ['topmost', 'app/page.ts', 'typescript'],
+        ['top', 'js/t/a.ts', 'typescript'],
+        ['@acme/js/v2', 'js/t/a.ts', 'typescript'],
+        ['@acme/js', 'js\\t\\a.ts', 'typescript'],
+        ['@acme/js/v2', 'js/example/a.ts', 'typescript'],
+        ['@acme/js/v2', 'app/page.ts', 'typescript'],
       ]);
     });
 
