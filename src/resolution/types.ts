@@ -58,6 +58,16 @@ export interface ResolvedRef {
   /** Picked by a name-only strategy (the receiver's word, not its type). Not persisted. */
   byName?: boolean;
   /**
+   * What the strategy chose among, where a name left it a choice: how many
+   * symbols were in the running, and whether the name alone put them there
+   * (not a scope, a qualifier or a type). `createEdges` saves it on a call's
+   * edge. Absent where the code says which symbol it is, and on a strategy
+   * that doesn't count; nothing in resolution reads it. A sync counts again
+   * for the names it re-resolves, so for a name past that pass's ceiling
+   * (`getResolutionEdgesByTargetName`) the count can lag until a full index.
+   */
+  choice?: { candidates: number; byName: boolean };
+  /**
    * The OTHER targets, when one reference names several.
    *
    * A navigation whose destination is a conditional reaches every arm —

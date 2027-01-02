@@ -17886,6 +17886,8 @@ export function matchByExactName(
       targetNodeId: candidates[0]!.id,
       confidence: isCrossLanguage ? 0.5 : 0.9,
       resolvedBy: 'exact-match',
+      // The file's own definition is what the name means there.
+      ...(isDecisiveSameFileMatch(candidates[0]!, ref, candidates, context) ? {} : { choice: { candidates: 1, byName: true } }),
     };
   }
 
@@ -17949,7 +17951,8 @@ export function matchByExactName(
     const weighed = candidates.some((c) => sameRankingLanguage(c.language, ref.language))
       ? candidates.filter((c) => sameRankingLanguage(c.language, ref.language))
       : candidates;
-    const confidence = isDecisiveSameFileMatch(bestMatch, ref, candidates, context)
+    const ownFile = isDecisiveSameFileMatch(bestMatch, ref, candidates, context);
+    const confidence = ownFile
       ? 0.9
       : bestMatch.id !== ref.fromNodeId && closestCopy(ref, weighed) === bestMatch ? 0.8
       : proximity >= 30 ? 0.7 : 0.4;
@@ -17958,6 +17961,7 @@ export function matchByExactName(
       targetNodeId: bestMatch.id,
       confidence,
       resolvedBy: 'exact-match',
+      ...(ownFile ? {} : { choice: { candidates: Math.min(pool.length, weighed.length), byName: !member } }),
     };
   }
 
@@ -18478,6 +18482,7 @@ export function matchByQualifiedName(
         targetNodeId: cppFunctionOverload(ordered[0]!, ordered, ref, context).id,
         confidence: 0.95,
         resolvedBy: 'qualified-name',
+        choice: { candidates: candidates.length, byName: false },
       };
     }
   }
@@ -18532,6 +18537,7 @@ export function matchByQualifiedName(
         targetNodeId: cppFunctionOverload(chosen, pool, ref, context).id,
         confidence: 0.85,
         resolvedBy: 'qualified-name',
+        choice: { candidates: pool.length, byName: false },
       };
     }
   }
@@ -30627,7 +30633,7 @@ function matchPythonElementCall(ref: UnresolvedRef, context: ResolutionContext):
   if (!method || isUnnamedTestDouble(method, '', ref, context)) return null;
   const inHand = method.filePath === ref.filePath || context.getImportMappings(ref.filePath, 'python')
     .some((m) => context.resolveModuleFile?.(m.source, ref.filePath, 'python') === method.filePath);
-  return inHand ? { original: ref, targetNodeId: method.id, confidence: 0.7, resolvedBy: 'instance-method', byName: true } : null;
+  return inHand ? { original: ref, targetNodeId: method.id, confidence: 0.7, resolvedBy: 'instance-method', byName: true, choice: { candidates: 1, byName: true } } : null;
 }
 
 /**
@@ -31769,6 +31775,7 @@ function matchMethodCallOn(
             confidence: 0.8,
             resolvedBy: 'instance-method',
             byName: true,
+            choice: { candidates: classesDeclaring(fuzzyClassCandidates, methodName!, ref, context), byName: true },
           };
         }
       }
@@ -31974,6 +31981,7 @@ function matchMethodCallOn(
         confidence: 0.7,
         resolvedBy: 'instance-method',
         byName: true,
+        choice: { candidates: 1, byName: true },
       };
     }
 
@@ -32084,6 +32092,7 @@ function matchMethodCallOn(
           confidence: 0.65,
           resolvedBy: 'instance-method',
           byName: true,
+          choice: { candidates: targetMethods.length, byName: true },
         };
       }
     }
@@ -38701,6 +38710,19 @@ function classStrategyMethod(classNode: Node, methodName: string, context: Resol
 }
 
 /**
+ * How many of `classes` a guess by class name chose among: those in the call's
+ * own language that declare `methodName` themselves, and at least the one it
+ * took, which may inherit it. A class without the method was never a choice.
+ */
+function classesDeclaring(classes: readonly Node[], methodName: string, ref: UnresolvedRef, context: ResolutionContext): number {
+  if (classes.length <= 1) return 1;
+  const members = new Set(classes.filter((c) => c.language === ref.language).map((c) => `${c.qualifiedName}::${methodName}`));
+  const declared = new Set<string>();
+  for (const n of context.getNodesByName(methodName)) if (members.has(n.qualifiedName)) declared.add(`${n.filePath}\0${n.qualifiedName}`);
+  return Math.max(1, declared.size);
+}
+
+/**
  * Which of a Ruby class's two methods of one name a call reaches: a call on
  * the class (`Widget.build`) its class method, `def self.build` or one in
  * `class << self`; a call on an instance (`widget.build`) its instance
@@ -39832,6 +39854,7 @@ export function matchFuzzy(
       targetNodeId: finalCandidates[0]!.id,
       confidence: isCrossLanguage ? 0.3 : 0.5,
       resolvedBy: 'fuzzy',
+      choice: { candidates: 1, byName: true },
     };
   }
 

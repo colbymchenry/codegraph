@@ -32,6 +32,7 @@ describe('exact-name binding checks', () => {
     expect(matchByExactName(ref, context([]))).toBeNull();
     expect(matchByExactName(ref, context([node('one')]))).toEqual({
       original: ref, targetNodeId: 'one', confidence: 0.9, resolvedBy: 'exact-match',
+      choice: { candidates: 1, byName: true },
     });
   });
   it('keeps the first candidate when scores tie', () => {
@@ -39,6 +40,7 @@ describe('exact-name binding checks', () => {
     for (const nodes of [[a, b], [b, a]]) {
       expect(matchByExactName(ref, context(nodes))).toEqual({
         original: ref, targetNodeId: nodes[0]!.id, confidence: 0.4, resolvedBy: 'exact-match',
+        choice: { candidates: 2, byName: true },
       });
     }
   });

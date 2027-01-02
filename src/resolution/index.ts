@@ -2069,9 +2069,15 @@ export class ReferenceResolver {
     if (!resolved || ref.referenceKind !== 'calls') return resolved;
     // A Pascal call to data runs only a routine the data holds, in scope, and
     // one to a routine nested in another comes only from inside that one (see
-    // gatePascalCall).
-    const call = ref.language === 'pascal' ? gatePascalCall(resolved, ref, this.context) : resolved;
-    if (!call) return null;
+    // gatePascalCall). Another routine is its own rules' answer, not one of
+    // those the name left, so `choice` goes only with the result it keeps.
+    let call = resolved;
+    if (ref.language === 'pascal') {
+      const { choice: _choice, ...result } = resolved;
+      const gated = gatePascalCall(result, ref, this.context);
+      if (!gated) return null;
+      if (gated !== result) call = gated;
+    }
 
     const target = this.nodeById(call.targetNodeId);
     if (!target) return call;
@@ -2651,6 +2657,8 @@ export class ReferenceResolver {
           ...(t.metadata ?? {}),
           confidence: ref.confidence,
           resolvedBy: ref.resolvedBy,
+          ...(ref.choice && (kind === 'calls' || kind === 'instantiates')
+            ? { candidates: ref.choice.candidates, ...(ref.choice.byName ? { byName: true } : {}) } : {}),
           // The ORIGINAL reference text (and kind, when edge-kind promotion
           // rewrote it — calls→instantiates, extends→implements,
           // function_ref→references). If this edge's target is later removed

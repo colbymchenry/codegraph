@@ -3072,6 +3072,14 @@ for (const direction of ['callers', 'callees'] as const) {
           const ownEdges = (node: Node, edges: Edge[]) =>
             edges.filter((edge) => (direction === 'callers' ? edge.source : edge.target) === node.id);
           const relationships = (node: Node, edges: Edge[]) => [...new Set(ownEdges(node, edges).map((edge) => edge.kind))];
+          // How sure the relation is, which is as sure as its surest edge: the
+          // fewest symbols one chose among, and by name alone only when all were.
+          const certainty = (node: Node, edges: Edge[]) => {
+            const links = ownEdges(node, edges).map((edge) => edge.metadata ?? {});
+            const candidates = links.reduce((least, link) => Math.min(least, typeof link.candidates === 'number' ? link.candidates : 0), Infinity);
+            if (!Number.isFinite(candidates) || candidates === 0) return {};
+            return { candidates, ...(links.every((link) => link.byName === true) ? { byName: true } : {}) };
+          };
           // A caller is listed at the lines its calls sit on, the lines to edit; a
           // callee at its own declaration, where a call leads.
           const location = (node: Node, edges: Edge[]) => {
@@ -3083,6 +3091,7 @@ for (const direction of ['callers', 'callees'] as const) {
             ...cliNode(node),
             relationships: relationships(node, edges),
             lines: callSiteLines(ownEdges(node, edges)),
+            ...certainty(node, edges),
             recursive,
           });
           // The files whose lines this answer prints: each definition's and each
