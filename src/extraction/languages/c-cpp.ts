@@ -2258,9 +2258,109 @@ export function rewriteFoundationEnumMacros(source: string): string {
   return out ? out.join('') : source;
 }
 
+const LINKAGE_IDENTIFIER = /^(?:[A-Za-z_]|[^\x00-\x7f\s])(?:\w|[^\x00-\x7f\s])*$/;
+
+function linkageSpecifier(word: string): boolean {
+  return CPP_TYPE_KEYWORDS.has(word) || word === 'const' || word === 'volatile';
+}
+
+// The typedef reader takes a single declarator. Only unwrap a plain name
+// after a named type or a sequence of built-in type specifiers. In particular,
+// it can lose later declarators or read a calling convention as the name.
+function plainLinkageTypedef(body: string): boolean {
+  const words = body.trim().split(/\s+/);
+  const name = words.pop()!;
+  if (!LINKAGE_IDENTIFIER.test(name) || CPP_KEYWORDS.has(name)) return false;
+  if (words.length === 1) return LINKAGE_IDENTIFIER.test(words[0]!);
+  return words.length > 1 && words.every(linkageSpecifier);
+}
+
+// Even a single pair of parentheses can be a cast in a template argument
+// or a discarded annotation macro. Only accept (*) with built-in types,
+// so the reader cannot mistake a macro for a return type or parameter.
+function plainLinkageUsing(body: string): boolean {
+  const eq = body.indexOf('=');
+  if (eq < 0) return !/[\[()]/.test(body); // using namespace
+  const type = body.slice(eq + 1).trim();
+  const builtin = (part: string): boolean => part.trim().split(/\s+/).every(linkageSpecifier);
+  const open = type.indexOf('(');
+  if (open < 0) {
+    if (builtin(type)) return true;
+    const name = type.startsWith('::') ? type.slice(2) : type;
+    return name.split('::').every((part) => LINKAGE_IDENTIFIER.test(part.trim()));
+  }
+  if (!builtin(type.slice(0, open))) return false;
+  const pointer = /^\(\s*\*\s*\)\s*\(([^()]*)\)$/.exec(type.slice(open));
+  return !!pointer && (!pointer[1]!.trim() || pointer[1]!.split(',').every(builtin));
+}
+
+/**
+ * In a single linkage declaration tree-sitter can read `typedef` or `using` as
+ * a variable's type. Let the ordinary alias and using readers see the same
+ * declaration as inside braces. Match at a declaration boundary on the mask,
+ * checking the language literal itself on the source. Keep comments and
+ * columns by blanking only the two tokens, and never cross a directive.
+ */
+function blankCppAliasLinkage(source: string): string {
+  if (!source.includes('extern') || !source.includes('"C')) return source;
+  const code = maskCppCode(source);
+  const spans: Array<[number, number]> = [];
+  // A qualified using-declaration (including a comma-separated list) already
+  // parses under the linkage. Only an alias or a namespace directive needs help.
+  const usingHead = /using\s+(?:namespace(?=\s|::)|(?:[A-Za-z_]|[^\x00-\x7f\s])(?:\w|[^\x00-\x7f\s])*\s*=(?!=))/y;
+  const boundary = /[;{}]/g;
+  let cursor = 0;
+  let parens = 0;
+  const splice = /\\[ \t]*\r?\n/y;
+  candidates: for (const m of code.matchAll(/extern(\s*)(\x01{3}|\x01{5})\s+(?=(?:typedef|using)\s)/g)) {
+    let before = m.index;
+    while (before > 0 && /\s/.test(code[before - 1]!)) before--;
+    if (before > 0 && !/[;{}]/.test(code[before - 1]!)) continue;
+    const start = m.index + 6 + m[1]!.length;
+    const end = start + m[2]!.length;
+    const language = source.slice(start, end);
+    if (language !== '"C"' && language !== '"C++"') continue;
+    const kw = m.index + m[0].length;
+    if (source.slice(m.index, kw).includes('#')) continue;
+    usingHead.lastIndex = kw;
+    if (code[kw] === 'u' && !usingHead.test(code)) continue;
+
+    // A semicolon or brace in a macro argument cannot start a declaration.
+    // Carry the depth forward between candidates, ignoring masked punctuation.
+    for (; cursor < m.index; cursor++) {
+      // A splice can form a comment delimiter or extend a line comment.
+      // A directive in an argument can hide a closing parenthesis. Beyond
+      // either ambiguity we cannot rely on the depth to rule out macros.
+      if (source[cursor] === '\\' && (/[*/]/.test(source[cursor - 1]!) || /[ \t]/.test(source[cursor + 1]!))) {
+        splice.lastIndex = cursor;
+        if (splice.test(source)) break candidates;
+      }
+      if (parens && source[cursor] === '#' && code[cursor] === ' ') break candidates;
+      if (code[cursor] === '(') parens++;
+      else if (code[cursor] === ')' && parens > 0) parens--;
+    }
+    if (parens) continue;
+
+    // Leave embedded bodies (e.g. a lambda in decltype) to the original
+    // parser. Each scan stops at or before the next possible candidate.
+    boundary.lastIndex = kw;
+    const stop = boundary.exec(code);
+    if (!stop || stop[0] !== ';') continue;
+    if (source.slice(kw, stop.index).includes('#')) continue;
+    if (code[kw] === 't') {
+      if (!plainLinkageTypedef(code.slice(kw + 7, stop.index))) continue;
+    } else if (!plainLinkageUsing(code.slice(kw, stop.index))) {
+      continue;
+    }
+    spans.push([m.index, m.index + 6], [start, end]);
+  }
+  return blankCppSpans(source, spans, code);
+}
+
 function preParseCppSource(source: string, filePath?: string): string {
   const rawStrings = maskCppRawStrings(source);
-  source = flattenMidStatementConditionals(rewriteCppAccessMacros(rewriteFoundationEnumMacros(rawStrings.source)));
+  source = blankCppAliasLinkage(rawStrings.source);
+  source = flattenMidStatementConditionals(rewriteCppAccessMacros(rewriteFoundationEnumMacros(source)));
   // blankCLeadingAttrMacros runs AFTER the api-prefix blank so a stacked
   // `FMT_NORETURN FMT_API void f(…)` reduces to the `MACRO Ret name(` shape
   // it matches (the _API token is already spaces by then). The C++ leading
