@@ -9994,7 +9994,7 @@ function csharpDeclarationSource(node: Node, context: ResolutionContext): string
 
 const CSHARP_TYPE_ARITY = new WeakMap<ResolutionContext, Map<string, number>>();
 
-/** How many type parameters a C# type declares: `class Cache<K, V>` 2, `class List` 0. */
+/** How many type parameters a C# type or method declares: `class Cache<K, V>` 2, `class List` 0, `T Get<T>()` 1. */
 function csharpDeclaredArity(type: Node, context: ResolutionContext): number {
   let memo = CSHARP_TYPE_ARITY.get(context);
   if (!memo) CSHARP_TYPE_ARITY.set(context, (memo = new Map()));
@@ -10006,11 +10006,66 @@ function csharpDeclaredArity(type: Node, context: ResolutionContext): number {
     memo.set(type.id, arity);
     return arity;
   }
+  if (type.kind === 'method') {
+    const head = linesFrom(type.filePath, type.startLine, type.startColumn, 60, context);
+    const arity = csharpTypeArgumentCount(head.slice(csharpPastAttributes(head, 0)), type.name) ?? 0;
+    memo.set(type.id, arity);
+    return arity;
+  }
   // The first `class Name` is the declaration; a later one is a comment or a string.
   const params = new RegExp(String.raw`\b(?:class|struct|interface|record|enum)\s+(?:(?:class|struct)\s+)?${escapeRegExp(type.name)}\b(?:\s*<([^<>]*)>)?`).exec(csharpDeclarationSource(type, context))?.[1];
   const arity = params === undefined ? 0 : params.split(',').length;
   memo.set(type.id, arity);
   return arity;
+}
+
+/** `count` lines of `file` from `line`/`column`, each cut short: a generated file may be one line, read for every call on it. */
+function linesFrom(file: string, line: number, column: number, count: number, context: ResolutionContext): string {
+  const lines = context.getFileLines?.(file) ?? context.readFile(file)?.split(/\r?\n/) ?? [];
+  return lines.slice(line - 1, line - 1 + count).map((l, i) => (i === 0 ? l.slice(column, column + 2000) : l.slice(0, 2000))).join('\n');
+}
+
+/** How many type arguments the first `name<…>(` or `name(` of C# `text` past `skip` others is written with; null without one. */
+function csharpTypeArgumentCount(text: string, name: string, skip = 0): number | null {
+  const head = new RegExp(String.raw`\b${escapeRegExp(name)}\s*(?=[<(])`, 'g');
+  while (head.test(text)) {
+    const open = head.lastIndex;
+    let count = 0;
+    if (text[open] === '<') {
+      const end = cppTemplateArgumentsEnd(text, open);
+      if (end < 0 || !/^\s*\(/.test(text.slice(end + 1, end + 80))) continue;
+      count = splitCppTopLevel(text.slice(open + 1, end)).length;
+    }
+    if (skip-- <= 0) return count;
+  }
+  return null;
+}
+
+/** How many type arguments a C# call of `name` is written with, over a dozen lines; 0 too when that can't be read. */
+function csharpCallArity(ref: UnresolvedRef, name: string, context: ResolutionContext): number {
+  const text = linesFrom(ref.filePath, ref.line, Math.max(0, ref.column), 12, context);
+  // `Box.Add<int>(1).Add(2)`: the receiver's own calls of that name come first.
+  const receiver = ref.referenceName.slice(0, Math.max(0, ref.referenceName.lastIndexOf('.')));
+  const earlier = receiver.match(new RegExp(String.raw`\b${escapeRegExp(name)}\s*[<(]`, 'g'))?.length ?? 0;
+  return csharpTypeArgumentCount(text, name, earlier) ?? 0;
+}
+
+/**
+ * `match` on the overload a C# call with type arguments means:
+ * `Json.Parse<int>(s)` is a `Parse` declaring one type parameter, not the
+ * `object Parse(string)` above it (#4089). Null when the class has none.
+ */
+export function onCsharpTypedOverload(match: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  if (!match || ref.referenceKind !== 'calls' || (ref.language !== 'csharp' && ref.language !== 'razor')) return match;
+  const picked = context.getNodeById?.(match.targetNodeId);
+  if (picked?.language !== 'csharp' || picked.kind !== 'method') return match;
+  const written = csharpCallArity(ref, picked.name, context);
+  if (written === 0 || csharpDeclaredArity(picked, context) === written) return match;
+  // (A partial class has them over several files.)
+  const fitting = context.getNodesByQualifiedName(picked.qualifiedName)
+    .filter((n) => n.kind === 'method' && n.language === 'csharp' && csharpDeclaredArity(n, context) === written);
+  const overload = fitting.find((n) => n.filePath === picked.filePath) ?? fitting[0];
+  return overload ? { ...match, targetNodeId: overload.id } : null;
 }
 
 /**
@@ -32568,9 +32623,12 @@ function csharpArgumentsFit(params: CsharpParameter[], args: string[]): boolean 
 function csharpExtensionOverload(picked: Node, ref: UnresolvedRef, context: ResolutionContext): Node | null | undefined {
   if (picked.language !== 'csharp' || picked.kind !== 'method' || ref.referenceKind !== 'calls') return undefined;
   const owner = picked.qualifiedName.slice(0, Math.max(0, picked.qualifiedName.lastIndexOf('::')));
-  const overloads = (context.getNodesInFileNamed?.(picked.filePath, picked.name) ?? nodesNamed(context, picked.filePath, picked.name).filter((n) => n.name === picked.name))
+  let overloads = (context.getNodesInFileNamed?.(picked.filePath, picked.name) ?? nodesNamed(context, picked.filePath, picked.name).filter((n) => n.name === picked.name))
     .filter((n) => n.kind === 'method' && n.qualifiedName === picked.qualifiedName);
   if (overloads.length < 2 || !isCsharpExtensionMethod(picked, context)) return undefined;
+  const written = csharpCallArity(ref, picked.name, context);
+  if (written > 0) overloads = overloads.filter((n) => csharpDeclaredArity(n, context) === written);
+  if (overloads.length < 2) return undefined;
   // The receiver is written before the name, unless it is the class itself.
   const cut = ref.referenceName.lastIndexOf('.');
   const throughValue = cut > 0 && ref.referenceName.slice(0, cut).split('.').pop() !== owner.split(/::|\./).pop();
@@ -39891,7 +39949,7 @@ export function matchReference(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
-  const result = gateLanguageMatch(matchReferenceInner(ref, context), ref, context);
+  const result = onCsharpTypedOverload(gateLanguageMatch(matchReferenceInner(ref, context), ref, context), ref, context);
   // `this.container.classList.toggle()` inside `toggle()`, `window.$events
   // .listen()` inside `listen()`, Scala's `requestToArmeria(request).execute()`
   // inside `execute()`: a member of what the receiver is, which is the calling

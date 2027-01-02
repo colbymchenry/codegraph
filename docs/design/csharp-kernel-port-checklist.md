@@ -416,16 +416,15 @@ namedChild(0)`. C# invocation_expression always has a `function:` field
      (recv is the anonymous-token `base` via the field — childForFieldName
      returns it); `_repo.Save(x)` → `_repo.Save`;
      `builder\n .Services\n .AddSingleton<IRepo, Repo>()` → the full
-     multi-line text `builder\n      .Services\n      .AddSingleton<IRepo, Repo>`
-     (generic args included, newlines included); **literal receivers are NOT
+     multi-line text `builder\n      .Services\n      .AddSingleton`
+     (newlines included; the type arguments it ends in are stripped, #4089); **literal receivers are NOT
      filtered** — `"lit".ToUpper()` → `"lit".ToUpper` (LITERAL_RECEIVER_TYPES
      is consulted only in the non-C# branch); `p!.Force()` → `p!.Force`;
      2-hop reads keep everything.
 2. `func.type === 'scoped_identifier'` (4499) — never C# (no `::` node).
 3. **else → calleeName = raw func text**: bare `Helper()` → `Helper`;
    generic invocation `Generic<int>(local)` → func = generic_name →
-   **`Generic<int>` kept verbatim** (the template strip at 4542 is
-   c/cpp-gated); `nameof(Widget)` → func = identifier `nameof` → **a `calls`
+   `Generic` (`stripCsharpTypeArgs` / `strip_type_args`, #4089); `nameof(Widget)` → func = identifier `nameof` → **a `calls`
    ref named `nameof`** (probed — nameof is a plain invocation in this
    grammar); conditional access `request?.Method()` → func =
    conditional_access_expression → raw text **`request?.Method`**; delegate
@@ -814,7 +813,7 @@ AspNetCore refs / Program.cs / Startup.cs / controller-source scan.
   `: base(Compute())` (initializer calls LOST) + expression-bodied ctor
   (walked); explicit interface impl (`Dispose` bare name); local function
   (no node, calls → enclosing method); calls: bare, generic (`Generic<int>`
-  verbatim), `this.Run`/`base.Method` (prefixes kept), `_repo.Save`,
+  → `Generic`), `this.Run`/`base.Method` (prefixes kept), `_repo.Save`,
   multi-line fluent chain (raw newlines), literal receiver (`"lit".ToUpper`
   emitted), `?.` (raw `request?.Method`), `p!.Force`, chained
   `Foo.Create(1).Bar()` (re-encode + inner both) + `GetThing().Bar()`,

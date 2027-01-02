@@ -65,6 +65,26 @@ fn is_stoplisted(name: &str) -> bool {
     )
 }
 
+/// stripCsharpTypeArgs (tree-sitter.ts): a callee without the type arguments it
+/// ends in, `store.Get<int>` → `store.Get`. Its receiver's stay.
+fn strip_type_args(callee: &str) -> &str {
+    if !callee.ends_with('>') {
+        return callee;
+    }
+    let mut depth = 0;
+    for (i, b) in callee.bytes().enumerate().skip(1).rev() {
+        if b == b'>' {
+            depth += 1;
+        } else if b == b'<' {
+            depth -= 1;
+            if depth == 0 {
+                return callee[..i].trim_end_matches(is_js_space);
+            }
+        }
+    }
+    callee
+}
+
 /// extractCsharpReturnType's trailing-nullable strip (`/\?+$/`).
 fn trailing_nullable_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -1193,7 +1213,7 @@ impl<'t> Walker<'t> {
                 callee_name = self.text(func).to_string();
             }
         } else {
-            // Bare `Helper()`, generic `Generic<int>` kept verbatim,
+            // Bare `Helper()`, generic `Generic<int>` (stripped below),
             // `nameof(...)` → a calls ref named `nameof`, `?.` chains raw,
             // `(myDel)(x)` → parenthesized text (normalized below).
             callee_name = self.text(func).to_string();
@@ -1205,6 +1225,8 @@ impl<'t> Walker<'t> {
         if callee_name.contains("?.") || callee_name.contains("!.") {
             callee_name = null_receiver_re().replace_all(&callee_name, ".").into_owned();
         }
+        // The type arguments it ends in are no part of its name (#4089).
+        callee_name.truncate(strip_type_args(&callee_name).len());
 
         // Shared parenthesized-conversion normalization — the one shared
         // normalization C# actually hits: `(myDel)(x)` → `myDel`.
