@@ -124,6 +124,25 @@ describe('same-named symbols across apps (#764)', () => {
     expect(out).toContain('2 distinct definitions');
   });
 
+  it('node: a non-matching `file` falls back with a note, as callers does', async () => {
+    const note = 'no definition of "findAll" matches file "apps/nonexistent/x.ts" — showing all definitions instead.';
+    for (const includeCode of [false, true]) {
+      const out = await text('codegraph_node', { symbol: 'findAll', file: 'apps/nonexistent/x.ts', includeCode });
+      expect(out).toContain(note);
+      expect(out).toContain('2 definitions named "findAll"');
+    }
+    // One definition only: the note names the file it is really in.
+    const single = await text('codegraph_node', { symbol: 'load_admin', file: 'apps/nonexistent/x.ts' });
+    expect(single).toContain('matches file "apps/nonexistent/x.ts" — showing the one in apps/admin/src/users/user.repository.ts instead.');
+  });
+
+  it('node: a matching `file` narrows without a note', async () => {
+    const out = await text('codegraph_node', { symbol: 'findAll', file: 'billing/src/users/user.service.ts' });
+    expect(out).toContain('apps/billing/src/users/user.service.ts');
+    expect(out).not.toContain('apps/admin/');
+    expect(out).not.toContain('no definition of');
+  });
+
   it('impact: separate blast radius per definition, never a merged one', async () => {
     const out = await text('codegraph_impact', { symbol: 'UserService' });
     expect(out).toContain('2 distinct definitions');

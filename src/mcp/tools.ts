@@ -8755,14 +8755,17 @@ export class ToolHandler {
     // so it can fetch e.g. `Harness::poll` at harness.rs:153 out of 50+ `poll`s
     // instead of Reading. file matches by path suffix/substring; line prefers the
     // def whose body contains it, else the nearest start. Only narrows (never
-    // empties — if a hint matches nothing it's ignored).
-    if (matches.length > 1 && (fileHint || lineHint !== undefined)) {
+    // empties — if a hint matches nothing it's ignored, and a `file` that did is
+    // named in the answer, as codegraph_callers does).
+    let fileMissed = false;
+    if (fileHint || lineHint !== undefined) {
       const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase();
       let narrowed = matches;
       if (fileHint) {
         const fh = norm(fileHint);
         const byFile = narrowed.filter((n) => norm(n.filePath).endsWith(fh) || norm(n.filePath).includes(fh));
         if (byFile.length > 0) narrowed = byFile;
+        else fileMissed = true;
       }
       if (lineHint !== undefined && narrowed.length > 1) {
         const containing = narrowed.filter((n) => n.startLine <= lineHint && (n.endLine ?? n.startLine) >= lineHint);
@@ -8772,10 +8775,15 @@ export class ToolHandler {
       }
       if (narrowed.length > 0) matches = narrowed;
     }
+    const filterNote = (shown: string) => fileMissed
+      ? `> **Note:** no definition of "${symbol}" matches file "${fileHint}" — showing ${shown} instead.\n\n`
+      : '';
 
     // Single definition — the common case.
     if (matches.length === 1) {
-      return this.textResult(this.truncateOutput(await this.renderNodeSection(cg, matches[0]!, includeCode)));
+      const only = matches[0]!;
+      const section = await this.renderNodeSection(cg, only, includeCode);
+      return this.textResult(this.truncateOutput(filterNote(`the one in ${only.filePath}`) + section));
     }
 
     // Multiple definitions share this name — overloads, or same-named methods on
@@ -8796,7 +8804,7 @@ export class ToolHandler {
     // and folders it leaves out. Overloads that fit before still render, and
     // what is shown keeps index order, so a set that fits every cap reads
     // exactly as before.
-    const header = `**${matches.length} definitions named "${symbol}"**`;
+    const header = `${filterNote('all definitions')}**${matches.length} definitions named "${symbol}"**`;
     const indexOrder = new Map(matches.map((n, i) => [n, i] as const));
     const inIndexOrder = <T>(items: T[], nodeOf: (item: T) => Node): T[] =>
       [...items].sort((a, b) => indexOrder.get(nodeOf(a))! - indexOrder.get(nodeOf(b))!);
