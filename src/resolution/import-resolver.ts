@@ -423,6 +423,7 @@ const cppIncludeSearches = new WeakMap<ResolutionContext, Map<string, string | n
 
 /** Drop the per-context memo tables (see ReferenceResolver.clearCaches). */
 export function clearImportResolverMemos(context: ResolutionContext): void {
+  phpCallScopes.delete(context);
   importPathMemos.delete(context);
   cppIncludeSearches.delete(context);
   exportedSymbolMemos.delete(context);
@@ -3302,6 +3303,88 @@ export function jsModuleFile(ref: UnresolvedRef, context: ResolutionContext): st
   if (declaring) return declaring.filePath;
   const file = resolveImportPath(ref.referenceName, ref.filePath, ref.language, context);
   return file && file !== ref.filePath ? file : null;
+}
+
+interface PhpCallScope {
+  line: number;
+  namespace: string;
+  functions: Map<string, string>;
+  prefixes: Map<string, string>;
+}
+
+const phpCallScopes = new WeakMap<ResolutionContext, Map<string, PhpCallScope[]>>();
+
+/** Both extractors keep the full use statement on each import in a group. */
+function phpCallScope(ref: UnresolvedRef, context: ResolutionContext): PhpCallScope {
+  let files = phpCallScopes.get(context);
+  if (!files) phpCallScopes.set(context, (files = new Map()));
+  let scopes = files.get(ref.filePath);
+  if (!scopes) {
+    let scope: PhpCallScope = { line: 0, namespace: '', functions: new Map(), prefixes: new Map() };
+    scopes = [scope];
+    const seen = new Set<string>();
+    for (const node of context.getNodesInFile(ref.filePath)) {
+      if (node.kind === 'namespace') {
+        scope = { line: node.startLine, namespace: node.qualifiedName, functions: new Map(), prefixes: new Map() };
+        scopes.unshift(scope);
+        seen.clear();
+      }
+      const text = node.signature;
+      if (node.kind !== 'import' || !text || seen.has(text)) continue;
+      seen.add(text);
+      const use = /^use\s+(?:(function|const)\s+)?([^;]+);$/i.exec(text);
+      if (!use) continue;
+      const body = use[2]!.trim().replace(/^\\/, '');
+      const group = /^([\w\\]+\\)\s*\{([^}]*)\}$/.exec(body);
+      for (const item of (group?.[2] ?? body).split(',')) {
+        const clause = /^\s*(?:(function|const)\s+)?([\w\\]+)(?:\s+as\s+(\w+))?\s*$/i.exec(item);
+        if (!clause) continue;
+        const kind = (clause[1] ?? use[1])?.toLowerCase();
+        if (kind === 'const') continue;
+        const fqn = (group?.[1] ?? '') + clause[2]!.replace(/^\\/, '');
+        const alias = clause[3] ?? fqn.split('\\').pop()!;
+        const table = kind === 'function' ? scope.functions : scope.prefixes;
+        table.set(alias.toLowerCase(), fqn);
+      }
+    }
+    files.set(ref.filePath, scopes);
+  }
+  return scopes.find(s => s.line <= ref.line) ?? scopes[scopes.length - 1]!;
+}
+
+/**
+ * PHP uses separate import tables for bare function names and namespace
+ * prefixes (#4001). Only an unimported bare call can fall back to a global
+ * function. A missing explicit target must never pick an unrelated namesake.
+ */
+export function resolvePhpFunctionCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.language !== 'php' || ref.referenceKind !== 'calls') return undefined;
+  const name = ref.referenceName;
+  if (!/^\\?\w+(?:\\\w+)*$/.test(name)) return undefined;
+  const separator = name.indexOf('\\');
+  let fqn: string;
+  if (separator === 0) {
+    fqn = name.slice(1);
+  } else {
+    const scope = phpCallScope(ref, context);
+    if (separator < 0) {
+      const imported = scope.functions.get(name.toLowerCase());
+      if (!imported) return undefined;
+      // Both extractors also emit a bare name for $this->f() and self::f().
+      // Only a free call starts at the function name itself.
+      const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split('\n');
+      if (!lines?.[ref.line - 1]?.startsWith(name, ref.column)) return undefined;
+      fqn = imported;
+    } else {
+      const head = name.slice(0, separator).toLowerCase();
+      const prefix = head === 'namespace' ? scope.namespace : scope.prefixes.get(head);
+      if (prefix !== undefined) fqn = prefix ? prefix + name.slice(separator) : name.slice(separator + 1);
+      else fqn = scope.namespace ? scope.namespace + '\\' + name : name;
+    }
+  }
+  const qn = fqn.replace(/\\([^\\]+)$/, '::$1');
+  const targets = context.getNodesByQualifiedName(qn).filter(n => n.language === 'php' && n.kind === 'function');
+  return targets.length === 1 ? { original: ref, targetNodeId: targets[0]!.id, confidence: 0.95, resolvedBy: 'import' } : null;
 }
 
 /** PHP reference kinds whose name is a class name, written as in the source. */

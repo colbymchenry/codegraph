@@ -70,6 +70,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - C and C++ files with many escaped quotes in an unfinished literal ending in a backslash no longer stall indexing.
 - When `codegraph serve --path` names a file or a missing folder in a linked Git worktree, answers now warn you if they use the parent checkout’s index.
 - ColdFusion caller searches now keep later methods and their calls when a concatenated query string has an unfinished interpolation.
+- PHP calls to imported or namespaced functions now link to the function they name, even when another namespace defines one with the same name.
 - Ruby files that define singleton methods inside deeply nested receiver expressions now index faster.
 - Swift tuple initializers now show calls on the right side of arithmetic operators at their correct source locations.
 - On Windows, worktree warnings now keep the server name when you start CodeGraph with `--path` on a network share.
