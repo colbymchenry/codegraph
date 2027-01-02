@@ -297,8 +297,9 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
   const livenessWatchdog: WatchdogHandle | null = installMainThreadWatchdog();
   let daemonStatus: 'connecting' | 'ready' | 'failed' = 'connecting';
   let daemonSocket: net.Socket | null = null;
-  let worktreeStart: string | null | undefined = deps.explicitProjectPath;
+  let worktreeStart: string | null | undefined;
   let pendingClientRootUri: string | undefined;
+  let pendingLaunchPath = deps.explicitProjectPath;
   let clientInitId: unknown = undefined;   // suppress the daemon's reply to the forwarded initialize
   let clientInitLine: string | undefined;  // replayed to a daemon that comes up mid-session (#2277)
   // The host's clientInfo from initialize, kept as MCPSession keeps it. It picks
@@ -443,10 +444,11 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       }
       try {
         const local = await ensureEngine();
-        // Resolve the client's URI only if we actually serve a call locally.
+        // Resolve the warning directory once if we serve a call locally.
         // It affects the warning alone. The fallback engine stays on deps.root.
-        if (args.projectPath == null && typeof pendingClientRootUri === 'string' && pendingClientRootUri) {
-          worktreeStart = resolveSessionProject(pendingClientRootUri).worktreeStart;
+        if (args.projectPath == null && (pendingLaunchPath || (typeof pendingClientRootUri === 'string' && pendingClientRootUri))) {
+          worktreeStart = resolveSessionProject(pendingClientRootUri, pendingLaunchPath).worktreeStart;
+          pendingLaunchPath = undefined;
           pendingClientRootUri = undefined;
         }
         const result = await local.getToolHandler().execute(params.name, args, exploreSession, indexVersionWarnings, { worktreeStart });
@@ -508,9 +510,10 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         // A client root takes precedence over --path. Otherwise forward the
         // launcher's directory to this daemon session, including on reconnect.
         pendingClientRootUri = initParams.rootUri || initParams.workspaceFolders?.[0]?.uri;
-        worktreeStart = pendingClientRootUri ? undefined : deps.explicitProjectPath;
-        clientInitLine = worktreeStart && worktreeStart !== deps.root
-          ? JSON.stringify({ ...msg, params: { ...initParams, rootUri: launchRootUri(worktreeStart) } })
+        worktreeStart = undefined;
+        pendingLaunchPath = pendingClientRootUri ? undefined : deps.explicitProjectPath;
+        clientInitLine = pendingLaunchPath && pendingLaunchPath !== deps.root
+          ? JSON.stringify({ ...msg, params: { ...initParams, rootUri: launchRootUri(pendingLaunchPath) } })
           : line;
         if (initParams.clientInfo) {
           clientInfo = {
