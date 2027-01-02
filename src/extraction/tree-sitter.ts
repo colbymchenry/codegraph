@@ -690,7 +690,14 @@ function swiftInitializerName(
   node: SyntaxNode, source: string, resolved: Map<number, SwiftInitializerCall>,
   hasOperator: (value: SyntaxNode) => boolean,
 ): [name: string, links: number] | null {
-  const callee = swiftInitializerTarget(node, source, hasOperator);
+  let callee = swiftInitializerTarget(node, source, hasOperator);
+  // Unwrap the function in left!(1) only here. In service!.right(2) the
+  // unwrap belongs to the receiver, whose existing name rules still apply.
+  while (callee.type === 'postfix_expression' && callee.childForFieldName('operation')?.type === 'bang') {
+    const target = callee.childForFieldName('target');
+    if (!target) return null;
+    callee = swiftInitializerTarget(target, source, hasOperator);
+  }
   const calleeKind = callee.type;
   if (calleeKind === 'call_expression') {
     // f(_:)(1) invokes f. A second suffix on maker()() has no name.
