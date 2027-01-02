@@ -64,6 +64,7 @@ calls; a grep/read exploration is dozens.
 - Qualified symbol names accept dots, \`::\`, or slashes, including containers whose names contain dots (for example, \`AppWeb.Format.group\`).
 - Named-symbol call paths require exact matches; partial or mistyped names are never silently substituted as flow endpoints. If a graph query reports a missing symbol with did-you-mean suggestions, query the suggested name explicitly.
 - Explore matches names and indexed code words lexically, not by meaning; an empty result reports word matches and may suggest indexed candidate names to retry with \`codegraph_explore\`.
+- A name marked "Not in the index" can still occur in the source of an indexed file, for example in a string or struct field.
 
 ## Anti-patterns
 
