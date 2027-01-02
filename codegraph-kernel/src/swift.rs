@@ -1367,7 +1367,12 @@ impl<'t> Walker<'t> {
     /// Follow extract_call's receiver rules using identifiers and previously
     /// resolved calls, so a chain never needs to be reparsed from source.
     fn initializer_name(&mut self, node: Node<'t>, resolved: &HashMap<usize, InitializerCall<'t>>) -> Option<(String, u8)> {
-        let callee = initializer_target(node, self.src, &mut self.call_starts);
+        let mut callee = initializer_target(node, self.src, &mut self.call_starts);
+        // Unwrap the function in left!(1) here, leaving receivers such as
+        // service!.right(2) to the existing receiver rules.
+        while callee.kind() == "postfix_expression" && callee.child_by_field_name("operation")?.kind() == "bang" {
+            callee = initializer_target(callee.child_by_field_name("target")?, self.src, &mut self.call_starts);
+        }
         match callee.kind() {
             "call_expression" => {
                 // f(_:)(1) invokes f. A second suffix on maker()() has no name.
