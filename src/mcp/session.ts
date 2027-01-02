@@ -12,6 +12,7 @@
  * `__tests__/mcp-initialize.test.ts` still drive this code path.
  */
 
+import { lstatSync, realpathSync, statSync } from 'fs';
 import * as path from 'path';
 import { JsonRpcRequest, JsonRpcNotification, JsonRpcTransport, ErrorCodes } from './transport';
 import { MCPEngine } from './engine';
@@ -165,6 +166,31 @@ function fileUriToPath(uri: string): string {
   }
 }
 
+/** Git needs a directory for the warning. Keep the original path for index selection. */
+function worktreeStartDirectory(start: string): string | null {
+  const absolute = path.resolve(start);
+  let dir = absolute;
+  try {
+    for (;;) {
+      // Only missing entries permit walking up. A dangling link or a permission
+      // error leaves the checkout unknown, even if its parent is accessible.
+      const entry = lstatSync(dir, { throwIfNoEntry: false });
+      if (entry) {
+        const target = entry.isSymbolicLink() ? statSync(dir) : entry;
+        // The daemon caches warnings by directory. Two sessions may have
+        // reached different worktrees through the same symlink.
+        if (target.isDirectory()) return realpathSync.native(dir);
+        return dir === absolute && target.isFile() ? realpathSync.native(path.dirname(dir)) : null;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  } catch {
+    return null;
+  }
+}
+
 /**
  * A client root takes precedence over --path. Only use an eligible project
  * for worktree warnings, including when the proxy serves calls in-process.
@@ -174,7 +200,7 @@ export function resolveSessionProject(clientUri?: string, launchPath?: string | 
   const indexed = resolveServerRoot(explicitPath ?? process.cwd()).root !== null;
   // A supplied client root takes precedence even when it has no index.
   // In that case the launch directory cannot describe the client's worktree.
-  const worktreeStart = indexed && explicitPath ? explicitPath : clientUri ? null : undefined;
+  const worktreeStart = indexed && explicitPath ? worktreeStartDirectory(explicitPath) : clientUri ? null : undefined;
   return { explicitPath, indexed, worktreeStart };
 }
 
