@@ -1079,6 +1079,7 @@ interface RubyHeredocs {
 }
 
 interface RubySingletonParts {
+  firstNamedChild: boolean;
   enclosing: SyntaxNode[];
   defaults: SyntaxNode[];
   movedHeredocs: readonly SyntaxNode[];
@@ -3020,7 +3021,7 @@ export class TreeSitterExtractor {
     node: SyntaxNode,
     nameOverride?: string,
     queueBody?: QueueFunctionBody,
-    rubySingletonDefaults?: SyntaxNode[],
+    rubySingleton?: RubySingletonParts,
   ): void {
     if (!this.extractor) return;
 
@@ -3107,9 +3108,13 @@ export class TreeSitterExtractor {
       return;
     }
 
-    const docstring = this.docstringFor(node);
+    // A nested Ruby singleton with no earlier sibling has no preceding
+    // comment or visibility marker. Asking for each from the node itself
+    // walks down from the root again at every level of a nested receiver.
+    const firstRubySingleton = rubySingleton?.firstNamedChild;
+    const docstring = firstRubySingleton ? undefined : this.docstringFor(node);
     const signature = this.extractor.getSignature?.(node, this.signatureSource);
-    const visibility = this.extractor.getVisibility?.(node);
+    const visibility = firstRubySingleton ? 'public' : this.extractor.getVisibility?.(node);
     const isExported = commonJsExport || this.exportedMemberFn === node.id || this.extractor.isExported?.(node, this.source);
     const isAsync = this.extractor.isAsync?.(node);
     const isStatic = this.extractor.isStatic?.(node);
@@ -3132,14 +3137,14 @@ export class TreeSitterExtractor {
     // Extract decorators applied to the function (rare in JS/TS but
     // present in Python `@decorator def f():` and Java/Kotlin
     // annotations on free functions).
-    this.extractDecoratorsFor(node, funcNode.id);
+    if (!firstRubySingleton) this.extractDecoratorsFor(node, funcNode.id);
 
     // Push to stack and visit body
     this.nodeStack.push(funcNode.id);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
-    if (queueBody && (body || rubySingletonDefaults?.length)) {
-      const defaults = rubySingletonDefaults ?? [];
+    if (queueBody && (body || rubySingleton?.defaults.length)) {
+      const defaults = rubySingleton?.defaults ?? [];
       this.visitParameterDefaults(node, body, (value) => defaults.push(value));
       // The body walker keeps this scope active for the defaults and body.
       queueBody(body, defaults);
@@ -9247,7 +9252,7 @@ export class TreeSitterExtractor {
       } else if (this.language === 'kotlin' && nodeType === 'infix_expression') {
         this.extractKotlinInfixCall(node);
       } else if (this.extractor!.extractBareCall) {
-        const calleeName = this.extractor!.extractBareCall(node, this.source);
+        const calleeName = this.extractor!.extractBareCall(node, this.source, parent);
         if (calleeName &&
           !(this.rubyBoundReads?.has(node.id) ?? rubyBlockParameters?.has(calleeName)) &&
           this.nodeStack.length > 0) {
@@ -9448,7 +9453,8 @@ export class TreeSitterExtractor {
               }
             }
             // Evaluate the receiver before entering the nested function scope.
-            pending.push({ node, rubySingleton: { enclosing, defaults, movedHeredocs }, queueBody });
+            const firstNamedChild = parent?.firstNamedChild?.id === node.id;
+            pending.push({ node, rubySingleton: { firstNamedChild, enclosing, defaults, movedHeredocs }, queueBody });
             // These roots keep the current bindings without probing the method's body field.
             for (let i = enclosing.length - 1; i >= 0; i--) {
               pending.push({ node: enclosing[i]! });
@@ -9557,7 +9563,7 @@ export class TreeSitterExtractor {
         // them inside the nested function's parameters or body.
         for (const heredoc of step.rubySingleton.movedHeredocs) this.rubyMovedHeredocs.add(heredoc.id);
         this.rubySingletons.set(step.node.id, step.rubySingleton);
-        this.extractFunction(step.node, undefined, step.queueBody, step.rubySingleton.defaults);
+        this.extractFunction(step.node, undefined, step.queueBody, step.rubySingleton);
         continue;
       }
       const children = 'body' in step

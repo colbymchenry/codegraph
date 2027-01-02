@@ -718,9 +718,9 @@ export const rubyExtractor: LanguageExtractor = {
     ctx.popScope();
     return true; // handled
   },
-  extractBareCall: (node) => {
+  extractBareCall: (node, _source, parent) => {
     if (node.type !== 'identifier') return undefined;
-    return rubyBareCallName(node, node.parent?.type);
+    return rubyBareCallName(node, (parent ?? node.parent)?.type);
   },
   isStatic: isRubyClassMethod,
   getVisibility: (node) => {
