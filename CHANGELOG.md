@@ -67,6 +67,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Swift indexing now continues past long runs of block comments next to documentation or in files with simple raw multiline strings.
+- ColdFusion caller searches no longer show an extra `queryExecute` call when Unicode whitespace comes before the name.
+- Swift indexing can now continue past long runs of block comments in more files, including those with documentation or simple multiline strings.
 - Ruby caller searches now show the right calls when a method with a heredoc default argument follows a quoted string append.
 - Swift indexing can now continue past thousands of consecutive single-line block comments between simple function calls.
 - Swift caller searches now find both functions in expressions such as `subtotal() + tax()`.
