@@ -11,7 +11,7 @@ import type { Node } from '../../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../types';
 import { Inference, type CallTarget } from './infer';
 import { RustProject, RustSyntax, type Body, type Fn, type RustFile } from './project';
-import { parseRustBody, parseRustValue } from './syntax';
+import { parseRustBody, parseRustFile, parseRustValue, type Item } from './syntax';
 import { RustTypes } from './types';
 
 /** What was read of a body: its calls, and the places in it that may hold a macro's own syntax. */
@@ -139,7 +139,49 @@ export function resolveRustCall(ref: UnresolvedRef, context: ResolutionContext):
         : target.how === 'path' ? 'qualified-name'
           // A bare name reaches another file by a `use` alone.
           : node.filePath === ref.filePath ? 'exact-match' : 'import',
+    ...readFrom(target, ref),
   };
+}
+
+/** What a sync goes by: it reads the call again when a declaration in one of these files changes. */
+function readFrom(target: CallTarget, ref: UnresolvedRef): Pick<ResolvedRef, 'metadata'> {
+  const typeFrom = [...target.from ?? []].filter((file) => file !== ref.filePath).sort();
+  return typeFrom.length > 0 ? { metadata: { typeFrom } } : {};
+}
+
+/** A comment; or a string or a character, which may hold what looks like one. */
+const COMMENT = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\])'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+
+/**
+ * What a file declares, as written but for comments and what its functions do:
+ * the types other files read from it. In parts, one or two for each item and
+ * with the impl, trait or module it is in, so that one put between others
+ * leaves those as they were. Null for a file that isn't there.
+ */
+export function rustDeclarations(filePath: string, context: ResolutionContext): string[] | null {
+  const src = context.readFile(filePath);
+  if (src === null) return null;
+  const out: string[] = [];
+  let at = 0;
+  const part = (to: number, around: string): void => {
+    const text = src.slice(at, to).replace(COMMENT, (c) => (c.startsWith('/') ? '' : c)).replace(/^[\s}]+/, '').trim();
+    if (text !== '') out.push(`${around}{${text}`);
+    at = Math.max(at, to);
+  };
+  const go = (items: readonly Item[], around: string): void => {
+    for (const it of items) {
+      if (it.at < at) continue;
+      part(it.at, around);
+      if (it.k === 'fn' && it.body) { part(it.body[0], around); at = it.body[1]; }
+      else if ((it.k === 'mod' || it.k === 'impl' || it.k === 'trait') && it.items) {
+        const inner = `${around}{${src.slice(it.at, src.indexOf('{', it.at))}`;
+        go(it.items, inner);
+      }
+    }
+  };
+  go(parseRustFile(src).items, '');
+  part(src.length, '');
+  return out;
 }
 
 /** What a method found by its name is worth where the receiver's type was looked for and not found. */
@@ -149,5 +191,5 @@ const GUESSED = 0.5;
 export function doubtRustGuess(guess: ResolvedRef | null, context: ResolutionContext): ResolvedRef | null {
   if (!guess || guess.confidence <= GUESSED || guess.original.language !== 'rust' || guess.original.referenceKind !== 'calls') return guess;
   const target = targetAt(analysisOf(context), guess.original, context);
-  return target?.how === 'method' ? { ...guess, confidence: GUESSED } : guess;
+  return target?.how === 'method' ? { ...guess, confidence: GUESSED, ...readFrom(target, guess.original) } : guess;
 }

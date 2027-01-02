@@ -99,6 +99,9 @@ export { Mutex, FileLock, processInBatches, debounce, throttle, MemoryMonitor } 
 export type { WatchOptions, PendingFile } from './sync';
 export { FileWatcher, MCPServer } from './lazy-engine';
 
+/** How many failed Rust calls a sync reads again at most (see rustCallRetryCandidates). */
+const RUST_CALL_RETRY_CEILING = 10_000;
+
 /**
  * Options for initializing a new CodeGraph project
  */
@@ -1942,17 +1945,21 @@ export class CodeGraph {
           const touchedPy = touched.filter((p) => /\.pyi?$/.test(p));
           if (touched.length > 0) {
             const tTypes = Date.now();
+            const otherRust = this.resolver.rustFilesWithOtherTypes(touched);
+            // Before the edges into the touched files are taken away: they say who uses one.
+            const failedRust = this.resolver.rustCallRetryCandidates(otherRust, RUST_CALL_RETRY_CEILING);
+            const typesFrom = touched.filter((p) => !p.endsWith('.rs')).concat(otherRust);
             const { resolveModuleFile } = this.resolver.getResolutionContext();
-            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? [],
+            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(typesFrom, result.changedFilePaths ?? [],
               resolveModuleFile ? (source, importer) => resolveModuleFile(source, importer, 'python') : undefined);
             // CODEGRAPH_PY_ATTR_RETRY_CEILING overrides the candidate ceiling (tests).
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;
             const failed = touchedPy.length > 0 ? this.resolver.pythonAttrRetryCandidates(touchedPy, ceiling) : [];
-            const retry = [...this.queries.getUnresolvedReferencesByFiles(reopenedFiles), ...(failed ?? [])];
+            const retry = [...this.queries.getUnresolvedReferencesByFiles(reopenedFiles), ...(failed ?? []), ...(failedRust ?? [])];
             if (retry.length > 0) await this.resolver.resolveAndPersistListYielding(retry);
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(
-                `[phase-timing] sync-type-rebind: ${Date.now() - tTypes}ms (${retry.length} refs${failed ? '' : ', failed-ref fan-in over ceiling'})`
+                `[phase-timing] sync-type-rebind: ${Date.now() - tTypes}ms (${retry.length} refs${failed && failedRust ? '' : ', failed-ref fan-in over ceiling'})`
               );
             }
           }

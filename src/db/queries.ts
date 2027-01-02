@@ -6212,6 +6212,25 @@ export class QueryBuilder {
     return ids;
   }
 
+  /** The failed Rust calls in `filePaths` of a name that some method of the project has, at most `limit`. */
+  getFailedRustMethodCallIds(filePaths: string[], limit: number): number[] {
+    const ids: number[] = [];
+    for (let i = 0; i < filePaths.length && ids.length < limit; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const rows = this.db
+        .prepare(
+          `SELECT id FROM unresolved_refs INDEXED BY idx_unresolved_file_path
+            WHERE file_path IN (${chunk.map(() => '?').join(',')})
+              AND +status = 'failed' AND language = 'rust' AND reference_kind = 'calls'
+              AND name_tail IN (SELECT name FROM nodes WHERE kind = 'method' AND language = 'rust')
+            LIMIT ?`
+        )
+        .all(...chunk, limit - ids.length) as Array<{ id: number }>;
+      for (const row of rows) ids.push(row.id);
+    }
+    return ids;
+  }
+
   /** Unresolved refs by row id. */
   getUnresolvedReferencesByIds(ids: number[]): UnresolvedReference[] {
     const rows: UnresolvedRefRow[] = [];
