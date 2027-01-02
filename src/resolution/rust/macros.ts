@@ -86,7 +86,8 @@ function namesIn(nodes: readonly Node[]): string[] {
 
 /** The rules of a `macro_rules!`, from the text between its brackets; null when they can't be read. */
 export function readMacroRules(src: string, range: readonly [number, number]): Rules | null {
-  const t = lexRust(src, range[0], range[1], true);
+  // A copy of the rules, not to keep all of the file for them.
+  const t = lexRust(Buffer.from(src.slice(range[0], range[1])).toString(), undefined, undefined, true);
   const rules: Rules['rules'] = [];
   try {
     for (let p = 0; p < t.n;) {

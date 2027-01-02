@@ -142,22 +142,19 @@ const IN_NAME_RUN = (() => {
  * Returns `text` itself when it has no such run.
  */
 export function withoutLongRuns(text: string): string {
+  const inRun = (i: number): boolean => { const code = text.charCodeAt(i); return code < 128 && IN_NAME_RUN[code] === 1; };
   let parts: string[] | null = null;
   let copied = 0;
-  let start = -1;
-  for (let i = 0; i <= text.length; i++) {
-    const code = i < text.length ? text.charCodeAt(i) : 0;
-    if (code < 128 && IN_NAME_RUN[code] === 1) {
-      if (start < 0) start = i;
-      continue;
-    }
-    if (start >= 0) {
-      if (i - start > LONGEST_NAME_RUN) {
-        (parts ??= []).push(text.slice(copied, start), RUN_FILL.repeat(i - start));
-        copied = i;
-      }
-      start = -1;
-    }
+  // A run that long holds one of every LONGEST_NAME_RUN characters, so only those are looked at.
+  for (let at = LONGEST_NAME_RUN; at < text.length; at += LONGEST_NAME_RUN) {
+    if (at < copied || !inRun(at)) continue;
+    let start = at;
+    while (start > copied && inRun(start - 1)) start--;
+    let end = at + 1;
+    while (end < text.length && inRun(end)) end++;
+    if (end - start <= LONGEST_NAME_RUN) continue;
+    (parts ??= []).push(text.slice(copied, start), RUN_FILL.repeat(end - start));
+    copied = end;
   }
   if (!parts) return text;
   parts.push(text.slice(copied));

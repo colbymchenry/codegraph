@@ -21,7 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
-import { clearRustCalls, doubtRustGuess, resolveRustCall } from './rust/calls';
+import { clearRustCalls, doubtRustGuess, resolveRustCall, rustDeclarations } from './rust/calls';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, pythonExplicitParentCallUsesFiles, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
@@ -89,6 +89,8 @@ import { nodesNamed } from './nodes-around';
 import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createKernelSession, endKernelSession, markKernelModuleFileSelf, releaseKernelViews, withRouteMode, type KernelSession } from './kernel-route';
 
 const NODE_BUILTINS = new Set(builtinModules);
+/** The metadata key that keeps what the Rust files a sync has seen declare, as a hash by file. */
+const RUST_DECLARATIONS = 'rust_declarations';
 const SYNTHESIS_READ_RETRIES = 'synthesis_read_retries';
 
 function callerReferenceKey(ref: UnresolvedReference): string {
@@ -1415,6 +1417,8 @@ export class ReferenceResolver {
         return this.queries.getAllFilePaths();
       },
 
+      getFileHashes: () => this.queries.getFileHashes(),
+
       listDirectories: (relativePath: string) => {
         const target = relativePath === '.' || relativePath === ''
           ? this.projectRoot
@@ -1788,6 +1792,60 @@ export class ReferenceResolver {
   private matchesAnyImport(ref: UnresolvedRef): boolean {
     const imports = this.context.getImportMappings(ref.filePath, ref.language);
     return imports.length > 0 && importsReadBy(imports, ref.referenceName).length > 0;
+  }
+
+  /** Let go of what calls were resolved by, until the next sync: nothing else asks for it. */
+  releaseCallTypes(): void {
+    clearRustCalls(this.context);
+  }
+
+  /**
+   * The Rust files of `touched` in which an edit changed or took away something
+   * declared, so that calls in other files may mean something else. What the
+   * files declare is kept as hashes from the first sync on; the files that one
+   * touches have nothing to compare with yet, and count as changed.
+   */
+  rustFilesWithOtherTypes(touched: string[]): string[] {
+    const files = touched.filter((f) => f.endsWith('.rs'));
+    if (files.length === 0) return [];
+    const text = this.queries.getMetadata(RUST_DECLARATIONS);
+    const kept = safeJsonParse<Record<string, string>>(text ?? '{}', {});
+    const hashes = (f: string): string | undefined => rustDeclarations(f, this.context)
+      ?.map((part) => createHash('sha256').update(part).digest('base64url').slice(0, 8)).join('');
+    if (text === null) {
+      const now = new Set(files);
+      for (const f of this.context.getAllFiles()) {
+        const all = f.endsWith('.rs') && !now.has(f) ? hashes(f) : undefined;
+        if (all !== undefined) kept[f] = all;
+      }
+    }
+    const parts = (all: string): string[] => all.match(/.{8}/g) ?? [];
+    const changed = files.filter((f) => {
+      const before = kept[f];
+      const after = hashes(f);
+      if (after === undefined) delete kept[f]; else kept[f] = after;
+      if (before === undefined || after === undefined) return true;
+      const there = new Set(parts(after));
+      return parts(before).some((part) => !there.has(part));
+    });
+    const now = JSON.stringify(kept);
+    if (now !== text) this.queries.setMetadata(RUST_DECLARATIONS, now);
+    return changed;
+  }
+
+  /**
+   * The failed Rust calls that a changed declaration in `files` may have made
+   * calls of the project's: what `store.open()` returns was another crate's,
+   * and is now a type of the project. They are looked for in the files that use
+   * something of a changed one. Null when there are more than `ceiling`.
+   */
+  rustCallRetryCandidates(files: string[], ceiling: number): UnresolvedReference[] | null {
+    const users = new Set(files.flatMap((f) => this.queries.getDependentFilePaths(f)));
+    for (const f of files) users.delete(f);
+    const ids = this.queries.getFailedRustMethodCallIds([...users], ceiling + 1);
+    if (ids.length > ceiling) return null;
+    return this.queries.getUnresolvedReferencesByIds(ids)
+      .filter((ref) => ref.filePath && ref.language && resolveRustCall(ref as UnresolvedRef, this.context));
   }
 
   /**
@@ -3390,8 +3448,10 @@ export class ReferenceResolver {
     // 255k-ref repo, all of it previously spent with the pool idle).
     // Sequential batches stay lazy: they run on the main thread at settle
     // time, where an early start would only contend with the persist.
+    // A small batch of Rust's goes to the workers too: they have read the
+    // project's declarations, which the main thread would have to read for it.
     const beginBatch = (batch: UnresolvedReference[]): InFlight => {
-      if (pool && poolReady && ResolverPool.worthParallel(batch.length)) {
+      if (pool && poolReady && (ResolverPool.worthParallel(batch.length) || batch.some((ref) => ref.language === 'rust'))) {
         return {
           mode: 'pool',
           settled: pool.resolveBatch(batch).then(
@@ -3750,6 +3810,7 @@ export class ReferenceResolver {
     // lives in the finally below, after synthesis, not at the end of the batch
     // loop. See docs/design/callback-edge-synthesis.md.
     const tSynth = Date.now();
+    clearRustCalls(this.context); // no pass asks for it
     try {
       if (synthesize) aggregateStats.byMethod['callback-synthesis'] = await synthesizeCallbackEdges(
         this.queries,

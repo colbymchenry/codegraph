@@ -295,7 +295,7 @@ pub mod vec {
     pub struct Vec<T>; pub type IntoIter<T> = crate::iter::Seq<T>; pub type Drain<'a, T> = crate::iter::Seq<T>;
     impl<T> Vec<T> {
         pub const fn new() -> Vec<T>; pub fn with_capacity(n: usize) -> Vec<T>; pub fn capacity(&self) -> usize; pub fn reserve(&mut self, n: usize); pub fn reserve_exact(&mut self, n: usize); pub fn shrink_to_fit(&mut self); pub fn into_boxed_slice(self) -> Box<[T]>; pub fn truncate(&mut self, n: usize); pub fn as_slice(&self) -> &[T]; pub fn as_mut_slice(&mut self) -> &mut [T]; pub fn swap_remove(&mut self, i: usize) -> T; pub fn insert(&mut self, i: usize, t: T); pub fn remove(&mut self, i: usize) -> T; pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F); pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, f: F); pub fn dedup(&mut self); pub fn dedup_by_key<K, F: FnMut(&mut T) -> K>(&mut self, f: F); pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, f: F);
-        pub fn push(&mut self, t: T); pub fn pop(&mut self) -> Option<T>; pub fn append(&mut self, o: &mut Vec<T>); pub fn drain<R>(&mut self, r: R) -> crate::iter::Seq<T>; pub fn clear(&mut self); pub fn split_off(&mut self, i: usize) -> Vec<T>; pub fn resize(&mut self, n: usize, t: T); pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, f: F); pub fn leak<'a>(self) -> &'a mut [T]; pub fn extend_from_slice(&mut self, o: &[T]); pub fn splice<R, I: IntoIterator<Item = T>>(&mut self, r: R, i: I) -> crate::iter::Seq<T>; pub fn set_len(&mut self, n: usize); pub fn extend_from_within<R>(&mut self, r: R); pub fn get<I>(&self, i: I) -> Option<&<[T] as GetBy<I>>::Out>; pub fn get_mut<I>(&mut self, i: I) -> Option<&mut <[T] as GetBy<I>>::Out>;
+        pub fn push(&mut self, t: T); pub fn pop(&mut self) -> Option<T>; pub fn append(&mut self, o: &mut Vec<T>); pub fn drain<R>(&mut self, r: R) -> crate::iter::Seq<T>; pub fn clear(&mut self); pub fn split_off(&mut self, i: usize) -> Vec<T>; pub fn resize(&mut self, n: usize, t: T); pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, f: F); pub fn leak<'a>(self) -> &'a mut [T]; pub fn extend_from_slice(&mut self, o: &[T]); pub fn splice<R, I: IntoIterator<Item = T>>(&mut self, r: R, i: I) -> crate::iter::Seq<T>; pub fn set_len(&mut self, n: usize); pub fn extend_from_within<R>(&mut self, r: R);
     }
     pub trait GetBy<I> { type Out; } impl<T> GetBy<usize> for [T] { type Out = T; } impl<T, A> GetBy<crate::ops::Range<A>> for [T] { type Out = [T]; } impl<T, A> GetBy<crate::ops::RangeFrom<A>> for [T] { type Out = [T]; } impl<T, A> GetBy<crate::ops::RangeTo<A>> for [T] { type Out = [T]; } impl<T, A> GetBy<crate::ops::RangeInclusive<A>> for [T] { type Out = [T]; } impl<T> GetBy<crate::ops::RangeFull> for [T] { type Out = [T]; }
     impl<T> [T] { pub fn get<I>(&self, i: I) -> Option<&<[T] as GetBy<I>>::Out>; pub fn get_mut<I>(&mut self, i: I) -> Option<&mut <[T] as GetBy<I>>::Out>; }
@@ -391,3 +391,75 @@ pub mod char { pub fn from_u32(n: u32) -> Option<char>; pub fn from_digit(n: u32
 pub mod panic { pub struct AssertUnwindSafe<T>(pub T); pub struct Location<'a>; pub struct PanicHookInfo<'a>; pub type PanicInfo<'a> = PanicHookInfo<'a>; pub trait UnwindSafe {} pub trait RefUnwindSafe {} impl<T> crate::ops::Deref for AssertUnwindSafe<T> { type Target = T; } pub fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> crate::thread::Result<R>; pub fn resume_unwind(b: Box<dyn crate::any::Any>) -> !; pub fn set_hook<F>(f: F); pub fn take_hook() -> Box<dyn Fn(&PanicHookInfo<'_>)>; impl<'a> Location<'a> { pub fn caller() -> &'static Location<'static>; pub fn file(&self) -> &str; pub fn line(&self) -> u32; pub fn column(&self) -> u32; } impl PanicHookInfo<'_> { pub fn location(&self) -> Option<&Location<'_>>; pub fn payload(&self) -> &(dyn crate::any::Any); } }
 pub mod hint { pub fn black_box<T>(t: T) -> T; pub fn spin_loop(); pub fn unreachable_unchecked() -> !; }
 `;
+
+/**
+ * The functions std gives its types beside the ones declared above, by name
+ * alone. A call reaches a type's own function before one that a trait of the
+ * project's adds to the type, so which names those are has to be known in full
+ * (std 1.101).
+ */
+export const RUST_STD_OTHER_FUNCTIONS: Readonly<Record<string, string>> = {
+  AtomicBool: 'as_ptr compare_and_swap compare_exchange compare_exchange_weak fetch_and fetch_nand fetch_not fetch_or fetch_update fetch_xor get_mut into_inner try_update update',
+  AtomicPtr: 'as_ptr compare_and_swap compare_exchange compare_exchange_weak fetch_and fetch_byte_add fetch_byte_sub fetch_or fetch_ptr_add fetch_ptr_sub fetch_update fetch_xor get_mut into_inner load store swap try_update update',
+  BTreeMap: 'extract_if first_entry last_entry remove_entry',
+  Barrier: 'wait',
+  BinaryHeap: 'append as_slice capacity clear drain peek_mut reserve reserve_exact retain shrink_to shrink_to_fit try_reserve try_reserve_exact',
+  BufReader: 'capacity seek_relative',
+  BufWriter: 'buffer capacity into_parts',
+  CStr: 'as_ptr count_bytes is_empty',
+  CString: 'as_bytes as_bytes_with_nul into_boxed_c_str into_bytes into_bytes_with_nul into_raw into_string',
+  Cell: 'as_ptr as_slice_of_cells get_cloned get_mut swap update',
+  Command: 'get_current_dir get_envs',
+  Condvar: 'wait_timeout_ms wait_timeout_while wait_while',
+  ControlFlow: 'break_ok continue_ok continue_value map_break map_continue',
+  DebugList: 'entry_with finish_non_exhaustive',
+  DebugMap: 'key',
+  DebugSet: 'entry_with finish_non_exhaustive',
+  DebugStruct: 'field_with',
+  DebugTuple: 'field_with finish_non_exhaustive',
+  Duration: 'subsec_micros',
+  File: 'lock lock_shared set_modified set_times try_lock try_lock_shared unlock',
+  HashMap: 'capacity extract_if get_disjoint_mut get_disjoint_unchecked_mut hasher shrink_to shrink_to_fit try_reserve',
+  HashSet: 'capacity extract_if hasher reserve shrink_to shrink_to_fit try_reserve',
+  Instant: 'checked_duration_since checked_sub',
+  IoSlice: 'advance',
+  IpAddr: 'is_ipv4 is_ipv6 is_loopback is_multicast is_unspecified',
+  LineWriter: 'get_mut into_inner',
+  LinkedList: 'append back back_mut clear contains extract_if front front_mut is_empty iter iter_mut len pop_back pop_front push_back push_back_mut push_front push_front_mut split_off',
+  LocalKey: 'get replace set take try_with update',
+  MaybeUninit: 'as_mut_ptr as_ptr assume_init_drop assume_init_mut assume_init_read assume_init_ref write',
+  Metadata: 'accessed',
+  NonZero: 'get',
+  Once: 'call_once_force is_completed wait wait_force',
+  OnceCell: 'get_mut into_inner take',
+  OnceLock: 'get_mut into_inner take wait',
+  OsString: 'capacity clear into_boxed_os_str into_encoded_bytes leak reserve reserve_exact shrink_to shrink_to_fit try_reserve try_reserve_exact',
+  Path: 'as_mut_os_str',
+  PathBuf: 'add_extension as_mut_os_string capacity clear into_string leak reserve reserve_exact shrink_to shrink_to_fit try_reserve try_reserve_exact',
+  Peekable: 'next_if_map next_if_map_mut',
+  Pin: 'as_deref_mut map_unchecked',
+  RangeToInclusive: 'contains',
+  RefCell: 'as_ptr replace_with swap try_borrow_unguarded',
+  Result: 'as_deref_mut flatten iter_mut map_or_default unwrap_err_unchecked unwrap_unchecked',
+  ScopedJoinHandle: 'is_finished thread',
+  SocketAddrV4: 'ip port set_ip set_port',
+  SocketAddrV6: 'flowinfo ip port scope_id set_flowinfo set_ip set_port set_scope_id',
+  String: 'as_bytes extend_from_within into_chars into_raw_parts is_empty len reserve_exact shrink_to shrink_to_fit try_reserve try_reserve_exact',
+  SyncSender: 'try_send',
+  SystemTime: 'checked_sub',
+  TcpListener: 'only_v6 set_only_v6 set_ttl take_error try_clone ttl',
+  TcpStream: 'nodelay peek read_timeout set_nodelay set_nonblocking set_ttl set_write_timeout take_error ttl write_timeout',
+  UdpSocket: 'broadcast connect join_multicast_v4 join_multicast_v6 leave_multicast_v4 leave_multicast_v6 local_addr multicast_loop_v4 multicast_loop_v6 multicast_ttl_v4 peek peek_from peer_addr read_timeout recv recv_from send send_to set_broadcast set_multicast_loop_v4 set_multicast_loop_v6 set_multicast_ttl_v4 set_nonblocking set_read_timeout set_ttl set_write_timeout take_error try_clone ttl write_timeout',
+  UnsafeCell: 'as_mut_unchecked as_ref_unchecked replace',
+  Vec: 'as_mut_ptr as_ptr extract_if insert_mut into_parts into_raw_parts is_empty len pop_if push_mut shrink_to spare_capacity_mut try_remove try_reserve try_reserve_exact',
+  VecDeque: 'as_mut_slices as_slices binary_search binary_search_by binary_search_by_key capacity insert_mut partition_point pop_back_if pop_front_if push_back_mut push_front_mut range range_mut reserve reserve_exact resize resize_with retain_back retain_mut rotate_left rotate_right shrink_to shrink_to_fit split_off swap swap_remove_back swap_remove_front truncate try_reserve try_reserve_exact',
+  Waker: 'data vtable',
+  '[T]': 'align_to align_to_mut array_windows as_array as_chunks as_chunks_mut as_chunks_unchecked as_chunks_unchecked_mut as_mut_array as_mut_ptr_range as_ptr_range as_rchunks as_rchunks_mut chunk_by chunk_by_mut chunks_exact_mut connect element_offset fill_with first_chunk first_chunk_mut get_disjoint_mut get_disjoint_unchecked_mut get_unchecked_mut is_sorted_by is_sorted_by_key last_chunk last_chunk_mut rchunks rchunks_exact rchunks_exact_mut rchunks_mut rsplit rsplit_mut rsplit_once rsplitn rsplitn_mut select_nth_unstable select_nth_unstable_by select_nth_unstable_by_key split_at_checked split_at_mut_checked split_at_mut_unchecked split_at_unchecked split_first_chunk split_first_chunk_mut split_first_mut split_inclusive split_inclusive_mut split_last_chunk split_last_chunk_mut split_last_mut split_mut split_off split_off_first split_off_first_mut split_off_last split_off_last_mut split_off_mut split_once splitn_mut strip_circumfix strip_suffix subslice_range swap_with_slice trim_prefix trim_suffix',
+  str: 'as_bytes_mut as_mut_ptr ceil_char_boundary floor_char_boundary get_mut get_unchecked get_unchecked_mut slice_mut_unchecked slice_unchecked split_at_mut split_at_mut_checked',
+  integer: 'abs abs_diff bit_width borrowing_sub carrying_add carrying_carryless_mul carrying_mul carrying_mul_add cast_signed cast_unsigned count_ones count_zeros div_ceil div_euclid eq_ignore_ascii_case escape_ascii from_be from_be_bytes from_le from_le_bytes from_ne_bytes from_str_radix funnel_shl funnel_shr highest_one ilog ilog10 ilog2 is_ascii_alphabetic is_ascii_alphanumeric is_ascii_control is_ascii_digit is_ascii_graphic is_ascii_hexdigit is_ascii_lowercase is_ascii_punctuation is_ascii_uppercase is_ascii_whitespace is_multiple_of is_negative is_positive is_power_of_two isolate_highest_one isolate_lowest_one isqrt leading_ones leading_zeros lowest_one make_ascii_lowercase make_ascii_uppercase max_value midpoint min_value next_multiple_of next_power_of_two pow rem_euclid reverse_bits rotate_left rotate_right signum swap_bytes to_ascii_lowercase to_ascii_uppercase to_be to_be_bytes to_le to_le_bytes to_ne_bytes trailing_ones trailing_zeros unbounded_shl unbounded_shr unchecked_add unchecked_funnel_shl unchecked_funnel_shr unchecked_mul unchecked_neg unchecked_shl unchecked_shr unchecked_sub unsigned_abs',
+  float: 'abs abs_sub acos acosh algebraic_add algebraic_div algebraic_mul algebraic_rem algebraic_sub asin asinh atan atan2 atanh cbrt ceil clamp classify copysign cos cosh div_euclid exp exp2 exp_m1 floor fract from_be_bytes from_bits from_le_bytes from_ne_bytes hypot is_finite is_infinite is_normal is_sign_negative is_sign_positive is_subnormal ln ln_1p log log10 log2 max midpoint min mul_add next_down next_up powf powi recip rem_euclid round round_ties_even signum sin sin_cos sinh sqrt tan tanh to_be_bytes to_bits to_degrees to_int_unchecked to_le_bytes to_ne_bytes to_radians total_cmp trunc',
+  atomic: 'as_ptr compare_and_swap compare_exchange compare_exchange_weak fetch_add fetch_and fetch_byte_add fetch_byte_sub fetch_max fetch_min fetch_nand fetch_not fetch_or fetch_ptr_add fetch_ptr_sub fetch_sub fetch_update fetch_xor from_mut from_mut_slice from_ptr get_mut get_mut_slice into_inner load new store swap try_update update',
+};
+
+/** The families of functions every integer type has: `checked_add`, `wrapping_shl`. */
+export const RUST_INTEGER_FAMILIES = /^(?:checked|overflowing|saturating|strict|wrapping)_/;

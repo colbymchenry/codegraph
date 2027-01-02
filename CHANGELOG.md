@@ -66,13 +66,19 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- C++ searches now show type aliases instead of unrelated variables in single declarations with C or C++ language linkage.
+- Swift call searches no longer list tuple positions such as `.0` as function names in method bodies.
+- Swift indexing now continues past long runs of block comments next to documentation or in files with simple raw multiline strings.
+- ColdFusion caller searches no longer show an extra `queryExecute` call when Unicode whitespace comes before the name.
+- Swift indexing can now continue past long runs of block comments in more files, including those with documentation or simple multiline strings.
 - Ruby caller searches now show the right calls when a method with a heredoc default argument follows a quoted string append.
 - Swift indexing can now continue past thousands of consecutive single-line block comments between simple function calls.
 - Swift caller searches now find both functions in expressions such as `subtotal() + tax()`.
 - ColdFusion now keeps later calls when an unfinished expression interrupts a nested SQL query.
+- Callers and callees in Rust projects now include the calls written inside macros such as `select!`, `debug!`, `assert_ok!` and your own, where the macro takes ordinary code.
 - Callers and callees in Rust projects now follow the types of the values in the code, so a method call reaches the type, trait or implementation it means through locals, closures, builder chains, fields, generics and derives, and a call to another crate's function no longer lands on a project function that only shares its name.
 - Where CodeGraph can't tell the type of the value a Rust method is called on, the link is now marked as uncertain rather than shown as a sure one.
-- Callers and callees in Rust projects now include the calls written inside macros such as `select!`, `debug!` and your own, where the macro takes ordinary code.
+- When the type that a Rust function returns or a field holds changes, a sync now links the calls in other files that depend on it again.
 - Swift caller searches now find the right method when a comment appears before or after the dot in a call.
 - A direct server that has resumed answering after an interrupted rebuild keeps serving when the operating system reuses the old process ID.
 - CodeGraph now finds calls that supply values to a Swift tuple declared at file scope.

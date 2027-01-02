@@ -237,6 +237,7 @@ fn shapes(f: &mut Formatter, v: &Vis, x: Option<u8>) {
     assert!(matches!(x, Some(n) if n.ok()), "{}", format!("{}", inner()).len());
     debug_assert!(v.get::<u8>(1).put(2) && z.await.h() && "s".len() > 0 && 1.5.s() == 0.0);
     dsl!(hidden() => other()); println!("{}", dsl!(hidden2()));
+    markup! { <a>{ unseen() }</a> } lib::select! { a = seen(1) => {} } quote::quote!(unseen2());
     let _ = format!("{}", |q| q.r(), );
     let _ = format!("{:?}", Foo { a: t(), ..Default::default() });
     let _ = format!("{:?} {:?} {:?}", a.union(b), x.default(), gen());
@@ -246,8 +247,8 @@ fn shapes(f: &mut Formatter, v: &Vis, x: Option<u8>) {
     assertParity('macros.rs', source.replace(/\n/g, '\r\n'));
 
     // Not vacuous: the kernel itself reads the macros' arguments, each where
-    // its expression starts. (What an unknown macro's calls are is for
-    // resolution to say.)
+    // its expression starts, and the calls alone in one it doesn't know. (Which
+    // of those are code is for resolution to say.)
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
     const viaKernel = tryKernelExtract('macros.rs', source, 'rust')!;
@@ -260,11 +261,11 @@ fn shapes(f: &mut Formatter, v: &Vis, x: Option<u8>) {
       'C ::std::mem::take@::std', 'C Foo::new().a@Foo', 'C b@Foo', 'C u8::max@u8', 'C size@size', 'C a@a', 'C b.c@b',
       'C v@v', 'C w@w', 'C y@x', 'R Mode@Mode', 'C n.ok@n', 'C inner@inner', 'C len@format', 'C v.get@v',
       'C v.get().put@v', 'C h@z', 'C q.r@q', 'C t@t', 'C Default::default@Default', 'C a.union@a', 'C x.default@x',
-      'C gen@gen', 'C hidden@hidden', 'C other@other', 'C hidden2@hidden2',
+      'C gen@gen', 'C hidden@hidden', 'C other@other', 'C hidden2@hidden2', 'C seen@seen', 'C unseen@unseen',
     ]) {
       expect(got, ref).toContain(ref);
     }
-    for (const ref of ['C Some@Some', 'C len@undefined', 'C s@1']) {
+    for (const ref of ['C unseen2@unseen2', 'C Some@Some', 'C len@undefined', 'C s@1']) {
       expect(got, ref).not.toContain(ref);
     }
   });

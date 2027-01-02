@@ -11,6 +11,7 @@
  * was handed one (`holds`): then it may be that, or something around it.
  */
 import { variantOf, type Adt, type Alias, type Def, type Fn, type Impl, type RustProject, type Scope, type Trait } from './project';
+import { RUST_INTEGER_FAMILIES, RUST_STD_OTHER_FUNCTIONS } from './std-library';
 import type { ConstN, Generics, PathN, Seg, TyN } from './syntax';
 
 export interface Param { name: string; ctx: Ctx }
@@ -35,7 +36,8 @@ export type Ty =
   | { k: 'fn'; params: Ty[]; ret: Ty; of?: Method }
   | { k: 'closure'; params: Ty[]; ret: Ty }
   | Var
-  | { k: 'unknown'; outside: boolean; holds?: Ty[] };
+  /** `crate`: the one whose function gave it. */
+  | { k: 'unknown'; outside: boolean; holds?: Ty[]; crate?: string };
 
 /** What a name means inside an item: its generic parameters, `Self`, and the scope it is written in. */
 export interface Ctx {
@@ -49,6 +51,9 @@ export interface Ctx {
   /** What its generics and `where` clauses say, its parents' among them. */
   preds: Pred[] | null;
 }
+
+const NO_PARAMS: Ctx['params'] = new Map();
+const NO_PREDS: Pred[] = [];
 
 export interface Sig { self: Ty | null; params: Ty[]; ret: Ty; anon: Param[]; preds: Pred[] }
 
@@ -64,6 +69,8 @@ export interface Method {
   trait: Trait | null;
   args: Ty[];
   sure: boolean;
+  /** Which impl it is, and whether it is one of the project's, the arguments of the call have to say. */
+  open?: boolean;
 }
 
 export const UNKNOWN: Extract<Ty, { k: 'unknown' }> = { k: 'unknown', outside: false };
@@ -85,7 +92,10 @@ const VALUE = new Set(['Clone', 'Copy', 'Debug', 'Display', 'PartialEq', 'Eq', '
   'Add', 'Sub', 'Mul', 'Div', 'Rem', 'Neg', 'Not', 'BitAnd', 'BitOr', 'BitXor', 'Shl', 'Shr', 'AddAssign', 'SubAssign', 'BitOrAssign', 'Borrow', 'BorrowMut']);
 /** std's types that can't be cloned: a `clone` through them is of what they hold. */
 const NOT_CLONE = new Set(['MutexGuard', 'RwLockReadGuard', 'RwLockWriteGuard', 'Ref', 'RefMut', 'File', 'Mutex', 'RwLock', 'Receiver', 'Formatter', 'JoinHandle', 'Child', 'LazyLock', 'LazyCell']);
+/** What a method's `self` may be wrapped in. */
+const HOLDERS = new Set(['Box', 'Rc', 'Arc', 'Pin']);
 const FN_TRAITS = new Set(['Fn', 'FnMut', 'FnOnce', 'AsyncFn', 'AsyncFnMut', 'AsyncFnOnce']);
+const STD_OTHER = new Map(Object.entries(RUST_STD_OTHER_FUNCTIONS).map(([type, names]) => [type, new Set(names.split(' '))]));
 const MAX_DEPTH = 5;
 export const MAX_STEPS = 100_000;
 
@@ -132,6 +142,39 @@ export class RustTypes {
 
   constructor(readonly project: RustProject) {}
 
+  /** The files of the declarations that types were read from: what an answer rests on. */
+  reads = new Set<string>();
+
+  note(of: { file: string; std?: boolean }): void {
+    if (!of.std) this.reads.add(of.file);
+  }
+
+  /** What was read for the answers that are kept: an alias behind a signature counts each time it is asked for. */
+  private readonly behind = new WeakMap<object, ReadonlySet<string>>();
+
+  private keep<T extends object>(read: () => T): T {
+    const before = this.reads;
+    this.reads = new Set();
+    const out = read();
+    if (this.reads.size > 0) this.behind.set(out, this.reads);
+    this.reads = before;
+    return this.kept(out);
+  }
+
+  /** An order of what is declared, which says nothing of a type yet: each of those asked about is read again. */
+  private apart<T>(read: () => T): T {
+    const before = this.reads;
+    this.reads = new Set();
+    const out = read();
+    this.reads = before;
+    return out;
+  }
+
+  private kept<T extends object>(out: T): T {
+    for (const file of this.behind.get(out) ?? []) this.reads.add(file);
+    return out;
+  }
+
   // ── std's own ──
 
   stdAdt(...path: string[]): Adt | null {
@@ -166,9 +209,13 @@ export class RustTypes {
   // ── what is written ──
 
   ctxOf(owner: Fn | Impl | Trait | Adt | Alias): Ctx {
-    if (owner.ctx) return owner.ctx as Ctx;
+    if (owner.ctx) return this.kept(owner.ctx as Ctx);
+    return this.keep(() => this.readCtx(owner));
+  }
+
+  private readCtx(owner: Fn | Impl | Trait | Adt | Alias): Ctx {
     const up = owner.e === 'fn' && owner.owner ? this.ctxOf(owner.owner) : null;
-    const ctx: Ctx = { up, scope: owner.scope, generics: owner.n.generics, params: new Map(), self: up?.self ?? null, trait: up?.trait ?? null, impl: up?.impl ?? null, preds: null };
+    const ctx: Ctx = { up, scope: owner.scope, generics: owner.n.generics, params: owner.e === 'trait' || owner.n.generics.params.length > 0 ? new Map() : NO_PARAMS, self: up?.self ?? null, trait: up?.trait ?? null, impl: up?.impl ?? null, preds: null };
     owner.ctx = ctx;
     for (const g of owner.n.generics.params) ctx.params.set(g.name, { name: g.name, ctx });
     if (owner.e === 'trait') {
@@ -300,6 +347,7 @@ export class RustTypes {
       case 'adt': case 'variant': return { k: 'adt', it: def.it, args: this.fill(def.it, written, fresh) };
       case 'alias': {
         const alias = def.it;
+        this.note(alias);
         if (alias.busy || !alias.n.ty) return UNKNOWN;
         alias.busy = true;
         try {
@@ -368,7 +416,12 @@ export class RustTypes {
 
   /** Its own predicates and those of the items around it. */
   predsOf(ctx: Ctx): Pred[] {
-    if (ctx.preds) return ctx.preds;
+    if (ctx.preds) return this.kept(ctx.preds);
+    if (ctx.generics.params.length + ctx.generics.where.length === 0 && (ctx.up || !ctx.trait)) return (ctx.preds = ctx.up ? this.predsOf(ctx.up) : NO_PREDS);
+    return this.keep(() => this.readPreds(ctx));
+  }
+
+  private readPreds(ctx: Ctx): Pred[] {
     const out: Pred[] = ctx.up ? [...this.predsOf(ctx.up)] : [];
     // While they are read, what has been read answers `T::Item` in the rest.
     ctx.preds = out;
@@ -392,7 +445,11 @@ export class RustTypes {
   }
 
   sigOf(fn: Fn): Sig {
-    if (fn.sig) return fn.sig as Sig;
+    if (fn.sig) return this.kept(fn.sig as Sig);
+    return this.keep(() => this.readSig(fn));
+  }
+
+  private readSig(fn: Fn): Sig {
     const ctx = this.ctxOf(fn);
     const anon: Param[] = [];
     const preds: Pred[] = [];
@@ -422,7 +479,11 @@ export class RustTypes {
   }
 
   headerOf(impl: Impl): { self: Ty; args: Ty[]; preds: Pred[] } {
-    if (impl.header) return impl.header as { self: Ty; args: Ty[]; preds: Pred[] };
+    if (impl.header) return this.kept(impl.header as { self: Ty; args: Ty[]; preds: Pred[] });
+    return this.keep(() => this.readHeader(impl));
+  }
+
+  private readHeader(impl: Impl): { self: Ty; args: Ty[]; preds: Pred[] } {
     const ctx = this.ctxOf(impl);
     const args = impl.n.trait ? this.lowerTrait(impl.n.trait, ctx)?.args ?? NO_ARGS : NO_ARGS;
     const header = { self: ctx.self!, args, preds: this.predsOf(ctx) };
@@ -432,15 +493,16 @@ export class RustTypes {
 
   /** A struct's fields, or a variant's, with its generics in place. */
   fieldsOf(t: Extract<Ty, { k: 'adt' }>, variant: string | null): Array<{ name: string; ty: Ty }> {
+    this.note(t.it);
     const shapes = (t.it.shape ??= new Map<string, Array<{ name: string; ty: Ty }>>()) as Map<string, Array<{ name: string; ty: Ty }>>;
     const key = variant ?? '';
     let list = shapes.get(key);
     const ctx = this.ctxOf(t.it);
     if (!list) {
       const fields = variant === null ? t.it.n.fields : t.it.n.variants.find((v) => v.name === variant)?.fields ?? [];
-      list = fields.map((f) => ({ name: f.name, ty: this.lower(f.ty, ctx) }));
+      list = this.keep(() => fields.map((f) => ({ name: f.name, ty: this.lower(f.ty, ctx) })));
       shapes.set(key, list);
-    }
+    } else this.kept(list);
     if (ctx.params.size === 0) return list;
     const map = this.adtMap(t);
     return list.map((f) => ({ name: f.name, ty: this.subst(f.ty, map) }));
@@ -630,7 +692,8 @@ export class RustTypes {
     if (typeof ref.trait === 'string' || depth > 6) return;
     const trait = ref.trait;
     const ctx = this.ctxOf(trait);
-    const supers = (trait.supers ??= this.lowerBounds(trait.n.supers, ctx)) as TraitRef[];
+    const supers = trait.supers ? this.kept(trait.supers as TraitRef[]) : this.keep(() => this.lowerBounds(trait.n.supers, ctx));
+    trait.supers = supers;
     if (supers.length === 0) return;
     const map = this.traitMap(trait, self, ref.args);
     for (const s of supers) yield* this.elaborate(this.substRef(s, map), self, depth + 1);
@@ -683,15 +746,21 @@ export class RustTypes {
     const t = this.shallow(self);
     const key = t.k === 'adt' || t.k === 'ref' || t.k === 'ext' || t.k === 'tuple' ? this.question(trait, t, args) : null;
     if (key === null) return this.seek(trait, t, args, depth);
-    if (this.answersFor !== this.env) { this.answers.clear(); this.answersFor = this.env; }
+    if (this.answersFor !== this.env) { this.answers.clear(); this.answersFrom.clear(); this.answersFor = this.env; }
     const known = this.answers.get(key);
     if (known !== undefined) {
+      for (const file of this.answersFrom.get(key) ?? []) this.reads.add(file);
       if (known === null || known === 'many') return known;
       known.args.forEach((a, i) => this.unify(args![i]!, a));
       return known.found;
     }
     const cuts = this.cuts;
+    const before = this.reads;
+    const reads = (this.reads = new Set<string>());
     const found = this.seek(trait, t, args, depth);
+    this.reads = before;
+    for (const file of reads) before.add(file);
+    if (reads.size > 0) this.answersFrom.set(key, reads);
     if (this.cuts !== cuts) return found; // short of the whole answer
     if (found === null || found === 'many') this.answers.set(key, found);
     else if (!found.ref) {
@@ -706,6 +775,7 @@ export class RustTypes {
 
   /** What `find` answered, in the surroundings it was last asked in: a type in a type in a type asks the same over and over. */
   private readonly answers = new Map<string, { found: Found; args: Ty[] } | 'many' | null>();
+  private readonly answersFrom = new Map<string, ReadonlySet<string>>();
   private answersFor: readonly Pred[] | null = null;
   /** How often an answer was given up on for its depth. */
   private cuts = 0;
@@ -833,6 +903,8 @@ export class RustTypes {
     }
     let pick = hits.filter((h) => h.sure);
     if (pick.length === 0) pick = hits;
+    // `#[cfg(unix)] impl … #[cfg(windows)] impl …`: one or the other is there.
+    if (pick.length > 1) { const on = pick.filter((h) => !h.impl.n.cfgOff); if (on.length > 0) pick = on; }
     if (pick.length > 1) {
       // An impl for the type itself before one for every type.
       const own = pick.filter((h) => { const s = this.headerOf(h.impl).self; return s.k !== 'param'; });
@@ -845,7 +917,7 @@ export class RustTypes {
     }
     if (pick.length === 1) {
       const map = this.meets(pick[0]!.impl, t, args, depth);
-      if (map) return { impl: pick[0]!.impl, map, ref: null, sure: pick[0]!.sure };
+      if (map) { this.note(pick[0]!.impl); return { impl: pick[0]!.impl, map, ref: null, sure: pick[0]!.sure }; }
     }
     if (pick.length > 1) return 'many';
     // `#[derive(Trait)]`, by the macro that goes with the trait.
@@ -901,9 +973,13 @@ export class RustTypes {
       const on = this.subst(p.ty, map);
       const found = this.find(p.ref.trait, on, p.ref.args.map((a) => this.subst(a, map)), depth + 1);
       if (found === null) {
-        // A trait of another crate may be met by an impl that crate writes.
-        const s = this.shallow(on);
-        if (typeof p.ref.trait === 'string' && (s.k === 'ext' || s.k === 'adt' || s.k === 'bounds' || s.k === 'fn' || s.k === 'closure')) { sure = false; continue; }
+        // A trait of another crate may be met by an impl that crate writes, and what such a trait says a type of its has is not seen here.
+        let s = this.shallow(on);
+        let outside = typeof p.ref.trait === 'string';
+        while (s.k === 'proj' && typeof s.trait === 'string') { s = this.shallow(s.self); outside = true; }
+        if (outside && s.k !== 'param' && s.k !== 'proj') { sure = false; continue; }
+        // And one of the project's by a macro, for functions of so many arguments.
+        if (typeof p.ref.trait !== 'string' && !p.ref.trait.std && (s.k === 'fn' || s.k === 'closure')) { sure = false; continue; }
         return null;
       }
       if (found === 'many' || !found.sure) sure = false;
@@ -930,9 +1006,9 @@ export class RustTypes {
   private readonly constHeads = new Map<string, Heads<{ owner: Impl | Trait; n: ConstN }>>();
 
   private implHeads(trait: Trait | string): { any: Impl[]; self: Heads<Impl>; both: Heads<Impl> } {
-    let heads = this.traitHeads.get(trait);
-    if (!heads) {
-      this.traitHeads.set(trait, (heads = { any: [], self: new Heads(), both: new Heads() }));
+    return this.traitHeads.get(trait) ?? this.apart(() => {
+      const heads = { any: [] as Impl[], self: new Heads<Impl>(), both: new Heads<Impl>() };
+      this.traitHeads.set(trait, heads);
       for (const impl of this.project.implsOfTrait(trait)) {
         const header = this.headerOf(impl);
         // For a type nothing here says anything of: no reason to take it for this one.
@@ -942,8 +1018,8 @@ export class RustTypes {
         heads.self.add(self, impl);
         heads.both.add(`${self}, ${header.args[0] ? this.head(header.args[0]) : null}`, impl);
       }
-    }
-    return heads;
+      return heads;
+    });
   }
 
   /** The impls of a trait that may be for `self`, with `arg` as the trait's first argument. */
@@ -958,9 +1034,9 @@ export class RustTypes {
 
   /** The methods impl blocks give a name, by what their `self` is, and (`owners`) by the type their block is for. */
   private methodsNamed(name: string): { inherent: Heads<Fn>; foreign: Heads<Fn>; any: Heads<Fn>; owners: Heads<Fn> } {
-    let at = this.methodHeads.get(name);
-    if (!at) {
-      this.methodHeads.set(name, (at = { inherent: new Heads(), foreign: new Heads(), any: new Heads(), owners: new Heads() }));
+    return this.methodHeads.get(name) ?? this.apart(() => {
+      const at = { inherent: new Heads<Fn>(), foreign: new Heads<Fn>(), any: new Heads<Fn>(), owners: new Heads<Fn>() };
+      this.methodHeads.set(name, at);
       for (const fn of this.project.methodsOfImpls(name)) {
         const impl = fn.owner as Impl;
         const self = this.headerOf(impl).self;
@@ -972,8 +1048,8 @@ export class RustTypes {
         if (of === null) at.inherent.add(head, fn); else if (typeof of === 'string') at.foreign.add(head, fn);
         if (of !== null) at.any.add(this.head(self), fn);
       }
-    }
-    return at;
+      return at;
+    });
   }
 
   /** The methods of a name that impls of another crate's trait have, those for `on` where it is given. */
@@ -985,12 +1061,12 @@ export class RustTypes {
   }
 
   private constsNamed(name: string): Heads<{ owner: Impl | Trait; n: ConstN }> {
-    let heads = this.constHeads.get(name);
-    if (!heads) {
-      this.constHeads.set(name, (heads = new Heads()));
+    return this.constHeads.get(name) ?? this.apart(() => {
+      const heads = new Heads<{ owner: Impl | Trait; n: ConstN }>();
+      this.constHeads.set(name, heads);
       for (const c of this.project.constsNamed(name)) heads.add(c.owner.e === 'impl' ? this.head(this.headerOf(c.owner).self) : null, c);
-    }
-    return heads;
+      return heads;
+    });
   }
 
   /** What types that fit each other share, past any reference: null where it may be anything. */
@@ -1092,7 +1168,9 @@ export class RustTypes {
     for (const step of this.autoderef(recv)) {
       end = step;
       if (step.k === 'unknown' || (step.k === 'var' && !step.lit)) break;
-      if (step.k === 'ref') { const inner = this.shallow(step.ty); if (inner.k === 'unknown' || (inner.k === 'var' && !inner.lit)) continue; }
+      const at = step.k === 'ref' ? this.shallow(step.ty) : step;
+      if (at !== step && (at.k === 'unknown' || (at.k === 'var' && !at.lit))) continue;
+      if (this.stdHas(at, name)) { if (weak) break; return 'outside'; }
       for (const adj of [step, refTo(step), refTo(step, true)]) {
         const own = this.pickImplMethod(inherent, adj);
         if (own?.sure) return own;
@@ -1111,6 +1189,12 @@ export class RustTypes {
     if (end.k === 'var') return 'unknown';
     // A value another crate made: only a trait of the project's that is for every type reaches it.
     if (end.k === 'unknown' && !end.outside && !end.holds) return 'unknown';
+    if (end.k === 'fn' || end.k === 'closure') {
+      // A function has hardly a method of its own: `handler.layer(l)` is a trait's, by an impl that a macro writes.
+      const own = this.project.hasStdMethod(name) ? [] : traits.filter((fn) => !(fn.owner as Trait).std);
+      const trait = own[0]?.owner as Trait | undefined;
+      return trait && own.every((fn) => fn.n === own[0]!.n) ? { fn: own[0]!, map: this.traitMap(trait, end, NO_ARGS), self: end, trait, args: NO_ARGS, sure: false } : 'outside';
+    }
     if (end.k !== 'unknown' && end.k !== 'ext') return 'outside';
     // It was handed a type of the project's: a guard or a wrapper of another
     // crate leads to that type's own methods.
@@ -1155,7 +1239,25 @@ export class RustTypes {
   private ownFirst(fn: Fn): boolean {
     if (fn.owner?.e !== 'impl' || fn.std) return false;
     const self = this.headerOf(fn.owner).self;
-    return (self.k === 'ext' || (self.k === 'adt' && self.it.std === true)) && this.project.handsOn(fn);
+    return this.isOutside(self) && (this.stdHas(self, fn.n.name) || ((self.k === 'ext' || self.k === 'adt') && this.project.handsOn(fn)));
+  }
+
+  /** Whether a type is std's or another crate's, which may have more functions and impls than are seen here. */
+  isOutside(t: Ty): boolean {
+    return t.k === 'ext' || (t.k === 'adt' && t.it.std === true) || t.k === 'prim' || t.k === 'slice' || t.k === 'array' || t.k === 'tuple';
+  }
+
+  /** Whether std gives a type a function of the name itself, beside those it declares here. */
+  private stdHas(t: Ty, name: string): boolean {
+    if (t.k === 'slice') return STD_OTHER.get('[T]')!.has(name);
+    if (t.k === 'adt') {
+      if (!t.it.std) return false;
+      const type = t.it.n.name;
+      return STD_OTHER.get(/^Atomic[IU]/.test(type) ? 'atomic' : type)?.has(name) === true;
+    }
+    if (t.k !== 'prim' && !(t.k === 'var' && t.lit)) return false;
+    const of = t.k === 'var' ? (t.lit === 'int' ? 'integer' : 'float') : INTS.test(t.name) ? 'integer' : FLOATS.test(t.name) ? 'float' : t.name;
+    return STD_OTHER.get(of)?.has(name) === true || (of === 'integer' && RUST_INTEGER_FAMILIES.test(name));
   }
 
   /**
@@ -1261,7 +1363,10 @@ export class RustTypes {
     let weak: Method | null = null;
     // By a bound: no matter what is in scope.
     const inner = this.shallow(adj.k === 'ref' ? adj.ty : adj);
-    for (const t of inner === adj ? [adj] : [adj, inner]) {
+    // `self: Arc<Self>`, on an `Arc<dyn Trait>`.
+    let held = inner;
+    while (held.k === 'ref' || (held.k === 'adt' && held.it.std && HOLDERS.has(held.it.n.name) && held.args[0])) held = this.shallow(held.k === 'ref' ? held.ty : held.args[0]!);
+    for (const t of new Set([adj, inner, held])) {
       if (t.k !== 'param' && t.k !== 'bounds' && t.k !== 'proj') continue;
       let bound: Method | null = null;
       for (const ref of this.boundsOn(t, this.env)) {
@@ -1274,7 +1379,6 @@ export class RustTypes {
       }
       if (bound) return bound;
     }
-    let bound: Method | null = null;
     for (const fn of traits) {
       const trait = fn.owner as Trait;
       const self = this.selfFor(fn, adj);
@@ -1292,13 +1396,10 @@ export class RustTypes {
         if (own) { method.fn = own; method.map = found.map; }
         if (own && this.ownFirst(own)) continue;
       }
-      if (!sure) weak = method;
-      // A type parameter two bounds give the method, as through a `Pin`.
-      else if (this.shallow(self).k !== 'param') return method;
-      else if (bound && bound.fn.n !== method.fn.n) return 'many';
-      else bound ??= method;
+      if (sure) return method;
+      weak = method;
     }
-    return bound ?? weak;
+    return weak;
   }
 
   private header(found: Found, args: readonly Ty[]): void {
@@ -1314,6 +1415,32 @@ export class RustTypes {
     if (found === 'many') return 'many';
     if (!found) return { fn, sure: false };
     return { fn: found.impl?.fns.get(fn.n.name) ?? fn, sure: found.sure };
+  }
+
+  /**
+   * Of several impls a value of unknown type could be for, the one that takes
+   * a type of the crate the value came from, where there is just one.
+   */
+  likely(fn: Fn, self: Ty, arg: Ty | undefined): Fn | null {
+    const from = arg && this.crateOf(arg);
+    if (!from) return null;
+    let only: Fn | null = null;
+    for (const impl of this.implsFor(fn.owner as Trait, this.shallow(self), undefined)) {
+      const header = this.headerOf(impl);
+      const own = impl.fns.get(fn.n.name);
+      const takes = header.args[0];
+      if (!own || impl.std || impl.n.cfgOff || takes?.k !== 'ext' || this.crateOf(takes) !== from || this.clash(header.self, this.shallow(self))) continue;
+      if (only && only.n !== own.n) return null;
+      only = own;
+    }
+    return only;
+  }
+
+  /** The crate a value came from, where its type is that crate's or one that only it knows. */
+  crateOf(t: Ty): string | undefined {
+    let s = this.shallow(t);
+    while (s.k === 'ref') s = this.shallow(s.ty);
+    return s.k === 'ext' ? s.path.slice(0, s.path.indexOf('::')) : s.k === 'unknown' ? s.crate : undefined;
   }
 
   /** The function or constant `T::name` is. */
@@ -1346,25 +1473,32 @@ export class RustTypes {
       if (bound) return bound;
       if (outside && !this.project.methodsOfTraits(name).some((fn) => !fn.std)) return 'outside';
     }
+    if (this.stdHas(s, name)) return 'outside';
     const inScope = this.project.traitsInScope(scope);
     for (const fn of this.project.methodsOfTraits(name)) {
       const trait = fn.owner as Trait;
       if (!inScope.has(trait) && trait !== this.around) continue;
       const args = trait.n.generics.params.map(() => this.fresh());
-      const found = this.find(trait, s, args);
+      // `Bytes::from`: the crate that has the type has impls of its own for it.
+      const open = trait.std && args.length > 0 && this.isOutside(s);
+      const found = open ? this.probe(() => this.find(trait, s, args)) : this.find(trait, s, args);
       if (!found) continue;
       const sure = found === 'many' || found.sure;
-      const method: Method = { fn, map: this.traitMap(trait, s, args), self: s, trait, args, sure };
-      if (found !== 'many' && found.impl) {
+      const method: Method = { fn, map: this.traitMap(trait, s, args), self: s, trait, args, sure, open };
+      if (!open && found !== 'many' && found.impl) {
         this.header(found, args);
         const own = found.impl.fns.get(name);
+        if (own && this.ownFirst(own)) continue;
         if (own) { method.fn = own; method.map = found.map; }
       }
       if (sure) return method;
       weak ??= method;
     }
     for (const fn of foreign) {
+      if (this.ownFirst(fn)) continue;
       const own = this.assocOf(fn.owner as Impl, fn, s);
+      // Another crate's trait may have impls of that crate's for the type too.
+      if (own && this.isOutside(s) && this.headerOf(fn.owner as Impl).args.length > 0) own.sure = false;
       if (own?.sure) return own;
       weak ??= own;
     }

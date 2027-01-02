@@ -30,7 +30,7 @@ import {
   RubyBlockParameters, rubyHeredocBindings,
 } from './languages/ruby';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
-import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
+import { rustDeclaredExpressionMacros, rustMacroArgRefs, type DeclaredMacros } from './languages/rust-macro-calls';
 import { joinSwiftCommentRuns } from './languages/swift';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
 import {
@@ -1408,8 +1408,8 @@ export class TreeSitterExtractor {
   // A Go candidate also keeps the value container it came from: the flush
   // reads its scope from there when the function shadows the name (#2596).
   private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string; goNode?: SyntaxNode }> = [];
-  /** The Rust macros this file declares to take Rust code (rustDeclaredExpressionMacros); null until a macro is met. */
-  private rustDeclaredMacros: ReadonlySet<string> | null = null;
+  /** The Rust macros this file declares, and whether they take Rust code (rustDeclaredExpressionMacros); null until a macro is met. */
+  private rustDeclaredMacros: DeclaredMacros | null = null;
   /**
    * Function values read from Rust macro tokens (#3484). They join
    * fnRefCandidates behind the syntax tree's own at the flush, which keeps
@@ -7452,6 +7452,7 @@ export class TreeSitterExtractor {
       }
 
       let swiftStart: SyntaxNode | undefined;
+      let swiftProperty: SyntaxNode | null = null;
       if (func && this.language === 'swift') {
         // `-(a + b)`: an operator token applied to a parenthesized value
         // leaves the call with no callee node, only its arguments — which
@@ -7463,6 +7464,15 @@ export class TreeSitterExtractor {
         refStart = swiftStart.startPosition;
         func = swiftCallTarget(func, this.source);
         if (!func) return;
+        // A tuple position names no function, even in (pair().0)(seed()).
+        // The walker visits the receiver and arguments separately.
+        const target = func.type === 'tuple_expression' ? swiftInitializerTarget(func, this.source) : func;
+        if (target.type === 'navigation_expression') {
+          const suffix = getChildByField(target, 'suffix');
+          const member = suffix && getChildByField(suffix, 'suffix');
+          if (member?.type === 'integer_literal') return;
+          swiftProperty = member?.type === 'simple_identifier' ? member : suffix;
+        }
       }
 
       // A Rust turbofish — `s.get::<u32>()`, `helper::<u8>()`,
@@ -7529,12 +7539,9 @@ export class TreeSitterExtractor {
           // C/C++ use field_expression for both `obj.method()` and `ptr->method()`
           // In Swift a comment before the dot can occupy namedChild(1).
           const swiftNav = this.language === 'swift' && func.type === 'navigation_expression';
-          let property = swiftNav ? getChildByField(func, 'suffix')
+          let property = swiftNav ? swiftProperty
             : getChildByField(func, 'property') || getChildByField(func, 'field');
-          if (swiftNav && property) {
-            const member = getChildByField(property, 'suffix');
-            if (member?.type === 'simple_identifier') property = member;
-          } else if (!swiftNav && !property) {
+          if (!swiftNav && !property) {
             const child1 = func.namedChild(1);
             // Kotlin: navigation_suffix wraps the method name — extract simple_identifier from it
             if (child1?.type === 'navigation_suffix') {
@@ -8845,7 +8852,8 @@ export class TreeSitterExtractor {
    * (rustMacroArgRefs), and the functions those arguments pass as values
    * (#3484), which join the file's other candidates, behind them, for the
    * gate at its end (flushFnRefCandidates). A macro the file declares to
-   * take Rust code is read like the listed ones. Mirrored by the kernel's
+   * take Rust code is read like the listed ones, and the calls alone in any
+   * other. Mirrored by the kernel's
    * extract_rust_macro_refs.
    */
   private extractRustMacroCalls(node: SyntaxNode): void {
@@ -8855,7 +8863,7 @@ export class TreeSitterExtractor {
     if (this.rustDeclaredMacros === null) {
       this.rustDeclaredMacros = this.tree && this.source.includes('macro_rules!')
         ? rustDeclaredExpressionMacros(this.tree.rootNode, this.source)
-        : new Set();
+        : new Map();
     }
     for (const r of rustMacroArgRefs(node, this.source, this.rustDeclaredMacros)) {
       if (r.kind === 'function_ref') {

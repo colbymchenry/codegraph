@@ -140,7 +140,7 @@ pub struct Walker<'t> {
     /// behind the syntax tree's own at the flush (rustMacroFnRefCandidates).
     macro_fn_ref_cands: Vec<Cand>,
     /// The macros the file declares to take Rust code (rustDeclaredExpressionMacros).
-    declared_macros: HashSet<String>,
+    declared_macros: HashMap<String, bool>,
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
@@ -172,7 +172,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         declared_macros: if source.contains("macro_rules!") {
             rust_declared_expression_macros(tree.root_node(), source)
         } else {
-            HashSet::new()
+            HashMap::new()
         },
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
@@ -2108,9 +2108,10 @@ fn macro_method_call_name(base: &MExpr, method: &str) -> Option<String> {
 }
 
 /// rustMacroArgRefs: all of them for one of RUST_EXPRESSION_MACROS, or one of
-/// `declared`, the file's own, written bare or through `crate::` or `self::`;
-/// the calls alone for any other.
-fn rust_macro_arg_refs<'t>(mac: Node<'t>, src: &'t str, declared: &HashSet<String>) -> Vec<MacroRef<'t>> {
+/// `declared`, the file's own that take code, written bare or through
+/// `crate::` or `self::`; none for RUST_QUOTING_MACROS; the calls alone for
+/// any other.
+fn rust_macro_arg_refs<'t>(mac: Node<'t>, src: &'t str, declared: &HashMap<String, bool>) -> Vec<MacroRef<'t>> {
     let mut out = Vec::new();
     let name_node = mac.named_child(0);
     let tree = (0..mac.named_child_count()).filter_map(|i| mac.named_child(i)).find(|c| c.kind() == "token_tree");
@@ -2121,9 +2122,9 @@ fn rust_macro_arg_refs<'t>(mac: Node<'t>, src: &'t str, declared: &HashSet<Strin
 }
 
 /// readMacro: read the macro a path names, `own` when the path can name one the file declares.
-fn macro_read<'t>(tree: Node<'t>, segments: &[&str], own: bool, src: &'t str, declared: &HashSet<String>, out: &mut Vec<MacroRef<'t>>) {
+fn macro_read<'t>(tree: Node<'t>, segments: &[&str], own: bool, src: &'t str, declared: &HashMap<String, bool>, out: &mut Vec<MacroRef<'t>>) {
     let name = segments[segments.len() - 1];
-    if RUST_EXPRESSION_MACROS.contains(&name) || (own && declared.contains(name)) {
+    if RUST_EXPRESSION_MACROS.contains(&name) || (own && declared.get(name) == Some(&true)) {
         macro_scan_macro(tree, name, src, declared, out);
     } else if !RUST_QUOTING_MACROS.contains(&name) {
         let mut read = Vec::new();
@@ -2138,7 +2139,7 @@ fn macro_is_own_path(segments: &[&str]) -> bool {
 }
 
 /// scanMacro: `vec!`'s arguments are a list of values, `matches!`'s a value and a pattern.
-fn macro_scan_macro<'t>(tree: Node<'t>, name: &str, src: &'t str, declared: &HashSet<String>, out: &mut Vec<MacroRef<'t>>) {
+fn macro_scan_macro<'t>(tree: Node<'t>, name: &str, src: &'t str, declared: &HashMap<String, bool>, out: &mut Vec<MacroRef<'t>>) {
     if name == "vec" {
         macro_capture_values(&macro_group_tokens(tree), true, src, out);
     }
@@ -2235,7 +2236,7 @@ const MACRO_CODE_FRAGMENTS: &[&str] = &["expr", "expr_2021", "literal", "block",
 /// as `expr`, `literal`, `block` or `stmt` fragments, or as `tt` fragments it
 /// writes back as code (never drops, nor hands to another macro). The
 /// declarations are found by their keyword in the text.
-fn rust_declared_expression_macros(root: Node, src: &str) -> HashSet<String> {
+fn rust_declared_expression_macros(root: Node, src: &str) -> HashMap<String, bool> {
     let mut verdict: HashMap<&str, bool> = HashMap::new();
     for (at, _) in src.match_indices("macro_rules!") {
         let Some(keyword) = root.descendant_for_byte_range(at, at + 1) else { continue };
@@ -2251,7 +2252,7 @@ fn rust_declared_expression_macros(root: Node, src: &str) -> HashSet<String> {
         let ok = verdict.get(name) != Some(&false) && macro_declares_code_arguments(def, src);
         verdict.insert(name, ok);
     }
-    verdict.into_iter().filter(|(_, ok)| *ok).map(|(name, _)| name.to_string()).collect()
+    verdict.into_iter().map(|(name, ok)| (name.to_string(), ok)).collect()
 }
 
 /// declaresCodeArguments: whether every rule of a `macro_definition` takes Rust code.
@@ -2393,7 +2394,7 @@ fn macro_group_delim(group: Node) -> &'static str {
 }
 
 /// scanGroup.
-fn macro_scan_group<'t>(group: Node<'t>, matches_args: bool, pattern: bool, src: &'t str, declared: &HashSet<String>, out: &mut Vec<MacroRef<'t>>) {
+fn macro_scan_group<'t>(group: Node<'t>, matches_args: bool, pattern: bool, src: &'t str, declared: &HashMap<String, bool>, out: &mut Vec<MacroRef<'t>>) {
     stack_guard!();
     let tokens = macro_group_tokens(group);
     let mut in_pattern = pattern;
@@ -2459,7 +2460,7 @@ fn macro_is_segment(t: Option<&Node>, src: &str) -> bool {
 }
 
 /// parseChain: the expression that starts at `i`; returns the index past it.
-fn macro_parse_chain<'t>(tokens: &[Node<'t>], mut i: usize, in_pattern: bool, src: &'t str, declared: &HashSet<String>, out: &mut Vec<MacroRef<'t>>) -> usize {
+fn macro_parse_chain<'t>(tokens: &[Node<'t>], mut i: usize, in_pattern: bool, src: &'t str, declared: &HashMap<String, bool>, out: &mut Vec<MacroRef<'t>>) -> usize {
     stack_guard!();
     if !macro_starts_expr(tokens, i, src) {
         return i;

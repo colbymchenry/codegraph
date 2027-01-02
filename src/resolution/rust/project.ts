@@ -14,7 +14,7 @@ import { parsePackageName, parseTargetPaths } from '../frameworks/cargo-workspac
 import { rustManifestDependencies } from '../name-matcher';
 import { RUST_STD_LIBRARY } from './std-library';
 import { expandMacro, readMacroRules } from './macros';
-import { parseRustFile, type AdtN, type AliasN, type BlockItems, type ConstN, type FileSyntax, type FnN, type ImplN, type InvokeN, type Item, type TraitN, type VariantN } from './syntax';
+import { parseRustFile, type RustNames, type AdtN, type AliasN, type BlockItems, type ConstN, type FileSyntax, type FnN, type ImplN, type InvokeN, type Item, type TraitN, type VariantN } from './syntax';
 
 export interface Crate {
   name: string;
@@ -92,6 +92,7 @@ const MAX_EXPANSIONS = 24;
 
 interface Package { dir: string; name: string; libName: string; manifest: string; macros: boolean; lib: Crate | null; deps: Map<string, { dir: string | null; pkg: string; dev: boolean }> }
 
+const NO_TYPES: Map<string, AliasN> = new Map();
 const STD_NAMES = ['std', 'core', 'alloc'];
 const join = (dir: string, rel: string): string => {
   const joined = path.posix.normalize(dir === '' ? rel : `${dir}/${rel}`).replace(/\/+$/, '');
@@ -119,6 +120,29 @@ class Lookup {
   on = Infinity;
 }
 
+/** What was read of a project's files, by the text it was read from, to outlast an edit of a few of them. */
+export class RustSyntax {
+  readonly names: RustNames = { words: new Map(), types: new Map() };
+  private files = new Map<string, { hash: string | undefined; syntax: FileSyntax }>();
+  private hashes: ReadonlyMap<string, string> | undefined;
+
+  /** The project is about to be read anew: whatever is no longer as it was is read again. */
+  renew(context: ResolutionContext): void {
+    const hashes = (this.hashes = context.getFileHashes?.());
+    for (const [p, { hash }] of this.files) if (hash === undefined || hashes?.get(p) !== hash) this.files.delete(p);
+  }
+
+  of(p: string, context: ResolutionContext): FileSyntax | null {
+    const hit = this.files.get(p);
+    if (hit) return hit.syntax;
+    const src = context.readFile(p);
+    if (src === null) return null;
+    const syntax = parseRustFile(src, this.names);
+    this.files.set(p, { hash: this.hashes?.get(p), syntax });
+    return syntax;
+  }
+}
+
 export class RustProject {
   readonly files = new Map<string, RustFile>();
   readonly std: Crate;
@@ -136,7 +160,8 @@ export class RustProject {
   private readonly macros = new Map<string, Macro[]>();
   private prelude: Scope | null = null;
 
-  constructor(private readonly context: ResolutionContext) {
+  constructor(private readonly context: ResolutionContext, private readonly read = new RustSyntax()) {
+    read.renew(context);
     const all = context.getAllFiles().filter((f) => f.endsWith('.rs'));
     this.known = new Set(all);
     stdSyntax ??= parseRustFile(RUST_STD_LIBRARY);
@@ -197,12 +222,13 @@ export class RustProject {
    * function the call was handed whole is the one in the file; one the macro
    * words itself has no place there, and is at -1.
    */
-  private written(items: readonly Item[], file: string, text: string | null, depth = 0, budget = { left: 3000 }): readonly Item[] {
+  private written(items: readonly Item[], file: string, text: () => string | null, depth = 0, budget = { left: 3000 }): readonly Item[] {
     if (!items.some((it) => it.k === 'invoke')) return items;
     const out: Item[] = [];
     for (const it of items) {
       if (it.k !== 'invoke') { out.push(it); continue; }
-      const got = text === null || depth >= MAX_EXPANSIONS || budget.left <= 0 ? null : this.writtenBy(it, file, text, depth, budget);
+      const src = depth >= MAX_EXPANSIONS || budget.left <= 0 ? null : text();
+      const got = src === null ? null : this.writtenBy(it, file, src, depth, budget);
       out.push(...(got ?? this.written(it.items, file, text, depth, budget)));
     }
     return out;
@@ -211,7 +237,7 @@ export class RustProject {
   private writtenBy(call: InvokeN, file: string, text: string, depth: number, budget: { left: number }): readonly Item[] | null {
     const written = this.expand(call.name, file, call.at, text, call.args);
     if (!written) return null;
-    const items = this.written(parseRustFile(written.text).items, file, written.text, depth + 1, budget);
+    const items = this.written(parseRustFile(written.text, this.read.names).items, file, () => written.text, depth + 1, budget);
     budget.left -= items.length;
     const range = (r: readonly [number, number] | undefined): [number, number] | undefined => {
       if (!r || r[0] < 0) return undefined;
@@ -236,9 +262,9 @@ export class RustProject {
     const hit = this.files.get(p);
     if (hit) return hit;
     if (!this.known.has(p)) return null;
-    const src = this.context.readFile(p);
-    if (src === null) return null;
-    const file: RustFile = { path: p, syntax: parseRustFile(src), bodies: [], blocks: new Map(), placed: false };
+    const syntax = this.read.of(p, this.context);
+    if (syntax === null) return null;
+    const file: RustFile = { path: p, syntax, bodies: [], blocks: new Map(), placed: false };
     this.files.set(p, file);
     return file;
   }
@@ -301,7 +327,13 @@ export class RustProject {
     for (const p of packages) if (!byName.has(p.name)) byName.set(p.name, p);
     const targets = new Map<Package, ReturnType<typeof parseTargetPaths>>();
     const rest: Array<[Package, string, boolean]> = [];
+    const shared = new Map<Package, Array<Crate['externs']>>();
     const externs = (p: Package, lib: boolean): Crate['externs'] => {
+      const both = shared.get(p) ?? [];
+      shared.set(p, both);
+      return (both[lib ? 1 : 0] ??= readExterns(p, lib));
+    };
+    const readExterns = (p: Package, lib: boolean): Crate['externs'] => {
       const out: Crate['externs'] = new Map();
       for (const s of STD_NAMES) out.set(s, () => this.std);
       if (!lib) out.set(p.libName, () => p.lib);
@@ -400,7 +432,9 @@ export class RustProject {
     const { crate, file } = scope;
     const syntax = this.files.get(file)!;
     const std = crate.std;
-    const text = std ? null : this.context.readFile(file);
+    // Read again for the macro calls alone: most files have none.
+    let src: string | null | undefined;
+    const text = (): string | null => (src === undefined ? (src = std ? null : this.context.readFile(file)) : src);
     items = this.written(items, file, text);
     const put = (map: Map<string, Def[]>, name: string, def: Def, off?: boolean): void => {
       const list = map.get(name);
@@ -425,7 +459,10 @@ export class RustProject {
           const named = index.get(it.name);
           if (named) named.push(fn); else index.set(it.name, [fn]);
           body(fn, null, it.body, owner);
-        } else if (it.k === 'alias') owner.types.set(it.name, it);
+        } else if (it.k === 'alias') {
+          if (owner.types === NO_TYPES) owner.types = new Map();
+          owner.types.set(it.name, it);
+        }
         else if (it.k === 'const') {
           const named = this.implConsts.get(it.name);
           if (named) named.push({ owner, n: it }); else this.implConsts.set(it.name, [{ owner, n: it }]);
@@ -455,7 +492,7 @@ export class RustProject {
         }
         case 'impl': {
           if (it.negative) break;
-          const impl: Impl = { e: 'impl', n: it, scope, file, std, fns: new Map(), types: new Map() };
+          const impl: Impl = { e: 'impl', n: it, scope, file, std, fns: new Map(), types: NO_TYPES };
           members(impl, it.items);
           if (it.trait) this.traitImpls.push(impl);
           break;
@@ -468,7 +505,7 @@ export class RustProject {
           break;
         }
         case 'extern':
-          if (it.name === 'self') { crate.externs.set(it.local, () => crate); break; }
+          if (it.name === 'self') { crate.externs = new Map(crate.externs).set(it.local, () => crate); break; }
           scope.uses.set(it.local, [{ segs: [it.name], global: true, pub: it.pub }]); break;
         case 'use':
           for (const leaf of it.leaves) {
@@ -605,12 +642,17 @@ export class RustProject {
     return (block.values.has(name) || block.uses.has(name)) && this.inScope(block, name, 'value', new Lookup(), block) !== null;
   }
 
-  /** Whether a method calls its type's own function of its name: `fn addr(&self) { Self::addr(self) }`. */
+  /**
+   * Whether an impl's function calls its type's own function of its name:
+   * `fn addr(&self) { Self::addr(self) }`, `fn len(&self) -> usize { self.len() }`.
+   * With the arguments it was given the call would never end if it were to
+   * itself, save that `&mut self` may have changed before it.
+   */
   handsOn(fn: Fn): boolean {
     const own = fn.n as FnN & { handsOn?: boolean };
     if (own.handsOn === undefined) {
       const src = fn.n.body && !fn.std ? this.context.readFile(fn.file) : null;
-      own.handsOn = src !== null && new RegExp(String.raw`\b(?:Self|[A-Z]\w*)\s*::\s*${fn.n.name.replace(/\W/g, '')}\s*\(`).test(src.slice(fn.n.body![0], fn.n.body![1]));
+      own.handsOn = src !== null && handedOn(fn.n, src.slice(fn.n.body![0], fn.n.body![1]));
     }
     return own.handsOn;
   }
@@ -835,4 +877,16 @@ function offOf(d: Def): boolean {
 export function variantOf(adt: Adt, name: string): Def | null {
   const v = adt.n.kind === 'enum' ? adt.n.variants.find((x) => x.name === name) : undefined;
   return v ? { k: 'variant', it: adt, v } : null;
+}
+
+function handedOn(fn: FnN, body: string): boolean {
+  const name = fn.name.replace(/\W/g, '');
+  const path = String.raw`\b(?:Self|[A-Z]\w*)\s*::\s*${name}\s*\(\s*`;
+  const names = fn.params.map((p) => (p.pat.k === 'bind' ? p.pat.name.replace(/\W/g, '') : null));
+  const given = names.includes(null) ? null : String.raw`${names.join(String.raw`\s*,\s*`)}\s*,?\s*\)`;
+  if (!fn.self) return given !== null && new RegExp(path + given).test(body);
+  if (new RegExp(String.raw`${path}(?:&\s*(?:mut\s+)?)?\**self\b`).test(body)) return true;
+  if (given === null) return false;
+  const call = String.raw`\bself\s*\.\s*${name}\s*\(\s*${given}`;
+  return new RegExp(fn.self.k === 'ref' && fn.self.mut ? String.raw`^\{\s*(?:return\s+)?${call}[\s;]*\}$` : call).test(body);
 }

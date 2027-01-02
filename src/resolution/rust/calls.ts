@@ -9,10 +9,9 @@
  */
 import type { Node } from '../../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../types';
-import { RUST_EXPRESSION_MACROS } from '../../extraction/languages/rust-macro-calls';
 import { Inference, type CallTarget } from './infer';
-import { RustProject, type Body, type Fn, type RustFile } from './project';
-import { parseRustBody, parseRustValue, type Item } from './syntax';
+import { RustProject, RustSyntax, type Body, type Fn, type RustFile } from './project';
+import { parseRustBody, parseRustFile, parseRustValue, type Item } from './syntax';
 import { RustTypes } from './types';
 
 /** What was read of a body: its calls, and the places in it that may hold a macro's own syntax. */
@@ -23,13 +22,14 @@ interface Analysis {
   types: RustTypes;
   /** The calls of the bodies read last, which references ask about file by file. */
   bodies: Map<Body, Read>;
-  /** Likewise outside any body, by file. */
-  opaque: Map<RustFile, Array<[number, number]>>;
   nodes: Map<Fn['n'], Node | null>;
 }
 
 const ANALYSES = new WeakMap<ResolutionContext, Analysis>();
-const KEPT_BODIES = 4000;
+const KEPT_BODIES = 500;
+
+/** The files as they were read last, for the next time a part of them has changed. */
+const SYNTAX = new WeakMap<ResolutionContext, RustSyntax>();
 
 /** Forget what was read of a project: its files may have changed. */
 export function clearRustCalls(context: ResolutionContext): void {
@@ -39,8 +39,10 @@ export function clearRustCalls(context: ResolutionContext): void {
 function analysisOf(context: ResolutionContext): Analysis {
   let a = ANALYSES.get(context);
   if (!a) {
-    const project = new RustProject(context);
-    a = { project, types: new RustTypes(project), bodies: new Map(), opaque: new Map(), nodes: new Map() };
+    let syntax = SYNTAX.get(context);
+    if (!syntax) SYNTAX.set(context, syntax = new RustSyntax());
+    const project = new RustProject(context, syntax);
+    a = { project, types: new RustTypes(project), bodies: new Map(), nodes: new Map() };
     ANALYSES.set(context, a);
   }
   return a;
@@ -66,23 +68,6 @@ function readBody(a: Analysis, file: RustFile, body: Body, context: ResolutionCo
   return read;
 }
 
-/** The arguments of the macros a file calls where items go. */
-function opaqueOf(a: Analysis, file: RustFile): Array<[number, number]> {
-  let out = a.opaque.get(file);
-  if (!out) {
-    const found: Array<[number, number]> = [];
-    const go = (items: readonly Item[]): void => {
-      for (const it of items) {
-        if (it.k === 'invoke' && !RUST_EXPRESSION_MACROS.has(it.name)) found.push(it.args);
-        else if (it.k === 'mod' || it.k === 'impl' || it.k === 'trait') go(it.items ?? []);
-      }
-    };
-    go(file.syntax.items);
-    a.opaque.set(file, (out = found));
-  }
-  return out;
-}
-
 const within = (ranges: ReadonlyArray<readonly [number, number]>, at: number): boolean => ranges.some(([from, to]) => from <= at && at < to);
 
 /** A place where a macro has a syntax of its own: what looks like a call there is none. */
@@ -95,8 +80,8 @@ function nodeOf(a: Analysis, fn: Fn, context: ResolutionContext): Node | null {
   if (fn.n.at < 0) return null;
   const file = a.project.files.get(fn.file)!;
   const line = lineAt(file.syntax.lineStarts, fn.n.at);
-  const named = context.getNodesInFileNamed?.(fn.file, fn.n.name) ?? context.getNodesInFile(fn.file).filter((n) => n.name === fn.n.name);
-  const node = named.find((n) => (n.kind === 'function' || n.kind === 'method') && n.startLine === line) ?? null;
+  const named = (name: string): readonly Node[] => context.getNodesInFileNamed?.(fn.file, name) ?? context.getNodesInFile(fn.file).filter((n) => n.name === name);
+  const node = [fn.n.name, `r#${fn.n.name}`].flatMap(named).find((n) => (n.kind === 'function' || n.kind === 'method') && n.startLine === line) ?? null;
   a.nodes.set(fn.n, node);
   return node;
 }
@@ -117,7 +102,7 @@ function targetAt(a: Analysis, ref: UnresolvedRef, context: ResolutionContext): 
   if (!file) return null;
   const offset = (file.syntax.lineStarts[ref.line - 1] ?? 0) + Math.max(0, ref.column);
   const body = a.project.bodyAt(file, offset);
-  if (!body) return within(opaqueOf(a, file), offset) ? NO_CALL : null;
+  if (!body) return null;
   const name = /([A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)$/.exec(ref.referenceName)?.[1];
   const read = readBody(a, file, body, context);
   const here = read.calls.get(offset)?.filter((c) => c.name === name);
@@ -154,7 +139,49 @@ export function resolveRustCall(ref: UnresolvedRef, context: ResolutionContext):
         : target.how === 'path' ? 'qualified-name'
           // A bare name reaches another file by a `use` alone.
           : node.filePath === ref.filePath ? 'exact-match' : 'import',
+    ...readFrom(target, ref),
   };
+}
+
+/** What a sync goes by: it reads the call again when a declaration in one of these files changes. */
+function readFrom(target: CallTarget, ref: UnresolvedRef): Pick<ResolvedRef, 'metadata'> {
+  const typeFrom = [...target.from ?? []].filter((file) => file !== ref.filePath).sort();
+  return typeFrom.length > 0 ? { metadata: { typeFrom } } : {};
+}
+
+/** A comment; or a string or a character, which may hold what looks like one. */
+const COMMENT = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\])'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+
+/**
+ * What a file declares, as written but for comments and what its functions do:
+ * the types other files read from it. In parts, one or two for each item and
+ * with the impl, trait or module it is in, so that one put between others
+ * leaves those as they were. Null for a file that isn't there.
+ */
+export function rustDeclarations(filePath: string, context: ResolutionContext): string[] | null {
+  const src = context.readFile(filePath);
+  if (src === null) return null;
+  const out: string[] = [];
+  let at = 0;
+  const part = (to: number, around: string): void => {
+    const text = src.slice(at, to).replace(COMMENT, (c) => (c.startsWith('/') ? '' : c)).replace(/^[\s}]+/, '').trim();
+    if (text !== '') out.push(`${around}{${text}`);
+    at = Math.max(at, to);
+  };
+  const go = (items: readonly Item[], around: string): void => {
+    for (const it of items) {
+      if (it.at < at) continue;
+      part(it.at, around);
+      if (it.k === 'fn' && it.body) { part(it.body[0], around); at = it.body[1]; }
+      else if ((it.k === 'mod' || it.k === 'impl' || it.k === 'trait') && it.items) {
+        const inner = `${around}{${src.slice(it.at, src.indexOf('{', it.at))}`;
+        go(it.items, inner);
+      }
+    }
+  };
+  go(parseRustFile(src).items, '');
+  part(src.length, '');
+  return out;
 }
 
 /** What a method found by its name is worth where the receiver's type was looked for and not found. */
@@ -163,5 +190,6 @@ const GUESSED = 0.5;
 /** The answer of the rules that go by names, with no more trust than a receiver of unknown type allows. */
 export function doubtRustGuess(guess: ResolvedRef | null, context: ResolutionContext): ResolvedRef | null {
   if (!guess || guess.confidence <= GUESSED || guess.original.language !== 'rust' || guess.original.referenceKind !== 'calls') return guess;
-  return targetAt(analysisOf(context), guess.original, context)?.how === 'method' ? { ...guess, confidence: GUESSED } : guess;
+  const target = targetAt(analysisOf(context), guess.original, context);
+  return target?.how === 'method' ? { ...guess, confidence: GUESSED, ...readFrom(target, guess.original) } : guess;
 }

@@ -10,11 +10,12 @@
  * path's receiver, each at the place the call extractor would put it: where
  * its expression starts.
  *
- * Any other macro (`tri!(self.parse())`, `ready!`, `debug!`, one the project
- * declares in another file) may hold plain code or a syntax of its own, which
- * this can't tell from the call. Its calls are read, and nothing else, and it
- * is for resolution to keep the ones that are code (src/resolution/rust). Only
- * the macros that quote code rather than run it are left alone.
+ * Any other macro (`select!`, `debug!`, `html!`, one the project declares) may
+ * take plain code or a syntax of its own, which the call alone doesn't say.
+ * Its calls are read, and nothing else, and it is for resolution to keep the
+ * ones that are code, by the macro's own rules where the project has them
+ * (src/resolution/rust). Only the macros that write code down rather than run
+ * it are left alone.
  *
  * The functions those arguments pass as values are read too (#3484), at the
  * places the value capture has in plain code (function-ref.ts): a call's arguments
@@ -88,7 +89,10 @@ export interface RustMacroRef {
   mode?: 'args' | 'list' | 'value';
 }
 
-const NO_MACROS: ReadonlySet<string> = new Set();
+/** The macros a file declares, and whether their arguments are Rust code (rustDeclaredExpressionMacros). */
+export type DeclaredMacros = ReadonlyMap<string, boolean>;
+
+const NO_MACROS: DeclaredMacros = new Map();
 
 type Expr =
   | { k: 'lit' }
@@ -149,10 +153,10 @@ function methodCallName(base: Expr, method: string): string | null {
 /**
  * The references the arguments of `macro`, a `macro_invocation`, make: all of
  * them for one of RUST_EXPRESSION_MACROS, or one of `declared`, the file's own
- * (rustDeclaredExpressionMacros), written bare or through `crate::` or
- * `self::`; the calls alone for any other.
+ * that take code, written bare or through `crate::` or `self::`; none for
+ * RUST_QUOTING_MACROS; the calls alone for any other.
  */
-export function rustMacroArgRefs(macro: SyntaxNode, source: string, declared: ReadonlySet<string> = NO_MACROS): RustMacroRef[] {
+export function rustMacroArgRefs(macro: SyntaxNode, source: string, declared: DeclaredMacros = NO_MACROS): RustMacroRef[] {
   const out: RustMacroRef[] = [];
   const nameNode = macro.namedChild(0);
   const tree = macro.namedChildren.find((c: SyntaxNode) => c.type === 'token_tree');
@@ -163,9 +167,9 @@ export function rustMacroArgRefs(macro: SyntaxNode, source: string, declared: Re
 }
 
 /** Read the macro a path names, `own` when the path can name one the file declares. */
-function readMacro(tree: SyntaxNode, segments: readonly string[], own: boolean, source: string, declared: ReadonlySet<string>, out: RustMacroRef[]): void {
+function readMacro(tree: SyntaxNode, segments: readonly string[], own: boolean, source: string, declared: DeclaredMacros, out: RustMacroRef[]): void {
   const name = segments[segments.length - 1]!;
-  if (RUST_EXPRESSION_MACROS.has(name) || (own && declared.has(name))) scanMacro(tree, name, source, declared, out);
+  if (RUST_EXPRESSION_MACROS.has(name) || (own && declared.get(name))) scanMacro(tree, name, source, declared, out);
   else if (!RUST_QUOTING_MACROS.has(name)) {
     const read: RustMacroRef[] = [];
     scanGroup(tree, false, false, source, declared, read);
@@ -179,7 +183,7 @@ function isOwnMacroPath(segments: readonly string[]): boolean {
 }
 
 /** Read the arguments of the macro `name`: `vec!`'s are a list of values, `matches!`'s a value and a pattern. */
-function scanMacro(tree: SyntaxNode, name: string, source: string, declared: ReadonlySet<string>, out: RustMacroRef[]): void {
+function scanMacro(tree: SyntaxNode, name: string, source: string, declared: DeclaredMacros, out: RustMacroRef[]): void {
   if (name === 'vec') captureValues(groupTokens(tree), 'list', source, out);
   scanGroup(tree, name === 'matches', false, source, declared, out);
 }
@@ -268,7 +272,7 @@ function delimiter(group: SyntaxNode): string {
  * after the first are a pattern (and its `if` guard an expression again).
  * `pattern`: the group is read as a pattern from its start.
  */
-function scanGroup(group: SyntaxNode, matchesArgs: boolean, pattern: boolean, source: string, declared: ReadonlySet<string>, out: RustMacroRef[]): void {
+function scanGroup(group: SyntaxNode, matchesArgs: boolean, pattern: boolean, source: string, declared: DeclaredMacros, out: RustMacroRef[]): void {
   const tokens = groupTokens(group);
   let inPattern = pattern;
   let commaSeen = false;
@@ -327,7 +331,7 @@ function isSegment(t: SyntaxNode | undefined, source: string): boolean {
  * method calls, `?`, `.await` and indexes — emitting what it calls (or, in a
  * pattern, the variants it names). Returns the index past it.
  */
-function parseChain(tokens: readonly SyntaxNode[], i: number, inPattern: boolean, source: string, declared: ReadonlySet<string>, out: RustMacroRef[]): number {
+function parseChain(tokens: readonly SyntaxNode[], i: number, inPattern: boolean, source: string, declared: DeclaredMacros, out: RustMacroRef[]): number {
   if (!startsExpr(tokens, i, source)) return i;
   const start = tokens[i]!;
   let expr: Expr;
@@ -486,13 +490,13 @@ const CODE_FRAGMENTS: ReadonlySet<string> = new Set(['expr', 'expr_2021', 'liter
  * arguments of an expression macro there (`eprintln!($($arg)+)`). A `tt` a
  * rule hands to any other macro (`stringify!`, the macro itself) or drops
  * (`($($t:tt)*) => {}`) may be anything, and so may an `ident`, a `ty` or a
- * `pat`: such a macro has a syntax of its own and is left alone. So is one
- * declared in another file.
+ * `pat`: such a macro may have a syntax of its own, and has its
+ * calls read alone.
  *
  * `root` is the file's tree. The declarations are found by their keyword in
  * the text, so a file with none costs one search.
  */
-export function rustDeclaredExpressionMacros(root: SyntaxNode, source: string): ReadonlySet<string> {
+export function rustDeclaredExpressionMacros(root: SyntaxNode, source: string): DeclaredMacros {
   const verdict = new Map<string, boolean>();
   for (let at = source.indexOf('macro_rules!'); at !== -1; at = source.indexOf('macro_rules!', at + 1)) {
     const keyword = root.descendantForIndex(at, at + 1);
@@ -503,9 +507,7 @@ export function rustDeclaredExpressionMacros(root: SyntaxNode, source: string): 
     const name = getNodeText(nameNode, source);
     verdict.set(name, verdict.get(name) !== false && declaresCodeArguments(def, source));
   }
-  const out = new Set<string>();
-  for (const [name, ok] of verdict) if (ok) out.add(name);
-  return out;
+  return verdict;
 }
 
 /** Whether every rule of a `macro_definition` takes Rust code (rustDeclaredExpressionMacros). */

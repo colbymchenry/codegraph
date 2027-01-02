@@ -6,7 +6,7 @@
  * nothing, even where the project has one function of that name, and a guess by
  * name alone, where a receiver's type is not to be found, says that it is one.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -322,6 +322,78 @@ describe('after an edit', () => {
     fs.writeFileSync(path.join(root, 'src/held.rs'), 'use crate::{Left, Right};\npub struct Held { it: Right }\nimpl Held { fn go(&self) { self.it.run(); } }\n');
     await graph.sync();
     expect(calls(graph, 'go')).toEqual(['Right::run']);
+  });
+});
+
+describe('a declaration that changes in another file', () => {
+  const files = {
+    'Cargo.toml': manifest('app'),
+    'src/lib.rs': 'mod make;\nmod held;\nmod used;\npub struct Left;\npub struct Right;\nimpl Left { pub fn run(&self) {} }\nimpl Right { pub fn run(&self) {} }\n',
+    'src/make.rs': 'use crate::{Left, Right};\npub struct Maker;\nimpl Maker { pub fn make(&self) -> Left { todo!() } }\npub type Kept = Left;\n',
+    'src/held.rs': 'use crate::{Left, Right};\npub struct Held { pub it: Left }\n',
+    'src/used.rs': `use crate::make::{Kept, Maker};
+use crate::held::Held;
+fn returned(m: &Maker) { m.make().run(); }
+fn field(h: &Held) { h.it.run(); }
+fn named(k: &Kept) { k.run(); }
+`,
+  };
+
+  /** Every call of the graph, to compare with a fresh index's. */
+  const all = (graph: CodeGraph): string[] => Object.keys(files).flatMap((f) => graph.getNodesInFile(f)).flatMap((n) => graph.getOutgoingEdges(n.id)
+    .filter((e) => e.kind === 'calls').map((e) => `${n.qualifiedName} ${graph.getNode(e.target)!.qualifiedName} ${e.line} ${JSON.stringify(e.metadata)}`)).sort();
+
+  it('moves the calls on its type, and gives what a fresh index gives', async () => {
+    const graph = await index(files);
+    for (const fn of ['returned', 'field', 'named']) expect(calls(graph, fn), fn).toContain('Left::run');
+    const edit = async (file: string, from: string, to: string): Promise<void> => {
+      const at = path.join(root, file);
+      fs.writeFileSync(at, fs.readFileSync(at, 'utf8').replace(from, to));
+      await graph.sync();
+    };
+    await edit('src/make.rs', '-> Left', '-> Right');
+    expect(calls(graph, 'returned')).toEqual(['Maker::make', 'Right::run']);
+    expect(calls(graph, 'named')).toEqual(['Left::run']);
+    await edit('src/make.rs', 'Kept = Left', 'Kept = Right');
+    expect(calls(graph, 'named')).toEqual(['Right::run']);
+    await edit('src/held.rs', 'it: Left', 'it: Right');
+    expect(calls(graph, 'field')).toEqual(['Right::run']);
+    // To another crate's type and back: the link goes, and comes again.
+    await edit('src/held.rs', 'it: Right', 'it: String');
+    expect(calls(graph, 'field')).toEqual([]);
+    await edit('src/held.rs', 'it: String', 'it: Left');
+    expect(calls(graph, 'field')).toEqual(['Left::run']);
+    const synced = all(graph);
+    await graph.indexAll({ force: true } as never);
+    expect(synced).toEqual(all(graph));
+  });
+
+  it('is told from an edit of what its functions do, and from one that only adds to them', async () => {
+    const graph = await index(files);
+    const { resolver } = graph as unknown as { resolver: { rustFilesWithOtherTypes(touched: string[]): string[] } };
+    const changed = vi.spyOn(resolver, 'rustFilesWithOtherTypes');
+    const edit = async (from: string, to: string): Promise<unknown> => {
+      fs.writeFileSync(path.join(root, 'src/make.rs'), files['src/make.rs'].replace(from, to));
+      await graph.sync();
+      return changed.mock.results.at(-1)!.value;
+    };
+    // The first time there is nothing to compare with.
+    expect(await edit('todo!()', 'loop {}')).toEqual(['src/make.rs']);
+    expect(await edit('todo!()', 'panic!()')).toEqual([]);
+    expect(await edit('pub type', '/// What is kept: "it".\n/* and\nmore */ pub type')).toEqual([]);
+    expect(await edit('pub type', 'fn other() {}\npub struct More;\npub type')).toEqual([]);
+    // One of those is taken away again.
+    expect(await edit('impl Maker {', 'impl Maker { fn other(&self) {}')).toEqual(['src/make.rs']);
+    expect(await edit('impl Maker {', 'impl Maker { fn other(&self) {} fn more(&self) {}')).toEqual([]);
+    expect(await edit('-> Left', '-> Right')).toEqual(['src/make.rs']);
+    expect(calls(graph, 'returned')).toEqual(['Maker::make', 'Right::run']);
+    // The same declarations, one of them now of another type.
+    expect(await edit('impl Maker {', 'impl Maker { fn other(&self) {} fn more(&self) {}')).toEqual(['src/make.rs']);
+    expect(await edit('impl Maker {', 'impl Maker { fn other(&self) {} } impl Left { fn more(&self) {}')).toEqual(['src/make.rs']);
+    // A file the first sync didn't touch has been read by then.
+    fs.writeFileSync(path.join(root, 'src/lib.rs'), `${files['src/lib.rs']}fn other() {}\n`);
+    await graph.sync();
+    expect(changed.mock.results.at(-1)!.value).toEqual([]);
   });
 });
 

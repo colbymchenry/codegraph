@@ -87,36 +87,58 @@ export function joinSwiftCompositionContinuations(source: string): string {
 /**
  * Long runs of block-comment tokens between statements can corrupt the wasm
  * parser's memory and spoil later parses too. Join only adjacent, whole-line
- * plain comments, keeping their text and every line and column. Leave possible
- * multiline strings and extended regexes alone, along with documentation and
- * comments containing nested delimiters.
+ * plain comments, keeping their text and every line and column. Skip simple
+ * multiline string bindings and single-line docs. Leave the source unchanged
+ * for ambiguous literals, extended regexes and nested block comments.
  */
 export function joinSwiftCommentRuns(source: string): string {
-  if (!source.includes('/*') || source.includes('"""') || source.includes('#/') || source.includes('\0')) {
+  if (!source.includes('/*') || source.includes('#/') || source.includes('\0')) {
     return source;
   }
 
-  const commentOrDelimiter = /(?:^|\n)[ \t]*\/\*(?![!*])[^*/\r\n]*\*\/[ \t]*\r?(?=\n|$)|\/\*|\*\//g;
-  const call = /^[ \t]*[A-Za-z_]\w*\(\)[ \t]*\r?$/;
+  const commentOrDelimiter = /(?:^|\n)[ \t]*\/\*([^\r\n]*)\*\/[ \t]*\r?(?=\n|$)|\/\*|\*\/|"""/g;
+  const multiline = /[ \t]*(?:let|var)[ \t]+[A-Za-z_]\w*[ \t]*=[ \t]*(#*)"""\r?(?=\n)[^"\\]*\n[ \t]*"""\1[ \t]*\r?(?=\n|$)/y;
+  const call = /^[ \t]*[A-Za-z_]\w*\(\)(?:[ \t]*[-+*/%][ \t]*[A-Za-z_]\w*\(\))*[ \t]*\r?$/;
   const parts: string[] = [];
   let start = 0, end = 0, count = 0, copied = 0;
+
+  // The main scan rejects any block comment that isn't a single whole
+  // line. Look past adjacent docs and empty comments without joining them.
+  function atCallOrBoundary(offset: number, before: boolean): boolean {
+    while (before ? offset > 0 : offset + 1 < source.length) {
+      const edge = before ? source.lastIndexOf('\n', offset - 1) : source.indexOf('\n', offset + 1);
+      const line = before ? source.slice(edge + 1, offset) : source.slice(offset + 1, edge < 0 ? source.length : edge);
+      if (!/^[ \t]*\/\*[!*]/.test(line)) return call.test(line);
+      if (edge < 0) break;
+      offset = edge;
+    }
+    return true;
+  }
+
   function finishRun() {
     // A few thousand tokens can already fail. Keep ordinary comment runs as written.
     if (count < 512) return;
     // Import signatures and continued member calls can contain the comment
-    // text itself. Require a simple call on either side, or a file boundary.
-    if (start > 0 && !call.test(source.slice(source.lastIndexOf('\n', start - 1) + 1, start))) return;
-    if (end + 1 < source.length) {
-      const next = source.indexOf('\n', end + 1);
-      if (!call.test(source.slice(end + 1, next < 0 ? source.length : next))) return;
-    }
+    // text itself. Require calls (possibly in arithmetic) or a file boundary.
+    if (!atCallOrBoundary(start, true) || !atCallOrBoundary(end, false)) return;
     const joined = source.slice(start, end).replace(/\*\/([ \t]*\r?\n[ \t]*)\/\*/g, '  $1  ');
     parts.push(source.slice(copied, start), joined);
     copied = end;
   }
-  for (const match of source.matchAll(commentOrDelimiter)) {
-    // A delimiter outside a simple whole-line comment may enclose this run.
-    if (match[0] === '/*' || match[0] === '*/') return source;
+  for (let match; (match = commentOrDelimiter.exec(source));) {
+    if (match[0] === '"""') {
+      // Require matching hash counts and a body free of quotes and
+      // backslashes. Escapes or interpolation can hide the true closer.
+      multiline.lastIndex = source.lastIndexOf('\n', match.index - 1) + 1;
+      if (!multiline.test(source)) return source;
+      commentOrDelimiter.lastIndex = multiline.lastIndex;
+      continue;
+    }
+    // A slash is harmless in a path, but may open a nested comment even
+    // when it shares the star of the apparent closing delimiter.
+    const body = match[1];
+    if (body === undefined || body.includes('/*') || body.includes('*/') || body.endsWith('/')) return source;
+    if (body === '' || /^[!*]/.test(body)) continue;
     if (match.index !== end) {
       finishRun();
       start = match.index;

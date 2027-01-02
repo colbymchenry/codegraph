@@ -558,4 +558,14 @@ describe('the runs of name characters a pattern is not given', () => {
     const long = run(LONGEST_NAME_RUN * 3);
     expect(withoutLongRuns(`x = ${long}`)).toBe(`x = ${'\u0001'.repeat(long.length)}`);
   });
+
+  it('finds a run wherever it starts, and tells one of the limit from one a character longer', () => {
+    for (const at of [0, 1, 2, LONGEST_NAME_RUN - 1, LONGEST_NAME_RUN, LONGEST_NAME_RUN + 1]) {
+      const before = ' '.repeat(at);
+      const fits = `${before}${run(LONGEST_NAME_RUN)} `;
+      expect(withoutLongRuns(fits), `${at}`).toBe(fits);
+      const long = run(LONGEST_NAME_RUN + 1);
+      expect(withoutLongRuns(`${before}${long} ${long}`), `${at}`).toBe(`${before}${'\u0001'.repeat(long.length)} ${'\u0001'.repeat(long.length)}`);
+    }
+  });
 });

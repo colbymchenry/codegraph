@@ -304,17 +304,24 @@ const KEYWORDS: ReadonlySet<string> = new Set([
   'pub', 'ref', 'return', 'static', 'struct', 'trait', 'type', 'unsafe', 'use', 'where', 'while', 'dyn', 'async', 'await',
 ]);
 
+/** A list as long as what is in it: one grown by `push` keeps room for more, and these are kept by the hundred thousand. */
+const tight = <X>(list: X[]): X[] => (list.length === 0 ? [] : list.slice());
+
 /** Past this nesting a body is given up on, rather than the stack. */
 const MAX_DEPTH = 220;
 
 class Bail extends Error {}
+
+/** The names and the types of one name that the files of a project share. */
+export interface RustNames { words: Map<string, string>; types: Map<string, TyN> }
 
 export class RustParser {
   private p = 0;
   private depth = 0;
   private blocks = new Map<number, BlockItems>();
 
-  constructor(private readonly t: Tokens) {}
+  /** `names`: for syntax that is kept, the names and plain types met before, to have each of them once. */
+  constructor(private readonly t: Tokens, private readonly names: RustNames | null = null) {}
 
   // ── reading tokens ──
 
@@ -328,7 +335,17 @@ export class RustParser {
   }
 
   private word(p = this.p): string {
-    return this.t.kind[p] === T.Ident ? this.t.src.slice(this.t.start[p]!, this.t.end[p]!) : '';
+    if (this.t.kind[p] !== T.Ident) return '';
+    const word = this.t.src.slice(this.t.start[p]!, this.t.end[p]!);
+    return this.names && word.length > 12 ? this.kept(word) : word;
+  }
+
+  /** A copy of a word: a longer slice of a file's text holds on to all of it. */
+  private kept(word: string, words = this.names?.words): string {
+    if (!words) return word;
+    let own = words.get(word);
+    if (own === undefined) words.set(own = Buffer.from(word).toString(), own);
+    return own;
   }
 
   /** Whether the token is the word `w`, and no raw identifier spelled like it. */
@@ -435,7 +452,7 @@ export class RustParser {
       }
       if (this.p === before) this.p = this.t.match[this.p]! > 0 ? this.past(this.p) : this.p + 1;
     }
-    return items;
+    return tight(items);
   }
 
   /** Outer attributes: what resolution needs of them. */
@@ -458,17 +475,17 @@ export class RustParser {
       if (name === 'pin_project' || name === 'project') {
         projects = true;
         const m = /\bproject\s*=\s*(\w+)/.exec(this.t.src.slice(this.at(open), this.at(end - 1)));
-        if (m) projection = m[1];
+        if (m) projection = this.kept(m[1]!);
       }
       if (name === 'derive' || (name === 'cfg_attr' && this.hasWord('derive', open, end))) {
         const text = this.t.src.slice(this.at(open), this.at(end - 1));
-        derives = derives.concat([...text.slice(text.indexOf('derive') + 6).matchAll(/((?:\w+\s*::\s*)*\w+)\s*(?=[,)])/g)].map((m) => m[1]!.split(/\s*::\s*/)));
+        derives = derives.concat([...text.slice(text.indexOf('derive') + 6).matchAll(/((?:\w+\s*::\s*)*\w+)\s*(?=[,)])/g)].map((m) => this.kept(m[1]!).split(/\s*::\s*/)));
       } else if (name === 'cfg') {
         if (this.cfgHolds(open + 2, end - 1) === false) cfgOff = true;
       }
       if (name === 'path' || name === 'cfg_attr') {
         const m = /\bpath\s*=\s*"([^"]+)"/.exec(this.t.src.slice(this.at(open), this.at(end - 1)));
-        if (m) paths.push(m[1]!);
+        if (m) paths.push(this.kept(m[1]!));
       }
       this.p = end;
     }
@@ -584,9 +601,9 @@ export class RustParser {
         if (this.t.kind[this.p + 1] !== T.Ident) break;
         const name = this.word(this.p + 1);
         this.p += 2;
-        const generics = this.parseGenerics();
+        let generics = this.parseGenerics();
         if (w === 'enum') {
-          this.parseWhere(generics);
+          generics = this.parseWhere(generics);
           const variants = this.parseVariants();
           out.push(...withProjection({ k: 'adt', ...base, name, kind: 'enum', generics, shape: 'unit', fields: [], variants, derives: attrs.derives }, attrs));
           return;
@@ -597,7 +614,7 @@ export class RustParser {
           shape = 'tuple';
           fields = this.parseTupleFields();
         }
-        this.parseWhere(generics);
+        generics = this.parseWhere(generics);
         if (this.is(123)) {
           shape = 'struct';
           fields = this.parseNamedFields();
@@ -608,9 +625,9 @@ export class RustParser {
       case 'trait': {
         const name = this.word(this.p + 1);
         this.p += 2;
-        const generics = this.parseGenerics();
+        let generics = this.parseGenerics();
         const supers = this.eat(58) ? this.parseBounds() : [];
-        this.parseWhere(generics);
+        generics = this.parseWhere(generics);
         for (const c of generics.where) if (c.ty.k === 'path' && c.ty.path.segs.length === 1 && !c.ty.path.self && c.ty.path.segs[0]!.name === 'Self') supers.push(...c.bounds);
         if (!this.is(123)) { this.skipToSemi(); return; }
         const end = this.t.match[this.p]!;
@@ -623,7 +640,7 @@ export class RustParser {
       }
       case 'impl': {
         this.p++;
-        const generics = this.is(60) && !this.is(60, this.p + 1) ? this.parseGenerics() : { params: [], where: [] };
+        let generics = this.is(60) && !this.is(60, this.p + 1) ? this.parseGenerics() : NO_GENERICS;
         this.eatWord('const');
         const negative = this.eat(33);
         let self = this.parseType();
@@ -633,7 +650,7 @@ export class RustParser {
           if (!trait) throw new Bail();
           self = this.parseType();
         }
-        this.parseWhere(generics);
+        generics = this.parseWhere(generics);
         if (!this.is(123)) return;
         const end = this.t.match[this.p]!;
         if (end <= 0) throw new Bail();
@@ -646,11 +663,11 @@ export class RustParser {
       case 'type': {
         const name = this.word(this.p + 1);
         this.p += 2;
-        const generics = this.parseGenerics();
+        let generics = this.parseGenerics();
         const bounds = this.eat(58) ? this.parseBounds() : [];
-        this.parseWhere(generics);
+        generics = this.parseWhere(generics);
         const ty = this.eat(61) ? this.parseType() : null;
-        this.parseWhere(generics);
+        generics = this.parseWhere(generics);
         this.skipToSemi();
         out.push({ k: 'alias', ...base, name, generics, bounds, ty });
         return;
@@ -777,14 +794,14 @@ export class RustParser {
     };
     tree([], this.eat2(58, 58));
     this.eat(59);
-    return { k: 'use', ...base, name: '', leaves };
+    return { k: 'use', ...base, name: '', leaves: tight(leaves) };
   }
 
   private parseFn(base: { at: number; pub: boolean; cfgOff?: boolean }, isAsync: boolean, block: BlockItems | null): FnN {
     const name = this.word();
     if (name === '') throw new Bail();
     this.p++;
-    const generics = this.parseGenerics();
+    let generics = this.parseGenerics();
     if (!this.is(40)) throw new Bail();
     const end = this.t.match[this.p]!;
     if (end <= 0) throw new Bail();
@@ -818,7 +835,7 @@ export class RustParser {
     }
     this.p = end + 1;
     const ret = this.eat2(45, 62) ? this.parseType() : null;
-    this.parseWhere(generics);
+    generics = this.parseWhere(generics);
     let body: [number, number] | undefined;
     if (this.is(123)) {
       const close = this.t.match[this.p]!;
@@ -828,7 +845,7 @@ export class RustParser {
       this.scanBlock(open, close, block, 0);
       this.p = close + 1;
     } else this.skipToSemi();
-    return { k: 'fn', ...base, name, generics, self, params, ret, isAsync, body };
+    return { k: 'fn', ...base, name, generics, self, params: tight(params), ret, isAsync, body };
   }
 
   /** Find the items declared inside a function's blocks. */
@@ -925,7 +942,7 @@ export class RustParser {
       this.eat(44);
     }
     this.p = end + 1;
-    return out;
+    return tight(out);
   }
 
   private parseTupleFields(): FieldN[] {
@@ -940,7 +957,7 @@ export class RustParser {
       if (!this.eat(44)) break;
     }
     this.p = end + 1;
-    return fields;
+    return tight(fields);
   }
 
   private parseNamedFields(): FieldN[] {
@@ -959,12 +976,12 @@ export class RustParser {
       if (!this.eat(44)) break;
     }
     this.p = end + 1;
-    return fields;
+    return tight(fields);
   }
 
   private parseGenerics(): Generics {
+    if (!this.eat(60)) return NO_GENERICS;
     const g: Generics = { params: [], where: [] };
-    if (!this.eat(60)) return g;
     while (this.p < this.t.n && !this.is(62)) {
       this.attributes();
       if (this.t.kind[this.p] === T.Life) {
@@ -988,11 +1005,14 @@ export class RustParser {
       if (!this.eat(44)) break;
     }
     if (!this.eat(62)) throw new Bail();
+    g.params = tight(g.params);
     return g;
   }
 
-  private parseWhere(g: Generics): void {
-    if (!this.eatWord('where')) return;
+  /** `g` with the bounds of a `where` clause, where there is one. */
+  private parseWhere(g: Generics): Generics {
+    if (!this.eatWord('where')) return g;
+    const where = [...g.where];
     while (this.p < this.t.n && !this.is(123) && !this.is(59) && !this.is(61)) {
       this.forLifetimes();
       if (this.t.kind[this.p] === T.Life) {
@@ -1001,10 +1021,11 @@ export class RustParser {
       } else {
         const ty = this.parseType();
         if (!this.eat(58)) break;
-        g.where.push({ ty, bounds: this.parseBounds() });
+        where.push({ ty, bounds: this.parseBounds() });
       }
       if (!this.eat(44)) break;
     }
+    return { params: g.params, where: tight(where) };
   }
 
   private forLifetimes(): void {
@@ -1038,7 +1059,7 @@ export class RustParser {
       } else break;
       if (!this.eat(43)) break;
     }
-    return out;
+    return tight(out);
   }
 
   private skipAngles(): void {
@@ -1084,7 +1105,7 @@ export class RustParser {
         if (!comma) break;
       }
       this.p = end + 1;
-      return tys.length === 1 && !comma ? tys[0]! : { k: 'tuple', tys };
+      return tys.length === 1 && !comma ? tys[0]! : { k: 'tuple', tys: tight(tys) };
     }
     if (this.is(91)) {
       const end = this.t.match[this.p]!;
@@ -1122,12 +1143,25 @@ export class RustParser {
     }
     if (this.isWord('_')) { this.p++; return { k: 'infer' }; }
     if (this.t.kind[this.p] === T.Ident || this.is2(58, 58) || this.is(60)) {
+      const plain = this.names && this.plainType(this.names);
+      if (plain) return plain;
       const path = this.parsePath(true);
       // A macro in type position.
       if (this.is(33) && this.t.match[this.p + 1]! > 0) { this.p = this.past(this.p + 1); return BAD_TY; }
       return { k: 'path', path };
     }
     throw new Bail();
+  }
+
+  /** A type of one name, with nothing after it. */
+  private plainType({ types }: RustNames): TyN | null {
+    const q = this.p + 1;
+    if (this.t.kind[this.p] !== T.Ident || this.is(58, q) || this.is(60, q) || this.is(40, q) || this.is(33, q)) return null;
+    const name = this.word();
+    this.p = q;
+    let ty = types.get(name);
+    if (!ty) types.set(name, ty = { k: 'path', path: { segs: [{ name }] } });
+    return ty;
   }
 
   /** The last name of the path read last. */
@@ -1174,6 +1208,7 @@ export class RustParser {
       if (this.t.kind[this.p + 2] !== T.Ident) break;
       this.p += 2;
     }
+    path.segs = tight(path.segs);
     return path;
   }
 
@@ -1197,6 +1232,7 @@ export class RustParser {
       if (!this.eat(44)) break;
     }
     if (!this.eat(62)) throw new Bail();
+    seg.args = tight(seg.args);
   }
 
   /** A const generic's argument: a literal, or a block. */
@@ -1946,8 +1982,9 @@ function blockLike(e: Expr): boolean {
   return e.k === 'block' || e.k === 'if' || e.k === 'match' || e.k === 'while' || e.k === 'loop' || e.k === 'for';
 }
 
-export function parseRustFile(src: string): FileSyntax {
-  return new RustParser(lexRust(src)).parseFile();
+/** `names`: what the files of one project share, and keep instead of their text. */
+export function parseRustFile(src: string, names: RustNames = { words: new Map(), types: new Map() }): FileSyntax {
+  return new RustParser(lexRust(src), names).parseFile();
 }
 
 /** A function's body, from the offsets its item keeps. */

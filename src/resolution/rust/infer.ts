@@ -27,13 +27,15 @@ export interface CallTarget {
   how: 'method' | 'path' | 'name' | 'value';
   /** A tuple struct's or a variant's constructor, which is no function. */
   ctor?: boolean;
+  /** The files of the declarations that say what it is called on. */
+  from?: ReadonlySet<string>;
 }
 
 /** The calls of a body, by the offset their expression starts at, the innermost first. */
 export type BodyCalls = Map<number, CallTarget[]>;
 
 interface Obligation { ty: Ty; ref: TraitRef; depth: number }
-interface Late { target: CallTarget; fn: Fn; self: Ty; args: Ty[] }
+interface Late { target: CallTarget; fn: Fn; self: Ty; args: Ty[]; open?: boolean }
 interface Frame { ret: Ty; breaks: Array<{ label?: string; ty: Ty }> }
 
 const COMPARISONS = new Set(['==', '!=', '<', '>', '<=', '>=', '&&', '||']);
@@ -60,6 +62,8 @@ export class Inference {
   private locals: Array<Map<string, Ty>> = [];
   private pending: Obligation[] = [];
   private late: Late[] = [];
+  /** Calls of `self`'s in an impl for another crate's type, to a function of the name of the one being read. */
+  private again: CallTarget[] = [];
   private frames: Frame[] = [];
   private scope: Scope;
   private ctx: Ctx;
@@ -85,6 +89,7 @@ export class Inference {
     const trait = this.body.owner?.e === 'impl' ? t.project.traitOf(this.body.owner) : this.body.owner;
     t.around = trait && typeof trait !== 'string' ? trait : null;
     t.env = this.body.fn ? t.envOf(this.body.fn) : t.predsOf(this.ctx);
+    t.reads = new Set();
     try {
       this.locals.push(new Map());
       let ret: Ty = UNKNOWN;
@@ -99,14 +104,30 @@ export class Inference {
       this.coerce(this.expr(block, ret), ret);
       this.settle();
       for (const l of this.late) {
+        l.target.from = t.reads;
+        const told = !l.open || l.args.every((a) => { const s = t.shallow(a); return s.k !== 'unknown' && (s.k !== 'var' || s.lit); });
         const found = t.implFn(l.fn, l.self, l.args);
-        // Several impls it could be: none of them is told.
-        if (found === 'many') l.target.fn = null; else { l.target.fn = this.ours(found.fn); l.target.sure = found.sure; }
+        if (found === 'many') {
+          // Several impls it could be: none of them is told.
+          l.target.fn = t.likely(l.fn, l.self, l.args[0]);
+          l.target.sure = false;
+        } else { l.target.fn = this.ours(found.fn); l.target.sure = found.sure && told; }
       }
+      // To itself, or to a function of its name that the other crate gives the type.
+      for (const c of this.again) if (c.fn && c.fn.n === fn?.n) c.sure = false;
     } finally {
       t.env = before;
       t.around = null;
     }
+  }
+
+  private kept: ReadonlySet<string> = new Set();
+
+  /** The files read so far. */
+  private readSoFar(): ReadonlySet<string> {
+    const { reads } = this.t;
+    if (reads.size !== this.kept.size) this.kept = new Set(reads);
+    return this.kept;
   }
 
   private ours(fn: Fn): Fn | null {
@@ -114,6 +135,8 @@ export class Inference {
   }
 
   private record(at: number, target: CallTarget): CallTarget {
+    const { fn, owner } = this.body;
+    if (fn && owner?.e === 'impl' && target.name === fn.n.name && this.t.headerOf(owner).self.k === 'ext') this.again.push(target);
     at = this.source.origin(at);
     if (at < 0) return target;
     const list = this.calls.get(at);
@@ -283,7 +306,9 @@ export class Inference {
 
   /** What a value from another crate can be, given what that crate was told. */
   private fromOutside(from: readonly Ty[]): Ty {
-    return this.t.fromOutside(from);
+    const out = this.t.fromOutside(from);
+    const crate = from[0] && this.t.crateOf(from[0]);
+    return crate && (out.outside || out.holds) ? { ...out, crate } : out;
   }
 
   private coerce(from: Ty, to: Ty): void {
@@ -803,8 +828,9 @@ export class Inference {
     const def = named?.k === 'ext' && segs.length > 1 && /^[A-Z]/.test(segs[segs.length - 2]!.name) ? null : named;
     if (def) {
       if (def.k === 'fn') return this.fnValue({ fn: def.it, map: new Map(), self: null, trait: null, args: [], sure: true }, last.args);
+      if (def.k === 'const') t.note(def.it);
       if (def.k === 'const') return { ty: t.lower(def.it.n.ty, { up: null, scope: def.it.scope, generics: { params: [], where: [] }, params: new Map(), self: null, trait: null, impl: null, preds: [] }), outside: def.it.std };
-      if (def.k === 'ext') return def.loose ? { ty: UNKNOWN } : { ty: OUTSIDE, outside: true };
+      if (def.k === 'ext') return def.loose ? { ty: UNKNOWN } : { ty: { ...OUTSIDE, crate: def.path[0] }, outside: true };
       if (def.k === 'adt' || def.k === 'variant') {
         const ty = t.defType(def, segs, this.here(), this.fresh)!;
         return this.maker(ty, def.k === 'variant' ? def.v.name : null);
@@ -882,6 +908,7 @@ export class Inference {
 
   private instantiate(m: Method, targs: TyN[] | undefined): { self: Ty | null; params: Ty[]; ret: Ty } {
     const { t } = this;
+    t.note(m.fn);
     const sig = t.sigOf(m.fn);
     const map = new Map(m.map);
     let i = 0;
@@ -891,7 +918,8 @@ export class Inference {
     }
     for (const p of sig.anon) map.set(p, t.fresh());
     const ctx = t.ctxOf(m.fn);
-    this.owe(m.fn.owner || ctx.params.size > 0 ? t.predsOf(ctx) : [], map);
+    const preds = m.fn.owner || ctx.params.size > 0 ? t.predsOf(ctx) : [];
+    this.owe(m.open ? preds.filter((p) => p.ref.trait !== m.trait) : preds, map);
     this.owe(sig.preds, map);
     return { self: sig.self && t.subst(sig.self, map), params: sig.params.map((p) => t.subst(p, map)), ret: t.subst(sig.ret, map) };
   }
@@ -899,8 +927,9 @@ export class Inference {
   // ── calls ──
 
   /** Infer arguments against parameters: the closures last, once the others have said what they can. */
-  private args(list: readonly Expr[], params: readonly Ty[], ret: Ty | null, want: Ty | null): void {
+  private args(list: readonly Expr[], params: readonly Ty[], ret: Ty | null, want: Ty | null): Ty[] {
     const { t } = this;
+    const types: Ty[] = [];
     if (ret && want) {
       const r = t.shallow(ret);
       const w = t.shallow(want);
@@ -913,17 +942,18 @@ export class Inference {
     list.forEach((a, i) => {
       if (this.closureOf(a)) { closures.push(i); return; }
       const to = params[i] ?? null;
-      const got = this.expr(a, to);
+      const got = (types[i] = this.expr(a, to));
       if (to) this.coerce(got, to);
     });
     this.settle();
     for (const i of closures) {
       const c = this.closureOf(list[i]!)!;
       const to = params[i];
-      const ty = this.closure(c, to ? this.expectedOf(to) : null);
+      const ty = (types[i] = this.closure(c, to ? this.expectedOf(to) : null));
       if (to) this.coerce(ty, to);
       this.settle();
     }
+    return types;
   }
 
   private hasBounds(ty: Ty, depth = 0): boolean {
@@ -957,10 +987,23 @@ export class Inference {
   }
 
   /** What a path or a name reaches: for a trait's function, the impl's, once the types are all in. */
-  private reach(target: CallTarget, m: Method): void {
+  private reach(target: CallTarget, m: Method): Late | null {
     target.fn = this.ours(m.fn);
     target.sure = m.sure;
-    if (m.trait && m.self && m.fn.owner?.e === 'trait') this.late.push({ target, fn: m.fn, self: m.self, args: m.args });
+    if (!m.trait || !m.self || m.fn.owner?.e !== 'trait') return null;
+    const late: Late = { target, fn: m.fn, self: m.self, args: m.args, open: m.open };
+    this.late.push(late);
+    return late;
+  }
+
+  /** What the arguments of a call say of its trait's own, where the types of the parameters take nothing from them. */
+  private told(m: Method, got: readonly Ty[]): Ty[] {
+    const { t } = this;
+    const args = m.args.map(() => t.fresh());
+    const map = t.traitMap(m.trait!, m.self!, args);
+    const sig = t.sigOf(m.fn);
+    (sig.self ? [sig.self, ...sig.params] : sig.params).forEach((p, i) => { if (got[i]) t.unify(t.subst(p, map), got[i]!); });
+    return args.map((a, i) => { const s = t.shallow(a); return m.open || s.k === 'unknown' ? a : m.args[i]!; });
   }
 
   private call(e: Extract<Expr, { k: 'call' }>, want: Ty | null): Ty {
@@ -990,9 +1033,10 @@ export class Inference {
     }
     if (v.fn) {
       const m = v.fn;
-      this.reach(target, m);
+      const late = this.reach(target, m);
       const ty = v.ty as Extract<Ty, { k: 'fn' }>;
-      this.args(e.args, ty.params, ty.ret, want);
+      const got = this.args(e.args, ty.params, ty.ret, want);
+      if (late && m.args.length > 0) late.args = this.told(m, got);
       return ty.ret;
     }
     if (v.outside) {
@@ -1081,6 +1125,7 @@ export class Inference {
     if (s.k === 'var' || (s.k === 'ref' && t.shallow(s.ty).k === 'var')) { this.settle(); s = t.shallow(recv); }
     const target = this.record(e.s, { name: e.name, fn: undefined, sure: true, how: 'method' });
     const m = t.method(s, e.name, this.scope);
+    target.from = this.readSoFar();
     if (m === 'outside') {
       target.fn = null;
       return this.handed([s], e.args, e.targs);

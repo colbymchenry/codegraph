@@ -131,10 +131,10 @@ const DEFERRED_CALLER_REBINDS = 'deferred_caller_rebinds';
 
 /**
  * Files a resolution answer's receiver type can be read from (`typeFrom`):
- * python modules and stubs, and TS/JS modules, whose signatures type the
- * callbacks other files pass them.
+ * python modules and stubs, Rust files, and TS/JS modules, whose signatures
+ * type the callbacks other files pass them.
  */
-const TYPE_FROM_FILE = /\.(?:pyi?|[mc]?[jt]sx?)$/;
+const TYPE_FROM_FILE = /\.(?:pyi?|rs|[mc]?[jt]sx?)$/;
 
 /**
  * Result of a sync operation
