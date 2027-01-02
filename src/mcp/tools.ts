@@ -58,7 +58,7 @@ import { findDynamicBoundaries, type BoundarySite } from '../graph/dynamic-bound
 import { countImplementers } from '../graph/type-hierarchy';
 import { testCodeReading } from '../graph/test-code';
 import { describeSynthesizedHop } from '../graph/synthesized-hop';
-import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
+import { callSiteLines, formatCallSiteLines, formatUnresolvedCallersNote, nonTestFirst } from '../graph/call-sites';
 import { DEFAULT_IMPACT_MAX_EDGES, DEFAULT_IMPACT_MAX_NODES, type CallSiteRow } from '../graph/traversal';
 import { isCopybookInclude, MAX_COPYBOOK_INCLUDES, type NamedCopybook } from '../graph/cobol-copybooks';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
@@ -3798,11 +3798,28 @@ export class ToolHandler {
       return { callers: nonTestFirst(callers, isTest), labels, locations, recursive };
     };
 
+    const targetNodes = groups.flat();
+    const targetNames = [...new Set(targetNodes.map((node) => node.name).filter((name) => name.length > 0))];
+    const narrowed = Boolean(fileFilter && !filteredOut && targetNodes.length < allMatches.nodes.length);
+    const unresolvedCounts = cg.countUnresolvedCallerRefs(targetNames, targetNodes.map((node) => node.id));
+    const unresolvedSummary = unresolvedCounts.count > 0
+      ? {
+          name: targetNames.length === 1 ? targetNames[0]! : symbol,
+          count: unresolvedCounts.count,
+          files: unresolvedCounts.files,
+        }
+      : undefined;
+    const unresolvedBlock = (hasResolvedCallers: boolean) => {
+      if (!unresolvedSummary) return '';
+      const text = formatUnresolvedCallersNote(unresolvedSummary, { hasResolvedCallers, narrowed });
+      return text ? `\n\n> ${text}` : '';
+    };
+
     // Single definition (or same-file overloads): the familiar flat list.
     if (groups.length === 1) {
       const { callers, labels, locations, recursive } = collect(groups[0]!);
       if (callers.length === 0) {
-        return this.answerResult(cg, `No callers found for "${symbol}"${allMatches.note}${filterNote}`, answerPaths);
+        return this.answerResult(cg, `No callers found for "${symbol}"${allMatches.note}${filterNote}${unresolvedBlock(false)}`, answerPaths);
       }
       // A successful `file` narrowing makes the multi-symbol aggregation note
       // stale — suppress it.
@@ -3810,8 +3827,11 @@ export class ToolHandler {
       // Say when the cap cut the list (#1639, #1674): a truncated answer with
       // no marker reads as the complete set, and an agent under-counts from it.
       const cut = pageNote('callers', callers.length, offset, limit);
-      const formatted = this.formatNodeList(callers.slice(offset, offset + limit), `Callers of ${symbol}`, labels, locations, recursive) + cut + note + filterNote;
-      return this.answerResult(cg, this.truncateOutput(formatted), answerPaths);
+      const formatted = this.formatNodeList(callers.slice(offset, offset + limit), `Callers of ${symbol}`, labels, locations, recursive)
+        + cut + note + filterNote;
+      // Append the unresolved-references warning after truncation so a long
+      // caller list can never cut off the completeness hint (#3867).
+      return this.answerResult(cg, this.truncateOutput(formatted) + unresolvedBlock(true), answerPaths);
     }
 
     // Multiple DISTINCT definitions (#764): one section per definition so an
@@ -3820,8 +3840,10 @@ export class ToolHandler {
     const lines: string[] = [
       `**Callers of ${symbol} — ${groups.length} distinct definitions (narrow with \`file\`)**`,
     ];
+    let totalResolved = 0;
     for (const group of groups) {
       const { callers, labels, locations, recursive } = collect(group);
+      totalResolved += callers.length;
       lines.push('', this.definitionHeading(group));
       if (callers.length === 0) {
         lines.push('- (no callers)');
@@ -3835,7 +3857,11 @@ export class ToolHandler {
         lines.push(`- … +${callers.length - offset - limit} more (pass \`limit\` to widen, or \`offset: ${offset + limit}\` for the next page)`);
       }
     }
-    return this.answerResult(cg, this.truncateOutput(lines.join('\n') + filterNote), answerPaths);
+    return this.answerResult(
+      cg,
+      this.truncateOutput(lines.join('\n') + filterNote) + unresolvedBlock(totalResolved > 0),
+      answerPaths,
+    );
   }
 
   /**

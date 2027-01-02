@@ -75,7 +75,7 @@ import { getTelemetry, TELEMETRY_DOCS, recordIndexEvent } from '../telemetry';
 import { BROWSER_ENV, DEFAULT_UI_PORT } from '../ui-server/constants';
 import type { UiServerHandle } from '../ui-server';
 import { lookupSymbolNodes, describeSymbolNode, groupDefinitions } from '../graph/symbol-lookup';
-import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
+import { callSiteLines, formatCallSiteLines, formatUnresolvedCallersNote, nonTestFirst, type UnresolvedCallerSummary } from '../graph/call-sites';
 import { goPackageReaderFor } from '../graph/go-package';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
 import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_DEPTH } from '../graph/type-hierarchy';
@@ -3093,6 +3093,18 @@ for (const direction of ['callers', 'callees'] as const) {
             ...collected.flatMap(({ nodes }) => nodes.slice(0, limit).map((node) => node.filePath)),
           ]);
           warnChangedOnDisk(changedOnDisk, options.json);
+          let unresolved: UnresolvedCallerSummary | undefined;
+          const narrowed = Boolean(options.file && !filteredOut && groups.flat().length < targets.length);
+          if (direction === 'callers') {
+            const targetNodes = groups.flat();
+            const targetNames = [...new Set(targetNodes.map((node) => node.name).filter((name) => name.length > 0))];
+            const counts = cg.countUnresolvedCallerRefs(targetNames, targetNodes.map((node) => node.id));
+            unresolved = {
+              name: targetNames.length === 1 ? targetNames[0]! : symbol,
+              count: counts.count,
+              files: counts.files,
+            };
+          }
           if (options.json) {
             const definitions = collected.map(({ group, nodes, edges, recursive }) => {
               const limited = nodes.slice(0, limit);
@@ -3121,6 +3133,7 @@ for (const direction of ['callers', 'callees'] as const) {
               filteredOut,
               note,
               ...(changedOnDisk.length > 0 ? { changedOnDisk } : {}),
+              ...(unresolved ? { unresolvedReferences: unresolved } : {}),
               definitions,
               [direction]: [...union.values()].slice(0, limit).map((node) =>
                 row(node, allEdges, collected.some((entry) => entry.recursive.has(node.id)))),
@@ -3133,9 +3146,11 @@ for (const direction of ['callers', 'callees'] as const) {
             if (ambiguous) {
               console.log(chalk.bold(`\n${title} of "${symbol}" — ${groups.length} distinct definitions (narrow with --file):`));
             }
+            let totalResolved = 0;
             for (const { group, nodes, edges, recursive } of collected) {
               const limited = nodes.slice(0, limit);
               const total = nodes.length;
+              totalResolved += total;
               const truncated = total > limit;
               const count = truncated ? `${limited.length} of ${total}` : String(total);
               if (ambiguous) {
@@ -3157,6 +3172,13 @@ for (const direction of ['callers', 'callees'] as const) {
                 console.log();
               }
               if (truncated) console.log(chalk.dim(`Showing ${limited.length} of ${total}; pass --limit to widen.`));
+            }
+            if (unresolved) {
+              const unresolvedNote = formatUnresolvedCallersNote(unresolved, {
+                hasResolvedCallers: totalResolved > 0,
+                narrowed,
+              });
+              if (unresolvedNote) console.log(chalk.dim(unresolvedNote));
             }
           }
         } finally {

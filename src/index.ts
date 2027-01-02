@@ -3327,6 +3327,18 @@ export class CodeGraph {
   }
 
   /**
+   * Count unresolved call/value references whose name matches any of `names`,
+   * and how many distinct files hold them (#3867). Pass `targetNodeIds` to
+   * exclude sites already linked to those targets by a caller edge.
+   */
+  countUnresolvedCallerRefs(
+    names: Iterable<string>,
+    targetNodeIds?: Iterable<string>,
+  ): { count: number; files: number } {
+    return this.queries.countUnresolvedCallerRefs(names, targetNodeIds);
+  }
+
+  /**
    * Calculate the impact radius of a node
    *
    * Returns all nodes that could be affected by changes to this node.
