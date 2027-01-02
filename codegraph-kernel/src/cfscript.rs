@@ -518,6 +518,7 @@ struct LiteralBoundary {
 
 #[derive(Default)]
 struct QueryBoundaryWitness {
+    sibling_query: bool,
     damaged_expression: Option<(&'static str, Range<usize>)>,
     literals: Option<(LiteralBoundary, LiteralBoundary)>,
     binding: Option<(LiteralBoundary, Range<usize>, &'static str)>,
@@ -532,6 +533,7 @@ fn earlier_query_boundaries(
     let mut cursor = tree.walk();
     let mut parents: Vec<Node<'_>> = Vec::new();
     let mut index = 0;
+    let mut method = 0..0;
     let mut first: Option<(LiteralBoundary, Node<'_>)> = None;
     loop {
         let node = cursor.node();
@@ -544,6 +546,9 @@ fn earlier_query_boundaries(
         let Some(dispute) = disputes.get(index) else { return matches };
         if end >= dispute.literal.start && (allow_recovered_bindings || !node.is_error()) {
             if let Some(parent) = parents.last() {
+                if node.kind() == "function_declaration" && parent.kind() == "component_body" {
+                    method = start..end;
+                }
                 if allow_recovered_bindings && !dispute.requires_original_boundary && !parent.has_error()
                     && matches!(parent.kind(), "query_expression" | "arguments")
                     && parent.end_byte() < dispute.literal.end && start > dispute.early_close && end > start
@@ -607,7 +612,9 @@ fn earlier_query_boundaries(
                             if let Some((early, owner)) = &first {
                                 let needs_separate_owner = dispute.requires_original_boundary || owner.has_error();
                                 if !needs_separate_owner || owner.end_byte() <= open || (owner.is_error() && recovered_sql) {
-                                    matches.entry(dispute.literal.start).or_default().literals = Some((early.clone(), boundary));
+                                    let witness = matches.entry(dispute.literal.start).or_default();
+                                    witness.sibling_query = sql && method.start > dispute.early_close && method.end >= end;
+                                    witness.literals = Some((early.clone(), boundary));
                                     index += 1;
                                     first = None;
                                 }
@@ -657,6 +664,48 @@ fn parse_query_masks(
     let earlier = parse(parser, &original, &baseline.opaque)?;
     let allow_recovered_bindings = earlier.root_node().has_error();
     let witnesses = earlier_query_boundaries(&earlier, source, &plan.disputes, allow_recovered_bindings);
+    // An unfinished #call() + " & ... can put the next method inside an
+    // erroneous hash expression. Close it at the dangling plus only if a
+    // clean tree puts the later SQL in a separate component method.
+    if allow_recovered_bindings && lines.is_none() {
+        let mut repaired = String::new();
+        let mut cursor = 0;
+        for dispute in &plan.disputes {
+            let Range { start, end } = dispute.literal;
+            let Some(witness) = witnesses.get(&start) else { continue };
+            if witness.literals.is_some() || !matches!(&witness.damaged_expression, Some(("hash_expression", _))) {
+                continue;
+            }
+            let body = source[start + 1..dispute.early_close].trim_end_matches(is_js_space);
+            if !body.strip_suffix('+').is_some_and(|before| before.trim_end_matches(is_js_space).ends_with(')'))
+                || !source[dispute.early_close + 1..end].trim_start_matches(is_js_space).starts_with('&')
+            {
+                continue;
+            }
+            let plus = start + body.len();
+            repaired.push_str(&source[cursor..plus]);
+            repaired.push('#');
+            cursor = plus + 1;
+        }
+        if cursor > 0 {
+            repaired.push_str(&source[cursor..]);
+            let retry = plan_query_masks(&repaired, None, true);
+            if retry.disputes.is_empty() {
+                let masked = apply_query_masks(&repaired, &retry.marks);
+                match parse(parser, &masked, &retry.opaque) {
+                    Ok(tree) if !tree.root_node().has_error() => {
+                        let split = earlier_query_boundaries(&tree, source, &plan.disputes, false);
+                        if plan.disputes.iter().all(|d| split.get(&d.literal.start).is_some_and(|w| w.sibling_query)) {
+                            return Ok(tree);
+                        }
+                    }
+                    Err(message) if message.starts_with("timeout:") => return Ok(earlier),
+                    Err(message) => return Err(message),
+                    _ => {}
+                }
+            }
+        }
+    }
     let unresolved: Vec<_> = plan.disputes.iter()
         .filter(|dispute| !dispute.unproved && !dispute.requires_original_boundary
             && !witnesses.contains_key(&dispute.literal.start))
