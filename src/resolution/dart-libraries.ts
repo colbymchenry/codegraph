@@ -621,58 +621,55 @@ function membersOf(library: string, context: ResolutionContext, memo: Memo): Rea
   return files;
 }
 
-function addFilter(namespace: Map<string, NameFilter[]>, file: string, filter: NameFilter): void {
+/** Whether that lets a name through that didn't get through before. */
+function addFilter(namespace: Map<string, NameFilter[]>, file: string, filter: NameFilter): boolean {
   const filters = namespace.get(file);
   if (!filters) namespace.set(file, [filter]);
-  else if (filters[0] === EVERY_NAME) return;
+  else if (filters[0] === EVERY_NAME) return false;
   else if (filter === EVERY_NAME) filters.splice(0, filters.length, EVERY_NAME);
-  else if (!filters.some((f) => f.key === filter.key)) filters.push(filter);
+  else if (filters.some((f) => f.key === filter.key)) return false;
+  else filters.push(filter);
+  return true;
 }
 
 /**
  * The files whose public names `library` exports, each with the filters on
- * the way: its own files, and what its `export`s reach. `low` is the
- * shallowest library still on `stack` that the walk came back to; a result
- * that leans on one is incomplete until that library finishes, so it is kept
- * only when the walk came back to nothing shallower than this library.
+ * the way: its own files, and what its `export`s reach. A library is walked
+ * once for each filter it is reached through, so libraries that export each
+ * other end the walk.
  */
-function exportsOf(
-  library: string,
-  context: ResolutionContext,
-  memo: Memo,
-  stack: Map<string, number>,
-): { namespace: ReadonlyMap<string, readonly NameFilter[]>; low: number } {
+function exportsOf(library: string, context: ResolutionContext, memo: Memo): ReadonlyMap<string, readonly NameFilter[]> {
   const hit = memo.exports.get(library);
-  if (hit) return { namespace: hit, low: Infinity };
-  const depth = stack.size;
-  stack.set(library, depth);
+  if (hit) return hit;
   const namespace = new Map<string, NameFilter[]>();
-  let low = Infinity;
-  const members = membersOf(library, context, memo);
-  for (const file of members) addFilter(namespace, file, EVERY_NAME);
-  for (const file of members) {
-    for (const directive of directivesOf(file, context, memo)?.exports ?? []) {
-      for (const uri of directive.uris) {
-        for (const target of resolveDartUri(file, uri, context, memo)) {
-          const exported = libraryOf(target, context, memo);
-          if (exported === null) continue;
-          const onStack = stack.get(exported);
-          if (onStack !== undefined) {
-            low = Math.min(low, onStack);
-            continue;
-          }
-          const inner = exportsOf(exported, context, memo, stack);
-          low = Math.min(low, inner.low);
-          for (const [f, filters] of inner.namespace) {
-            for (const filter of filters) addFilter(namespace, f, composeFilters(directive.filter, filter));
+  const reached = new Map<string, NameFilter[]>();
+  // The next one last: what the first export brings comes before the second's.
+  const stack: Array<readonly [string, NameFilter]> = [[library, EVERY_NAME]];
+  for (let at = stack.pop(); at; at = stack.pop()) {
+    const [lib, filter] = at;
+    const known = memo.exports.get(lib);
+    if (known) {
+      for (const [file, filters] of known) for (const inner of filters) addFilter(namespace, file, composeFilters(filter, inner));
+      continue;
+    }
+    if (!addFilter(reached, lib, filter)) continue;
+    const members = membersOf(lib, context, memo);
+    for (const file of members) addFilter(namespace, file, filter);
+    const next: Array<readonly [string, NameFilter]> = [];
+    for (const file of members) {
+      for (const directive of directivesOf(file, context, memo)?.exports ?? []) {
+        for (const uri of directive.uris) {
+          for (const target of resolveDartUri(file, uri, context, memo)) {
+            const exported = libraryOf(target, context, memo);
+            if (exported !== null) next.push([exported, composeFilters(filter, directive.filter)]);
           }
         }
       }
     }
+    stack.push(...next.reverse());
   }
-  stack.delete(library);
-  if (low >= depth) memo.exports.set(library, namespace);
-  return { namespace, low };
+  memo.exports.set(library, namespace);
+  return namespace;
 }
 
 /**
@@ -729,7 +726,7 @@ function importedFilters(scope: FileScope, prefix: string, declFile: string, con
   if (hit) return hit;
   const through = new Map<string, NameFilter[]>();
   for (const { filter, library } of libraries) {
-    for (const exported of exportsOf(library, context, memo, new Map()).namespace.get(declFile) ?? []) {
+    for (const exported of exportsOf(library, context, memo).get(declFile) ?? []) {
       addFilter(through, declFile, composeFilters(filter, exported));
     }
   }
