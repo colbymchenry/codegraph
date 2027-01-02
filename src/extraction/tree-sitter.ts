@@ -278,6 +278,21 @@ function scalaBaseTypeName(node: SyntaxNode | null, source: string): string | nu
 }
 
 /**
+ * A C# callee without the type arguments it ends in: `store.Get<int>` →
+ * `store.Get` (#4089). Those of its receiver (`Cache<int>.Get`) stay. Mirrored
+ * in the kernel (csharp.rs strip_type_args).
+ */
+function stripCsharpTypeArgs(callee: string): string {
+  if (!callee.endsWith('>')) return callee;
+  let depth = 0;
+  for (let i = callee.length - 1; i > 0; i--) {
+    if (callee[i] === '>') depth++;
+    else if (callee[i] === '<' && --depth === 0) return callee.slice(0, i).trimEnd();
+  }
+  return callee;
+}
+
+/**
  * The class a C# declared type names, as `new T()` would name it: `Foo`,
  * `List<Foo>` → `List`, `Ns.Foo` / `global::Foo` → `Foo`, `Foo?` → `Foo`.
  * Predefined, array, tuple and pointer types name no class → null. Mirrored
@@ -8032,7 +8047,8 @@ export class TreeSitterExtractor {
     // The raw text kept the `?`/`!`, which no receiver rule reads, so every
     // such call went unlinked (#2906). Spell the chain with plain dots.
     // Mirrored in the kernel's extract_call (csharp.rs).
-    if (calleeName && this.language === 'csharp') calleeName = calleeName.replace(/[?!]\./g, '.');
+    // So are the type arguments it ends in no part of its name (#4089).
+    if (calleeName && this.language === 'csharp') calleeName = stripCsharpTypeArgs(calleeName.replace(/[?!]\./g, '.'));
 
     // Parenthesized type conversions — Go `(*T)(x)` / `(T)(x)` (and a
     // parenthesized callee generally) parse as a call whose "function" is a
