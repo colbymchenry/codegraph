@@ -165,6 +165,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When functions share a line and the index records their full column ranges, Explore now shows dynamic calls under the correct function.
 - Explore no longer reports a dynamic call under the wrong function after its source file changes.
 - Liquid templates now follow the right sections and snippets after a theme marker appears or disappears, even when the template itself hasn’t changed.
+- Lua 5.1 calls to functions exposed by `module()` now connect to their definitions, so callers and callees show the full relationship; re-index affected projects to pick it up (#3928).
 - A Python subclass with an explicitly imported base now uses functions imported directly into its class body ahead of inherited methods with the same name.
 - Shopify templates and section groups no longer link to the wrong theme when a folder has the name of a theme file.
 - Sync removes stale symbols and links when a directory replaces a source file at the same path.

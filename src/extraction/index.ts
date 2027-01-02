@@ -131,10 +131,10 @@ const DEFERRED_CALLER_REBINDS = 'deferred_caller_rebinds';
 
 /**
  * Files a resolution answer's receiver type can be read from (`typeFrom`):
- * python modules and stubs, and TS/JS modules, whose signatures type the
- * callbacks other files pass them.
+ * Python modules and stubs, TS/JS modules whose signatures type callbacks,
+ * and Lua modules whose module() declaration determines their exports.
  */
-const TYPE_FROM_FILE = /\.(?:pyi?|[mc]?[jt]sx?)$/;
+const TYPE_FROM_FILE = /\.(?:pyi?|[mc]?[jt]sx?|lua)$/;
 
 /**
  * Result of a sync operation
@@ -4277,10 +4277,10 @@ export class ExtractionOrchestrator {
    * touched, although neither end of the edge changed: a python attribute typed
    * through a factory or a base class in another file records those files as
    * `metadata.typeFrom`, as does a TS/JS receiver typed by the signature of a
-   * function in another file (a callback's parameter). The definition delta
-   * cannot see these — editing what a factory returns, what a base `__init__`
-   * assigns or the type a callee gives its callback adds or removes no
-   * definition — so without this a synced index keeps the old type forever.
+   * function in another file (a callback's parameter). A Lua 5.1 module call
+   * records the file whose module() declaration made its function an export.
+   * The definition delta cannot see edits to these facts, so without this a
+   * synced index keeps the old answer forever.
    * The edges go back to pending refs; returns the files they come from, whose
    * pending rows the caller resolves.
    */
@@ -4313,7 +4313,12 @@ export class ExtractionOrchestrator {
       }
       return resolved;
     };
-    for (const e of this.queries.getEdgesWithTypeFrom()) {
+    // Lua's module() dependency is always the target file itself, so a Lua-only
+    // sync can use its incoming edges instead of scanning the whole graph.
+    const candidates = [...touched].some((file) => !file.endsWith('.lua'))
+      ? this.queries.getEdgesWithTypeFrom()
+      : [...touched].flatMap((file) => this.queries.getCrossFileIncomingEdgesWithTarget(file));
+    for (const e of candidates) {
       if (alreadyFresh.has(e.sourceFilePath)) continue;
       const from = e.metadata?.typeFrom;
       if ((!Array.isArray(from) || !from.some((f) => typeof f === 'string' && touched.has(f))) &&

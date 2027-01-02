@@ -3322,7 +3322,10 @@ function isLuaLocal(candidate: Node, context: ResolutionContext): boolean {
   const hit = memo.get(candidate.id);
   if (hit !== undefined) return hit;
   const line = (context.getFileLines?.(candidate.filePath) ?? context.readFile(candidate.filePath)?.split(/\r?\n/))?.[candidate.startLine - 1] ?? '';
-  const local = /^\s*local\b/.test(line);
+  // Function nodes begin at `local` when it is present, including when
+  // another statement precedes the declaration on the same line.
+  const declaration = candidate.kind === 'function' ? line.slice(candidate.startColumn) : line;
+  const local = /^\s*local\b/.test(declaration);
   memo.set(candidate.id, local);
   return local;
 }
@@ -3628,6 +3631,105 @@ const LUA_GLOBAL_FUNCTIONS: ReadonlySet<string> = new Set([
 const LUA_REQUIRE_ALIAS = /^(?:require|[A-Za-z_]\w*(?:[Rr]equire|_module|[Ii]mport))\s*\(?\s*(["'])([^"']+)\1\s*\)?((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
 const LUA_NAME_ALIAS = /^([A-Za-z_]\w*)((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
 
+interface LuaModuleDeclaration { line: number; column: number; name: string | null }
+
+/** Top-level Lua 5.1 module() calls, read once per file and cleared on sync. */
+function luaModuleDeclarations(file: string, context: ResolutionContext): LuaModuleDeclaration[] {
+  return fileScan(context, `lua-module-declarations\0${file}`, () => {
+    const source = context.readFile(file) ?? '';
+    if (!source.includes('module')) return [];
+    const declarations: LuaModuleDeclaration[] = [];
+    let at = 0;
+    let line = 1;
+    let lineStart = 0;
+    let newline = source.indexOf('\n');
+    const advance = (end: number): void => {
+      while (newline >= 0 && newline < end) {
+        line++;
+        lineStart = newline + 1;
+        newline = source.indexOf('\n', lineStart);
+      }
+      at = end;
+    };
+    while (at < source.length) {
+      const comment = source.startsWith('--', at);
+      const bracket = at + (comment ? 2 : 0);
+      if (source[bracket] === '[') {
+        let end = bracket + 1;
+        while (source[end] === '=') end++;
+        if (source[end] === '[') {
+          const close = `]${source.slice(bracket + 1, end)}]`;
+          const found = source.indexOf(close, end + 1);
+          advance(found < 0 ? source.length : found + close.length);
+          continue;
+        }
+      }
+      if (comment) {
+        advance(newline < 0 ? source.length : newline + 1);
+        continue;
+      }
+      const char = source[at]!;
+      if (char === '"' || char === "'") {
+        let end = at + 1;
+        while (end < source.length && source[end] !== char && source[end] !== '\n') {
+          end += source[end] === '\\' ? 2 : 1;
+        }
+        advance(source[end] === char ? end + 1 : end);
+        continue;
+      }
+      if (source.startsWith('module', at) && !/[\w.:]/.test(source[at - 1] ?? '')) {
+        const call = /^module\s*\(\s*(?:(\.\.\.)|(["'])([^"'\r\n]*)\2)\s*(?=,|\))/.exec(source.slice(at));
+        const column = at - lineStart;
+        if (call && !nodesAroundLine(context, file, line).some((n) =>
+          (n.kind === 'function' || n.kind === 'method') &&
+          (n.startLine < line || (n.startLine === line && n.startColumn <= column)) &&
+          (n.endLine > line || (n.endLine === line && n.endColumn >= column)))) {
+          declarations.push({ line, column, name: call[1] ? null : call[3]! });
+        }
+      }
+      advance(at + 1);
+    }
+    return declarations;
+  });
+}
+
+/** Follow a required Lua 5.1 module to the global function it puts in its environment. */
+function luaModuleCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  const call = /^([A-Za-z_]\w*)[.:]([A-Za-z_]\w*)$/.exec(ref.referenceName);
+  if (!call) return undefined;
+  const decl = luaLocalDecl(call[1]!, ref.filePath, ref.line, context);
+  if (!decl?.signature) return undefined;
+  const value = decl.signature.replace(/^\s*=\s*/, '').trim();
+  const required = /^require\b/.test(value) ? LUA_REQUIRE_ALIAS.exec(value) : null;
+  if (!required || required[3]!.trim()) return undefined;
+  const file = luaModuleFile(required[2]!, decl, context);
+  if (!file || !file.endsWith('.lua')) return undefined;
+  const declarations = luaModuleDeclarations(file, context);
+  if (!declarations.some((d) => d.name === null || d.name === required[2])) return undefined;
+
+  const members = nodesNamed(context, file, call[2]!).filter((n) => n.name === call[2]);
+  const target = members.find((n) => {
+    if (n.kind !== 'function' || n.qualifiedName !== n.name || isLuaLocal(n, context)) return false;
+    // The latest module() before the function owns the environment it writes to.
+    let low = 0;
+    let high = declarations.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      const d = declarations[mid]!;
+      if (d.line < n.startLine || (d.line === n.startLine && d.column < n.startColumn)) low = mid + 1;
+      else high = mid;
+    }
+    const owner = declarations[low - 1];
+    return owner && (owner.name === null || owner.name === required[2]);
+  });
+  if (target) return {
+    original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import',
+    metadata: { typeFrom: [file] },
+  };
+  // Preserve the existing handling of explicit table methods in the same file.
+  return members.some((n) => n.kind === 'method') ? undefined : null;
+}
+
 /**
  * A bare Lua call through a `local` alias, followed to what the alias names:
  *
@@ -3651,11 +3753,22 @@ function luaAliasTarget(ref: UnresolvedRef, context: ResolutionContext): Resolve
 
 /** The `local name = …` in scope at `line` of `file`: the nearest one above it that no other function holds. */
 function luaLocalDecl(name: string, file: string, line: number, context: ResolutionContext): Node | null {
-  const { fns, variables, around, fileNode } = luaFileLocals(file, context);
+  const { variables, around, fileNode } = luaFileLocals(file, context);
   let best: Node | null = null;
   for (const n of variables.get(name) ?? []) {
     if (n.startLine > line) continue;
-    if (fns.some((f) => f.startLine <= n.startLine && n.startLine <= f.endLine && !(f.startLine <= line && line <= f.endLine))) continue;
+    // A local is visible only while every function holding its declaration
+    // still holds the call. The earliest such end is shared by all locals on
+    // this line and every call that reads them; do not scan the file per call.
+    if (n.startLine !== line && line > fileScan(context, `lua-local-scope-end\0${file}\0${n.startLine}`, () => {
+      let end = Infinity;
+      for (const f of nodesAroundLine(context, file, n.startLine)) {
+        if ((f.kind === 'function' || f.kind === 'method') && f.startLine <= n.startLine && n.startLine <= f.endLine) {
+          end = Math.min(end, f.endLine);
+        }
+      }
+      return end;
+    })) continue;
     if (!isLuaLocal(n, context)) continue;
     if (!best || n.startLine > best.startLine) best = n;
   }
@@ -40206,6 +40319,11 @@ function matchReferenceInner(
   // worse than none).
   if (ref.referenceKind === 'function_ref') {
     return matchFunctionRef(ref, context);
+  }
+
+  if (ref.language === 'lua' && ref.referenceKind === 'calls') {
+    const moduleCall = luaModuleCall(ref, context);
+    if (moduleCall !== undefined) return moduleCall;
   }
 
   // `parent::x()`, `self::x()` or `$this->x()` inside a PHP anonymous class:
