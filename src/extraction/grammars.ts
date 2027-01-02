@@ -473,9 +473,11 @@ export async function initGrammars(): Promise<void> {
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
   'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix',
-  // Rattle: tree-sitter-wasms does not ship it; we vendor a wasm built from
-  // the tree-sitter-rattle grammar (MIT), which extends the Rust grammar
-  // with contract clauses, ghost items and `asm fn`.
+  // Rattle: tree-sitter-wasms does not ship it. Built from
+  // IVRZ-da/tree-sitter-rattle@a28735bae1ce (0.1.7, MIT), its checked-in
+  // parser.c (ABI 15) unpatched, with tree-sitter-cli 0.26.7 and wasi-sdk 29
+  // (docs/grammars/tree-sitter-rattle.md has the hashes and the command). It
+  // extends the Rust grammar with contract clauses, ghost items and `asm fn`.
   'rattle',
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go',
   // R7a (C/C++ kernel port prep): tree-sitter-c v0.24.2 (b780e47) +
