@@ -14,15 +14,15 @@ codegraph sync [path]             # Incremental update (--quiet)
 codegraph status [path]           # Show statistics (--json, --strict)
 codegraph ui [path]               # Open the browser viewer (not released yet — see below)
 codegraph unlock [path]           # Remove a stale lock file that's blocking indexing
-codegraph query <search>          # Search symbols (--kind, --limit, --json)
+codegraph query <search>          # Search symbols (--kind, --limit, --json, --keys)
 codegraph explore <query>         # Relevant symbols' source + call paths in one shot (same output as the codegraph_explore MCP tool)
 codegraph context <task>          # Relevant symbols, relationships and code for a task (--format, --max-nodes, --no-code)
 codegraph node <symbol|file>      # One symbol's source + callers, or read a file with line numbers (same output as codegraph_node)
 codegraph files                   # Show file structure (--format, --filter, --pattern, --tests, --no-tests, --max-depth, --json)
-codegraph callers <symbol>        # Find what calls a function/method (--file, --limit, --json)
-codegraph callees <symbol>        # Find what a function/method calls (--file, --limit, --json)
-codegraph impact <symbol>         # Analyze what code is affected by changing a symbol (--file, --depth, --json)
-codegraph implementations <name>  # List what implements or extends a trait, interface or class (--file, --depth, --json)
+codegraph callers <symbol>        # Find what calls a function/method (--file, --limit, --json, --keys)
+codegraph callees <symbol>        # Find what a function/method calls (--file, --limit, --json, --keys)
+codegraph impact <symbol>         # Analyze what code is affected by changing a symbol (--file, --depth, --json, --keys)
+codegraph implementations <name>  # List what implements or extends a trait, interface or class (--file, --depth, --json, --keys)
 codegraph affected [files...]     # Find test files affected by changes (see below)
 codegraph cycles [path]           # List circular imports between files (--json); exits 1 when there are any
 codegraph daemon                  # Manage background daemons — pick one to stop (alias: daemons)
@@ -79,6 +79,8 @@ codegraph impact AuthMiddleware --depth 3
 ### Naming a symbol
 
 `callers`, `callees`, `impact`, `implementations` and `node` take a name the way your code writes it: a bare name, a qualified one like `Format.Price` or `Format::Price`, or one written with its package, like `gin.Context.Next`. A qualified name answers for the symbol spelled that way only, so `Format.Price` doesn't bring in `LegacyFormat.Price`. When a name still matches several definitions, each one gets its own answer, and `--file` narrows them to the one in a file, by its path or the end of it.
+
+They also take a symbol's stable key, such as `src/store.ts#method:Store::save` (quote it in a shell). `--json --keys` adds it to each symbol as `stableKey`. Unlike `id`, which holds the symbol's line, it stays the same when the rest of the file is edited, so it's the one to save. `sourceHash` beside it changes only when the symbol's own text does. `keyOrdinal` appears when several symbols in the file share the name, such as overloads: adding or removing one of them can move the key to another, so compare `sourceHash` too. Stable keys contain the file path, so moving the file changes them.
 
 ### callers and impact
 

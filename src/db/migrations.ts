@@ -10,7 +10,7 @@ import { referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './referen
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 17;
+export const CURRENT_SCHEMA_VERSION = 18;
 
 /**
  * Migration definition
@@ -353,6 +353,49 @@ const migrations: Migration[] = [
         `);
       } catch {
         // No FTS5 in this build.
+      }
+    },
+  },
+  {
+    version: 18,
+    description: 'Add symbol_keys: a stable key and a text hash for every symbol',
+    up: (db) => {
+      // DDL only. A key is worked out of the
+      // file's text, which a migration doesn't have: the columns stay NULL, and
+      // the view leaves those symbols out, until the next sync or index fills
+      // them in (ExtractionOrchestrator.backfillSymbolKeys).
+      // Keep the definitions in lockstep with schema.sql.
+      const cols = db.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>;
+      for (const [name, type] of [['key_name', 'TEXT'], ['key_ordinal', 'INTEGER'], ['source_hash', 'TEXT']] as const) {
+        if (!cols.some((c) => c.name === name)) db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${type}`);
+      }
+      db.exec(`
+        CREATE VIEW IF NOT EXISTS symbol_keys AS
+        SELECT
+            id AS node_id,
+            file_path,
+            file_path || '#' || kind || ':' || COALESCE(key_name, qualified_name)
+                || CASE WHEN key_ordinal > 1 THEN '~' || key_ordinal ELSE '' END AS stable_key,
+            key_ordinal,
+            NULLIF(source_hash, '') AS source_hash
+        FROM nodes
+        WHERE source_hash IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_nodes_without_key ON nodes(file_path) WHERE source_hash IS NULL;
+      `);
+      // The text index takes no part in filling them in: its trigger fires only
+      // for the columns it indexes. Absent during a bulk load, whose end creates
+      // it from schema.sql, and in a build without FTS5 (#1532).
+      const trigger = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'nodes_au'").get();
+      if (trigger) {
+        db.exec(`
+          DROP TRIGGER nodes_au;
+          CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE OF id, name, qualified_name, docstring, signature ON nodes BEGIN
+            INSERT INTO nodes_fts(nodes_fts, rowid, id, name, qualified_name, docstring, signature)
+            VALUES ('delete', OLD.rowid, OLD.id, OLD.name, OLD.qualified_name, OLD.docstring, OLD.signature);
+            INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
+            VALUES (NEW.rowid, NEW.id, NEW.name, NEW.qualified_name, NEW.docstring, NEW.signature);
+          END;
+        `);
       }
     },
   },

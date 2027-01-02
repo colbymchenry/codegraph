@@ -57,7 +57,9 @@ describe('node rows', () => {
     expect(asObjects.getNodeById(full.id)).toStrictEqual(asArrays.getNodeById(full.id));
     expect(asObjects.getNodeById(bare.id)).toStrictEqual(asArrays.getNodeById(bare.id));
     expect(asObjects.getNodesByFile('src/job.ts')).toStrictEqual(asArrays.getNodesByFile('src/job.ts'));
-    const stored = Object.keys(connection.prepare('SELECT * FROM nodes LIMIT 1').get() as object);
+    // A symbol's key and text hash are read on their own (`getSymbolKeys`), not with its node.
+    const apart = new Set(['key_name', 'key_ordinal', 'source_hash']);
+    const stored = Object.keys(connection.prepare('SELECT * FROM nodes LIMIT 1').get() as object).filter((c) => !apart.has(c));
     expect(stored.length).toBe(Object.keys(full).length);
   });
 });

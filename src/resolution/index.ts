@@ -734,7 +734,9 @@ export class ReferenceResolver {
    * no longer wants. A removed node's incoming resolution edges go back to
    * being the references that made them, exactly as when a file is deleted,
    * so they rebind elsewhere or park as failed. Unchanged nodes are not
-   * touched, so their edges survive. Returns the number of nodes changed.
+   * touched, so their edges survive. Each changed file's symbols get their
+   * stable keys again, the new nodes included. Returns the number of nodes
+   * changed.
    */
   private reconcileCrossFileNodes(result: CrossFileNodes): number {
     const wanted = new Map<string, Node>();
@@ -742,6 +744,7 @@ export class ReferenceResolver {
     const existing = new Map<string, Node>();
     for (const node of this.queries.getNodesByKind(result.kind)) if (result.owns(node)) existing.set(node.id, node);
     let changed = 0;
+    const rekey = new Set<string>();
     for (const [id, old] of existing) {
       if (wanted.has(id)) continue;
       const refs = this.queries.getCrossFileIncomingEdgesWithTarget(old.filePath)
@@ -750,6 +753,7 @@ export class ReferenceResolver {
         .filter((r): r is UnresolvedReference => r !== null);
       if (refs.length > 0) this.queries.insertUnresolvedRefsBatch(refs);
       this.queries.deleteNode(id);
+      rekey.add(old.filePath);
       changed++;
     }
     const added: Node[] = [];
@@ -758,6 +762,7 @@ export class ReferenceResolver {
       if (!old) added.push(node);
       else if (old.name !== node.name || old.qualifiedName !== node.qualifiedName) {
         this.queries.updateNode(node);
+        rekey.add(node.filePath);
         changed++;
       }
     }
@@ -765,7 +770,12 @@ export class ReferenceResolver {
       this.queries.insertNodes(added);
       const ids = new Set(added.map((n) => n.id));
       this.queries.insertUnresolvedRefsBatch(result.references.filter((r) => ids.has(r.fromNodeId)));
+      for (const node of added) rekey.add(node.filePath);
       changed += added.length;
+    }
+    for (const filePath of rekey) {
+      const content = this.context.readFile(filePath);
+      if (content !== null) this.queries.rekeyFile(filePath, content);
     }
     return changed;
   }

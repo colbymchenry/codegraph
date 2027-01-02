@@ -37,7 +37,7 @@ import {
 import type { PendingFile } from '../sync';
 import type { Node, Edge, SearchResult, Subgraph, NodeKind, Language, FileRecord } from '../types';
 import { isTestFile, isTestPath, normalizeNameToken, splitAtCjkSwitches, isQueryNameToken } from '../search/query-utils';
-import { groupDefinitions, isQualifiedSymbol, lastQualifierPart, matchesSymbol, qualifiedSymbolMatches } from '../graph/symbol-lookup';
+import { groupDefinitions, isQualifiedSymbol, lastQualifierPart, matchesSymbol, qualifiedSymbolMatches, stableKeyMatches } from '../graph/symbol-lookup';
 import { goPackageReaderFor } from '../graph/go-package';
 import {
   extractQueryPaths,
@@ -9653,6 +9653,9 @@ export class ToolHandler {
    * bare name with no exact match falls back to the single top fuzzy result.
    */
   private findSymbolMatches(cg: CodeGraph, symbol: string): Node[] {
+    const keyed = stableKeyMatches(cg, symbol);
+    if (keyed) return keyed;
+
     const isQualified = /[.\/]|::/.test(symbol);
 
     // For a bare name, enumerate EVERY exact-name definition via the direct index

@@ -29,6 +29,7 @@ import {
   LanguageCoverage,
   ImpactOptions,
   Language,
+  SymbolKey,
 } from './types';
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
@@ -904,6 +905,9 @@ export class CodeGraph {
           try { this.queries.pruneNameSegmentVocab(); } catch { /* vocab is advisory — never fail an index over it */ }
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] vocab-prune: ${Date.now() - tPrune}ms`);
         }
+
+        // Files this run found unchanged keep the rows an older engine wrote.
+        if (!freshDb && result.success && !options.signal?.aborted) await this.orchestrator.backfillSymbolKeys();
 
         // Refresh planner stats + checkpoint the WAL after bulk writes.
         // Off-thread (worker connection): on a multi-GB index this is minutes
@@ -2015,6 +2019,9 @@ export class CodeGraph {
           }
         } catch { /* vocab is advisory — never fail a sync over it */ }
 
+        // Likewise for the symbols an older version wrote, which have no stable key.
+        await this.orchestrator.backfillSymbolKeys();
+
         // A killed full index leaves this marker at `indexing`. Sync repairs
         // missing files, pending refs, and (on open) dropped indexes, so a
         // successful recovery must also close the metadata state (#1556).
@@ -2522,10 +2529,40 @@ export class CodeGraph {
   // ===========================================================================
 
   /**
-   * Get a node by ID
+   * Get a node by ID, or by its stable key. Every method here that takes one
+   * node's ID takes its stable key as well.
    */
   getNode(id: string): Node | null {
-    return this.queries.getNodeById(id);
+    return this.queries.getNodeById(id) ?? this.queries.getNodeByStableKey(id);
+  }
+
+  /**
+   * The symbol a stable key names, or null when the index has none of that key
+   * now. When the key's {@link SymbolKey} had a `keyOrdinal`, compare
+   * `sourceHash` with the one saved: several symbols share the name, and the
+   * key can have passed to another of them.
+   */
+  getNodeByStableKey(key: string): Node | null {
+    return this.queries.getNodeByStableKey(key);
+  }
+
+  /**
+   * The stable key and the text hash of each node, by node ID. An ID is absent
+   * when its node has no key yet, as in an index built before stable keys
+   * existed until its next sync.
+   */
+  getSymbolKeys(ids: readonly string[]): Map<string, SymbolKey> {
+    return this.queries.getSymbolKeys(ids);
+  }
+
+  /** Whether symbols that an older version wrote still wait for the sync that gives them their stable key. */
+  symbolKeysPending(): boolean {
+    return this.queries.symbolKeysPending();
+  }
+
+  /** The node ID `idOrKey` stands for: itself, unless it is a symbol's stable key. */
+  private nodeIdOf(idOrKey: string): string {
+    return this.queries.getNodeByStableKey(idOrKey)?.id ?? idOrKey;
   }
 
   /**
@@ -3235,7 +3272,7 @@ export class CodeGraph {
    * @returns Context object with all related information
    */
   getContext(nodeId: string): Context {
-    return this.graphManager.getContext(nodeId);
+    return this.graphManager.getContext(this.nodeIdOf(nodeId));
   }
 
   /**
@@ -3249,7 +3286,7 @@ export class CodeGraph {
    * @returns Subgraph containing traversed nodes and edges
    */
   traverse(startId: string, options?: TraversalOptions): Subgraph {
-    return this.traverser.traverseBFS(startId, options);
+    return this.traverser.traverseBFS(this.nodeIdOf(startId), options);
   }
 
   /**
@@ -3263,7 +3300,7 @@ export class CodeGraph {
    * @returns Subgraph containing the call graph
    */
   getCallGraph(nodeId: string, depth: number = 2): Subgraph {
-    return this.traverser.getCallGraph(nodeId, depth);
+    return this.traverser.getCallGraph(this.nodeIdOf(nodeId), depth);
   }
 
   /**
@@ -3276,7 +3313,7 @@ export class CodeGraph {
    * @returns Subgraph containing the type hierarchy
    */
   getTypeHierarchy(nodeId: string): Subgraph {
-    return this.traverser.getTypeHierarchy(nodeId);
+    return this.traverser.getTypeHierarchy(this.nodeIdOf(nodeId));
   }
 
   /**
@@ -3289,7 +3326,7 @@ export class CodeGraph {
    * @returns Array of nodes and edges that reference this symbol
    */
   findUsages(nodeId: string): Array<{ node: Node; edge: Edge }> {
-    return this.traverser.findUsages(nodeId);
+    return this.traverser.findUsages(this.nodeIdOf(nodeId));
   }
 
   /**
@@ -3300,7 +3337,7 @@ export class CodeGraph {
    * @returns Array of nodes that call this function
    */
   getCallers(nodeId: string, maxDepth: number = 1): Array<{ node: Node; edge: Edge }> {
-    return this.traverser.getCallers(nodeId, maxDepth);
+    return this.traverser.getCallers(this.nodeIdOf(nodeId), maxDepth);
   }
 
   /**
@@ -3311,7 +3348,7 @@ export class CodeGraph {
    * @returns Array of nodes called by this function
    */
   getCallees(nodeId: string, maxDepth: number = 1): Array<{ node: Node; edge: Edge }> {
-    return this.traverser.getCallees(nodeId, maxDepth);
+    return this.traverser.getCallees(this.nodeIdOf(nodeId), maxDepth);
   }
 
   /**
@@ -3323,7 +3360,7 @@ export class CodeGraph {
    * @returns One row per neighbour, in the order getCallers / getCallees list them
    */
   getCallSites(nodeId: string, direction: 'callers' | 'callees'): CallSiteRow[] {
-    return this.traverser.getCallSites(nodeId, direction);
+    return this.traverser.getCallSites(this.nodeIdOf(nodeId), direction);
   }
 
   /**
@@ -3336,7 +3373,7 @@ export class CodeGraph {
    * @returns Subgraph containing potentially impacted nodes
    */
   getImpactRadius(nodeId: string, maxDepth: number = 3, options: ImpactOptions = {}): Subgraph {
-    return this.traverser.getImpactRadius(nodeId, maxDepth, options);
+    return this.traverser.getImpactRadius(this.nodeIdOf(nodeId), maxDepth, options);
   }
 
   /**
@@ -3352,7 +3389,7 @@ export class CodeGraph {
     toId: string,
     edgeKinds?: Edge['kind'][]
   ): Array<{ node: Node; edge: Edge | null }> | null {
-    return this.traverser.findPath(fromId, toId, edgeKinds);
+    return this.traverser.findPath(this.nodeIdOf(fromId), this.nodeIdOf(toId), edgeKinds);
   }
 
   /**
@@ -3362,7 +3399,7 @@ export class CodeGraph {
    * @returns Array of ancestor nodes from immediate parent to root
    */
   getAncestors(nodeId: string): Node[] {
-    return this.traverser.getAncestors(nodeId);
+    return this.traverser.getAncestors(this.nodeIdOf(nodeId));
   }
 
   /**
@@ -3372,7 +3409,7 @@ export class CodeGraph {
    * @returns Array of child nodes
    */
   getChildren(nodeId: string): Node[] {
-    return this.traverser.getChildren(nodeId);
+    return this.traverser.getChildren(this.nodeIdOf(nodeId));
   }
 
   /**
@@ -3442,7 +3479,7 @@ export class CodeGraph {
     childCount: number;
     depth: number;
   } {
-    return this.graphManager.getNodeMetrics(nodeId);
+    return this.graphManager.getNodeMetrics(this.nodeIdOf(nodeId));
   }
 
   // ===========================================================================
@@ -3458,7 +3495,7 @@ export class CodeGraph {
    * @returns Code string or null if not found
    */
   async getCode(nodeId: string): Promise<string | null> {
-    return this.contextBuilder.getCode(nodeId);
+    return this.contextBuilder.getCode(this.nodeIdOf(nodeId));
   }
 
   /**

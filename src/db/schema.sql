@@ -39,8 +39,30 @@ CREATE TABLE IF NOT EXISTS nodes (
     decorators TEXT, -- JSON array
     type_parameters TEXT, -- JSON array
     return_type TEXT, -- normalized return/result type name (e.g. C++ method return, for receiver-type inference)
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    -- What db/symbol-keys.ts works out of the file's text; the symbol_keys view
+    -- reads them. Migration v18 adds them to existing databases, NULL until the
+    -- next sync fills them in.
+    key_name TEXT, -- the name in the stable key, where it isn't qualified_name
+    key_ordinal INTEGER, -- place among the file's symbols of that kind and name, from 1; NULL when it is the only one
+    source_hash TEXT -- hash of the symbol's text ('' where it may hold a secret); NULL while it has no key
 );
+
+-- Each symbol's stable key and the hash of its text: a name that an edit
+-- elsewhere in the file leaves alone, where a node's id holds its line. Nothing
+-- but what can't be derived is stored, and there is no index on the key: look
+-- one up with the file path it begins with (WHERE file_path = ? AND
+-- stable_key = ?). See docs/design/stable-symbol-keys.md.
+CREATE VIEW IF NOT EXISTS symbol_keys AS
+SELECT
+    id AS node_id,
+    file_path,
+    file_path || '#' || kind || ':' || COALESCE(key_name, qualified_name)
+        || CASE WHEN key_ordinal > 1 THEN '~' || key_ordinal ELSE '' END AS stable_key,
+    key_ordinal,
+    NULLIF(source_hash, '') AS source_hash
+FROM nodes
+WHERE source_hash IS NOT NULL;
 
 -- Edges: Relationships between nodes
 CREATE TABLE IF NOT EXISTS edges (
@@ -128,6 +150,9 @@ CREATE INDEX IF NOT EXISTS idx_nodes_file_path ON nodes(file_path);
 CREATE INDEX IF NOT EXISTS idx_nodes_language ON nodes(language);
 CREATE INDEX IF NOT EXISTS idx_nodes_file_line ON nodes(file_path, start_line);
 CREATE INDEX IF NOT EXISTS idx_nodes_lower_name ON nodes(lower(name));
+-- Partial, and empty but while symbols wait for their stable key: those of an
+-- index that an older version built, or wrote to since.
+CREATE INDEX IF NOT EXISTS idx_nodes_without_key ON nodes(file_path) WHERE source_hash IS NULL;
 
 -- Full-text search index on node names, docstrings, and signatures
 CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
@@ -161,7 +186,8 @@ CREATE TRIGGER IF NOT EXISTS object_members_ad AFTER DELETE ON object_members BE
     INSERT INTO object_members_fts(object_members_fts, rowid, names) VALUES ('delete', OLD.id, OLD.names);
 END;
 
--- Triggers to keep FTS index in sync
+-- Triggers to keep FTS index in sync. An update that touches none of the
+-- indexed columns (a symbol's key being filled in) leaves it alone.
 CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN
     INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
     VALUES (NEW.rowid, NEW.id, NEW.name, NEW.qualified_name, NEW.docstring, NEW.signature);
@@ -172,7 +198,7 @@ CREATE TRIGGER IF NOT EXISTS nodes_ad AFTER DELETE ON nodes BEGIN
     VALUES ('delete', OLD.rowid, OLD.id, OLD.name, OLD.qualified_name, OLD.docstring, OLD.signature);
 END;
 
-CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE ON nodes BEGIN
+CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE OF id, name, qualified_name, docstring, signature ON nodes BEGIN
     INSERT INTO nodes_fts(nodes_fts, rowid, id, name, qualified_name, docstring, signature)
     VALUES ('delete', OLD.rowid, OLD.id, OLD.name, OLD.qualified_name, OLD.docstring, OLD.signature);
     INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)

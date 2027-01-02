@@ -23,6 +23,7 @@ import { extractFromSource } from './tree-sitter';
 import { ParseWorkerPool, parseWindowSize, resolveParsePoolSize, resolveParseTimeoutMs } from './parse-pool';
 import { StoreWriter, StoreBundle, finalizeStoreBundle } from './store-writer';
 import { materializeKernelResult } from './kernel';
+import { symbolKeyRows } from '../db/symbol-keys';
 import { detectGeneratedFile } from './generated-detection';
 import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure, createShopifyJsonClassifier, type ShopifyJsonClassification } from './grammars';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
@@ -3197,6 +3198,7 @@ export class ExtractionOrchestrator {
             filePath,
             language,
             buffers: result.kernelBuffers,
+            content,
             file: this.buildFileRecord(filePath, content, language, stats, nodeCount, result.errors),
             ...(result.unresolvedReferences.length > 0 ? { extraRefs: result.unresolvedReferences } : {}),
           });
@@ -3842,6 +3844,34 @@ export class ExtractionOrchestrator {
     }
   }
 
+  /**
+   * Give a stable key to the symbols that have none: those of an index built
+   * before keys existed, and those that an older version, such as a server not
+   * restarted since the upgrade, has written since. Only these are looked at.
+   * No file is parsed, and one whose text is no longer what was indexed is left
+   * to the sync that re-indexes it. A run that is cut short is taken up by the
+   * next.
+   */
+  async backfillSymbolKeys(): Promise<void> {
+    const maybeYield = createYielder();
+    const PAGE = 500;
+    for (let after = ''; ;) {
+      const files = this.queries.getFilesWithoutSymbolKeys(after, PAGE);
+      for (const file of files) {
+        try {
+          const fullPath = validatePathWithinRoot(this.rootDir, file.path, { allowSymlinkEscape: true });
+          const content = fullPath ? readSourceOrStamp(fullPath) : null;
+          if (content !== null && hashContent(content) === file.contentHash) this.queries.rekeyFile(file.path, content);
+        } catch (err) {
+          logDebug('No stable keys for a file that cannot be read', { filePath: file.path, error: String(err) });
+        }
+        await maybeYield();
+      }
+      if (files.length < PAGE) break;
+      after = files[files.length - 1]!.path;
+    }
+  }
+
   private async storeExtractionResult(
     filePath: string,
     content: string,
@@ -3927,6 +3957,7 @@ export class ExtractionOrchestrator {
     // This prevents FK violations when edges reference nodes that would
     // be silently skipped by insertNode() (see issue #42).
     const validNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
+    const keys = symbolKeyRows(validNodes, content);
     const insertedIds = new Set(validNodes.map((n) => n.id));
     const validEdges = result.edges.filter(
       (e) => insertedIds.has(e.source) && insertedIds.has(e.target)
@@ -3959,6 +3990,7 @@ export class ExtractionOrchestrator {
         }
         this.queries.storeFileBundle({
           nodes: validNodes,
+          keys,
           edges: validEdges,
           refs: validRefs,
           file: {
@@ -3989,7 +4021,7 @@ export class ExtractionOrchestrator {
 
     // Insert nodes (chunked — see STORE_CHUNK above)
     for (let i = 0; i < validNodes.length; i += STORE_CHUNK) {
-      this.queries.insertNodes(validNodes.slice(i, i + STORE_CHUNK));
+      this.queries.insertNodes(validNodes.slice(i, i + STORE_CHUNK), keys);
       await onYield?.();
     }
 
@@ -4087,7 +4119,8 @@ export class ExtractionOrchestrator {
       result,
       filePath,
       language,
-      this.buildFileRecord(filePath, content, language, stats, result.nodes.length, result.errors)
+      this.buildFileRecord(filePath, content, language, stats, result.nodes.length, result.errors),
+      content
     );
   }
 

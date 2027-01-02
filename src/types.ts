@@ -216,6 +216,23 @@ export interface Node {
   objectMembers?: ObjectMemberNames;
 }
 
+/**
+ * A name for a symbol that outlives its node's id, which holds the symbol's
+ * line: what to save to find the symbol again after its file was edited.
+ */
+export interface SymbolKey {
+  /** `<file path>#<kind>:<qualified name>`, and `~2`, `~3`, … after the first of several symbols that share all that. */
+  stableKey: string;
+  /**
+   * The symbol's place, from 1, among those that share its path, kind and
+   * name; absent when it is the only one. When present, adding or removing one
+   * of them above it moves the key to another symbol: compare `sourceHash`.
+   */
+  keyOrdinal?: number;
+  /** Hash of the symbol's source text: unchanged when the symbol only moved. Absent for a configuration key, whose value may be a secret. */
+  sourceHash?: string;
+}
+
 /** A declaration's listed members: see search/object-member-names.ts for both strings. */
 export interface ObjectMemberNames {
   names: string;
