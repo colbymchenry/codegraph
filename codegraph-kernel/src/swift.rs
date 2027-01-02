@@ -169,13 +169,13 @@ fn peel_call_wrappers<'t>(node: Node<'t>, src: &str) -> Node<'t> {
 
 /// tree-sitter-swift can parse `x + 2 * f()` as `(x + 2 * f)()`.
 /// Follow only arithmetic rhs fields, stopping at parentheses.
-fn is_arithmetic(node: Node) -> bool {
-    matches!(node.kind(), "additive_expression" | "multiplicative_expression")
+fn is_arithmetic(kind: &str) -> bool {
+    matches!(kind, "additive_expression" | "multiplicative_expression")
 }
 
 fn call_target<'t>(node: Node<'t>, src: &str) -> Option<Node<'t>> {
     let mut cur = peel_call_wrappers(node, src);
-    while is_arithmetic(cur) {
+    while is_arithmetic(cur.kind()) {
         // The rhs of `x + -(y)` is an anonymous operator token.
         let rhs = cur.child_by_field_name("rhs").filter(|r| r.is_named())?;
         cur = peel_call_wrappers(rhs, src);
@@ -183,22 +183,30 @@ fn call_target<'t>(node: Node<'t>, src: &str) -> Option<Node<'t>> {
     Some(cur)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CallMode {
+    Position,
+    Receiver,
+    Group,
+}
+
 // Share inner comment spans across calls, in reverse source order. Indices
 // into a flat vector avoid a recursive drop on long chains.
 #[derive(Default)]
 struct CallStarts<'t> {
-    starts: HashMap<(usize, bool), (Option<Node<'t>>, Option<usize>)>,
+    starts: HashMap<(usize, CallMode), (Option<Node<'t>>, Option<usize>)>,
     comments: Vec<(Node<'t>, Option<usize>)>,
 }
 
 enum CallPart<'t> {
-    Call((usize, bool), Node<'t>),
+    Call((usize, CallMode), Node<'t>),
     Link(Node<'t>),
 }
 
 /// swiftCallStart: in `x + Box.make().read()` both references start at
 /// Box. Strip prefixes only for the receiver's spelling, not its position.
-fn call_start<'t>(node: Node<'t>, src: &str, mut unwrap: bool, starts: &mut CallStarts<'t>) -> (Node<'t>, Option<usize>) {
+/// In a group, only operators change the value. try/await/unsafe keep it.
+fn call_start<'t>(node: Node<'t>, src: &str, mut mode: CallMode, starts: &mut CallStarts<'t>) -> (Node<'t>, Option<usize>) {
     // Only nested calls can be reached again from each enclosing call.
     // A miss leaves the next caller's own start intact.
     let mut path = Vec::new();
@@ -206,26 +214,29 @@ fn call_start<'t>(node: Node<'t>, src: &str, mut unwrap: bool, starts: &mut Call
     let mut start = node;
     let mut cur = Some(node);
     while let Some(n) = cur {
-        if is_arithmetic(n) {
+        let kind = n.kind();
+        if is_arithmetic(kind) {
             cur = n.child_by_field_name("rhs");
             if let Some(rhs) = cur {
                 start = rhs;
             }
         } else if is_call_wrapper(n, src) {
             cur = wrapped_operand(n);
-            if unwrap {
+            if mode == CallMode::Receiver || (mode == CallMode::Group && kind == "prefix_expression") {
                 if let Some(inner) = cur {
                     start = inner;
                 }
             }
-        } else if n.kind() == "postfix_expression" {
+        } else if kind == "postfix_expression" {
             // Keep prefixes inside a postfix receiver (`-Crate.vend!`).
             // Descend only to locate an arithmetic operand.
-            unwrap = false;
+            if mode == CallMode::Receiver {
+                mode = CallMode::Position;
+            }
             cur = n.child_by_field_name("target");
-        } else if matches!(n.kind(), "navigation_expression" | "call_expression") {
-            if n.kind() == "call_expression" {
-                let key = (n.id(), unwrap);
+        } else if matches!(kind, "navigation_expression" | "call_expression") {
+            if kind == "call_expression" {
+                let key = (n.id(), mode);
                 if let Some(&(cached, inner_comment)) = starts.starts.get(&key) {
                     start = cached.unwrap_or(start);
                     comment = inner_comment;
@@ -235,7 +246,7 @@ fn call_start<'t>(node: Node<'t>, src: &str, mut unwrap: bool, starts: &mut Call
                     path.push(CallPart::Call(key, start));
                 }
             }
-            if unwrap {
+            if mode == CallMode::Receiver {
                 // Read direct navigation and call comments, never arguments.
                 if let Some(suffix) = n.child_by_field_name("suffix").filter(|s| s.kind() == "navigation_suffix") {
                     path.push(CallPart::Link(suffix));
@@ -266,7 +277,7 @@ fn call_start<'t>(node: Node<'t>, src: &str, mut unwrap: bool, starts: &mut Call
 }
 
 fn unwrapped_text<'t>(node: Node<'t>, src: &str, starts: &mut CallStarts<'t>) -> String {
-    let (start, mut comment) = call_start(node, src, true, starts);
+    let (start, mut comment) = call_start(node, src, CallMode::Receiver, starts);
     // Only capitalized names can qualify a receiver. Avoid rebuilding every
     // prefix of a long instance chain.
     if matches!(src.as_bytes().get(start.start_byte()).copied(), Some(b'a'..=b'z' | b'_')) {
@@ -471,20 +482,34 @@ fn is_tuple_pattern(mut pattern: Node) -> bool {
 // Keeping every prefix of Factory.a().b()... would produce quadratic output.
 const INITIALIZER_CHAIN_MAX_LINKS: u8 = 16;
 
-struct InitializerCall {
+struct InitializerCall<'t> {
+    operand: Option<Node<'t>>,
     name: String,
     links: u8,
     reference: bool,
 }
 
+fn initializer_target<'t>(node: Node<'t>, src: &str, starts: &mut CallStarts<'t>) -> Node<'t> {
+    if matches!(node.kind(), "simple_identifier" | "navigation_expression" | "call_expression") {
+        return node;
+    }
+    // Follow arithmetic before unwrapping groups: x + (f)() calls f, (x + f)() does not.
+    let target = call_target(node, src).unwrap_or(node);
+    grouped_target(target, src, |value| call_start(value, src, CallMode::Group, starts).0 != value)
+}
+
 /// A grouped callee has exactly one value, independently of comments.
-fn initializer_target<'t>(node: Node<'t>, src: &str) -> Node<'t> {
-    let mut target = peel_call_wrappers(node, src);
+fn grouped_target<'t>(mut target: Node<'t>, src: &str, mut has_operator: impl FnMut(Node<'t>) -> bool) -> Node<'t> {
     while target.kind() == "tuple_expression" {
         let mut cursor = target.walk();
         let mut values = target.children_by_field_name("value", &mut cursor);
         let Some(value) = values.next() else { break };
         if values.next().is_some() {
+            break;
+        }
+        // In (x + Factory.make().apply)() or (-f(_:))(), the group names
+        // the operator result. Check through calls and navigation before peeling.
+        if has_operator(value) {
             break;
         }
         target = peel_call_wrappers(value, src);
@@ -1266,6 +1291,9 @@ impl<'t> Walker<'t> {
         if self.stack.is_empty() {
             return;
         }
+        // In preorder the first arithmetic node after a call is either in its
+        // target or already past it. Only the former can move the call's start.
+        let mut arithmetic = Vec::new();
         let mut calls = Vec::new();
         let mut pending = vec![node];
         while let Some(n) = pending.pop() {
@@ -1273,26 +1301,32 @@ impl<'t> Walker<'t> {
             if kind == "lambda_literal" || kind.ends_with("_declaration") {
                 continue;
             }
-            if kind == "call_expression" {
-                calls.push(n);
+            // Empty parentheses contain neither a call nor a reference specifier.
+            if n.named_child_count() == 0 || (kind == "call_suffix" && self.text(n) == "()") {
+                continue;
+            }
+            if is_arithmetic(kind) {
+                arithmetic.push(n.start_byte());
             }
             let base = pending.len();
             pending.extend(n.named_children(&mut n.walk()));
+            if kind == "call_expression" {
+                let children = &pending[base..];
+                if let Some(&suffix) = children.iter().find(|c| c.kind() == "call_suffix") {
+                    if !self.text(suffix).starts_with('[') {
+                        calls.push((n, children[0], suffix, arithmetic.len()));
+                    }
+                }
+            }
             pending[base..].reverse();
         }
 
         // Resolve inner calls first, then emit in the original preorder.
-        let mut resolved = HashMap::new();
+        let mut resolved = HashMap::with_capacity(calls.len());
         // Account for pending names before they reach Arena::put, under the
         // same extraction budget.
         let mut remaining = crate::stack::arena_limit().saturating_sub(self.arena.len() as usize);
-        for &call in calls.iter().rev() {
-            let Some(target) = call.named_child(0) else { continue };
-            let Some(suffix) = call.named_children(&mut call.walk())
-                .find(|c| c.kind() == "call_suffix") else { continue };
-            if self.text(suffix).starts_with('[') {
-                continue;
-            }
+        for &(call, target, suffix, next) in calls.iter().rev() {
             let Some((name, links)) = self.initializer_name(target, &resolved) else { continue };
             if name.is_empty() {
                 continue;
@@ -1303,25 +1337,37 @@ impl<'t> Walker<'t> {
             }
             remaining -= name.len();
             // A single argument holds all labels in build(from:using:).
-            let reference = suffix.named_children(&mut suffix.walk())
+            let reference = self.text(suffix) != "()" && suffix.named_children(&mut suffix.walk())
                 .find(|c| c.kind() == "value_arguments")
                 .and_then(|a| a.named_children(&mut a.walk()).find(|c| c.kind() == "value_argument"))
                 .and_then(|a| a.child_by_field_name("reference_specifier"))
                 .is_some();
-            resolved.insert(call.id(), InitializerCall { name, links, reference });
+            let mut operand = None;
+            if arithmetic.get(next).is_some_and(|&pos| pos < target.end_byte()) {
+                // Follow the same first child as call_start. A direct call already
+                // knows its operand. Do not carry it across parentheses or wrappers.
+                let receiver = if target.kind() == "navigation_expression" { target.named_child(0) } else { Some(target) };
+                if let Some(inner) = receiver.and_then(|r| resolved.get(&r.id())) {
+                    operand = inner.operand;
+                } else {
+                    let start = call_start(call, self.src, CallMode::Position, &mut self.call_starts).0;
+                    operand = (start != call).then_some(start);
+                }
+            }
+            resolved.insert(call.id(), InitializerCall { name, links, reference, operand });
         }
-        for call in calls {
+        for (call, _, _, _) in calls {
             let Some(result) = resolved.remove(&call.id()) else { continue };
             if !result.reference {
-                self.push_ref_at(self.top_row(), &result.name, edge_kind_index("calls").unwrap(), call);
+                self.push_ref_at(self.top_row(), &result.name, edge_kind_index("calls").unwrap(), result.operand.unwrap_or(call));
             }
         }
     }
 
     /// Follow extract_call's receiver rules using identifiers and previously
     /// resolved calls, so a chain never needs to be reparsed from source.
-    fn initializer_name(&self, node: Node<'t>, resolved: &HashMap<usize, InitializerCall>) -> Option<(String, u8)> {
-        let callee = initializer_target(node, self.src);
+    fn initializer_name(&mut self, node: Node<'t>, resolved: &HashMap<usize, InitializerCall<'t>>) -> Option<(String, u8)> {
+        let callee = initializer_target(node, self.src, &mut self.call_starts);
         match callee.kind() {
             "call_expression" => {
                 // f(_:)(1) invokes f. A second suffix on maker()() has no name.
@@ -1338,7 +1384,7 @@ impl<'t> Walker<'t> {
         }
         // A numeric suffix selects a tuple position, even in (handlers.0)(x).
         let method = self.text(initializer_member(callee)?);
-        let mut receiver = initializer_target(callee.child_by_field_name("target")?, self.src);
+        let mut receiver = initializer_target(callee.child_by_field_name("target")?, self.src, &mut self.call_starts);
         if is_literal_receiver(receiver.kind()) {
             return None;
         }
@@ -1373,7 +1419,7 @@ impl<'t> Walker<'t> {
             let Some(suffix) = initializer_member(receiver) else { return Some((method.to_string(), 1)) };
             let Some(parent) = receiver.child_by_field_name("target") else { return Some((method.to_string(), 1)) };
             path.push(self.text(suffix));
-            receiver = initializer_target(parent, self.src);
+            receiver = initializer_target(parent, self.src, &mut self.call_starts);
         }
         if receiver.kind() == "simple_identifier" {
             path.push(self.text(receiver));
@@ -1423,11 +1469,16 @@ impl<'t> Walker<'t> {
         if func.kind() == "call_suffix" {
             return;
         }
-        let (start, _) = call_start(node, self.src, false, &mut self.call_starts);
+        let (start, _) = call_start(node, self.src, CallMode::Position, &mut self.call_starts);
         let Some(func) = call_target(func, self.src) else { return };
         // A tuple position names no function, even in (pair().0)(seed()).
+        // Look through grouped operators for the numeric suffix in (-pair().0)().
         // The walker visits the receiver and arguments separately.
-        let target = if func.kind() == "tuple_expression" { initializer_target(func, self.src) } else { func };
+        let target = if func.kind() == "tuple_expression" {
+            grouped_target(func, self.src, |_| false)
+        } else {
+            func
+        };
         let mut swift_property = None;
         if target.kind() == "navigation_expression" {
             let suffix = target.child_by_field_name("suffix");
