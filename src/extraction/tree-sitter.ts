@@ -12014,6 +12014,7 @@ export class TreeSitterExtractor {
 
 
 interface CfmlQueryBoundaryWitness {
+  siblingQuery?: boolean;
   damagedExpression?: string;
   literals?: string;
   binding?: string;
@@ -12028,6 +12029,7 @@ function cfmlEarlierQueryBoundaries(
   const cursor = root.walk();
   const parents: SyntaxNode[] = [];
   let index = 0;
+  let method: SyntaxNode | undefined;
   let first: { boundary: string; owner: SyntaxNode } | undefined;
   try {
     for (;;) {
@@ -12042,6 +12044,7 @@ function cfmlEarlierQueryBoundaries(
       if (!dispute) return result;
       if (end >= dispute.start && (allowRecoveredBindings || !node.isError)) {
         const parent = parents[parents.length - 1];
+        if (node.type === 'function_declaration' && parent?.type === 'component_body') method = node;
         if (allowRecoveredBindings && !dispute.requiresOriginalBoundary && first &&
             parent?.id === first.owner.id && !parent.hasError &&
             (parent.type === 'query_expression' || parent.type === 'arguments') &&
@@ -12082,7 +12085,8 @@ function cfmlEarlierQueryBoundaries(
               // Require a separate, intact later literal to corroborate that reading.
               const needsSeparateOwner = dispute.requiresOriginalBoundary || first.owner.hasError;
               if (!needsSeparateOwner || first.owner.endIndex <= open || (first.owner.isError && recoveredSql)) {
-                result.set(dispute, { ...result.get(dispute), literals: `${first.boundary}/${boundary}` });
+                const siblingQuery = sql && method && method.startIndex > dispute.earlyClose && method.endIndex >= end;
+                result.set(dispute, { ...result.get(dispute), literals: `${first.boundary}/${boundary}`, siblingQuery });
                 index++;
                 first = undefined;
               }
@@ -12126,6 +12130,42 @@ function parseCfmlQueryMasks(
   try {
     const allowRecoveredBindings = earlier.rootNode.hasError;
     const witnesses = cfmlEarlierQueryBoundaries(earlier.rootNode, source, plan.disputes, allowRecoveredBindings);
+    // An unfinished #call() + " & ... can put the next method inside an
+    // erroneous hash expression. Try closing it at the dangling plus, at
+    // the same width. Accept only a clean tree with both literal boundaries
+    // and a separate component method owning the later SQL.
+    if (allowRecoveredBindings && !bounds) {
+      const parts: string[] = [];
+      let cursor = 0;
+      for (const dispute of plan.disputes) {
+        const witness = witnesses.get(dispute);
+        if (witness?.literals || !witness?.damagedExpression?.startsWith('hash_expression:')) continue;
+        const { start, earlyClose, end } = dispute;
+        const body = source.slice(start + 1, earlyClose).trimEnd();
+        if (!body.endsWith('+') || !body.slice(0, -1).trimEnd().endsWith(')') ||
+            !source.slice(earlyClose + 1, end).trimStart().startsWith('&')) continue;
+        const plus = start + body.length;
+        parts.push(source.slice(cursor, plus), '#');
+        cursor = plus + 1;
+      }
+      if (cursor && Date.now() < deadline) {
+        const repaired = parts.join('') + source.slice(cursor);
+        const retry = planCfmlQueryMasks(repaired);
+        if (!retry.disputes.length) {
+          trial = parse(applyCfmlQueryMasks(repaired, retry.marks), retry.opaque);
+          if (trial && !trial.rootNode.hasError) {
+            const split = cfmlEarlierQueryBoundaries(trial.rootNode, source, plan.disputes);
+            if (plan.disputes.every(dispute => split.get(dispute)?.siblingQuery)) {
+              const accepted = trial;
+              trial = null;
+              return accepted;
+            }
+          }
+          trial?.delete();
+          trial = null;
+        }
+      }
+    }
     const unresolved = plan.disputes.filter(dispute =>
       !dispute.unproved && !dispute.requiresOriginalBoundary && !witnesses.has(dispute));
     // The grammar can prefer a valid-looking long ordinary string over the
