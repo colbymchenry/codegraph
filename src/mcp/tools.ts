@@ -35,6 +35,7 @@ import {
   type WorktreeIndexMismatch,
 } from '../sync/worktree';
 import type { PendingFile } from '../sync';
+import { NODE_KINDS } from '../types';
 import type { Node, Edge, SearchResult, Subgraph, NodeKind, Language, FileRecord } from '../types';
 import { isTestFile, isTestPath, normalizeNameToken, splitAtCjkSwitches, isQueryNameToken } from '../search/query-utils';
 import { groupDefinitions, isQualifiedSymbol, lastQualifierPart, matchesSymbol, qualifiedSymbolMatches } from '../graph/symbol-lookup';
@@ -3696,20 +3697,26 @@ export class ToolHandler {
     // The schema enum says 'type' (what agents naturally reach for); the
     // NodeKind is 'type_alias'. Without the mapping, kind: "type" silently
     // matched nothing — a filter value we advertise must work.
-    const kind = rawKind === 'type' ? 'type_alias' : rawKind;
+    const namedKind = rawKind === 'type' ? 'type_alias' : rawKind;
+    // A kind that does not exist matches nothing, and "No results found" reads
+    // as "no such symbol": search every kind and say so.
+    const kind = NODE_KINDS.find((k) => k === namedKind);
+    const kindNote = namedKind && !kind
+      ? `\n> **Note:** there is no kind "${namedKind}" — showing every kind instead. Kinds: ${NODE_KINDS.join(', ')}.`
+      : '';
     const rawLimit = Number(args.limit) || 10;
     const limit = clamp(rawLimit, 1, 100);
 
     const results = cg.searchNodes(query, {
       limit,
-      kinds: kind ? [kind as NodeKind] : undefined,
+      kinds: kind ? [kind] : undefined,
       // A field of an object literal with no node of its own (#3408) is a
       // match to list like any other: name, file and line.
       listedMembers: true,
     });
 
     if (results.length === 0) {
-      return this.textResult(`No results found for "${query}"`);
+      return this.textResult(`No results found for "${query}"${kindNote}`);
     }
 
     // Down-rank generated files within the FTS-returned set so a search
@@ -3722,7 +3729,7 @@ export class ToolHandler {
       return aGen - bGen;
     });
 
-    const formatted = this.formatSearchResults(ranked);
+    const formatted = this.formatSearchResults(ranked) + kindNote;
     return this.answerResult(cg, this.truncateOutput(formatted), ranked.map(r => r.node.filePath));
   }
 
@@ -9469,8 +9476,11 @@ export class ToolHandler {
         output = this.formatFilesByPackage(cg.getProjectRoot(), files, includeMetadata);
         break;
       case 'tree':
-      default:
         output = this.formatFilesTree(files, includeMetadata, maxDepth);
+        break;
+      default:
+        output = this.formatFilesTree(files, includeMetadata, maxDepth)
+          + `\n\n> **Note:** there is no format "${format}" — showing the tree instead. Formats: tree, flat, grouped, package.`;
         break;
     }
 
