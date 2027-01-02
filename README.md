@@ -816,10 +816,24 @@ carries cryptographic proof of it:
 
 - **GitHub Release bundles** (and `SHA256SUMS`) carry signed
   [build attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations)
-  (SLSA v1.0 Build Level 2). Verify any downloaded bundle:
+  (SLSA v1.0 Build Level 2). Before extracting an archive, the standalone shell
+  and PowerShell installers check its SHA-256 against the release's
+  `SHA256SUMS`. Set `CODEGRAPH_SHA256` to additionally pin a trusted digest
+  for your platform. A checksum downloaded with the archive alone cannot
+  establish who built it.
+
+  With a signed-in GitHub CLI that supports `gh attestation verify`, the
+  installers also check the archive against this repository's release workflow.
+  `CODEGRAPH_VERIFY_ATTESTATION=auto` (the default) warns and checks only the
+  checksum when no authenticated verifier is available. Set it to `require`
+  to stop in that case, or `skip` to check only the checksum. A failed
+  verification always stops installation.
+
+  To verify a bundle manually:
 
   ```bash
-  gh attestation verify codegraph-darwin-arm64.tar.gz -R colbymchenry/codegraph
+  gh attestation verify codegraph-darwin-arm64.tar.gz -R colbymchenry/codegraph \
+    --signer-workflow colbymchenry/codegraph/.github/workflows/release.yml
   ```
 
 - **The bundled Node.js runtime** is checked against the SHA-256 checksums

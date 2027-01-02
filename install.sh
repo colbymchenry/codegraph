@@ -13,6 +13,8 @@
 #
 # Environment:
 #   CODEGRAPH_VERSION      release tag to install (default: latest)
+#   CODEGRAPH_SHA256       optional pinned SHA-256 for the platform archive
+#   CODEGRAPH_VERIFY_ATTESTATION  auto (default), require or skip
 #   CODEGRAPH_INSTALL_DIR  bundle location   (default: ~/.codegraph)
 #   CODEGRAPH_BIN_DIR      symlink location  (default: ~/.local/bin)
 set -eu
@@ -68,18 +70,63 @@ fi
 # Release tags are vX.Y.Z; accept a bare X.Y.Z in CODEGRAPH_VERSION too.
 case "$version" in v*) ;; *) version="v$version" ;; esac
 
-# 3. Download + extract the bundle.
-url="https://github.com/$REPO/releases/download/$version/codegraph-${target}.tar.gz"
+# 3. Download and verify the release before touching an existing installation.
+release="https://github.com/$REPO/releases/download/$version"
+asset="codegraph-${target}.tar.gz"
 echo "Installing CodeGraph $version ($target)..."
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL "$url" -o "$tmp/cg.tar.gz" || { echo "codegraph: download failed: $url" >&2; exit 1; }
+archive="$tmp/$asset"
+
+fail() { echo "codegraph: $*" >&2; exit 1; }
+
+curl -fsSL "$release/$asset" -o "$archive" || fail "download failed: $release/$asset"
+curl -fsSL "$release/SHA256SUMS" -o "$tmp/SHA256SUMS" || fail "could not download SHA256SUMS for $version"
+
+# Match one exact basename. Never let the manifest choose a local path to read.
+expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$tmp/SHA256SUMS")"
+[ "${#expected}" -eq 64 ] || fail "missing or ambiguous checksum for $asset"
+if command -v sha256sum >/dev/null 2>&1; then
+  digest="$(sha256sum < "$archive")"
+  actual="${digest%% *}"
+elif command -v shasum >/dev/null 2>&1; then
+  digest="$(shasum -a 256 < "$archive")"
+  actual="${digest%% *}"
+elif command -v openssl >/dev/null 2>&1; then
+  digest="$(openssl dgst -sha256 < "$archive")"
+  actual="${digest##* }"
+else
+  fail "need sha256sum, shasum or openssl to verify $asset"
+fi
+[ "$actual" = "$expected" ] || fail "SHA-256 mismatch for $asset"
+if [ -n "${CODEGRAPH_SHA256:-}" ]; then
+  pin="$(printf '%s' "$CODEGRAPH_SHA256" | tr 'A-F' 'a-f')"
+  [ "${#CODEGRAPH_SHA256}" -eq 64 ] && [ "$actual" = "$pin" ] || fail "CODEGRAPH_SHA256 does not match $asset"
+fi
+
+# The checksum ships beside the archive. A signed attestation also checks origin.
+case "${CODEGRAPH_VERIFY_ATTESTATION:-auto}" in
+  skip) ;;
+  auto|require)
+    if command -v gh >/dev/null 2>&1 &&
+       gh attestation verify --help >/dev/null 2>&1 &&
+       gh auth status --hostname github.com >/dev/null 2>&1; then
+      gh attestation verify "$archive" --hostname github.com --repo "$REPO" \
+        --signer-workflow "$REPO/.github/workflows/release.yml" || fail "attestation verification failed for $asset"
+    elif [ "${CODEGRAPH_VERIFY_ATTESTATION:-}" = require ]; then
+      fail "attestation verification requires an authenticated GitHub CLI with gh attestation verify"
+    else
+      echo "codegraph: no authenticated GitHub CLI verifier. Checked SHA-256 only." >&2
+    fi
+    ;;
+  *) fail "CODEGRAPH_VERIFY_ATTESTATION must be auto, require or skip" ;;
+esac
 
 dest="$INSTALL_DIR/versions/$version"
 rm -rf "$dest"
 mkdir -p "$dest"
 # Archives contain a top-level codegraph-<target>/ dir; strip it.
-tar -xzf "$tmp/cg.tar.gz" -C "$dest" --strip-components=1
+tar -xzf "$archive" -C "$dest" --strip-components=1
 
 # 4. Symlink the launcher onto PATH and mark the current version.
 mkdir -p "$BIN_DIR"

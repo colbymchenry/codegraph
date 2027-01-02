@@ -11,6 +11,8 @@
 #
 # Environment:
 #   CODEGRAPH_VERSION      release tag to install (default: latest)
+#   CODEGRAPH_SHA256       optional pinned SHA-256 for the platform archive
+#   CODEGRAPH_VERIFY_ATTESTATION  auto (default), require or skip
 #   CODEGRAPH_INSTALL_DIR  install location (default: %LOCALAPPDATA%\codegraph)
 
 $ErrorActionPreference = 'Stop'
@@ -135,15 +137,53 @@ $version = Resolve-CodeGraphVersion $env:CODEGRAPH_VERSION $repo
 # 'current' is never deleted wholesale: a CodeGraph process that is still
 # running (an agent session's MCP server) holds node.exe and the native kernel,
 # which can't be deleted -- Install-CodeGraphFiles renames them aside instead.
-$url = "https://github.com/$repo/releases/download/$version/codegraph-$target.zip"
+$release = "https://github.com/$repo/releases/download/$version"
+$asset = "codegraph-$target.zip"
 Write-Host "Installing CodeGraph $version ($target)..."
 $tmp = Join-Path $env:TEMP ("cg-" + [guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-$zip = Join-Path $tmp 'cg.zip'
+$zip = Join-Path $tmp $asset
 $dest = Join-Path $installDir 'current'
 $stage = Join-Path $installDir ('.staging-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 try {
-  Invoke-WebRequest -Uri $url -OutFile $zip
+  Invoke-WebRequest -Uri "$release/$asset" -OutFile $zip
+  $sums = Join-Path $tmp 'SHA256SUMS'
+  Invoke-WebRequest -Uri "$release/SHA256SUMS" -OutFile $sums
+  $pattern = '^([0-9a-fA-F]{64})\s+' + [regex]::Escape($asset) + '$'
+  $entries = @(Select-String -LiteralPath $sums -CaseSensitive -Pattern $pattern)
+  if ($entries.Count -ne 1) { throw "codegraph: missing or ambiguous checksum for $asset" }
+  # Windows PowerShell can inherit PowerShell 7's module path (see Archive below).
+  if (-not (Get-Command Get-FileHash -ErrorAction SilentlyContinue)) {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -Force
+  }
+  $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+  if ($actual -ne $entries[0].Matches[0].Groups[1].Value) { throw "codegraph: SHA-256 mismatch for $asset" }
+  if ($env:CODEGRAPH_SHA256 -and $actual -ne $env:CODEGRAPH_SHA256) {
+    throw "codegraph: CODEGRAPH_SHA256 does not match $asset"
+  }
+
+  # The checksum ships beside the archive. A signed attestation also checks origin.
+  $mode = if ($env:CODEGRAPH_VERIFY_ATTESTATION) { $env:CODEGRAPH_VERIFY_ATTESTATION } else { 'auto' }
+  if ($mode -notin 'auto', 'require', 'skip') { throw 'codegraph: CODEGRAPH_VERIFY_ATTESTATION must be auto, require or skip' }
+  if ($mode -ne 'skip') {
+    $canVerify = $false
+    if (Get-Command gh -ErrorAction SilentlyContinue) {
+      gh attestation verify --help *> $null
+      if ($LASTEXITCODE -eq 0) {
+        gh auth status --hostname github.com *> $null
+        $canVerify = $LASTEXITCODE -eq 0
+      }
+    }
+    if ($canVerify) {
+      gh attestation verify $zip --hostname github.com --repo $repo --signer-workflow "$repo/.github/workflows/release.yml"
+      if ($LASTEXITCODE -ne 0) { throw "codegraph: attestation verification failed for $asset" }
+    } elseif ($mode -eq 'require') {
+      throw 'codegraph: attestation verification requires an authenticated GitHub CLI with gh attestation verify'
+    } else {
+      Write-Warning 'codegraph: no authenticated GitHub CLI verifier. Checked SHA-256 only.'
+    }
+  }
+
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
   # Use the Archive module of the PowerShell running this script. Started from
   # a PowerShell 7 session, Windows PowerShell 5.1 inherits its module path
