@@ -28,7 +28,8 @@ import { parentPort } from 'worker_threads';
 import { QueryBuilder } from '../db/queries';
 import { createDatabase, SqliteDatabase } from '../db/sqlite-adapter';
 import { leaveWalForFastInit } from '../db/fast-init';
-import { finalizeStoreBundle, type KernelStoreBundle, type StoreBundle } from './store-writer';
+import { finalizeFileFacts } from './file-facts';
+import type { KernelStoreBundle, StoreBundle } from './store-writer';
 import { decodeExtractBuffers } from './kernel/decode';
 import { collectBeforeExit } from '../worker-teardown';
 import { pushAll } from '../utils';
@@ -71,7 +72,7 @@ function decodeKernelBundle(bundle: KernelStoreBundle): StoreBundle {
     bundle.language
   );
   if (bundle.extraRefs?.length) pushAll(decoded.unresolvedReferences, bundle.extraRefs);
-  return finalizeStoreBundle(decoded, bundle.filePath, bundle.language, bundle.file);
+  return finalizeFileFacts(decoded, bundle.file, { path: bundle.filePath, language: bundle.language });
 }
 
 port.on('message', (msg: InMessage) => {

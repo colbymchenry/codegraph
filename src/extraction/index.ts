@@ -21,7 +21,8 @@ import {
 import { QueryBuilder, NodeIdentity } from '../db/queries';
 import { extractFromSource } from './tree-sitter';
 import { ParseWorkerPool, parseWindowSize, resolveParsePoolSize, resolveParseTimeoutMs } from './parse-pool';
-import { StoreWriter, StoreBundle, finalizeStoreBundle } from './store-writer';
+import { StoreWriter } from './store-writer';
+import { finalizeFileFacts } from './file-facts';
 import { materializeKernelResult } from './kernel';
 import { detectGeneratedFile } from './generated-detection';
 import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure, createShopifyJsonClassifier, type ShopifyJsonClassification } from './grammars';
@@ -3189,6 +3190,7 @@ export class ExtractionOrchestrator {
         // Store nothing: a row from an earlier run keeps its data, and with no
         // row (or an older hash) the next sync or index retries the file.
       } else if (storeWriter) {
+        const file = this.buildFileRecord(filePath, content, language, stats, nodeCount, result.errors);
         if (result.kernelBuffers) {
           // Buffers go to the writer as-is; the worker decodes + finalizes.
           // The main thread's only per-file work stays O(1) + the content hash.
@@ -3197,11 +3199,11 @@ export class ExtractionOrchestrator {
             filePath,
             language,
             buffers: result.kernelBuffers,
-            file: this.buildFileRecord(filePath, content, language, stats, nodeCount, result.errors),
+            file,
             ...(result.unresolvedReferences.length > 0 ? { extraRefs: result.unresolvedReferences } : {}),
           });
         } else {
-          storeWriter.send(this.buildFreshStoreBundle(filePath, content, language, stats, result));
+          storeWriter.send(finalizeFileFacts(result, file));
         }
         await storeWriter.waitBelow(STORE_WRITER_WINDOW);
       } else {
@@ -3923,21 +3925,18 @@ export class ExtractionOrchestrator {
       ? this.queries.getNodeIdentitiesByFile(filePath)
       : [];
 
-    // Filter out nodes with missing required fields before insertion.
-    // This prevents FK violations when edges reference nodes that would
-    // be silently skipped by insertNode() (see issue #42).
-    const validNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
-    const insertedIds = new Set(validNodes.map((n) => n.id));
-    const validEdges = result.edges.filter(
-      (e) => insertedIds.has(e.source) && insertedIds.has(e.target)
-    );
-    const validRefs = result.unresolvedReferences
-      .filter((ref) => insertedIds.has(ref.fromNodeId))
-      .map((ref) => ({
-        ...ref,
-        filePath: ref.filePath ?? filePath,
-        language: ref.language ?? language,
-      }));
+    const facts = finalizeFileFacts(result, {
+      path: filePath,
+      contentHash,
+      language,
+      size: stats.size,
+      modifiedAt: stats.mtimeMs,
+      indexedAt: 0,
+      nodeCount: result.nodes.length,
+      errors: result.errors.length > 0 ? result.errors : undefined,
+      generated,
+    });
+    const { nodes: validNodes, edges: validEdges, refs: validRefs } = facts;
 
     // Fast path for the common case (everything fits one chunk): the whole
     // re-store — deleting the old rows, the new nodes, edges, refs and file
@@ -3957,22 +3956,8 @@ export class ExtractionOrchestrator {
         if (existingFile) {
           this.queries.deleteFile(filePath);
         }
-        this.queries.storeFileBundle({
-          nodes: validNodes,
-          edges: validEdges,
-          refs: validRefs,
-          file: {
-            path: filePath,
-            contentHash,
-            language,
-            size: stats.size,
-            modifiedAt: stats.mtimeMs,
-            indexedAt: Date.now(),
-            nodeCount: result.nodes.length,
-            errors: result.errors.length > 0 ? result.errors : undefined,
-            generated,
-          },
-        });
+        facts.file.indexedAt = Date.now();
+        this.queries.storeFileBundle(facts);
         // On a fresh bulk index crossFileIncomingEdges is [].
         if (crossFileIncomingEdges.length > 0) {
           this.reattachCrossFileEdges(crossFileIncomingEdges, priorNodes, validNodes);
@@ -4030,27 +4015,11 @@ export class ExtractionOrchestrator {
       await onYield?.();
     }
 
-    // Insert file record
-    const fileRecord: FileRecord = {
-      path: filePath,
-      contentHash,
-      language,
-      size: stats.size,
-      modifiedAt: stats.mtimeMs,
-      indexedAt: Date.now(),
-      nodeCount: result.nodes.length,
-      errors: result.errors.length > 0 ? result.errors : undefined,
-      generated,
-    };
-    this.queries.upsertFile(fileRecord);
+    facts.file.indexedAt = Date.now();
+    this.queries.upsertFile(facts.file);
     if (language === 'liquid') this.reindexedTemplates?.add(filePath);
   }
 
-  /**
-   * Build one file's store bundle for the FRESH-DB path: no existing-file
-   * check, no cross-file edge snapshot (both are re-index concerns — a fresh
-   * database has neither). Filters mirror storeExtractionResult exactly.
-   */
   /** The FileRecord for a fresh-index store (nodeCount is the PRE-filter count). */
   private buildFileRecord(
     filePath: string,
@@ -4074,21 +4043,6 @@ export class ExtractionOrchestrator {
       // substring test for ~every hand-written file.
       generated: detectGeneratedFile(filePath, content),
     };
-  }
-
-  private buildFreshStoreBundle(
-    filePath: string,
-    content: string,
-    language: Language,
-    stats: fs.Stats,
-    result: ExtractionResult
-  ): StoreBundle {
-    return finalizeStoreBundle(
-      result,
-      filePath,
-      language,
-      this.buildFileRecord(filePath, content, language, stats, result.nodes.length, result.errors)
-    );
   }
 
   /**

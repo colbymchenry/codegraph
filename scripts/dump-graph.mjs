@@ -8,11 +8,10 @@
  *   node scripts/dump-graph.mjs <repo-or-db> > b.dump
  *   diff a.dump b.dump
  *
- * Volatile fields excluded: nodes.updated_at, files.modified_at/indexed_at/
- * content_hash+size (environment-dependent), edges.id / unresolved_refs.id
- * (insertion rowids), and unresolved_refs.status (resolution bookkeeping —
- * kept, actually: status is deterministic given the same input; excluded only
- * if it proves flaky. We keep status.)
+ * Timestamps and insertion row IDs are excluded. The default files rows show
+ * path, language and node count. Add --stable-files after the path to include
+ * file content hash, size, errors and generated status for identical inputs.
+ * Unresolved reference status is retained.
  */
 
 import { DatabaseSync } from 'node:sqlite';
@@ -21,7 +20,7 @@ import * as path from 'node:path';
 
 const arg = process.argv[2];
 if (!arg) {
-  console.error('usage: dump-graph.mjs <repo-root-or-db-path>');
+  console.error('usage: dump-graph.mjs <repo-root-or-db-path> [--stable-files]');
   process.exit(2);
 }
 let dbPath = arg;
@@ -54,4 +53,7 @@ dump(
           file_path, language, status, name_tail
    FROM unresolved_refs`
 );
-dump('files', `SELECT path, language, node_count FROM files`);
+const fileColumns = process.argv[3] === '--stable-files'
+  ? 'path, language, node_count, content_hash, size, errors, generated'
+  : 'path, language, node_count';
+dump('files', `SELECT ${fileColumns} FROM files`);
