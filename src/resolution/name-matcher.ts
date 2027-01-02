@@ -21435,7 +21435,8 @@ function cppExpressionType(expr: string, at: UnresolvedRef, context: ResolutionC
     const owner = cppMemberOwner(caller, context) ?? cppTestFixture(caller, at, context);
     return owner ? { ...callers, text: `${owner}*` } : null;
   }
-  const name = /^(?:this\s*->\s*)?([A-Za-z_]\w*)$/.exec(text);
+  // Let the member lookup below handle this->field, even when a local shadows field.
+  const name = /^([A-Za-z_]\w*)$/.exec(text);
   if (name) {
     const decl: CppReceiverDeclaration = {};
     inferCppReceiverType(name[1]!, at, context, depth + 1, decl);
@@ -30860,7 +30861,11 @@ function matchMethodCallOn(
   let propertyOwner: Node | null = null;
   // A C# keyword type: an extension method is the only project method it has.
   let csharpBuiltInReceiver = false;
-  if (inferableReceiver) {
+  // Java extraction records this.field.call() as field.call(). At this call site
+  // only the enclosing field can be the receiver, even beside a parameter named field.
+  const javaThisField = ref.language === 'java' && dotMatch && !objectOrClass!.includes('.') &&
+    /^this\s*\./.test(context.getFileLines?.(ref.filePath)?.[ref.line - 1]?.slice(ref.column) ?? '');
+  if (inferableReceiver && !javaThisField) {
     // A VB.NET receiver's declared type decides the call, or that there is no
     // project method to call: SCrawler's `ThumbnailFile.Delete(…)` on an
     // external `SFile` went to a nested class's `Delete` by a shared word.

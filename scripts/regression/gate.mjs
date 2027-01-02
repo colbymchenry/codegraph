@@ -81,6 +81,12 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/jsoup-token',
+    why: "#4048: this.data.value() and this.data.set(data) beside a local named data",
+    url: 'https://raw.githubusercontent.com/jhy/jsoup/d90d57521d931db7bf7ee464a4c0a1a9293db088/src/main/java/org/jsoup/parser/Token.java',
+    sha256: '460c59d8fbca83ed47b2a9b1fb5f9b9de55b157ed19c291d28eb38a485fcb2ac',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
