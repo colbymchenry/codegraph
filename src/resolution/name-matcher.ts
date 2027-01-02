@@ -24887,6 +24887,137 @@ function kotlinProjectTypes(name: string, context: ResolutionContext): Node[] {
 }
 
 /**
+ * Parse a Kotlin `super` call at `ref`'s exact call-expression position:
+ * `super.close()`, `super<Named>.name()`, `super@Outer.close()`, and
+ * `super<Named>@Outer.name()`. Returns null when the call is not directly on
+ * `super` (e.g., `super.helper().close()` or a bare `close()`).
+ */
+const KOTLIN_SUPER_CALL =
+  /^super(?:\s*<\s*([A-Za-z_][\w$.]*)\s*>)?(?:\s*@\s*([A-Za-z_]\w*))?\s*\.\s*`?([A-Za-z_$][\w$]*)`?\s*(?:<[^<>()]*>\s*)?[({]/;
+
+function kotlinSuperCallSite(
+  ref: UnresolvedRef,
+  context: ResolutionContext
+): { qualifier?: string; label?: string } | null {
+  const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
+  if (!lines) return null;
+  const line = lines[ref.line - 1];
+  if (line === undefined || ref.column < 0 || ref.column >= line.length) return null;
+  if (!line.startsWith('super', ref.column)) return null;
+  const tail = lines.slice(ref.line - 1, ref.line + 2).join('\n').slice(ref.column);
+  const m = KOTLIN_SUPER_CALL.exec(tail);
+  if (!m || m[3] !== ref.referenceName) return null;
+  return { qualifier: m[1], label: m[2] };
+}
+
+/**
+ * Whether a Kotlin or Java method declaration has a body (`{ … }` or `= …`
+ * after its parameter list), as opposed to an abstract or bodyless interface
+ * declaration. Default parameter values inside `(…)` are skipped before
+ * checking for `=` or `{`, and reading stops at `node.endLine`.
+ */
+function kotlinMethodHasBody(node: Node, context: ResolutionContext): boolean {
+  if (node.isAbstract) return false;
+  const lines = context.getFileLines?.(node.filePath) ?? context.readFile(node.filePath)?.split(/\r?\n/);
+  if (!lines) return true;
+  const end = Math.min(lines.length, node.endLine ?? node.startLine, node.startLine + 12);
+  const text = blankStringContents(stripCommentsForRegex(lines.slice(node.startLine - 1, end).join('\n'), 'java'));
+  const open = text.indexOf('(');
+  if (open < 0) return /[={]/.test(text);
+  const close = kotlinClosingParen(text, open);
+  if (close < 0) return true;
+  const after = text.slice(close + 1);
+  if (node.language === 'java') return after.includes('{');
+  return /[={]/.test(after);
+}
+
+/**
+ * Resolve a Kotlin `super.m()`, `super<Type>.m()`, or `super@Outer.m()` call
+ * strictly on the enclosing type's indexed ancestors (#3977).
+ *
+ * Returns `undefined` when `ref` is not a direct Kotlin `super` call, a
+ * `ResolvedRef` to the nearest concrete ancestor method when found, or `null`
+ * when no indexed ancestor declares the method so later strategies do not fall
+ * back to the subclass's own override or an unrelated class's namesake.
+ */
+function matchKotlinSuperCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  const site = kotlinSuperCallSite(ref, context);
+  if (!site) return undefined;
+
+  const enclosing = nodesAroundLine(context, ref.filePath, ref.line)
+    .filter((n) => MEMBER_CLASS_KINDS.has(n.kind) && n.startLine <= ref.line && (n.endLine ?? n.startLine) >= ref.line)
+    .sort((a, b) => {
+      const spanA = (a.endLine ?? a.startLine) - a.startLine;
+      const spanB = (b.endLine ?? b.startLine) - b.startLine;
+      return spanA !== spanB ? spanA - spanB : b.startLine - a.startLine;
+    });
+
+  const owner = site.label ? enclosing.find((n) => n.name === site.label) : enclosing[0];
+  if (!owner) return null;
+
+  const directSupers = context.getSupertypeNodes?.(owner.id) ?? [];
+  let initialSupers: Node[];
+  if (site.qualifier) {
+    const q = site.qualifier;
+    const qSimple = q.includes('.') ? q.slice(q.lastIndexOf('.') + 1) : q;
+    const qSuffix = q.includes('.') ? q.replace(/\./g, '::') : null;
+    initialSupers = directSupers.filter((s) =>
+      qSuffix
+        ? s.qualifiedName === qSuffix || s.qualifiedName.endsWith(`::${qSuffix}`)
+        : s.name === qSimple
+    );
+  } else {
+    initialSupers = [...directSupers].sort(
+      (a, b) => Number(a.kind === 'interface') - Number(b.kind === 'interface')
+    );
+  }
+  if (initialSupers.length === 0) return null;
+
+  const name = ref.referenceName;
+  const byOwner = new Map<string, Node[]>();
+  for (const n of withoutImportNodes(context.getNodesByName(name))) {
+    if (n.kind !== 'method' || (n.language !== 'kotlin' && n.language !== 'java')) continue;
+    if (n.id === ref.fromNodeId) continue;
+    const sep = n.qualifiedName.lastIndexOf('::');
+    if (sep <= 0 || n.qualifiedName.slice(sep + 2) !== name) continue;
+    const key = `${n.filePath}\0${n.qualifiedName.slice(0, sep)}`;
+    const list = byOwner.get(key);
+    if (list) list.push(n);
+    else byOwner.set(key, [n]);
+  }
+  if (byOwner.size === 0) return null;
+
+  const seen = new Set<string>([owner.id]);
+  let frontier: Node[] = initialSupers;
+  for (let depth = 0; depth < 16 && frontier.length > 0; depth++) {
+    const next: Node[] = [];
+    for (const sup of frontier) {
+      if (seen.has(sup.id)) continue;
+      seen.add(sup.id);
+      const methods = byOwner.get(`${sup.filePath}\0${sup.qualifiedName}`);
+      if (methods && methods.length > 0) {
+        const concrete = methods.filter((m) => kotlinMethodHasBody(m, context));
+        if (concrete.length > 0) {
+          return {
+            original: ref,
+            targetNodeId: concrete[0]!.id,
+            confidence: 0.9,
+            resolvedBy: 'exact-match',
+          };
+        }
+      }
+      const parents = context.getSupertypeNodes?.(sup.id) ?? [];
+      for (const p of parents) {
+        if (!seen.has(p.id)) next.push(p);
+      }
+    }
+    frontier = next;
+  }
+
+  return null;
+}
+
+/**
  * A Kotlin call on what an unqualified call returns (kotlinCallResultCallee):
  * the method of the type that function declares (#2805), as a
  * `Foo.factory().bar()` chain takes it (matchDottedCallChain), or nothing —
@@ -40419,6 +40550,14 @@ function matchReferenceInner(
     if (lent !== undefined) return lent;
     const written = nmTimedT('rustWritten', ref, () => matchRustWrittenReceiverCall(ref, context));
     if (written !== undefined) return written;
+  }
+
+  // A Kotlin `super.m()`, `super<Type>.m()`, or `super@Outer.m()` call
+  // resolves strictly on the enclosing type's indexed ancestors (#3977), never
+  // on the subclass's own override or an unrelated class's namesake.
+  if (ref.language === 'kotlin' && ref.referenceKind === 'calls' && /^[A-Za-z_$][\w$]*$/.test(ref.referenceName)) {
+    const onSuper = nmTimedT('kotlinSuper', ref, () => matchKotlinSuperCall(ref, context));
+    if (onSuper !== undefined) return onSuper;
   }
 
   // A Kotlin call on what an unqualified call returns, which the extractor
