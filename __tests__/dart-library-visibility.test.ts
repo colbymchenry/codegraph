@@ -342,3 +342,24 @@ import 'late.dart';
     expect(readDartDirectives(`import 'a.dart';\npart() => 1;\nimport 'b.dart';\n`).imports.map((i) => i.uris[0])).toEqual(['a.dart']);
   });
 });
+
+it('libraries that export each other are walked once', async () => {
+  // Each way through the ring used to be walked from every library on it: 400 of them took two minutes.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-dart-ring-'));
+  const n = 300;
+  const files: Record<string, string> = {
+    'pubspec.yaml': 'name: app\n',
+    'lib/app.dart': `import 'm0.dart' hide f7;\nvoid use() { f${n - 1}(); f7(); f8(); }\n`,
+  };
+  for (let i = 0; i < n; i++) {
+    files[`lib/m${i}.dart`] = `export 'm${(i + 1) % n}.dart'${i === 3 ? ' hide f8' : ''};\nexport 'm${(i * 7 + 3) % n}.dart';\nexport 'm${(i * 5 + 2) % n}.dart';\nvoid f${i}() {}\n`;
+  }
+  writeTree(root, files);
+  const cg = await CodeGraph.init(root, { index: true });
+  try {
+    expect(edgesFrom(cg, 'lib/app.dart').filter((e) => e.startsWith('calls'))).toEqual([`calls 2 f${n - 1} -> lib/m${n - 1}.dart:f${n - 1}`, 'calls 2 f8 -> lib/m8.dart:f8']);
+  } finally {
+    cg.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
