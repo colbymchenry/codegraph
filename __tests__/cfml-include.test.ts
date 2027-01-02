@@ -46,6 +46,49 @@ const files: Record<string, string> = {
   'app/page.cfm': `<cfinclude template="core/formlistshared.cfm">
 <cfif x><cfinclude template="/app/shared/helpers.cfm"></cfif>
 `,
+  // `<cfinclude>` nested inside `<cfquery>` (#3817): page, method, component scope,
+  // double/single/unquoted/case-insensitive/self-closing, nested in `<cfif>`, same-line,
+  // multiple queries, and negative cases (runtime path, comments, SQL string, cfmodule).
+  'app/widgets.cfm': `<cfquery name="q" datasource="ds">
+\tSELECT id, name FROM widgets
+\tWHERE <cfinclude template="includes/widget_where.cfm">
+\t<cfif structKeyExists(url, "sorted")>
+\t\t<CFINCLUDE TEMPLATE='includes/widget_order.cfm' />
+\t</cfif>
+\t<!--- <cfinclude template="includes/ignored.cfm"> --->
+\t-- <cfinclude template="includes/ignored.cfm">
+\t/* <cfinclude template="includes/ignored.cfm"> */
+\tAND label <> '<cfinclude template="includes/ignored.cfm">'
+\t<cfinclude template="#variables.dir#/ignored.cfm">
+\t<cfmodule template="includes/ignored.cfm">
+</cfquery>
+<cfquery name="qInline">SELECT * FROM widgets WHERE <cfinclude template=includes/widget_group.cfm></cfquery>
+<cfquery name="qRepeat">
+\tSELECT id FROM widgets
+\tWHERE <cfinclude template="includes/widget_where.cfm">
+</cfquery>
+`,
+  'app/core/widgetdao.cfc': `<cfcomponent output="false">
+\t<cfquery name="qInit">
+\t\tSELECT 1 WHERE <cfinclude template="../includes/widget_where.cfm">
+\t</cfquery>
+\t<cffunction name="findWidgets" returntype="query">
+\t\t<cfquery name="q" datasource="#getDsn()#">
+\t\t\tSELECT id FROM widgets
+\t\t\tWHERE id = <cfqueryparam value="#getId()#" cfsqltype="cf_sql_integer">
+\t\t\tAND <cfinclude template="../includes/widget_where.cfm">
+\t\t\t<cfif arguments.ordered>
+\t\t\t\t<cfinclude template="../includes/widget_order.cfm" />
+\t\t\t</cfif>
+\t\t</cfquery>
+\t\t<cfreturn q>
+\t</cffunction>
+</cfcomponent>
+`,
+  'app/includes/widget_where.cfm': `active = 1\n`,
+  'app/includes/widget_order.cfm': `ORDER BY name\n`,
+  'app/includes/widget_group.cfm': `GROUP BY id\n`,
+  'app/includes/ignored.cfm': `1 = 0\n`,
   // A template and a function including a path no file has (a server
   // mapping's): the function may not link to the template's import of it.
   'app/one.cfm': `<cfinclude template="/mapped/runner.cfm">\n`,
@@ -158,5 +201,29 @@ describe('CFML includes (#2651)', () => {
     expect(importTargetKinds).toEqual(['file']);
     expect(edges.filter((e) => e.startsWith('app/one.cfm') || e.startsWith('runtests::'))).toEqual([]);
     expect(edges.filter((e) => e.startsWith('app/views/wheels/wheels.cfm'))).toEqual([]);
+  });
+
+  it('links <cfinclude> nested inside <cfquery> in templates, components, and functions (#3817)', () => {
+    expect(edges.filter((e) => e.startsWith('app/widgets.cfm ->'))).toEqual([
+      'app/widgets.cfm -> app/includes/widget_group.cfm',
+      'app/widgets.cfm -> app/includes/widget_order.cfm',
+      'app/widgets.cfm -> app/includes/widget_where.cfm',
+      'app/widgets.cfm -> app/includes/widget_where.cfm',
+    ]);
+    expect(edges.filter((e) => e.startsWith('app/core/widgetdao.cfc::widgetdao ->'))).toEqual([
+      'app/core/widgetdao.cfc::widgetdao -> app/includes/widget_where.cfm',
+    ]);
+    expect(edges.filter((e) => e.startsWith('widgetdao::findWidgets ->'))).toEqual([
+      'widgetdao::findWidgets -> app/includes/widget_order.cfm',
+      'widgetdao::findWidgets -> app/includes/widget_where.cfm',
+    ]);
+    // Import nodes carry the enclosing scope's qualifiedName and distinct IDs across repeated queries.
+    expect(imports.filter((q) => q === 'includes/widget_where.cfm')).toHaveLength(2);
+    expect(imports).toContain('widgetdao::../includes/widget_where.cfm');
+    expect(imports).toContain('widgetdao::findWidgets::../includes/widget_where.cfm');
+    expect(imports).toContain('widgetdao::findWidgets::../includes/widget_order.cfm');
+    // Comments, SQL string literals, runtime templates, and <cfmodule> inside <cfquery> create no edges.
+    expect(edges.filter((e) => e.endsWith('ignored.cfm'))).toEqual([]);
+    expect(imports.filter((q) => q.includes('ignored.cfm'))).toEqual([]);
   });
 });
