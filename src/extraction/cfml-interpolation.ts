@@ -256,6 +256,8 @@ function* scanInterpolationRanges(
   opaqueQueries?: CfmlOpaqueQuery[],
   disputes?: CfmlQueryDispute[],
 ): Generator<Span, boolean> {
+  // The CFScript lexer also treats U+200B and U+2060 as whitespace.
+  const cfscriptSpace = /[\s\u200b\u2060]/;
   const queryName = /\bqueryExecute\b/iy;
   const callee = /[$\w.\u0080-\uffff]+/y;
   const constructorKeyword = /(?:^|[^$\w\u0080-\uffff]|[\s\u200b\u2060])new$/i;
@@ -412,8 +414,7 @@ function* scanInterpolationRanges(
           queryHead = checkBoundaries ? 'commentedArgument' : undefined;
         }
       } else {
-        // The CFScript lexer also treats U+200B and U+2060 as whitespace.
-        const space = /[\s\u200b\u2060]/.test(text.charAt(i));
+        const space = cfscriptSpace.test(text.charAt(i));
         if (!space) {
           afterQualifier = character === '.' || (character === ':' && text[i - 1] === ':') ||
             ((character === 'w' || character === 'W') && constructorKeyword.test(text.slice(Math.max(0, i - 3), i + 1)));
@@ -497,9 +498,10 @@ function* scanInterpolationRanges(
           quotedGroups.push({ closers: [], operandStart: 0, operandDepth: 0 });
         }
       }
-    } else if (script && !qualified && (character === 'q' || character === 'Q') && !/[.$\u007f-\uffff]/.test(text.charAt(i - 1))) {
+    } else if (script && !qualified && (character === 'q' || character === 'Q')) {
+      const prev = text.charAt(i - 1);
       queryName.lastIndex = i;
-      if (queryName.test(text)) {
+      if ((!/[.$\u007f-\uffff]/.test(prev) || cfscriptSpace.test(prev)) && queryName.test(text)) {
         queryInitial = { start: i, end: i + 1, row, column: i - lineStart };
         i = queryName.lastIndex - 1;
         queryHead = 'paren';
