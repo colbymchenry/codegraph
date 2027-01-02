@@ -37,6 +37,7 @@ public class Row
 {
     public static Row Add(int n) { return new Row(); }
     public static Row Add<T>(T v) { return new Row(); }
+    public static Row Wrap(Row r) { return r; }
     public Row Put(int n) { return this; } public Row Put<T>(T v) { return this; }
 }
 
@@ -69,6 +70,9 @@ public class Use
     object None() { return Json.Plain<int>("a"); }
 
     Row TypedAfterPlain() { return Row.Add(1).Add<string>("a"); }
+    Row TypedInside() { return Row.Add(Row.Add<string>("a")).Add(2); }
+    Row TypedInsideAnother() { return Row.Wrap(Row.Add<string>("a) ")).Add(2); }
+    Row Spaced() { return Row.Add <string> ("a"); }
     Row OnNew() { return new Row().Put<string>("a"); }
 
     void AddOne(Store s) { s.Add<Use>(); }
@@ -127,6 +131,10 @@ describe.each(['default', 'wasm'])('C# calls with explicit type arguments (%s)',
     ['Two', ['Parse<A, B>']],
     ['None', []],
     ['TypedAfterPlain', ['Add', 'Add<T>']],
+    // (Both plain calls start at one place, so they are one edge.)
+    ['TypedInside', ['Add', 'Add<T>']],
+    ['TypedInsideAnother', ['Add', 'Add<T>', 'Wrap']],
+    ['Spaced', ['Add<T>']],
     ['OnNew', ['Put<T>']],
     ['AddOne', ['Add<T>']],
     ['AddTwo', ['Add<TService, TImpl>']],

@@ -10025,16 +10025,41 @@ function linesFrom(file: string, line: number, column: number, count: number, co
   return lines.slice(line - 1, line - 1 + count).map((l, i) => (i === 0 ? l.slice(column, column + 2000) : l.slice(0, 2000))).join('\n');
 }
 
-/** How many type arguments the first `name<…>(` or `name(` of C# `text` past `skip` others is written with; null without one. */
-function csharpTypeArgumentCount(text: string, name: string, skip = 0): number | null {
+/** A bracket in C# code, or a comment or literal that may hold one. */
+const CSHARP_BRACKET_PIECE = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?:\$@|@\$?)"(?:[^"]|"")*"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[()[\]{}]/g;
+
+/** C# `text` up to where the brackets around it close, without what stands inside its own: `Add(Get<int>(1)).Put` → `Add().Put`. */
+function csharpOutsideBrackets(text: string): string {
+  let out = '';
+  let depth = 0;
+  let from = 0;
+  for (const { 0: piece, index } of text.matchAll(CSHARP_BRACKET_PIECE)) {
+    if (piece === '(' || piece === '[' || piece === '{') {
+      if (depth++ === 0) out += text.slice(from, index + 1);
+    } else if (piece === ')' || piece === ']' || piece === '}') {
+      if (depth === 0) return out + text.slice(from, index);
+      if (--depth === 0) from = index;
+    } else if (depth === 0) {
+      out += text.slice(from, index);
+      from = index + piece.length;
+    }
+  }
+  return depth === 0 ? out + text.slice(from) : out;
+}
+
+/** How many type arguments the first `name<…>(` or `name(` of C# `written` past `skip` others is written with, those inside brackets aside; null without one. */
+function csharpTypeArgumentCount(written: string, name: string, skip = 0): number | null {
+  const text = csharpOutsideBrackets(written);
   const head = new RegExp(String.raw`\b${escapeRegExp(name)}\s*(?=[<(])`, 'g');
   while (head.test(text)) {
     const open = head.lastIndex;
     let count = 0;
     if (text[open] === '<') {
-      const end = cppTemplateArgumentsEnd(text, open);
-      if (end < 0 || !/^\s*\(/.test(text.slice(end + 1, end + 80))) continue;
-      count = splitCppTopLevel(text.slice(open + 1, end)).length;
+      // (`Get <int>(1)`: the helper wants the name right before the `<`.)
+      const call = name + text.slice(open);
+      const end = cppTemplateArgumentsEnd(call, name.length);
+      if (end < 0 || !/^\s*\(/.test(call.slice(end + 1, end + 80))) continue;
+      count = splitCppTopLevel(call.slice(name.length + 1, end)).length;
     }
     if (skip-- <= 0) return count;
   }
@@ -10044,8 +10069,10 @@ function csharpTypeArgumentCount(text: string, name: string, skip = 0): number |
 /** How many type arguments a C# call of `name` is written with, over a dozen lines; 0 too when that can't be read. */
 function csharpCallArity(ref: UnresolvedRef, name: string, context: ResolutionContext): number {
   const text = linesFrom(ref.filePath, ref.line, Math.max(0, ref.column), 12, context);
+  // (Most calls write none.)
+  if (!new RegExp(String.raw`\b${escapeRegExp(name)}\s*<`).test(text)) return 0;
   // `Box.Add<int>(1).Add(2)`: the receiver's own calls of that name come first.
-  const receiver = ref.referenceName.slice(0, Math.max(0, ref.referenceName.lastIndexOf('.')));
+  const receiver = csharpOutsideBrackets(ref.referenceName.slice(0, Math.max(0, ref.referenceName.lastIndexOf('.'))));
   const earlier = receiver.match(new RegExp(String.raw`\b${escapeRegExp(name)}\s*[<(]`, 'g'))?.length ?? 0;
   return csharpTypeArgumentCount(text, name, earlier) ?? 0;
 }
