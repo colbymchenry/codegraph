@@ -669,6 +669,8 @@ export const rubyExtractor: LanguageExtractor = {
     return true; // handled
   },
   extractBareCall: (node) => {
+    // super(args) is already emitted by the call visitor.
+    if (node.type === 'super' && node.parent?.childForFieldName('method')?.id !== node.id) return 'super';
     if (node.type !== 'identifier') return undefined;
     return rubyBareCallName(node, node.parent?.type);
   },

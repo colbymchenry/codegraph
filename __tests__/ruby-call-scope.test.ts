@@ -23,6 +23,21 @@ let cg: CodeGraph;
 beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-ruby-scope-'));
   const files: Record<string, string> = {
+    'base.rb': `class Base
+  def initialize(name); end
+  def call(x); end
+  def self.build; end
+  def absent; end
+end
+`,
+    'sub.rb': `require_relative "base"
+class Sub < Base
+  def initialize(name); super; end
+  def call(x); super(x); end
+  def self.build; super(); end
+  def self.absent; super; end
+end
+`,
     'lib/app/ext/regexp.rb': `module App
   module Ext
     module Expression
@@ -134,4 +149,8 @@ describe('Ruby calls reached by name alone', () => {
   it('leave a call in a module body alone: a module runs on whatever includes it', () => {
     expect(callsFrom('lib/app/greeting.rb')).toEqual(['Person::display_name']);
   });
+});
+
+it('links Ruby super to the inherited implementation of the same method kind (#4000)', () => {
+  expect(callsFrom('sub.rb')).toEqual(['Base::build', 'Base::call', 'Base::initialize']);
 });

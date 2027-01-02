@@ -10895,6 +10895,32 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
   return found;
 }
 
+/** Ruby super forwards to the next implementation of the enclosing method. */
+export function matchRubySuper(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  if (!caller || caller.kind !== 'method') return null;
+  const cut = caller.qualifiedName.lastIndexOf('::');
+  if (cut < 0) return null;
+  const owner = caller.qualifiedName.slice(0, cut);
+  let target: Node | undefined | null;
+  if (caller.isStatic) {
+    target = rubyClassMethodOf(owner, caller.name, context, ref.filePath);
+  } else {
+    // Prepended modules precede the caller and are not super targets.
+    let pastCaller = false;
+    for (const ancestor of rubyAncestry(owner, context, true, ref.filePath)) {
+      if (ancestor === owner) pastCaller = true;
+      else if (pastCaller) {
+        target = rubyMethodsOf(ancestor, caller.name, context, ref.filePath).find((n) => !n.isStatic);
+        if (target) break;
+      }
+    }
+  }
+  return target && target.id !== caller.id
+    ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'instance-method' }
+    : null;
+}
+
 /**
  * A Ruby class's qualified name, those of its superclasses, and of every
  * module mixed into any of them, in the order Ruby looks a method up. For
