@@ -368,7 +368,8 @@ export function findRubyQuotedAppend(
           // A separator in an expression's operand position makes this a heredoc.
           if ((args?.type === 'argument_list' && (separator === '(' || separator === ',')) ||
             (args?.type === 'array' && (separator === '[' || separator === ',')) ||
-            (args?.type === 'assignment' && separator === '=' && args.childForFieldName('right')?.id === node.id)) break;
+            (args?.type === 'assignment' && separator === '=' && args.childForFieldName('right')?.id === node.id) ||
+            (args?.type === 'optional_parameter' && separator === '=' && args.childForFieldName('value')?.id === node.id)) break;
           const call = ancestors.at(-2);
           if (args?.type !== 'argument_list' || call?.type !== 'call') return false;
           const name = call.childForFieldName('method');
