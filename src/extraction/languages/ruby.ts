@@ -484,7 +484,15 @@ function rubyCaptureNames(binary: SyntaxNode): string[] | undefined {
   }
   const opener = literal.firstChild;
   if (!opener) return;
-  const pattern = literal.text.slice(opener.endIndex - literal.startIndex);
+  // The closing token includes any flags. Only its # is safe to ignore:
+  // even an escaped # in the body can start a comment in extended mode.
+  let end = literal.endIndex;
+  if (opener.text === '%r#') {
+    const closer = literal.lastChild;
+    if (closer?.type !== '/' || !/^#[imxounes]*$/.test(closer.text)) return;
+    end = closer.startIndex;
+  }
+  const pattern = literal.text.slice(opener.endIndex - literal.startIndex, end - literal.startIndex);
   if (pattern.includes('#')) return;
   const names: string[] = [];
   const tokens = /\[[^[\]\\]+\]|\\[\\dDsSwWbBAzZG.]|[[\\]|\(\?<([a-z_]\w*)>|\(\?'([a-z_]\w*)'|\(\?[<']/g;
