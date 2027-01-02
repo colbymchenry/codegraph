@@ -66,3 +66,34 @@ it('declines indistinguishable inline-module owners instead of claiming one (#18
   }` });
   expect(targets('lib.rs')).toEqual([]);
 });
+
+const SPLIT = {
+  'lib.rs': 'pub mod host; pub mod parts; pub mod paths; pub mod decoy; pub mod borrowed;',
+  'host.rs': 'pub struct Target;\nimpl Target { pub fn reset(&self) {}\n  pub fn run(&self) { self.join(); } }',
+  'parts.rs': 'use crate::host::Target;\nimpl Target { pub fn join(&self) {}\n  pub fn run(&self) { self.reset(); self.join(); self.borrow(); } }',
+  'paths.rs': 'impl super::host::Target { pub fn run(&self) { self.reset(); self.join(); } }',
+  'decoy.rs': 'pub struct Target;\nimpl Target { pub fn reset(&self) {}\n  pub fn join(&self) {} }',
+  'borrowed.rs': 'use crate::decoy::Target;\nimpl Target { pub fn borrow(&self) {}\n  pub fn run(&self) { self.reset(); } }',
+};
+
+it('follows a type whose impls are split across files when another module has a type of its name', async () => {
+  await index(SPLIT);
+  expect(targets('host.rs')).toEqual(['src/parts.rs:Target::join']);
+  expect(targets('parts.rs')).toEqual(['src/host.rs:Target::reset', 'src/parts.rs:Target::join']);
+  expect(targets('paths.rs')).toEqual(['src/host.rs:Target::reset', 'src/parts.rs:Target::join']);
+  expect(targets('borrowed.rs')).toEqual(['src/decoy.rs:Target::reset']);
+});
+
+it('links a split type alike when the namesake, or the impl, comes with a sync', async () => {
+  const { 'decoy.rs': decoy, 'parts.rs': parts, ...rest } = SPLIT;
+  await index({ ...rest, 'decoy.rs': '', 'parts.rs': '' });
+  fs.writeFileSync(path.join(root, 'src/decoy.rs'), decoy);
+  await cg!.sync();
+  fs.writeFileSync(path.join(root, 'src/parts.rs'), parts);
+  await cg!.sync();
+  const synced = ['host.rs', 'parts.rs', 'paths.rs', 'borrowed.rs'].map(targets);
+  cg!.close();
+  fs.rmSync(path.join(root, '.codegraph'), { recursive: true, force: true });
+  cg = await CodeGraph.init(root, { index: true });
+  expect(synced).toEqual(['host.rs', 'parts.rs', 'paths.rs', 'borrowed.rs'].map(targets));
+});
