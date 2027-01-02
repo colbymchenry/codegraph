@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Ruby files that define singleton methods inside deeply nested receiver expressions now index faster.
 - Swift tuple initializers now show calls on the right side of arithmetic operators at their correct source locations.
 - On Windows, worktree warnings now keep the server name when you start CodeGraph with `--path` on a network share.
 - Ruby caller searches no longer count reads of simple named regular expression captures as method calls.
