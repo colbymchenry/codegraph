@@ -49,6 +49,8 @@ import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isShopifyThemeMarkerFile } from '../extraction/grammars';
+import { pythonLibraryAbove, typedPythonCall } from './python-receiver-types';
+import { PYTHON_BUILTIN_NAMES } from './python-syntax';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
@@ -169,38 +171,6 @@ const PYTHON_BUILT_INS = new Set([
   'print', 'len', 'range', 'str', 'int', 'float', 'list', 'dict', 'set', 'tuple',
   'open', 'input', 'type', 'isinstance', 'hasattr', 'getattr', 'setattr',
   'super', 'self', 'cls', 'None', 'True', 'False',
-]);
-
-/**
- * The rest of Python's builtins: functions, types, constants and the exception
- * and warning classes. Unlike PYTHON_BUILT_INS, a name here is the builtin only
- * where the file can't mean anything else by it (isUnboundPythonBuiltin):
- * projects define their own `TimeoutError`, `ConnectionError`, `format` or
- * `filter` all the time.
- */
-const PYTHON_BUILTIN_NAMES = new Set([
-  'abs', 'aiter', 'all', 'anext', 'any', 'ascii', 'bin', 'bool', 'breakpoint', 'bytearray', 'bytes',
-  'callable', 'chr', 'classmethod', 'compile', 'complex', 'delattr', 'dict', 'dir', 'divmod', 'enumerate',
-  'eval', 'exec', 'filter', 'float', 'format', 'frozenset', 'getattr', 'globals', 'hasattr', 'hash', 'help',
-  'hex', 'id', 'input', 'int', 'isinstance', 'issubclass', 'iter', 'len', 'list', 'locals', 'map', 'max',
-  'memoryview', 'min', 'next', 'object', 'oct', 'open', 'ord', 'pow', 'print', 'property', 'range', 'repr',
-  'reversed', 'round', 'set', 'setattr', 'slice', 'sorted', 'staticmethod', 'str', 'sum', 'super', 'tuple',
-  'type', 'vars', 'zip', '__import__', 'Ellipsis', 'NotImplemented', 'exit', 'quit', 'copyright', 'credits',
-  'license',
-  'BaseException', 'BaseExceptionGroup', 'Exception', 'ExceptionGroup', 'GeneratorExit', 'KeyboardInterrupt',
-  'SystemExit', 'ArithmeticError', 'FloatingPointError', 'OverflowError', 'ZeroDivisionError', 'AssertionError',
-  'AttributeError', 'BufferError', 'EOFError', 'ImportError', 'ModuleNotFoundError', 'LookupError', 'IndexError',
-  'KeyError', 'MemoryError', 'NameError', 'UnboundLocalError', 'OSError', 'EnvironmentError', 'IOError',
-  'WindowsError', 'BlockingIOError', 'ChildProcessError', 'ConnectionError', 'BrokenPipeError',
-  'ConnectionAbortedError', 'ConnectionRefusedError', 'ConnectionResetError', 'FileExistsError',
-  'FileNotFoundError', 'InterruptedError', 'IsADirectoryError', 'NotADirectoryError', 'PermissionError',
-  'ProcessLookupError', 'TimeoutError', 'ReferenceError', 'RuntimeError', 'NotImplementedError',
-  'PythonFinalizationError', 'RecursionError', 'StopAsyncIteration', 'StopIteration', 'SyntaxError',
-  'IndentationError', 'TabError', 'SystemError', 'TypeError', 'ValueError', 'UnicodeError',
-  'UnicodeDecodeError', 'UnicodeEncodeError', 'UnicodeTranslateError',
-  'Warning', 'BytesWarning', 'DeprecationWarning', 'EncodingWarning', 'FutureWarning', 'ImportWarning',
-  'PendingDeprecationWarning', 'ResourceWarning', 'RuntimeWarning', 'SyntaxWarning', 'UnicodeWarning',
-  'UserWarning',
 ]);
 
 const PYTHON_BUILT_IN_TYPES = new Set([
@@ -2022,7 +1992,7 @@ export class ReferenceResolver {
     // A Go name its package defines once per build target is the definition
     // the reference's file builds with (see preferGoBuildTwin).
     // A Python name declared with typing.overload runs the def below its stubs (#2963).
-    const resolved = preferPythonImplementation(preferGoBuildTwin(this.gateSuperSelfCall(
+    const resolved = candidate?.typed ? scoped : preferPythonImplementation(preferGoBuildTwin(this.gateSuperSelfCall(
       scoped?.resolvedBy === 'framework' ? this.gateFrameworkLanguage(scoped, ref) : this.gateLanguage(scoped, ref),
       ref,
     ), ref, this.context), ref, this.context);
@@ -2062,11 +2032,16 @@ export class ReferenceResolver {
     // A Python `self.x()` / `cls.x()` names a member of the instance or the class:
     // never a module-level function of another file, nor what a binding of the
     // attribute doesn't name (#2958).
-    if (resolved && ref.language === 'python' && ref.referenceKind === 'calls' && resolved.resolvedBy !== 'framework') {
+    if (resolved && ref.language === 'python' && ref.referenceKind === 'calls' && resolved.resolvedBy !== 'framework' && !resolved.typed) {
       const target = this.nodeById(resolved.targetNodeId);
       if (target && !pythonSelfCallReaches(target, ref, this.context)) return null;
     }
     if (!resolved || ref.referenceKind !== 'calls') return resolved;
+    // A method the receiver's class has nowhere in the project, and a library's
+    // class above it may: what the name finds is no more than a guess.
+    if (resolved.confidence > 0.7 && !resolved.metadata?.typeFrom && pythonLibraryAbove(ref, this.context)) {
+      return { ...resolved, confidence: 0.7 };
+    }
     // A Pascal call to data runs only a routine the data holds, in scope, and
     // one to a routine nested in another comes only from inside that one (see
     // gatePascalCall).
@@ -2211,8 +2186,8 @@ export class ReferenceResolver {
     // project class (`reg = Registry(); reg.get(k)`, #2583): that reading,
     // by evidence only, is the one way back, and nothing guesses past it.
     if (this.isBuiltInOrExternal(ref)) {
-      return this.isPythonBuiltinNamedMethodCall(ref)
-        ? this.gateLanguage(matchPythonTypedLocalCall(ref, this.context), ref)
+      return ref.language === 'python'
+        ? this.gateLanguage(this.pythonTypedCall(ref, () => (this.isPythonBuiltinNamedMethodCall(ref) ? matchPythonTypedLocalCall(ref, this.context) : null)), ref)
         : null;
     }
 
@@ -2430,6 +2405,10 @@ export class ReferenceResolver {
         ? candidates.reduce((best, curr) => (curr.confidence > best.confidence ? curr : best))
         : null;
     }
+    // A Python call whose receiver's type is written or plain to see is to a
+    // method of that type, or to none of the project's (see ./python-receiver-types).
+    const typedPython = typedPythonCall(ref, this.context);
+    if (typedPython !== undefined) return this.gateLanguage(typedPython, ref);
     // A retained untyped chain supplies effect/call-site evidence only. In
     // particular, importing its root does not make the root its call target.
     // A path through module namespaces is not untyped: `z.coerce.number()`
@@ -4305,6 +4284,12 @@ export class ReferenceResolver {
       }
     }
     return false;
+  }
+
+  /** A Python call by its receiver's type, or as `otherwise` has it when that can't be told. */
+  private pythonTypedCall(ref: UnresolvedRef, otherwise: () => ResolvedRef | null): ResolvedRef | null {
+    const typed = typedPythonCall(ref, this.context, true);
+    return typed === undefined ? otherwise() : typed;
   }
 
   /** A python call `x.get(…)` of a method named like a builtin collection, string or file method. */

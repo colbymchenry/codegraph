@@ -164,7 +164,7 @@ describe("a local bound from a function's call (#3038)", () => {
   it('leaves a local whose factory says nothing readable to the strategies that guessed before', async () => {
     await index({
       'w.py': [
-        'import lib',
+        'KINDS = {}',
         '',
         '',
         'class Widget:',
@@ -173,7 +173,7 @@ describe("a local bound from a function's call (#3038)", () => {
         '',
         '',
         'def build():',
-        '    return lib.make()',
+        '    return KINDS["w"]()',
         '',
         '',
         'def use():',

@@ -128,7 +128,7 @@ describe('python attribute types from factories and base classes', () => {
       expect(callsFrom('run')).toEqual([]);
     });
 
-    it('types a factory only by returns that are whole calls, and by agreeing arms', async () => {
+    it('types a factory by every arm of what it returns, and through the calls in it', async () => {
       const lib = 'class Client:\n    def send(self):\n        pass\n\n    def close(self):\n        pass\n\n'
         + 'class Fake:\n    def send(self):\n        pass\n\n'
         + 'class Pool:\n    def acquire(self):\n        return Client()\n\n    def close(self):\n        pass\n';
@@ -150,21 +150,21 @@ describe('python attribute types from factories and base classes', () => {
           + '    def e_(self):\n        self.e.send()\n\n    def g_(self):\n        self.g.close()\n',
       });
       cg = await CodeGraph.init(tempDir, { index: true });
-      expect(callsFrom('a_')).toEqual([]);
-      expect(callsFrom('b_')).toEqual([]);
-      expect(callsFrom('c_')).toEqual([]);
+      expect(callsFrom('a_')).toEqual(['Client::send@lib.py', 'Fake::send@lib.py']);
+      expect(callsFrom('b_')).toEqual(['Client::send@lib.py', 'Fake::send@lib.py']);
+      expect(callsFrom('c_')).toEqual(['Client::close@lib.py']);
       expect(callsFrom('d_')).toEqual([]);
       expect(callsFrom('e_')).toEqual(['Client::send@lib.py']);
-      expect(callsFrom('g_')).toEqual([]);
+      expect(callsFrom('g_')).toEqual(['Client::close@lib.py']);
     });
 
-    it('stays silent when the factory returns two different classes', async () => {
+    it('reaches both classes a factory returns', async () => {
       write({
         'client.py': 'class Client:\n    def send(self):\n        pass\n\nclass Fake:\n    def send(self):\n        pass\n\ndef make_client(test):\n    if test:\n        return Fake()\n    return Client()\n',
         'svc.py': 'from client import make_client\n\nclass Svc:\n    def __init__(self):\n        self.conn = make_client(False)\n\n    def run(self):\n        self.conn.send()\n',
       });
       cg = await CodeGraph.init(tempDir, { index: true });
-      expect(callsFrom('run')).toEqual([]);
+      expect(callsFrom('run')).toEqual(['Client::send@client.py', 'Fake::send@client.py']);
     });
 
     it('stays silent for a generator or an un-awaited coroutine factory', async () => {
@@ -300,14 +300,14 @@ describe('python attribute types from factories and base classes', () => {
       expect(callsFrom('run')).toEqual([]);
     });
 
-    it('stays silent when two bases disagree', async () => {
+    it('takes the first base that sets an attribute, as Python does', async () => {
       write({
         'repo.py': 'class Repo:\n    def save(self):\n        pass\n\nclass Cache:\n    def save(self):\n        pass\n',
         'bases.py': 'from repo import Repo, Cache\n\nclass A:\n    def __init__(self):\n        self.store = Repo()\n\nclass B:\n    def __init__(self):\n        self.store = Cache()\n',
         'child.py': 'from bases import A, B\n\nclass Child(A, B):\n    def run(self):\n        self.store.save()\n',
       });
       cg = await CodeGraph.init(tempDir, { index: true });
-      expect(callsFrom('run')).toEqual([]);
+      expect(callsFrom('run')).toEqual(['Repo::save@repo.py']);
     });
 
     it('stays silent for a base class from outside the project', async () => {
@@ -380,14 +380,14 @@ describe('python attribute types from factories and base classes', () => {
       expect(callsFrom('run')).toEqual(['User::save@app/models.py', 'User::save@app/models.py']);
     });
 
-    it('needs every branch of a conditional assignment to agree', async () => {
+    it('reaches each class the branches of an assignment build', async () => {
       write({
         'a.py': 'class A:\n    def go(self):\n        pass\n\nclass B:\n    def go(self):\n        pass\n',
         'other.py': DISTRACTOR,
         'svc.py': 'from a import A, B\n\nclass Svc:\n    def __init__(self, f):\n        if f:\n            self.x = A(1)\n        else:\n            self.x = A(2)\n        try:\n            self.y = A()\n        except Exception:\n            self.y = B()\n\n    def run(self):\n        self.x.go()\n        self.y.go()\n',
       });
       cg = await CodeGraph.init(tempDir, { index: true });
-      expect(callsFrom('run')).toEqual(['A::go@a.py']);
+      expect(callsFrom('run').sort()).toEqual(['A::go@a.py', 'A::go@a.py', 'B::go@a.py']);
     });
   });
 
@@ -569,7 +569,7 @@ describe('python attribute types from factories and base classes', () => {
         'svc.py': 'from make import make\n\nclass Svc:\n    def __init__(self):\n        self.c = make(1)\n\n    def run(self):\n        self.c.send()\n',
       });
       cg = await CodeGraph.init(tempDir, { index: true });
-      expect(callsFrom('run')).toEqual([]);
+      expect(callsFrom('run')).toEqual(['A::send@a.py', 'B::send@b.py']);
     });
 
     it('still agrees when every one-line return builds the same class', async () => {

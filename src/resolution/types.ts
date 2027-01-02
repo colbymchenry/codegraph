@@ -57,6 +57,8 @@ export interface ResolvedRef {
   metadata?: Record<string, unknown>;
   /** Picked by a name-only strategy (the receiver's word, not its type). Not persisted. */
   byName?: boolean;
+  /** Found by the type of what it is called on, overloads and overrides seen to. */
+  typed?: boolean;
   /**
    * The OTHER targets, when one reference names several.
    *

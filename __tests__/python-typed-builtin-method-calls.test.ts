@@ -398,8 +398,8 @@ describe('Python builtin-named methods through typed locals and parameters (#258
     expect(callsFrom('traps.py', 'rebinding')).toEqual([]);
   });
 
-  it('links nothing for a local bound in a branch, a loop, a with or a comprehension', () => {
-    expect(callsFrom('traps.py', 'branches')).toEqual([]);
+  it('links the class a local may hold by one branch, and nothing where a loop, a with or a comprehension rebinds it', () => {
+    expect(callsFrom('traps.py', 'branches')).toEqual(['Store::get@models.py', 'Store::get@models.py']);
   });
 
   it('links nothing more for a local holding what a method of a constructed object returns', () => {

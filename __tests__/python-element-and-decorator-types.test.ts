@@ -175,7 +175,6 @@ def widget():
 
 
 def defs_nothing_types():
-    made.invoke(None)
     cached.invoke(None)
     widget.describe()
 
@@ -262,16 +261,19 @@ describe('an element type read from one declaration', () => {
     expect(methodCalls('src/more.py', 'loop_tuple')).toEqual(['Parameter::describe']);
   });
 
-  it('a builtin element has no project method', () => {
+  it('a union of two classes reaches the method of each', () => {
+    expect(methodCalls('src/more.py', 'loop_union')).toEqual(['Parameter::describe', 'Widget::describe']);
+  });
+
+  it('a builtin element has no project method, nor has the key a dict hands out', () => {
+    expect(methodCalls('src/more.py', 'loop_dict')).toEqual([]);
     expect(methodCalls('src/more.py', 'loop_strings')).toEqual([]);
   });
 });
 
 describe('a variable nothing types is guessed for as before', () => {
-  it('a dict, no annotation, a union of two classes, and a parameter the def rebinds', () => {
-    expect(methodCalls('src/more.py', 'loop_dict')).toEqual(['Widget::describe']);
+  it('no annotation, and a parameter the def rebinds', () => {
     expect(methodCalls('src/more.py', 'loop_untyped')).toEqual(['Widget::describe']);
-    expect(methodCalls('src/more.py', 'loop_union')).toEqual(['Widget::describe']);
     expect(methodCalls('src/more.py', 'loop_rebound')).toEqual(['Widget::describe']);
   });
 
@@ -287,9 +289,12 @@ describe('a receiver that names a def', () => {
     expect(methodCalls('src/more.py', 'nested_def')).toEqual(['Command::invoke']);
   });
 
-  it('is no class named like it: a decorator factory, a library decorator, no decorator', () => {
+  it('is what the decorator a factory returns makes of it', () => {
+    expect(methodCalls('src/more.py', 'nested_factory')).toEqual(['Command::invoke']);
+  });
+
+  it('is no class named like it: a library decorator, no decorator', () => {
     expect(methodCalls('src/more.py', 'defs_nothing_types')).toEqual([]);
-    expect(methodCalls('src/more.py', 'nested_factory')).toEqual([]);
   });
 
   it('still takes the one project method of a name', () => {
