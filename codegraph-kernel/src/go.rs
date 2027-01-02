@@ -465,7 +465,7 @@ impl<'t> Walker<'t> {
             skip_children = true;
         } else if kind == "import_declaration" {
             self.extract_import(node);
-        } else if kind == "call_expression" {
+        } else if matches!(kind, "call_expression" | "type_conversion_expression") {
             self.extract_call(node);
         } else if kind == "composite_literal" {
             self.extract_instantiation(node);
@@ -488,7 +488,7 @@ impl<'t> Walker<'t> {
         let kind = node.kind();
         self.maybe_capture_fn_refs(node);
 
-        if kind == "call_expression" {
+        if matches!(kind, "call_expression" | "type_conversion_expression") {
             self.extract_call(node);
         } else if kind == "composite_literal" {
             self.extract_instantiation(node);
@@ -851,7 +851,17 @@ impl<'t> Walker<'t> {
             .or_else(|| node.named_child(0));
         let mut callee_name = String::new();
 
-        if let Some(func) = func {
+        // `Map[int, string](xs)` is parsed as a conversion to a generic type,
+        // which is written the same way: only the resolver can tell them apart.
+        // Any other conversion names no function.
+        if node.kind() == "type_conversion_expression" {
+            let Some(generic) = node.child_by_field_name("type").filter(|t| t.kind() == "generic_type") else {
+                return;
+            };
+            if let Some(name) = generic.child_by_field_name("type") {
+                callee_name = strip_js_space(self.text(name));
+            }
+        } else if let Some(func) = func {
             // (The reference's other member shapes, `member_expression`,
             // `attribute`, `navigation_expression` and `field_expression`, are
             // no kind of tree-sitter-go.)
