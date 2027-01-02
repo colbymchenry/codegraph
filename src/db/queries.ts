@@ -5064,6 +5064,12 @@ export class QueryBuilder {
     }));
   }
 
+  /** The hash of each indexed file's text, by path. */
+  getFileHashes(): Map<string, string> {
+    const rows = this.db.prepare('SELECT path, content_hash AS hash FROM files').all() as Array<{ path: string; hash: string }>;
+    return new Map(rows.map((row) => [row.path, row.hash]));
+  }
+
   /**
    * Get all tracked file paths (lightweight — no full FileRecord objects)
    */

@@ -101,6 +101,8 @@ export interface ResolutionContext {
   getExportedNodesInFile?(filePath: string): Node[];
   /** `getNodesInFile(f).filter(n => n.name === name)`, without decoding the rest of the file. */
   getNodesInFileNamed?(filePath: string, name: string): Node[];
+  /** The hash of each indexed file's text, by path. */
+  getFileHashes?(): ReadonlyMap<string, string>;
   /** Get all nodes by name */
   getNodesByName(name: string): Node[];
   /**

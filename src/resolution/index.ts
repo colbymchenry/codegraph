@@ -1413,6 +1413,8 @@ export class ReferenceResolver {
         return this.queries.getAllFilePaths();
       },
 
+      getFileHashes: () => this.queries.getFileHashes(),
+
       listDirectories: (relativePath: string) => {
         const target = relativePath === '.' || relativePath === ''
           ? this.projectRoot
