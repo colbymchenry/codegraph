@@ -798,7 +798,7 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
 // is often in a `.ts` file, or the other way round.
 const IFACE_OVERRIDE_LANGS = new Set([
   'java', 'kotlin', 'csharp', 'typescript', 'tsx', 'javascript', 'jsx', 'swift', 'scala', 'go', 'rust',
-  'arkts',
+  'arkts', 'dart',
 ]);
 /**
  * Languages whose static and instance methods override only their own kind:
@@ -1695,12 +1695,27 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
     methodsMemo.set(classId, methods);
     return methods;
   };
+  const bodilessMemo = new Map<string, Node[]>();
+  const bodilessOf = (classId: string): Node[] => {
+    let methods = bodilessMemo.get(classId);
+    if (!methods) {
+      methods = queries.getOutgoingEdges(classId, ['contains'])
+        .map((e) => queries.getNodeById(e.target))
+        .filter((n): n is Node => n?.kind === 'function');
+      bodilessMemo.set(classId, methods);
+    }
+    return methods;
+  };
   // A Swift protocol's methods live in its extensions: requirements are not
   // extracted as methods, and `extension EventMonitor { func request(…) }` is
   // where the default implementations a conformer overrides are. A class-kind
   // node sharing a protocol's name is one of its extensions.
   const protocolMemo = new Map<string, Node[]>();
   const baseMethodsOf = (base: Node): Node[] => {
+    // A Dart method without a body is a `function` in its class. Only a call
+    // of one of those has to run an override: every framework class has hooks
+    // with a body that hundreds of classes override (Flutter's `dispose`).
+    if (base.language === 'dart') return bodilessOf(base.id);
     if (base.language !== 'swift' || base.kind !== 'interface') return methodsOf(base.id);
     const hit = protocolMemo.get(base.id);
     if (hit) return hit;
@@ -1746,6 +1761,7 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
   const concrete = [
     ...concreteKinds.map((kind) => () => queries.iterateNodesByKind(kind)),
     () => queries.iterateNodesByKindIn('type_alias', ['go']),
+    () => queries.iterateNodesByKindIn('enum', ['dart']),
   ];
   for (const nodesOfKind of concrete) {
   for (const cls of nodesOfKind()) {
@@ -5380,7 +5396,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
   {
     name: 'ifaceEdges',
-    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', ...JS_FAMILY),
+    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', 'dart', ...JS_FAMILY),
     run: (q, c, y) => interfaceOverrideEdges(q, c, y),
   },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },
