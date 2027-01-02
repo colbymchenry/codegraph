@@ -629,9 +629,9 @@ function goBuiltinNamedType(call: SyntaxNode, source: string): string | null {
  * implicit member's leading `.` (`.success(x)`) is part of the name, not a
  * wrapper. Mirrored in the kernel's swift.rs.
  */
-function isSwiftCallWrapper(node: SyntaxNode, source: string): boolean {
-  if (node.type === 'try_expression' || node.type === 'await_expression' || node.type === 'unsafe_expression') return true;
-  return node.type === 'prefix_expression' && !getNodeText(node, source).startsWith('.');
+function isSwiftCallWrapper(node: SyntaxNode, source: string, kind = node.type): boolean {
+  if (kind === 'try_expression' || kind === 'await_expression' || kind === 'unsafe_expression') return true;
+  return kind === 'prefix_expression' && !getNodeText(node, source).startsWith('.');
 }
 
 /** The operand a {@link isSwiftCallWrapper} wraps. */
@@ -654,17 +654,31 @@ function peelSwiftCallWrappers(node: SyntaxNode, source: string): SyntaxNode {
 const SWIFT_INITIALIZER_CHAIN_MAX_LINKS = 16;
 
 interface SwiftInitializerCall {
+  operand?: SyntaxNode;
   name: string;
   links: number;
   reference: boolean;
 }
 
+function swiftInitializerTarget(
+  node: SyntaxNode, source: string, hasOperator: (value: SyntaxNode) => boolean,
+): SyntaxNode {
+  const kind = node.type;
+  if (kind === 'simple_identifier' || kind === 'navigation_expression' || kind === 'call_expression') return node;
+  // Follow arithmetic before unwrapping groups: x + (f)() calls f, (x + f)() does not.
+  return swiftGroupedTarget(swiftCallTarget(node, source) ?? node, source, hasOperator);
+}
+
 /** A grouped callee has exactly one value, independently of comments. */
-function swiftInitializerTarget(node: SyntaxNode, source: string): SyntaxNode {
-  let target = peelSwiftCallWrappers(node, source);
+function swiftGroupedTarget(
+  target: SyntaxNode, source: string, hasOperator?: (value: SyntaxNode) => boolean,
+): SyntaxNode {
   while (target.type === 'tuple_expression') {
     const values = target.childrenForFieldName('value');
     if (values.length !== 1 || !values[0]) break;
+    // In (x + Factory.make().apply)() or (-f(_:))(), the group names
+    // the operator result. Check through calls and navigation before peeling.
+    if (hasOperator?.(values[0])) break;
     target = peelSwiftCallWrappers(values[0], source);
   }
   return target;
@@ -674,36 +688,39 @@ function swiftInitializerTarget(node: SyntaxNode, source: string): SyntaxNode {
  * and calls in the initializer. Mirrored in swift.rs. */
 function swiftInitializerName(
   node: SyntaxNode, source: string, resolved: Map<number, SwiftInitializerCall>,
+  hasOperator: (value: SyntaxNode) => boolean,
 ): [name: string, links: number] | null {
-  const callee = swiftInitializerTarget(node, source);
-  if (callee.type === 'call_expression') {
+  const callee = swiftInitializerTarget(node, source, hasOperator);
+  const calleeKind = callee.type;
+  if (calleeKind === 'call_expression') {
     // f(_:)(1) invokes f. A second suffix on maker()() has no name.
     const inner = resolved.get(callee.id);
     return inner?.reference ? [inner.name, inner.links] : null;
   }
-  if (callee.type === 'simple_identifier' || callee.type === 'bang') {
+  if (calleeKind === 'simple_identifier' || calleeKind === 'bang') {
     return [getNodeText(callee, source), 1];
   }
-  if (callee.type === 'prefix_expression' && callee.firstChild?.type === '.') {
+  if (calleeKind === 'prefix_expression' && callee.firstChild?.type === '.') {
     const member = callee.childForFieldName('target');
     return member?.type === 'simple_identifier' ? ['.' + getNodeText(member, source), 1] : null;
   }
-  if (callee.type !== 'navigation_expression') return null;
+  if (calleeKind !== 'navigation_expression') return null;
   const member = callee.childForFieldName('suffix')?.childForFieldName('suffix');
   const target = callee.childForFieldName('target');
   // A numeric suffix selects a tuple position, even in (handlers.0)(x).
   if (member?.type !== 'simple_identifier' || !target) return null;
   const method = getNodeText(member, source);
-  let receiver = swiftInitializerTarget(target, source);
-  if (LITERAL_RECEIVER_TYPES.has(receiver.type)) return null;
-  if (receiver.type === 'call_expression') {
+  let receiver = swiftInitializerTarget(target, source, hasOperator);
+  const receiverKind = receiver.type;
+  if (LITERAL_RECEIVER_TYPES.has(receiverKind)) return null;
+  if (receiverKind === 'call_expression') {
     const inner = resolved.get(receiver.id);
     if (!inner || inner.reference) return [method, 1];
     // Keep the count saturated so an uppercase method cannot restart the chain.
     if (inner.links >= SWIFT_INITIALIZER_CHAIN_MAX_LINKS) return [method, inner.links];
     return [/^[A-Z]/.test(inner.name) ? `${inner.name}().${method}` : method, inner.links + 1];
   }
-  if (receiver.type === 'simple_identifier') {
+  if (receiverKind === 'simple_identifier') {
     const name = getNodeText(receiver, source);
     const implicit = ['self', 'this', 'cls', 'super'].includes(name);
     return [implicit ? method : `${name}.${method}`, 1];
@@ -716,7 +733,7 @@ function swiftInitializerName(
     const parent = receiver.childForFieldName('target');
     if (suffix?.type !== 'simple_identifier' || !parent) return [method, 1];
     path.push(getNodeText(suffix, source));
-    receiver = swiftInitializerTarget(parent, source);
+    receiver = swiftInitializerTarget(parent, source, hasOperator);
   }
   if (receiver.type !== 'simple_identifier') return [method, 1];
   path.push(getNodeText(receiver, source));
@@ -803,13 +820,13 @@ interface SwiftCallComment {
  * rhs fields. Parentheses around a function-valued expression stop us.
  * Mirrored in swift.rs.
  */
-function isSwiftArithmetic(node: SyntaxNode): boolean {
-  return node.type === 'additive_expression' || node.type === 'multiplicative_expression';
+function isSwiftArithmetic(kind: string): boolean {
+  return kind === 'additive_expression' || kind === 'multiplicative_expression';
 }
 
 function swiftCallTarget(node: SyntaxNode, source: string): SyntaxNode | null {
   let cur = peelSwiftCallWrappers(node, source);
-  while (isSwiftArithmetic(cur)) {
+  while (isSwiftArithmetic(cur.type)) {
     const rhs = getChildByField(cur, 'rhs');
     // `x + -(y)` has only an anonymous operator token before the suffix.
     if (!rhs?.isNamed) return null;
@@ -5134,43 +5151,70 @@ export class TreeSitterExtractor {
   private scanSwiftInitializerCalls(value: SyntaxNode): void {
     const fromNodeId = this.nodeStack[this.nodeStack.length - 1];
     if (!fromNodeId) return;
-    const calls: SyntaxNode[] = [];
+    // In preorder the first arithmetic node after a call is either in its
+    // target or already past it. Only the former can move the call's start.
+    const arithmetic: number[] = [];
+    const calls: { call: SyntaxNode; target: SyntaxNode; suffix: SyntaxNode | null; next: number }[] = [];
     const pending = [value];
     while (pending.length) {
       const n = pending.pop()!;
       const kind = n.type;
       if (kind === 'lambda_literal' || kind.endsWith('_declaration')) continue;
-      if (kind === 'call_expression') calls.push(n);
+      if (isSwiftArithmetic(kind)) arithmetic.push(n.startIndex);
       const children = n.namedChildren;
+      let emptySuffix: SyntaxNode | undefined;
+      if (kind === 'call_expression') {
+        const target = children[0];
+        const suffix = children.find((child) => child?.type === 'call_suffix');
+        if (target && suffix && this.source[suffix.startIndex] !== '[') {
+          // Empty parentheses contain neither a call nor a reference specifier.
+          if (this.source.startsWith('()', suffix.startIndex) && suffix.endIndex === suffix.startIndex + 2) {
+            emptySuffix = suffix;
+          }
+          calls.push({ call: n, target, suffix: emptySuffix ? null : suffix, next: arithmetic.length });
+        }
+      }
       for (let i = children.length - 1; i >= 0; i--) {
-        if (children[i]) pending.push(children[i]!);
+        const child = children[i];
+        if (child && child !== emptySuffix) pending.push(child);
       }
     }
 
     // Resolve inner calls first so a receiver chain never needs to be reparsed
     // from source. Emit in the original preorder, including argument calls.
     const resolved = new Map<number, SwiftInitializerCall>();
+    const hasOperator = (value: SyntaxNode) => this.swiftCallStart(value, 'group').start !== value;
     for (let i = calls.length - 1; i >= 0; i--) {
-      const call = calls[i]!;
-      const target = call.namedChild(0);
-      const suffix = call.namedChildren.find((child) => child?.type === 'call_suffix');
-      if (!target || !suffix || this.source[suffix.startIndex] === '[') continue;
-      const result = swiftInitializerName(target, this.source, resolved);
+      const { call, target, suffix, next } = calls[i]!;
+      const result = swiftInitializerName(target, this.source, resolved, hasOperator);
       if (!result) continue;
       const [name, links] = result;
       if (!name) continue;
       // A single argument holds all labels in a reference like build(from:using:).
-      const args = suffix.namedChildren.find((c) => c?.type === 'value_arguments');
+      const args = suffix?.namedChildren.find((c) => c?.type === 'value_arguments');
       const arg = args?.namedChildren.find((c) => c?.type === 'value_argument');
       const reference = !!arg?.childForFieldName('reference_specifier');
-      resolved.set(call.id, { name, links, reference });
+      let operand: SyntaxNode | undefined;
+      if (next < arithmetic.length && arithmetic[next]! < target.endIndex) {
+        // Follow the same first child as swiftCallStart. A direct call already
+        // knows its operand. Do not carry it across parentheses or wrappers.
+        const receiver = target.type === 'navigation_expression' ? target.namedChildren[0] : target;
+        const inner = receiver && resolved.get(receiver.id);
+        if (inner) operand = inner.operand;
+        else {
+          const { start } = this.swiftCallStart(call, 'position', target);
+          if (start !== call) operand = start;
+        }
+      }
+      resolved.set(call.id, { name, links, reference, operand });
     }
-    for (const call of calls) {
+    for (const { call } of calls) {
       const result = resolved.get(call.id);
       if (!result || result.reference) continue;
+      const position = (result.operand ?? call).startPosition;
       this.unresolvedReferences.push({
         fromNodeId, referenceName: result.name, referenceKind: 'calls',
-        line: call.startPosition.row + 1, column: call.startPosition.column,
+        line: position.row + 1, column: position.column,
       });
     }
   }
@@ -6674,8 +6718,12 @@ export class TreeSitterExtractor {
    * A chain like `x + Box.make().read()` shares the inner call's left edge.
    * Start both references at the operand. Strip prefix wrappers only when
    * spelling a receiver name, keeping the usual source position for `-f()`.
+   * In a group, only operators change the value. try/await/unsafe keep it.
    */
-  private swiftCallStart(node: SyntaxNode, unwrap: boolean): { start: SyntaxNode; comment?: SwiftCallComment } {
+  private swiftCallStart(
+    node: SyntaxNode, mode: 'position' | 'receiver' | 'group' = 'position',
+    firstTarget?: SyntaxNode,
+  ): { start: SyntaxNode; comment?: SwiftCallComment } {
     // Only nested calls can be reached again from each enclosing call.
     // Keep the incoming start so a miss can preserve the next caller's own start.
     const path: ({ key: number; incoming: SyntaxNode } | { link: SyntaxNode })[] = [];
@@ -6683,21 +6731,22 @@ export class TreeSitterExtractor {
     let start = node;
     let cur: SyntaxNode | null = node;
     while (cur) {
-      if (isSwiftArithmetic(cur)) {
+      const kind = cur.type;
+      if (isSwiftArithmetic(kind)) {
         cur = getChildByField(cur, 'rhs');
         if (cur) start = cur;
-      } else if (isSwiftCallWrapper(cur, this.source)) {
+      } else if (isSwiftCallWrapper(cur, this.source, kind)) {
+        const strip = mode === 'receiver' || (mode === 'group' && kind === 'prefix_expression');
         cur = swiftWrappedOperand(cur);
-        if (cur && unwrap) start = cur;
-      } else if (cur.type === 'postfix_expression') {
+        if (cur && strip) start = cur;
+      } else if (kind === 'postfix_expression') {
         // Keep prefixes inside a postfix receiver (`-Crate.vend!`). Descend
         // only to locate an arithmetic operand, as in `x + -Crate.vend!()`.
-        unwrap = false;
+        if (mode === 'receiver') mode = 'position';
         cur = getChildByField(cur, 'target');
-      } else if (cur.type === 'navigation_expression' || cur.type === 'call_expression') {
-        if (cur.type === 'call_expression') {
-          // Each wasm node id has two possible walks. A postfix switches both to position mode.
-          const key = cur.id * 2 + Number(unwrap);
+      } else if (kind === 'navigation_expression' || kind === 'call_expression') {
+        if (kind === 'call_expression') {
+          const key = cur.id * 3 + (mode === 'group' ? 2 : mode === 'receiver' ? 1 : 0);
           const cached = this.swiftCallStarts?.get(key);
           if (cached !== undefined) {
             start = cached.start ?? start;
@@ -6706,14 +6755,15 @@ export class TreeSitterExtractor {
           }
           if (cur !== node) path.push({ key, incoming: start });
         }
-        if (unwrap) {
+        if (mode === 'receiver') {
           // Only direct comments on a navigation or call and its navigation
           // suffix belong to the name. Never descend into arguments.
           const suffix = getChildByField(cur, 'suffix');
           if (suffix?.type === 'navigation_suffix') path.push({ link: suffix });
           path.push({ link: cur });
         }
-        cur = cur.namedChild(0);
+        // The initializer walk has already read this call’s first child.
+        cur = cur === node && firstTarget ? firstTarget : cur.namedChild(0);
       } else {
         break;
       }
@@ -6735,7 +6785,7 @@ export class TreeSitterExtractor {
   }
 
   private swiftUnwrappedText(node: SyntaxNode): string {
-    const { start, comment } = this.swiftCallStart(node, true);
+    const { start, comment } = this.swiftCallStart(node, 'receiver');
     // Only capitalized names can qualify a receiver. Avoid rebuilding every
     // prefix of a long instance chain.
     if (/^[a-z_]$/.test(this.source.charAt(start.startIndex))) return '';
@@ -7460,13 +7510,14 @@ export class TreeSitterExtractor {
         // a project may declare a `prefix func !` for its own types.)
         // Mirrored in the kernel's extract_call (swift.rs).
         if (func.type === 'call_suffix') return;
-        swiftStart = this.swiftCallStart(node, false).start;
+        swiftStart = this.swiftCallStart(node).start;
         refStart = swiftStart.startPosition;
         func = swiftCallTarget(func, this.source);
         if (!func) return;
         // A tuple position names no function, even in (pair().0)(seed()).
+        // Look through grouped operators for the numeric suffix in (-pair().0)().
         // The walker visits the receiver and arguments separately.
-        const target = func.type === 'tuple_expression' ? swiftInitializerTarget(func, this.source) : func;
+        const target = func.type === 'tuple_expression' ? swiftGroupedTarget(func, this.source) : func;
         if (target.type === 'navigation_expression') {
           const suffix = getChildByField(target, 'suffix');
           const member = suffix && getChildByField(suffix, 'suffix');

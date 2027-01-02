@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Swift tuple initializers now show calls on the right side of arithmetic operators at their correct source locations.
 - On Windows, worktree warnings now keep the server name when you start CodeGraph with `--path` on a network share.
 - Ruby caller searches no longer count reads of simple named regular expression captures as method calls.
 - Ruby caller searches now recognize local variables captured by matches such as `%r#(?<pulse>x)# =~ data`, so reading `pulse` no longer appears as a method call.
