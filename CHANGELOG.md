@@ -74,6 +74,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Swift caller searches now find the right method when a comment appears before or after the dot in a call.
 - A direct server that has resumed answering after an interrupted rebuild keeps serving when the operating system reuses the old process ID.
 - CodeGraph now finds calls that supply values to a Swift tuple declared at file scope.
+- Rust `self.method()` calls are now found when the type's `impl` blocks are in several files and another module has a type of the same name.
 - ColdFusion queries with quoted arguments after a nested interpolation no longer gain an extra `queryExecute` call.
 - ColdFusion caller searches now find calls after array lookups, arithmetic and string concatenation in nested queries.
 - `codegraph index` can now recover from an interrupted rebuild even when the system briefly holds the cleanup lock open.
