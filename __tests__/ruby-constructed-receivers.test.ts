@@ -235,6 +235,35 @@ const backends = [
 ] as const;
 
 describe.each(backends)('Ruby bang and question methods, and calls on .new (%s, #684)', (backend, skip) => {
+  it.skipIf(skip)('links calls to methods defined in Ruby class factory blocks (#4091)', async () => {
+    const graph = await index(backend, {
+      'factory.rb': `Point = Struct.new(:x) do
+  def value; x; end
+end
+Size = Data.define(:w) { def value; w; end }
+Failure = Class.new(StandardError) do
+  def value; 0; end
+end
+Other = Builder.new do
+  def value; 1; end
+end
+Record = Struct.new(:id)
+
+def read
+  Point.new(1).value
+  Size.new(w: 2).value
+  Failure.new.value
+end
+`,
+    });
+    expect(callsAt(graph, 'factory.rb', 14)).toEqual(['Point::value:2']);
+    expect(callsAt(graph, 'factory.rb', 15)).toEqual(['Size::value:4']);
+    expect(callsAt(graph, 'factory.rb', 16)).toEqual(['Failure::value:6']);
+    const nodes = graph.getNodesInFile('factory.rb');
+    expect(nodes.filter((n) => n.kind === 'variable').map((n) => n.name).sort()).toEqual(['Other', 'Record']);
+    expect(nodes.some((n) => n.qualifiedName === 'Other::value')).toBe(false);
+  });
+
   it.skipIf(skip)('links a `!` or `?` method called on a typed local', async () => {
     const graph = await index(backend);
     expect(callsAt(graph, 'app/counter.rb', 4)).toEqual(['CacheWriter::flush!:14']);

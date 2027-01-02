@@ -1652,23 +1652,45 @@ impl<'t> Walker<'t> {
             }
         }
 
-        if kind != "module" {
-            return false;
-        }
-        let Some(name_node) = node.child_by_field_name("name") else { return false };
-        // `module A::B` keeps the scope_resolution text verbatim as the name.
+        let (owner, name_node, body) = match kind {
+            "module" => {
+                let Some(name) = node.child_by_field_name("name") else { return false };
+                ("module", name, node.child_by_field_name("body"))
+            }
+            "assignment" => {
+                let Some((name, body)) = self.class_factory(node) else { return false };
+                ("class", name, Some(body))
+            }
+            _ => return false,
+        };
         let name = self.text(name_node).to_string();
-        let Some(row) = self.create_node("module", &name, node, Extra::default()) else {
+        let Some(row) = self.create_node(owner, &name, node, Extra::default()) else {
             return false;
         };
-        self.stack.push(Scope { row, kind: "module", name });
-        if let Some(body) = node.child_by_field_name("body") {
+        self.stack.push(Scope { row, kind: owner, name });
+        if let Some(body) = body {
             for c in body.named_children(&mut body.walk()) {
                 self.visit_node(c);
             }
         }
         self.stack.pop();
         true
+    }
+
+    // Mirror rubyClassFactory: only the factory block defines the class body.
+    fn class_factory(&self, node: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+        let name = node.child_by_field_name("left")?;
+        let call = node.child_by_field_name("right")?;
+        if name.kind() != "constant" || call.kind() != "call" {
+            return None;
+        }
+        let body = call.child_by_field_name("block")?.child_by_field_name("body")?;
+        let receiver = self.text(call.child_by_field_name("receiver")?);
+        let method = self.text(call.child_by_field_name("method")?);
+        match (receiver, method) {
+            ("Struct" | "Class", "new") | ("Data", "define") => Some((name, body)),
+            _ => None,
+        }
     }
 
     // --- the dispatcher (visitNode, Ruby-relevant branches) ----------------------
