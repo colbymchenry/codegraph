@@ -171,7 +171,20 @@ fn capture_pattern<'t>(binary: Node<'t>, src: &'t str) -> Option<&'t str> {
     if literal.kind() != "regex" || literal.named_children(&mut literal.walk()).any(|c| c.kind() == "interpolation") {
         return None;
     }
-    let pattern = &src[literal.child(0)?.end_byte()..literal.end_byte()];
+    let opener = literal.child(0)?;
+    // Only ignore the closing # and its flags. Even an escaped # in the
+    // body can start a comment in extended mode.
+    let end = if &src[opener.byte_range()] == "%r#" {
+        let closer = literal.child(literal.child_count().checked_sub(1)?)?;
+        let flags = src[closer.byte_range()].strip_prefix('#')?;
+        if closer.kind() != "/" || !flags.bytes().all(|b| b"imxounes".contains(&b)) {
+            return None;
+        }
+        closer.start_byte()
+    } else {
+        literal.end_byte()
+    };
+    let pattern = src.get(opener.end_byte()..end)?;
     (!pattern.contains('#')).then_some(pattern)
 }
 
