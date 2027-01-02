@@ -7452,6 +7452,7 @@ export class TreeSitterExtractor {
       }
 
       let swiftStart: SyntaxNode | undefined;
+      let swiftProperty: SyntaxNode | null = null;
       if (func && this.language === 'swift') {
         // `-(a + b)`: an operator token applied to a parenthesized value
         // leaves the call with no callee node, only its arguments — which
@@ -7463,6 +7464,15 @@ export class TreeSitterExtractor {
         refStart = swiftStart.startPosition;
         func = swiftCallTarget(func, this.source);
         if (!func) return;
+        // A tuple position names no function, even in (pair().0)(seed()).
+        // The walker visits the receiver and arguments separately.
+        const target = func.type === 'tuple_expression' ? swiftInitializerTarget(func, this.source) : func;
+        if (target.type === 'navigation_expression') {
+          const suffix = getChildByField(target, 'suffix');
+          const member = suffix && getChildByField(suffix, 'suffix');
+          if (member?.type === 'integer_literal') return;
+          swiftProperty = member?.type === 'simple_identifier' ? member : suffix;
+        }
       }
 
       // A Rust turbofish — `s.get::<u32>()`, `helper::<u8>()`,
@@ -7529,12 +7539,9 @@ export class TreeSitterExtractor {
           // C/C++ use field_expression for both `obj.method()` and `ptr->method()`
           // In Swift a comment before the dot can occupy namedChild(1).
           const swiftNav = this.language === 'swift' && func.type === 'navigation_expression';
-          let property = swiftNav ? getChildByField(func, 'suffix')
+          let property = swiftNav ? swiftProperty
             : getChildByField(func, 'property') || getChildByField(func, 'field');
-          if (swiftNav && property) {
-            const member = getChildByField(property, 'suffix');
-            if (member?.type === 'simple_identifier') property = member;
-          } else if (!swiftNav && !property) {
+          if (!swiftNav && !property) {
             const child1 = func.namedChild(1);
             // Kotlin: navigation_suffix wraps the method name — extract simple_identifier from it
             if (child1?.type === 'navigation_suffix') {
