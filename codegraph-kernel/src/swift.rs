@@ -1425,6 +1425,18 @@ impl<'t> Walker<'t> {
         }
         let (start, _) = call_start(node, self.src, false, &mut self.call_starts);
         let Some(func) = call_target(func, self.src) else { return };
+        // A tuple position names no function, even in (pair().0)(seed()).
+        // The walker visits the receiver and arguments separately.
+        let target = if func.kind() == "tuple_expression" { initializer_target(func, self.src) } else { func };
+        let mut swift_property = None;
+        if target.kind() == "navigation_expression" {
+            let suffix = target.child_by_field_name("suffix");
+            let member = suffix.and_then(|s| s.child_by_field_name("suffix"));
+            if member.map(|m| m.kind()) == Some("integer_literal") {
+                return;
+            }
+            swift_property = member.filter(|m| m.kind() == "simple_identifier").or(suffix);
+        }
         let mut callee_name = String::new();
 
         // The reference's member branch takes five callee kinds. Swift's
@@ -1439,11 +1451,7 @@ impl<'t> Walker<'t> {
             // A comment before the dot can occupy named_child(1).
             let navigation = func.kind() == "navigation_expression";
             let property = if navigation {
-                func.child_by_field_name("suffix").map(|suffix| {
-                    suffix.child_by_field_name("suffix")
-                        .filter(|name| name.kind() == "simple_identifier")
-                        .unwrap_or(suffix)
-                })
+                swift_property
             } else {
                 func.child_by_field_name("property")
                     .or_else(|| func.child_by_field_name("field"))
