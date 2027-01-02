@@ -871,8 +871,56 @@ export function blankCppExportMacros(source: string): string {
 
 // Comments and string/char literals (raw strings are masked beforehand by
 // maskCppRawStrings). The char-literal boundary leaves digit separators alone.
-const CPP_COMMENT_OR_LITERAL_RE =
-  /\/\/(?:\\\r?\n|[^\r\n])*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?<!\w)(?:u8|[LuU])?'(?:\\[\s\S]|[^'\\])*(?:'|$)/g;
+const CPP_COMMENT = /\/\/(?:\\\r?\n|[^\r\n])*|\/\*[\s\S]*?(?:\*\/|$)/;
+const CPP_RAW_OR_COMMENT = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|\b(?:u8|[LuU])?R"([^ \t\v\f\r\n()\\]{0,16})\(/;
+const CPP_STRING = /"(?:\\[\s\S]|[^"\\])*(?:"|$)/;
+const CPP_CHAR = /(?<!\w)(?:u8|[LuU])?'(?:\\[\s\S]|[^'\\])*(?:'|$)/;
+const CPP_COMMENT_OR_LITERAL_RE = new RegExp([CPP_COMMENT, CPP_STRING, CPP_CHAR].map(r => r.source).join('|'), 'g');
+
+// Only an unpaired final backslash can make a quote fail. In that case
+// every later quote of its kind was escaped, and starting at any of them
+// would read the very same suffix. Match just the failed opener as a last
+// alternative, then drop that kind for this scan. Other tokens still count.
+function cppTokenScanner(source: string, raw: boolean) {
+  let strings = true;
+  let chars = true;
+  function pattern(): RegExp {
+    const parts = [raw ? CPP_RAW_OR_COMMENT : CPP_COMMENT];
+    if (strings) parts.push(CPP_STRING);
+    if (chars) parts.push(CPP_CHAR);
+    if (source.endsWith('\\')) {
+      if (strings) parts.push(/(?<failedString>")/);
+      if (chars) parts.push(/(?<!\w)(?:u8|[LuU])?(?<failedChar>')/);
+    }
+    return new RegExp(parts.map(r => r.source).join('|'), 'g');
+  }
+  let re = pattern();
+  return (from: number): RegExpExecArray | null => {
+    re.lastIndex = from;
+    for (;;) {
+      const m = re.exec(source);
+      if (m?.groups?.failedString) strings = false;
+      else if (m?.groups?.failedChar) chars = false;
+      else return m;
+      const resume = re.lastIndex;
+      re = pattern();
+      re.lastIndex = resume;
+    }
+  };
+}
+
+function replaceCppCommentsAndLiterals(source: string, replace: (token: string) => string): string {
+  if (!source.endsWith('\\')) return source.replace(CPP_COMMENT_OR_LITERAL_RE, replace);
+  const next = cppTokenScanner(source, false);
+  const parts: string[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = next(last)) !== null) {
+    parts.push(source.slice(last, m.index), replace(m[0]));
+    last = m.index + m[0].length;
+  }
+  return parts.join('') + source.slice(last);
+}
 
 /**
  * The source with comments and string/char literals turned to spaces, line
@@ -881,7 +929,7 @@ const CPP_COMMENT_OR_LITERAL_RE =
  * still lines up with the source.
  */
 function maskCppCommentsAndLiterals(source: string): string {
-  return source.replace(CPP_COMMENT_OR_LITERAL_RE, (m) => (m.includes('\n') || m.includes('\r') ? m.replace(/[^\r\n]/g, ' ') : ' '.repeat(m.length)));
+  return replaceCppCommentsAndLiterals(source, (m) => (m.includes('\n') || m.includes('\r') ? m.replace(/[^\r\n]/g, ' ') : ' '.repeat(m.length)));
 }
 
 /**
@@ -895,8 +943,7 @@ function maskCppCommentsAndLiterals(source: string): string {
  */
 function maskCppCode(source: string): string {
   if (cppMaskMemo !== null && cppMaskMemo.source === source) return cppMaskMemo.code;
-  const code = source
-    .replace(CPP_COMMENT_OR_LITERAL_RE, (m) => m.replace(/[^\r\n]/g, m.startsWith('/') ? ' ' : '\x01'))
+  const code = replaceCppCommentsAndLiterals(source, (m) => m.replace(/[^\r\n]/g, m.startsWith('/') ? ' ' : '\x01'))
     .replace(/^[ \t]*#(?:\\\r?\n|[^\r\n])*/gm, (m) => m.replace(/[^\r\n]/g, ' '));
   cppMaskMemo = { source, code };
   return code;
@@ -1482,20 +1529,22 @@ export function maskCppRawStrings(source: string): { source: string; restore: (b
   if (source.indexOf('R"') === -1) return unchanged;
   // Skip comments and ordinary literals before looking for a raw opener. The
   // char-literal boundary leaves numeric digit separators (1'000) alone.
-  const re = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|\b(?:u8|[LuU])?R"([^ \t\v\f\r\n()\\]{0,16})\(|"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?<!\w)(?:u8|[LuU])?'(?:\\[\s\S]|[^'\\])*(?:'|$)/g;
+  const next = cppTokenScanner(source, true);
+  let cursor = 0;
   const spans: Array<{ start: number; end: number }> = [];
   const parts: string[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(source)) !== null) {
+  while ((m = next(cursor)) !== null) {
+    cursor = m.index + m[0].length;
     if (m[1] === undefined) continue;
     const closer = `)${m[1]}"`;
-    const close = source.indexOf(closer, re.lastIndex);
+    const close = source.indexOf(closer, cursor);
     // An unterminated raw literal owns the rest of the file too.
     const end = close < 0 ? source.length : close + closer.length;
     spans.push({ start: m.index, end });
     parts.push(source.slice(last, m.index), source.slice(m.index, end).replace(/[^\r\n]/g, '\0'));
-    last = re.lastIndex = end;
+    last = cursor = end;
   }
   if (spans.length === 0) return unchanged;
   parts.push(source.slice(last));

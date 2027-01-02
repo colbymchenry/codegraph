@@ -305,6 +305,15 @@ pub enum Tok {
     Raw { delim: (usize, usize) },
 }
 
+// A failed quote reached an unpaired final backslash. Every later quote
+// of its kind was escaped, so starting at any of them must fail too. Keep
+// that fact across intervening tokens, separately for each kind of quote.
+#[derive(Default)]
+struct FailedQuotes {
+    string: bool,
+    character: bool,
+}
+
 /// `"(?:\\[\s\S]|[^"\\])*(?:"|$)` from the unit after the opening quote
 /// (`quote` the closing one), without the `m` flag: where the match ends, or
 /// `None`. The star is greedy and each unit has one reading (a `\` and the
@@ -314,7 +323,10 @@ pub enum Tok {
 /// run gives back an element, which starts with no quote): no match, and
 /// the scan moves one unit on, into the literal.
 #[inline]
-fn quoted_end<T: Unit>(v: &[T], mut k: usize, quote: u16) -> Option<usize> {
+fn quoted_end<T: Unit>(v: &[T], mut k: usize, quote: u16, failed: &mut bool) -> Option<usize> {
+    if *failed {
+        return None;
+    }
     let n = v.len();
     loop {
         let Some(c) = v.get(k).map(|c| c.u()) else { return Some(n) };
@@ -323,6 +335,7 @@ fn quoted_end<T: Unit>(v: &[T], mut k: usize, quote: u16) -> Option<usize> {
                 k += 2;
                 continue;
             }
+            *failed = true;
             return None;
         }
         if c == quote {
@@ -336,7 +349,7 @@ fn quoted_end<T: Unit>(v: &[T], mut k: usize, quote: u16) -> Option<usize> {
 /// `L`, `u`, `U`, then nothing, each needing a `'` right after it; at most
 /// one of the three is followed by one. The lookbehind reads the unit before
 /// `p`.
-fn char_literal_at<T: Unit>(v: &[T], p: usize) -> Option<usize> {
+fn char_literal_at<T: Unit>(v: &[T], p: usize, failed: &mut bool) -> Option<usize> {
     if word_before(v, p) {
         return None;
     }
@@ -349,7 +362,7 @@ fn char_literal_at<T: Unit>(v: &[T], p: usize) -> Option<usize> {
     } else {
         return None;
     };
-    quoted_end(v, q + 1, 0x27)
+    quoted_end(v, q + 1, 0x27, failed)
 }
 
 /// `[^ \t\v\f\r\n()\\]`: a unit of a raw literal's delimiter.
@@ -405,7 +418,7 @@ fn raw_opener_at<T: Unit>(v: &[T], p: usize, q: usize) -> Option<(usize, (usize,
 /// from `from` in order, is the scan from that quote's earliest possible
 /// start. At one position the alternatives are tried in order; a failed
 /// position moves one unit on.
-pub fn next_token<T: Unit>(v: &[T], from: usize, raw: bool) -> Option<(usize, usize, Tok)> {
+fn next_token<T: Unit>(v: &[T], from: usize, raw: bool, failed: &mut FailedQuotes) -> Option<(usize, usize, Tok)> {
     let n = v.len();
     let mut i = from;
     loop {
@@ -462,7 +475,7 @@ pub fn next_token<T: Unit>(v: &[T], from: usize, raw: bool) -> Option<(usize, us
                         // followed by `'`, and here by `R` or `"`.
                     }
                 }
-                if let Some(end) = quoted_end(v, q + 1, 0x22) {
+                if let Some(end) = quoted_end(v, q + 1, 0x22, &mut failed.string) {
                     return Some((q, end, Tok::Literal));
                 }
                 i = q + 1;
@@ -472,7 +485,7 @@ pub fn next_token<T: Unit>(v: &[T], from: usize, raw: bool) -> Option<(usize, us
                     if p < from || p > q {
                         continue;
                     }
-                    if let Some(end) = char_literal_at(v, p) {
+                    if let Some(end) = char_literal_at(v, p, &mut failed.character) {
                         return Some((p, end, Tok::Literal));
                     }
                 }
@@ -520,7 +533,8 @@ pub fn raw_string_spans<T: Unit>(v: &[T]) -> Vec<(usize, usize)> {
     }
     let n = v.len();
     let mut p = 0;
-    while let Some((start, end, tok)) = next_token(v, p, true) {
+    let mut failed = FailedQuotes::default();
+    while let Some((start, end, tok)) = next_token(v, p, true, &mut failed) {
         p = end;
         if let Tok::Raw { delim } = tok {
             let mut closer: Vec<T> = Vec::with_capacity(delim.1 - delim.0 + 2);
@@ -611,7 +625,8 @@ pub fn with_raw_strings_masked<T: Unit>(v: &mut Vec<T>, pass: impl FnOnce(&mut V
 pub fn mask_cpp_comments_and_literals<T: Unit>(v: &[T]) -> Vec<T> {
     let mut out = v.to_vec();
     let mut p = 0;
-    while let Some((a, b, _)) = next_token(v, p, false) {
+    let mut failed = FailedQuotes::default();
+    while let Some((a, b, _)) = next_token(v, p, false, &mut failed) {
         blank_keep_crlf(&mut out, a, b);
         p = b;
     }
@@ -630,7 +645,8 @@ pub fn mask_cpp_code<T: Unit>(v: &[T]) -> Vec<T> {
     let n = v.len();
     let mut out = v.to_vec();
     let mut p = 0;
-    while let Some((a, b, tok)) = next_token(v, p, false) {
+    let mut failed = FailedQuotes::default();
+    while let Some((a, b, tok)) = next_token(v, p, false, &mut failed) {
         let fill = if tok == Tok::Comment { b' ' } else { 1 };
         for c in &mut out[a..b] {
             if c.u() != 0x0A && c.u() != 0x0D {
