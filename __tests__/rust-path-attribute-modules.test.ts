@@ -148,9 +148,12 @@ describe('Rust modules a #[path] attribute loads', () => {
     expect(calls('crates/core/examples/nested/demo.rs', 'main')).toEqual(['helper crates/core/examples/nested/util.rs:1']);
   });
 
-  it('leave a name two cfg alternatives hold, or a module whose path a cfg_attr sets, unread', () => {
-    expect(calls('crates/core/src/platform.rs', 'via_imp')).toEqual([]);
-    expect(calls('crates/core/src/process/mod.rs', 'via_either')).toEqual([]);
+  it('reach the Unix one of two cfg alternatives that both hold a name, as of two functions', () => {
+    expect(calls('crates/core/src/platform.rs', 'via_imp')).toEqual(['open_impl crates/core/src/platform/unix_impl.rs:1']);
+    expect(calls('crates/core/src/process/mod.rs', 'via_either')).toEqual(['on_each crates/core/src/process/unix/mod.rs:5']);
+  });
+
+  it('leave a module whose path a cfg_attr sets unread', () => {
     expect(calls('crates/core/src/platform.rs', 'via_documented')).toEqual([]);
   });
 

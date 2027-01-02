@@ -182,6 +182,18 @@ pub fn unwrapped(rpc: &mut Option<Rpc>) {
   });
 });
 
+describe('a closure handed more than the element', () => {
+  it('reads the element where the method called says which parameter it is', async () => {
+    await index(`
+pub fn two_parameters(all: &Vec<Rpc>) -> u32 {
+    all.iter().fold(0, |sum, r| sum + r.stop())
+}
+`);
+    expect(callersOf('Rpc')).toEqual(['two_parameters']);
+    expect(callersOf('Control')).toEqual([]);
+  });
+});
+
 describe('nothing is guessed where the type is not written down', () => {
   it('leaves the call unlinked rather than pick one of the three methods', async () => {
     await index(`
@@ -190,9 +202,6 @@ impl Wrapper {
     pub fn map<F: FnOnce(u32) -> u32>(&self, f: F) -> u32 { f(1) }
 }
 fn apply<F: Fn(u32)>(f: F) { f(1) }
-pub fn two_parameters(all: &Vec<Rpc>) -> u32 {
-    all.iter().fold(0, |sum, r| sum + r.stop())
-}
 pub fn mapped_to_something_else(all: &Vec<Rpc>) {
     all.iter().map(|x| x.id).for_each(|r| { let _ = r.stop(); });
 }

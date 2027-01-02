@@ -12116,7 +12116,7 @@ interface RustManifestDependency {
  * inline table, dotted keys (`foo.workspace = true`) or a `[dependencies.foo]`
  * table of its own.
  */
-function rustManifestDependencies(text: string): RustManifestDependency[] {
+export function rustManifestDependencies(text: string): RustManifestDependency[] {
   const deps = new Map<string, RustManifestDependency>();
   const entry = (kind: RustManifestDependency['kind'], name: string): RustManifestDependency => {
     const key = name.replace(/-/g, '_');

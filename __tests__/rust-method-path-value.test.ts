@@ -5,8 +5,8 @@
  * module, the file's `use` lines and `Self` decide, so a std type that only
  * shares a project type's name (`std::io::Error::other`) and another module's
  * type of the same name never take the edge. Variants and constants take none,
- * nor does a method of an `impl Trait for T` block (which impl Rust picks for
- * a value is past what the index can tell) or another type's method.
+ * nor does another type's method. A method of an `impl Trait for T` block
+ * counts only where the types of the values say that it is the one meant.
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'fs';
@@ -116,7 +116,7 @@ describe('a Rust method passed as a value through its path', () => {
     expect(outOf(graph, 'as_value').filter((e) => e.includes('Wrap') || e.includes('MAX'))).toEqual(['references src/main.rs:Limits::MAX']);
   });
 
-  it('references nothing for a std type\'s method that a project impl may or may not be', async () => {
+  it('references the project\'s impl for a std type only where the values are its own', async () => {
     const graph = await index({
       'src/main.rs': [
         'pub enum Idi { Install }',
@@ -131,9 +131,9 @@ describe('a Rust method passed as a value through its path', () => {
         '',
       ].join('\n'),
     });
-    for (const fn of ['labels', 'installs']) {
-      expect(outOf(graph, fn).filter((e) => e.startsWith('references') && e.includes('from')), fn).toEqual([]);
-    }
+    const values = (fn: string): string[] => outOf(graph, fn).filter((e) => e.startsWith('references') && e.includes('from'));
+    expect(values('labels')).toEqual([]);
+    expect(values('installs')).toEqual(['references src/main.rs:String::from']);
   });
 
   it('never takes a project method for a std type\'s, or for a primitive\'s', async () => {
@@ -189,10 +189,10 @@ describe('a Rust method passed as a value through its path', () => {
     expect(outOf(graph, 'areas')).toContain('references src/main.rs:Shape::area');
   });
 
-  // Which impl Rust picks for a value is past what the index can tell: one it
-  // doesn't hold (derived, macro-written), the one the argument's type would
-  // choose, or the type's own method of the name.
-  it('references no method of an impl Trait for T block', async () => {
+  // Which impl Rust picks is for the types to say. It may be one the index
+  // doesn't hold (derived, macro-written), or the type's own method of the
+  // name, and a trait nothing brings in scope is not asked.
+  it('references a method of an impl Trait for T block where the types say so', async () => {
     const graph = await index({
       'src/main.rs': [
         'use std::path::{Path, PathBuf};',
@@ -238,9 +238,11 @@ describe('a Rust method passed as a value through its path', () => {
         '',
       ].join('\n'),
     });
-    for (const fn of ['present', 'paths', 'infos', 'single', 'total', 'conv']) {
-      expect(outOf(graph, fn).filter((e) => e.startsWith('references') && e.includes('::')), fn).toEqual([]);
-    }
+    const values = (fn: string): string[] => outOf(graph, fn).filter((e) => e.startsWith('references') && e.includes('::')).map((e) => e.split(':').slice(1).join(':'));
+    for (const fn of ['present', 'infos', 'total']) expect(values(fn), fn).toEqual([]);
+    expect(values('paths')).toEqual(['Path::normalize']);
+    expect(values('single')).toEqual(['One::from']);
+    expect(values('conv')).toEqual(['E::from']);
   });
 
   it('references an inherent method written on one line before a trait impl', async () => {
@@ -258,7 +260,7 @@ describe('a Rust method passed as a value through its path', () => {
     expect(outOf(graph, 'ctor')).toContain('references src/main.rs:E::new');
   });
 
-  it('references no trait impl method however its impl is written', async () => {
+  it('references the one of two impls the values are for, however the impls are written', async () => {
     const graph = await index({
       'src/main.rs': [
         'use std::path::Path;',
@@ -291,9 +293,12 @@ describe('a Rust method passed as a value through its path', () => {
         '',
       ].join('\n'),
     });
-    for (const fn of ['present', 'convs', 'infos']) {
+    for (const fn of ['present', 'infos']) {
       expect(outOf(graph, fn).filter((e) => e.startsWith('references') && e.includes('::')), fn).toEqual([]);
     }
+    const convs = graph.getNodesByName('convs')[0]!;
+    const given = graph.getOutgoingEdges(convs.id).map((e) => graph.getNode(e.target)!).filter((n) => n.name === 'conv');
+    expect(given.map((n) => n.startLine)).toEqual([16]);
   });
 
   it('references no other type\'s method of the name', async () => {
@@ -368,7 +373,7 @@ describe('a Rust method passed as a value through its path', () => {
     expect(outOf(graph, 'bound')).toContain('references src/graph.rs:Shape::area');
   });
 
-  it('references no method of a one-line trait impl with a braced const argument', async () => {
+  it('references the method of a one-line trait impl with a braced const argument', async () => {
     const graph = await index({
       'src/main.rs': [
         'pub trait Tr2 { fn c2() -> u8; }',
@@ -380,7 +385,7 @@ describe('a Rust method passed as a value through its path', () => {
         '',
       ].join('\n'),
     });
-    expect(outOf(graph, 'vals').filter((e) => e.startsWith('references') && e.includes('::'))).toEqual([]);
+    expect(outOf(graph, 'vals').filter((e) => e.startsWith('references') && e.includes('::'))).toEqual(['references src/main.rs:C2::c2']);
   });
 
   it('adds no reference to a path that is called', async () => {

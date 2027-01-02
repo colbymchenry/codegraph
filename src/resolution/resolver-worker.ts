@@ -26,6 +26,7 @@ import { createYielder } from './cooperative-yield';
 import { collectBeforeExit } from '../worker-teardown';
 import type { ProjectScans } from './project-scans';
 import { flushKernelRouteCounts } from './kernel-route';
+import { clearRustCalls } from './rust/calls';
 import type { UnresolvedReference } from '../types';
 
 if (!parentPort) {
@@ -110,6 +111,7 @@ port.on('message', (msg: InMessage) => {
         if (!pass) throw new Error(`resolver-worker: unknown synth pass '${msg.pass}'`);
         const q = queries;
         const r = resolver;
+        clearRustCalls(r.getResolutionContext()); // no pass asks for it
         void (async () => {
           const t0 = Date.now();
           try {
