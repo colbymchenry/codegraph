@@ -160,7 +160,27 @@ impl<'t> ChildBindings<'t> {
     }
 }
 
+// Mirror rubyCaptureNames. Only examine the static regexp on the left
+// of =~. A dynamic pattern can contain further matches in its interpolation.
+fn capture_pattern<'t>(binary: Node<'t>, src: &'t str) -> Option<&'t str> {
+    if binary.child_by_field_name("operator")?.kind() != "=~" || binary.has_error() {
+        return None;
+    }
+    // Ruby 3.4 does not bind names when only the regexp is parenthesized.
+    let literal = binary.child_by_field_name("left")?;
+    if literal.kind() != "regex" || literal.named_children(&mut literal.walk()).any(|c| c.kind() == "interpolation") {
+        return None;
+    }
+    let pattern = &src[literal.child(0)?.end_byte()..literal.end_byte()];
+    (!pattern.contains('#')).then_some(pattern)
+}
+
 impl<'t> BlockParameters<'t> {
+    fn bind(&mut self, name: &'t str) {
+        self.bindings.push(name);
+        *self.active.entry(name).or_default() += 1;
+    }
+
     fn enter(&mut self, node: Node<'t>, kind: &str, visit: BindingVisit, src: &'t str) {
         if matches!(visit.parameter_node, ParameterNode::Parameter) && kind != "destructured_parameter" {
             // Activate the name before its default and every later parameter.
@@ -170,18 +190,14 @@ impl<'t> BlockParameters<'t> {
                 node.child_by_field_name("name")
             };
             if let Some(name) = name.filter(|name| name.kind() == "identifier") {
-                let text = &src[name.byte_range()];
-                self.bindings.push(text);
-                *self.active.entry(text).or_default() += 1;
+                self.bind(&src[name.byte_range()]);
             }
         }
     }
 
     fn children(&self, node: Node<'t>, kind: &str, visit: BindingVisit) -> ChildBindings<'t> {
-        let method = !self.active.is_empty() && matches!(kind, "method" | "singleton_method");
-        let scope_body = if method
-            || (!self.active.is_empty() && matches!(kind, "class" | "singleton_class" | "module"))
-        {
+        let method = matches!(kind, "method" | "singleton_method");
+        let scope_body = if method || matches!(kind, "class" | "singleton_class" | "module") {
             // Defaults and bodies have their own locals. The receiver keeps
             // the surrounding scope. Resolve the body once for all children.
             node.child_by_field_name("body")
@@ -200,7 +216,26 @@ impl<'t> BlockParameters<'t> {
         }
     }
 
-    fn leave(&mut self, start: usize) {
+    fn bind_captures(&mut self, node: Node<'t>, src: &'t str) {
+        // Register captures only after visiting the RHS.
+        let Some(pattern) = capture_pattern(node, src) else { return };
+        static TOKENS: OnceLock<Regex> = OnceLock::new();
+        let tokens = TOKENS.get_or_init(|| Regex::new(
+            r"\[[^\[\]\\]+\]|\\[\\dDsSwWbBAzZG.]|[\[\\]|\(\?<([a-z_][a-zA-Z0-9_]*)>|\(\?'([a-z_][a-zA-Z0-9_]*)'|\(\?[<']"
+        ).unwrap());
+        for token in tokens.captures_iter(pattern) {
+            if let Some(name) = token.get(1).or_else(|| token.get(2)) {
+                self.bind(name.as_str());
+            } else if matches!(&token[0], "(?<" | "(?'" | "[" | "[^]" | "\\") {
+                break;
+            }
+        }
+    }
+
+    fn leave(&mut self, kind: &str, start: usize) {
+        if !matches!(kind, "block" | "do_block" | "lambda") {
+            return;
+        }
         for name in self.bindings.drain(start..) {
             if let Entry::Occupied(mut binding) = self.active.entry(name) {
                 if *binding.get() == 1 {
@@ -256,45 +291,52 @@ impl<'t> HeredocPairs<'t> {
         pairs
     }
 
-    // Walk bodies at their opener for binding decisions. The graph walker
-    // still visits each node at its original position with its original owner.
+    // A capture can bind the next argument or leave scope before the body
+    // appears. Classify all bare reads in opener order, keeping only bound
+    // IDs. The graph walker retains its original order and owners.
     fn classify(
         &self,
         node: Node<'t>,
-        in_heredoc: bool,
+        parent_kind: &str,
         visit: BindingVisit,
         parameters: &mut BlockParameters<'t>,
         src: &'t str,
-        bindings: &mut HashMap<usize, bool>,
+        bindings: &mut HashSet<usize>,
     ) {
         stack_guard!();
-        let mut local_parameters;
-        let parameters = if visit.fresh_scope {
-            local_parameters = BlockParameters::default();
-            &mut local_parameters
-        } else {
-            parameters
-        };
         let kind = node.kind();
         parameters.enter(node, kind, visit, src);
-        if in_heredoc && kind == "identifier" {
-            bindings.insert(node.id(), parameters.active.contains_key(&src[node.byte_range()]));
+        if kind == "identifier" && !parameters.active.is_empty() {
+            let name = &src[node.byte_range()];
+            if is_bare_call(name, parent_kind) && parameters.active.contains_key(name) {
+                bindings.insert(node.id());
+            }
         }
         if kind == "heredoc_beginning" {
             if let Some(&body) = self.bodies.get(&node.id()) {
-                self.classify(body, true, BindingVisit::default(), parameters, src, bindings);
+                self.classify(body, kind, BindingVisit::default(), parameters, src, bindings);
             }
         }
         let children = parameters.children(node, kind, visit);
         let start = parameters.bindings.len();
+        // Method defaults and the body share locals. The receiver still
+        // evaluates in the surrounding scope.
+        let mut locals = None;
         for child in node.named_children(&mut node.walk()) {
             if child.kind() != "heredoc_body" || !self.paired.contains(&child.id()) {
-                self.classify(child, in_heredoc, children.visit(child), parameters, src, bindings);
+                let visit = children.visit(child);
+                let scope = if visit.fresh_scope {
+                    locals.get_or_insert_with(BlockParameters::default)
+                } else {
+                    &mut *parameters
+                };
+                self.classify(child, kind, visit, scope, src, bindings);
             }
         }
-        if matches!(kind, "block" | "do_block") {
-            parameters.leave(start);
+        if kind == "binary" {
+            parameters.bind_captures(node, src);
         }
+        parameters.leave(kind, start);
     }
 }
 
@@ -407,7 +449,7 @@ pub struct Walker<'t> {
     /// For each parent, the last method whose visibility was worked out and what it was:
     /// (parent's id) -> (that method's start byte, its visibility). See `visibility_of`.
     visibility_seen: RefCell<HashMap<usize, (usize, u8)>>,
-    heredoc_bindings: HashMap<usize, bool>,
+    bound_reads: Option<HashSet<usize>>,
 }
 
 const RUBY_QUOTED_APPEND_RETRIES: usize = 4;
@@ -1032,19 +1074,25 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         }
     }
 
-    let mut heredoc_bindings = HashMap::new();
-    if source.contains("<<") && source.contains('|') {
+    // Mirror rubyBoundReads. The graph walk can skip method defaults even
+    // though a capture in a default binds in the body.
+    let captures = source.contains("=~") && (source.contains("(?<") || source.contains("(?'"));
+    let heredocs = source.contains("<<");
+    let mut bound_reads = None;
+    if captures || (heredocs && source.contains('|')) {
         let root = tree.root_node();
-        let pairs = HeredocPairs::collect(root);
-        if !pairs.paired.is_empty() {
+        let pairs = if heredocs { HeredocPairs::collect(root) } else { HeredocPairs::default() };
+        if captures || !pairs.paired.is_empty() {
+            let mut bindings = HashSet::new();
             pairs.classify(
                 root,
-                false,
+                "",
                 BindingVisit::default(),
                 &mut BlockParameters::default(),
                 source,
-                &mut heredoc_bindings,
+                &mut bindings,
             );
+            bound_reads = Some(bindings);
         }
     }
 
@@ -1068,7 +1116,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
         visibility_seen: RefCell::new(HashMap::new()),
-        heredoc_bindings,
+        bound_reads,
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
@@ -1707,7 +1755,10 @@ impl<'t> Walker<'t> {
         } else {
             block_parameters
         };
-        block_parameters.enter(node, kind, visit, self.src);
+        let classify = self.bound_reads.is_none();
+        if classify {
+            block_parameters.enter(node, kind, visit, self.src);
+        }
 
         self.maybe_capture_fn_refs(node);
 
@@ -1717,8 +1768,10 @@ impl<'t> Walker<'t> {
             // extractBareCall: statement-level identifiers in BLOCK_PARENTS
             // bodies (`do…end` = body_statement; brace blocks are block_body —
             // NOT in the set, so `5.times { beep }` emits nothing for beep).
-            let bound = self.heredoc_bindings.get(&node.id()).copied()
-                .unwrap_or_else(|| block_parameters.active.contains_key(bare));
+            let bound = match &self.bound_reads {
+                Some(bindings) => bindings.contains(&node.id()),
+                None => block_parameters.active.contains_key(bare),
+            };
             if !bound {
                 let from = self.top_row();
                 self.push_ref_at(from, bare, edge_kind_index("calls").unwrap(), node);
@@ -1771,8 +1824,8 @@ impl<'t> Walker<'t> {
         for c in expression.named_children(&mut expression.walk()) {
             self.visit_for_calls_and_structure(c, children.visit(c), block_parameters);
         }
-        if matches!(kind, "block" | "do_block") {
-            block_parameters.leave(start);
+        if classify {
+            block_parameters.leave(kind, start);
         }
     }
 
@@ -1889,7 +1942,7 @@ impl<'t> Walker<'t> {
         let Some(row) = self.create_node("function", &name, node, extra) else { return };
         // (ruby ∉ TYPE_ANNOTATION_LANGUAGES; decorators are a structural no-op)
         self.stack.push(Scope { row, kind: "function", name });
-        // Keep calls in nested singleton defaults when moving the body into its own scope.
+        // Preserve the calls already emitted for nested singleton defaults.
         for &default in singleton_defaults {
             self.visit_function_body(default);
         }
