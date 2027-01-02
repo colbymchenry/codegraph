@@ -102,6 +102,13 @@ const CASES = {
   'solidity/members': () => one('src/Big.sol', fill((i) => `  function thing${i}(uint name) public pure returns (uint) {\n    uint value = helper(name);\n    return thing${p(i)}(value);\n  }\n\n`, 'pragma solidity ^0.8.0;\n\ncontract Big {\n  function helper(uint x) internal pure returns (uint) { return x; }\n\n', '}\n')),
   'terraform/resources': () => one('main.tf', fill((i) => `variable "name${i}" {\n  type = string\n}\n\nresource "null_resource" "thing${i}" {\n  triggers = {\n    value = var.name${i}\n    prev  = null_resource.thing${p(i)}.id\n  }\n}\n\n`)),
   'nix/bindings': () => one('default.nix', fill((i) => `  thing${i} = name: let value = helper name; in thing${p(i)} value;\n`, '{ pkgs }:\nlet\n  helper = x: x;\n', 'in { inherit thing0; }\n')),
+  'rattle/mixed': () => one('src/lib.rt', fill((i) => `pub fn thing${i}(name: u64) -> u64\n    requires { name < 9 }\n    ensures same { result ≡ helper name }\n{\n    let value = helper(name);\n    thing${p(i)}(value)\n}\n\n`, 'fn helper(x: u64) -> u64 { x }\n\n')),
+  'rattle/members': () => one('src/lib.rt', fill((i) => `    pub fn thing${i}(&self, name: u64) -> u64\n        ensures { result ≡ self.now.count }\n    {\n        let value = self.helper(name);\n        self.thing${p(i)}(value)\n    }\n`, 'pub struct Big { count: u64, ghost few: { count < 9 } }\nimpl Big {\n    fn helper(&self, x: u64) -> u64 { x }\n', '}\n')),
+  'rattle/extern': () => ({ files: {
+    'Cargo.toml': '[package]\nname = "host"\n',
+    'src/main.rs': fill((i) => `extern "C" { fn thing${i}(x: u64) -> u64; }\nfn use${i}() -> u64 { unsafe { thing${i}(1) } }\n`, 'fn main() {}\n'),
+    'rules/src/lib.rt': fill((i) => `#[unsafe(no_mangle)]\npub extern "C" fn thing${i}(x: u64) -> u64 { x }\n`),
+  }, main: 'rules/src/lib.rt' }),
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),
