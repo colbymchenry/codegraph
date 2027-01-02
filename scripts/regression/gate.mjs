@@ -103,6 +103,12 @@ const REAL_FILES = [
     sha256: 'a50bbc8e126ef64b4e540c1b3394955ee984e0a87fed38fe633e24f892140e7d',
   },
   {
+    project: 'real/resty-circuit-breaker',
+    why: "#3685: Go calls on a local or a field whose type is a type parameter (`zero.empty()`, `sw.total.op(…)`), which reach the constraint's methods",
+    url: 'https://raw.githubusercontent.com/go-resty/resty/884689b629453cb9d5d279663c70303ed98aa8cc/circuit_breaker.go',
+    sha256: '44c0076b868e53438d2edf7ed14374b9f1b9979f0fdfcbd0bb7dd99a3de8220c',
+  },
+  {
     project: 'real/get-it-devtools-bundle',
     why: "get_it's DevTools extension, a compiled Flutter web build: its code is a few object literals called through tens of thousands of times (`A.m(…)`), and each call read its literal's whole text again",
     url: 'https://raw.githubusercontent.com/fluttercommunity/get_it/f4c447fc8d3fc2425dc43efe86905ef86905442e/extension/devtools/build/main.dart.js',
