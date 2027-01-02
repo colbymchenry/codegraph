@@ -77,6 +77,13 @@ const BUILTIN_TYPES = set(
   'anycompatible anycompatiblearray internal cstring hstore ltree geometry geography vector refcursor setof table ' +
   'int4range int8range numrange tsrange tstzrange daterange');
 
+/** PostgreSQL's most used functions. */
+export const POSTGRES_FUNCTIONS: ReadonlySet<string> = new Set(
+  ('count sum min max avg coalesce nullif greatest least now lower upper length trim round floor ceil abs concat concat_ws substring ' +
+  'replace split_part position to_char to_timestamp to_json to_jsonb row_to_json json_agg jsonb_agg json_build_object jsonb_build_object ' +
+  'jsonb_set array_agg string_agg array_length unnest generate_series extract date_trunc date_part row_number rank dense_rank lag lead ' +
+  'exists any all array row cast nextval currval setval gen_random_uuid pg_advisory_lock pg_advisory_xact_lock make_interval').split(' '));
+
 /** What `USING` names in an index or an exclusion constraint, whose parenthesis holds columns. */
 const INDEX_METHOD = /^(?:btree|hash|gist|spgist|gin|brin|hnsw|ivfflat|bloom)$/;
 

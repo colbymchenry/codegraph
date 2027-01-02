@@ -20,6 +20,7 @@
  * edge.
  */
 
+import { POSTGRES_FUNCTIONS } from '../../extraction/sql-statements';
 import type { Node } from '../../types';
 import type { FrameworkResolver, ResolutionContext } from '../types';
 
@@ -45,6 +46,9 @@ export const sqlResolver: FrameworkResolver = {
     let found = named.found.get(key);
     if (found === undefined) named.found.set(key, (found = inDatabase(definitions, here, schema)));
     if (!found) return null;
+    // `now()` is PostgreSQL's own, which comes before every schema of the search
+    // path: a project's `test_overrides.now` is called by its whole name alone.
+    if (called && found.confidence === OTHER_SCHEMA && POSTGRES_FUNCTIONS.has(ref.referenceName.toLowerCase())) return null;
 
     const late = called || context.getNodeById?.(ref.fromNodeId)?.kind === 'function' || found.database.folder !== here.folder;
     const target = late ? found.last : found.at(orderOf(ref.filePath), ref.line, ref.column);
@@ -52,6 +56,9 @@ export const sqlResolver: FrameworkResolver = {
     return { original: ref, targetNodeId: target.id, confidence: found.confidence, resolvedBy: 'framework' };
   },
 };
+
+/** How sure a name without a schema is of the one definition there is, which has one. */
+const OTHER_SCHEMA = 0.7;
 
 /** One thing that SQL defines, and where in its database's history. */
 interface Definition {
@@ -168,7 +175,7 @@ function inDatabase(definitions: Definition[], here: Database, schema: string | 
     // No schema is written: `public`, unless the search path says otherwise.
     candidates = candidates.filter((d) => d.schema === '');
     if (candidates.length === 0) return null;
-  } else if (schema === null && candidates[0]!.schema !== '') confidence = 0.7;
+  } else if (schema === null && candidates[0]!.schema !== '') confidence = OTHER_SCHEMA;
 
   // `IF NOT EXISTS` where one exists makes nothing.
   const made = candidates.filter((d, i) => i === 0 || !d.node.decorators?.includes('IF NOT EXISTS'));

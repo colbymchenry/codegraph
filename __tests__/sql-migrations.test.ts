@@ -250,6 +250,17 @@ describe('names in a folder of migrations', () => {
     expect(linked(find('anyone', 'all.sql'))).toEqual([]);
   });
 
+  it('leaves the functions of PostgreSQL to PostgreSQL', async () => {
+    await index({
+      'migrations/1.sql': 'CREATE FUNCTION fake.now() RETURNS timestamptz LANGUAGE sql AS $$ SELECT clock() $$;\nCREATE FUNCTION fake.clock() RETURNS timestamptz LANGUAGE sql AS $$ SELECT null $$;\nCREATE FUNCTION lower(x point) RETURNS text LANGUAGE sql AS $$ SELECT null $$;',
+      'migrations/2.sql': 'CREATE VIEW a AS SELECT now();\nCREATE VIEW b AS SELECT fake.now();\nCREATE VIEW c AS SELECT clock();\nCREATE VIEW d AS SELECT lower(x);',
+    });
+    expect(surely(find('a', '2.sql'), 'calls')).toEqual([]);
+    expect(surely(find('b', '2.sql'), 'calls')).toEqual(['migrations/1.sql fake.now 0.95']);
+    expect(surely(find('c', '2.sql'), 'calls')).toEqual(['migrations/1.sql fake.clock 0.7']);
+    expect(surely(find('d', '2.sql'), 'calls')).toEqual(['migrations/1.sql lower 0.95']);
+  });
+
   it('says how sure it is: of its own folder most, of a schema nobody wrote least', async () => {
     await index({
       'migrations/1.sql': 'CREATE TABLE users (id int);\nCREATE TABLE auth.keys (id int);',
