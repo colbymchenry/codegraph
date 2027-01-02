@@ -73,6 +73,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Swift indexing can now continue past thousands of consecutive single-line block comments between simple function calls.
 - Swift caller searches now find both functions in expressions such as `subtotal() + tax()`.
 - ColdFusion now keeps later calls when an unfinished expression interrupts a nested SQL query.
+- A Dart method that an abstract class declares now leads to the methods that implement it, so callers and call paths no longer stop at the abstract one.
 - Swift caller searches now find the right method when a comment appears before or after the dot in a call.
 - A direct server that has resumed answering after an interrupted rebuild keeps serving when the operating system reuses the old process ID.
 - CodeGraph now finds calls that supply values to a Swift tuple declared at file scope.
