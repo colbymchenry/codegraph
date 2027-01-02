@@ -22,6 +22,7 @@
  * them too, quotes preserved.)
  */
 import { blankStringContents, stripCommentsForRegex, type CommentLang } from '../resolution/strip-comments';
+import { rulesOf } from '../rattle/rules';
 export { blankStringContents } from '../resolution/strip-comments';
 
 export interface BoundaryMatch {
@@ -271,7 +272,7 @@ const MAX_BODY_CHARS = 60_000; // a god-function tail is still scannable; beyond
  */
 export function scanDynamicDispatch(body: string, language: string, fileStartLine: number): BoundaryMatch[] {
   const original = body.length > MAX_BODY_CHARS ? body.slice(0, MAX_BODY_CHARS) : body;
-  const lang = commentLang(language);
+  const lang = commentLang(rulesOf(language));
   const stripped = blankStringContents(lang ? stripCommentsForRegex(original, lang) : original);
 
   const out: BoundaryMatch[] = [];

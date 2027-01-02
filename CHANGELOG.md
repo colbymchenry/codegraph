@@ -14,6 +14,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- CodeGraph now indexes Rattle (`.rt`) files, so its functions, structs, enums, traits, constants, and imports show up in search and call graphs like any other language.
+- Calls, types and imports in Rattle projects now link by the same rules as Rust's, across the crates named in `Rattle.json` or `BUILD.bazel`.
+- Calls between Rust and Rattle through `extern` functions now link to the function itself, in both directions.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.
@@ -78,9 +81,12 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Swift indexing can now continue past thousands of consecutive single-line block comments between simple function calls.
 - Swift caller searches now find both functions in expressions such as `subtotal() + tax()`.
 - ColdFusion now keeps later calls when an unfinished expression interrupts a nested SQL query.
+- In a Rust workspace, a call to a function that has the same name as one of the workspace's crates is no longer shown as a call to that crate's main file.
 - Swift caller searches now find the right method when a comment appears before or after the dot in a call.
 - A direct server that has resumed answering after an interrupted rebuild keeps serving when the operating system reuses the old process ID.
 - CodeGraph now finds calls that supply values to a Swift tuple declared at file scope.
+- Rust `self.method()` calls are now found when the type's `impl` blocks are in several files and another module has a type of the same name.
+- Rust calls that end a range, as in `for i in 0..count(x)`, are now linked to the function.
 - ColdFusion queries with quoted arguments after a nested interpolation no longer gain an extra `queryExecute` call.
 - ColdFusion caller searches now find calls after array lookups, arithmetic and string concatenation in nested queries.
 - `codegraph index` can now recover from an interrupted rebuild even when the system briefly holds the cleanup lock open.

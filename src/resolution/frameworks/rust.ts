@@ -71,8 +71,10 @@ export const rustResolver: FrameworkResolver = {
       }
     }
 
-    // Pattern 4: Module references
-    if (/^[a-z_]+$/.test(ref.referenceName)) {
+    // Pattern 4: Module references. A call names a function, never the crate
+    // or module of its name: `decompress(x)` in a workspace with a `decompress`
+    // crate is the function in scope.
+    if (ref.referenceKind !== 'calls' && /^[a-z_]+$/.test(ref.referenceName)) {
       const result = resolveModule(ref.referenceName, context);
       if (result) {
         // Workspace-manifest hits are an exact crate-name -> crate-root

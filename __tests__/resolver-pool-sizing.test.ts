@@ -61,6 +61,17 @@ describe('ResolverPool.resolvePoolSize', () => {
     expect(size({ dbSizeBytes: 40 * GB, memoryBudget: 4 * GB })).toBeNull();
   });
 
+  it('a project read in two views (Rattle) gets the workers its memory can carry, at about 1 GB each', () => {
+    const rattle = { twoViews: true, dbSizeBytes: 360 * MB };
+    expect(size({ ...rattle, memoryBudget: 16 * GB })).toBe(4);
+    expect(size({ ...rattle, memoryBudget: 5 * GB })).toBe(3);
+    expect(size({ ...rattle, memoryBudget: 3.2 * GB })).toBe(2);
+    expect(size({ ...rattle, memoryBudget: 2.5 * GB })).toBeNull();
+    // The same database in one view, and a small one in two, take no more than before.
+    expect(size({ ...rattle, twoViews: false, memoryBudget: 2.5 * GB })).toBe(4);
+    expect(size({ ...rattle, dbSizeBytes: 20 * MB, memoryBudget: 2.5 * GB })).toBe(4);
+  });
+
   it('starved memory disables the pool entirely', () => {
     expect(size({ memoryBudget: 512 * MB, dbSizeBytes: 4 * GB })).toBeNull();
   });

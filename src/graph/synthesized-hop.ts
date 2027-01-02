@@ -61,6 +61,8 @@ export function describeSynthesizedHop(edge: Edge | null | undefined): Synthesiz
       return hop(`event ${quoted(m.event, 'an event')}`);
     case 'tauri-command':
       return hop(`Tauri command ${quoted(m.command, 'a command')}`, " — the frontend's invoke onto its Rust handler");
+    case 'foreign-function':
+      return hop(`foreign function ${quoted(m.symbol, 'a symbol')}`, ' — through its `extern` declaration');
     case 'tauri-event': {
       const direction = m.tier === 'server→client' ? ' → frontend' : m.tier === 'client→server' ? ' → Rust' : '';
       return hop(`Tauri event ${quoted(m.event, 'an event')}`, direction);

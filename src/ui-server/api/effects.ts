@@ -54,7 +54,7 @@ const FAMILIES: Record<Family, ReadonlySet<Language>> = {
   rb: new Set<Language>(['ruby']),
   php: new Set<Language>(['php']),
   swift: new Set<Language>(['swift']),
-  rs: new Set<Language>(['rust']),
+  rs: new Set<Language>(['rust', 'rattle']),
 };
 
 export interface EffectRule {

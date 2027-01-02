@@ -55,6 +55,8 @@ import { jsxCode } from './jsx-code';
 import { isTestPath } from '../search/query-utils';
 import { withoutLongRuns } from '../file-limits';
 import { nodesNamed } from './nodes-around';
+import { rulesOf } from '../rattle/rules';
+import { rattleForeignEdges } from './rattle-foreign';
 
 const REGISTRAR_NAME = /^(on[A-Z]\w*|subscribe|addListener|addEventListener|register|watch|listen|addCallback)$/;
 const DISPATCHER_NAME = /(emit|trigger|notify|dispatch|fire|publish|flush)/i;
@@ -1755,7 +1757,7 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
     // typical graph extend/implement nothing and skip in one hop.
     const sups = queries.getOutgoingEdges(cls.id, ['implements', 'extends']);
     if (sups.length === 0) continue;
-    const implMethods = methodsOf(cls.id).filter((n) => IFACE_OVERRIDE_LANGS.has(n.language));
+    const implMethods = methodsOf(cls.id).filter((n) => IFACE_OVERRIDE_LANGS.has(rulesOf(n.language)));
     // A Go struct that satisfies an interface (a synthesized edge) may do so
     // with promoted methods alone. Its declared `implements` edges are the
     // interfaces it embeds, which provide whatever it lacks themselves.
@@ -1763,7 +1765,7 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
     if (implMethods.length === 0 && !(goStruct && sups.some((s) => s.provenance === 'heuristic'))) continue;
     for (const sup of sups) {
       const base = queries.getNodeById(sup.target);
-      if (!base || !IFACE_OVERRIDE_LANGS.has(base.language) || base.id === cls.id) continue;
+      if (!base || !IFACE_OVERRIDE_LANGS.has(rulesOf(base.language)) || base.id === cls.id) continue;
       // Go has no inheritance: a Go type's supertype edge to a struct or a
       // defined type is an embedding (`type Engine struct { RouterGroup }`),
       // and a call on the embedded type runs its own method, never the
@@ -5444,6 +5446,8 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'angularTemplateEdges', gate: (has) => has('typescript'), run: (_q, c, y) => angularTemplateEdges(c, y) },
   { name: 'svelteKitPageEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitPageComponentEdges(c, y) },
   { name: 'svelteKitLinkEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLinkEdges(c, y) },
+  // A call through an `extern` declaration onto the function of the other language, Rust's or Rattle's.
+  { name: 'rattleForeign', gate: (has) => has('rattle'), run: (q, c, y) => rattleForeignEdges(q, c, y) },
   { name: 'nixOptionEdges', gate: (has) => has('nix'), run: (q, _c, y) => nixOptionPathEdges(q, y) },
 ];
 
@@ -5546,7 +5550,8 @@ export async function synthesizeCallbackEdges(
   // (the Kotlin pass was the OOM culprit on the pure-C Linux kernel, #1212).
   // Passes without an explicit language filter always run.
   const langs = queries.getDistinctFileLanguages();
-  const has = (...ls: string[]): boolean => ls.some((l) => langs.has(l));
+  const ruled = new Set([...langs, ...[...langs].map((l) => rulesOf(l))]);
+  const has = (...ls: string[]): boolean => ls.some((l) => ruled.has(l));
   const NONE: Edge[] = [];
 
   // Cross-file Go method→type `contains` edges must be synthesized AND persisted

@@ -211,7 +211,7 @@ function sameRankingLanguage(a: string, b: string): boolean {
 /** Config/markup transitions stay open; every other code language has a family. */
 const CODE_FAMILY: Record<string, string> = {
   ...LANGUAGE_FAMILY,
-  python: 'python', go: 'go', rust: 'rust', php: 'php', ruby: 'ruby', dart: 'dart',
+  python: 'python', go: 'go', rust: 'rust', rattle: 'rattle', php: 'php', ruby: 'ruby', dart: 'dart',
   lua: 'lua', luau: 'lua', r: 'r', erlang: 'erlang', pascal: 'pascal', solidity: 'solidity',
   nix: 'nix', cobol: 'cobol',
 };
@@ -8280,7 +8280,8 @@ function rustGoCallShape(ref: UnresolvedRef, context: ResolutionContext): { shap
   if (start < 0) return null;
   const before = line.slice(0, start);
   if (/::\s*$/.test(before)) return { shape: 'path' };
-  if (!/\.\s*$/.test(before)) return { shape: 'bare' };
+  // `0..count()`: a range's dots, not a receiver's.
+  if (!/(?<!\.)\.\s*$/.test(before)) return { shape: 'bare' };
   const receiver = before.replace(/\?\s*\.\s*$/, '');
   return { shape: 'chained', receiver: isTupleReceiver(receiver) ? '()' : rustGoReceiverName(receiver) };
 }
@@ -13660,7 +13661,7 @@ function rustNameRead(ref: UnresolvedRef, context: ResolutionContext): RustNameR
 /** Whether a line writes the reference's name at or after its column, other than as a method. */
 function rustWrittenBare(line: string, name: string, ref: UnresolvedRef): boolean {
   const at = new RegExp(`(?<![\\w$])${escapeRegExp(name)}\\b`).exec(line.slice(Math.max(0, ref.column)));
-  return at !== null && !/\.\s*$/.test(line.slice(0, Math.max(0, ref.column) + at.index));
+  return at !== null && !/(?<!\.)\.\s*$/.test(line.slice(0, Math.max(0, ref.column) + at.index));
 }
 
 /** What a bare Rust name a `use` renames may be, by the reference's kind. */
@@ -16028,8 +16029,29 @@ function rustOwnedMethods(name: string, method: string, lookup: RustTypeLookup, 
   return matches.filter((m) => files.has(m.filePath) || rustTypeLookup(name, [], m.filePath, context, rustNodeOffset(m, context)).nodes.some((n) => ids.has(n.id)));
 }
 
-/** The text an `impl` header above a Rust method gives its implementing type's arguments: `BuildArgs` of `impl Overrides<BuildArgs>`. */
-function rustImplSelfArgs(method: Node, context: ResolutionContext): { args: string; generics: string; byRef: boolean } | null {
+const RUST_IMPL_TYPES = new WeakMap<ResolutionContext, Map<string, string | null>>();
+
+/**
+ * The id of the project type whose `impl` a Rust method sits in, as its
+ * header names it where it is written: `impl Host` under `use
+ * crate::host::Host`. Null when that is no one declaration.
+ */
+function rustImplType(method: Node, context: ResolutionContext): string | null {
+  let memo = RUST_IMPL_TYPES.get(context);
+  if (!memo) RUST_IMPL_TYPES.set(context, (memo = new Map()));
+  const key = `${method.filePath}\0${rustImplLineAt(method.filePath, method.startLine, context)}`;
+  const hit = memo.get(key);
+  if (hit !== undefined) return hit;
+  const header = rustImplSelfArgs(method, context);
+  const types = header === null ? [] :
+    rustTypeLookup(header.name, header.segments, method.filePath, context, header.at).nodes.filter((n) => RUST_OWNER_KINDS.has(n.kind));
+  const type = types.length === 1 ? types[0]!.id : null;
+  memo.set(key, type);
+  return type;
+}
+
+/** The text an `impl` header above a Rust method gives its implementing type's arguments: `BuildArgs` of `impl Overrides<BuildArgs>`; with the type's own path, and where the header is. */
+function rustImplSelfArgs(method: Node, context: ResolutionContext): { args: string; generics: string; byRef: boolean; segments: string[]; name: string; at: number } | null {
   const scopes = rustScopesOf(method.filePath, context);
   if (!scopes) return null;
   const block = rustImplAt(scopes, rustNodeOffset(method, context));
@@ -16038,7 +16060,7 @@ function rustImplSelfArgs(method: Node, context: ResolutionContext): { args: str
   const head = header.replace(/^impl\s*(?:<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)?/, '');
   const self = /\bfor\s+([\s\S]+)$/.exec(head)?.[1] ?? head;
   const type = rustPathHead(self.trim().replace(/^&\s*(?:'\w+\s+)?(?:mut\s+)?/, ''));
-  return type ? { args: type.args, generics: block.generics, byRef: self.trim().startsWith('&') } : null;
+  return type ? { ...type, generics: block.generics, byRef: self.trim().startsWith('&'), at: block.at } : null;
 }
 
 /**
@@ -26316,6 +26338,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   RUST_WALKED_ITEMS.delete(context);
   RUST_METHOD_RETURNS.delete(context);
   RUST_TRAIT_OF.delete(context);
+  RUST_IMPL_TYPES.delete(context);
   RUST_TRAIT_IMPLS.delete(context);
   RUST_TYPED_REFS.delete(context);
   RUST_DECLARED_FIELDS.delete(context);
@@ -36851,14 +36874,23 @@ function matchRustSelfCall(
     );
   // Rust's extracted qualified names omit module paths. Two modules can
   // each declare `Target`; matching just `Target::reset` does not establish
-  // ownership. In that case require a single owner declaration in the
-  // caller's file and a method in that file. Otherwise leave it unresolved.
+  // ownership. The type declared beside the caller and a method in that file
+  // do. Otherwise the caller's `impl` and the method's have to name the same
+  // declaration where each is written (rustImplType): a type declared in one
+  // file often has its impls in others.
   // A unique owner still permits ordinary impl blocks split across files.
   const owners = context.getNodesByQualifiedName(owner).filter((n) =>
     n.language === 'rust' && ['struct', 'enum', 'union', 'trait', 'class'].includes(n.kind));
   if (owners.length > 1) {
-    if (owners.filter((n) => n.filePath === caller.filePath).length !== 1) return null;
-    owned = owned.filter((n) => n.filePath === caller.filePath);
+    const beside = owners.filter((n) => n.filePath === caller.filePath).length;
+    if (beside > 1) return null;
+    const local = owned.filter((n) => n.filePath === caller.filePath);
+    if (beside === 1 && local.length > 0) owned = local;
+    else if (owned.length > 0) {
+      const type = rustImplType(caller, context);
+      if (type === null) return null;
+      owned = owned.filter((n) => rustImplType(n, context) === type);
+    }
   }
   // `(self.into_route)(state)` calls what a field holds, no method: axum's
   // `MakeErasedHandler::into_route` went to itself.

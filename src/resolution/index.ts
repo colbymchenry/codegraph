@@ -57,6 +57,8 @@ import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClas
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
+import { RattleAsRust } from '../rattle/as-rust';
+import { rulesOf } from '../rattle/rules';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
@@ -384,6 +386,7 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
   }
   const read = file === 'go.mod' ? loadGoModule(path.dirname(abs))?.modulePath ?? ''
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
+    : file === 'Rattle.json' || file === 'BUILD.bazel' || file === 'BUILD' ? readTextOr(abs, '')
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
     : aliasConfigFields(abs) ?? '';
@@ -418,6 +421,14 @@ function packageJsonMainOf(abs: string): string {
   }
 }
 
+function readTextOr(abs: string, missing: string): string {
+  try {
+    return fs.readFileSync(abs, 'utf-8');
+  } catch {
+    return missing;
+  }
+}
+
 function cargoManifestDigestText(abs: string): string {
   try {
     return cargoManifestFields(fs.readFileSync(abs, 'utf-8'));
@@ -439,6 +450,7 @@ export function changedModuleConfigs(was: ModuleConfigSnapshot, now: ModuleConfi
 /**
  * The languages whose imports a changed config file governs: the ES-module
  * family for a tsconfig / jsconfig, Go for a go.mod, Rust for a Cargo manifest,
+ * Rattle for its own or a Bazel one,
  * C and C++ for a compile database.
  */
 export function moduleConfigLanguages(changed: readonly string[]): Set<Language> {
@@ -447,6 +459,7 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     if (/(?:^|\/)go\.mod$/.test(rel)) languages.add('go');
     else if (rel === PROJECT_CONFIG_FILENAME) languages.add('php');
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
+    else if (/(?:^|\/)(?:Rattle\.json|BUILD(?:\.bazel)?)$/.test(rel)) languages.add('rattle');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
@@ -541,6 +554,7 @@ export class ReferenceResolver {
 
   /** Invalidate the getSupertypes memo — call when resolved edges may have advanced. */
   private advanceSupertypeGeneration(): void {
+    this.rustView?.advanceSupertypeGeneration();
     this.supertypeGen++;
     // The native kernel's supertype answers go with it (kernel-route.ts).
     advanceKernelGeneration(this.kernelSession);
@@ -611,9 +625,10 @@ export class ReferenceResolver {
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
 
-  constructor(projectRoot: string, queries: QueryBuilder) {
+  /** `view`: this resolver reads that view of the project, for the resolver of the whole (rustViewFor). */
+  constructor(projectRoot: string, queries: QueryBuilder, private readonly view?: { files: RattleAsRust; of: ReferenceResolver }) {
     this.projectRoot = projectRoot;
-    this.queries = queries;
+    this.queries = view ? view.files.queries(queries) : queries;
 
     const limit = resolveCacheLimit();
     // The content cache is heavier (full file text), so we give it a
@@ -822,6 +837,7 @@ export class ReferenceResolver {
     this.knownNames = new Set(this.queries.getAllNodeNames());
 
     this.cachesWarmed = true;
+    this.rustView = null; // it takes over what is warm when it is built
     // fileExists and isAbsentName answer from the sets now: what the native kernel kept goes.
     advanceKernelEpoch(this.kernelSession);
   }
@@ -848,6 +864,7 @@ export class ReferenceResolver {
     this.knownNames = names;
 
     this.cachesWarmed = true;
+    this.rustView = null; // it takes over what is warm when it is built
     advanceKernelEpoch(this.kernelSession);
   }
 
@@ -883,6 +900,10 @@ export class ReferenceResolver {
     // kernel's go now too (its memos of this.context go below, with
     // clearImportResolverMemos).
     if (this.context) releaseKernelViews(this.context);
+    this.rustView?.clearCaches();
+    this.rustView?.endKernelSession();
+    this.rustView = null;
+    this.rattle = undefined;
     this.mocklessContext = null;
     this.mocklessBase = null;
     this.manualMocks = undefined;
@@ -1116,6 +1137,11 @@ export class ReferenceResolver {
     if (this.fileCache.has(filePath)) {
       return this.fileCache.get(filePath)!;
     }
+    if (this.view) {
+      const content = this.view.files.read(filePath);
+      this.fileCache.set(filePath, content);
+      return content;
+    }
     const fullPath = path.join(this.projectRoot, filePath);
     try {
       // Import resolvers may follow package metadata to an archive (`file:*.har`,
@@ -1153,7 +1179,7 @@ export class ReferenceResolver {
   }
 
   private fileContainsNow(filePath: string, needle: string): boolean {
-    if (this.fileCache.has(filePath)) return this.fileCache.get(filePath)?.includes(needle) ?? false;
+    if (this.view || this.fileCache.has(filePath)) return this.readFileCached(filePath)?.includes(needle) ?? false;
     const fullPath = path.join(this.projectRoot, filePath);
     try {
       const stats = fs.statSync(fullPath);
@@ -1168,7 +1194,7 @@ export class ReferenceResolver {
 
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
   private scanFile(filePath: string): string | null {
-    if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
+    if (this.view || this.fileCache.has(filePath)) return this.readFileCached(filePath);
     try {
       const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
       return source === null ? null : withoutLongRuns(source);
@@ -1355,6 +1381,7 @@ export class ReferenceResolver {
         kind === 'field' ? iterateWithoutObjectDataMembers(this.queries.iterateNodesByKind(kind)) : this.queries.iterateNodesByKind(kind),
 
       fileExists: (filePath: string) => {
+        if (this.view) return this.view.files.exists(filePath);
         // Check pre-built known files set first (O(1))
         if (this.knownFiles) {
           if (this.knownFiles.has(filePath)) return true;
@@ -1613,7 +1640,7 @@ export class ReferenceResolver {
         return this.compileDbIncludeDirs ?? (this.layoutIncludeDirs ??= loadCppIncludeDirsHeuristic(this.projectRoot));
       },
 
-      getCargoCrates: () => this.readCargoCrates(),
+      getCargoCrates: () => (this.view ? this.cargoCrates ??= this.view.files.cargoCrates() : this.readCargoCrates()),
 
       getCppIncludeNodes: () => this.queries.getCppIncludeNodes(),
     };
@@ -1901,7 +1928,60 @@ export class ReferenceResolver {
     return withExplicitParentCalls(new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null);
   }
 
+  /**
+   * The resolver a Rattle reference is resolved by: one of the same index that
+   * reads the project as the Rust it is without its proofs (../rattle/as-rust),
+   * by Rust's rules. Null for any other reference; built for the first one.
+   */
+  private rustViewFor(ref: UnresolvedRef): ReferenceResolver | null {
+    if (rulesOf(ref.language) === ref.language && ref.language !== 'rust') return null;
+    const files = this.rattleFiles();
+    if (!files?.holds(ref.filePath)) return null;
+    if (!this.rustView) {
+      this.rustView = new ReferenceResolver(this.projectRoot, this.queries, { files, of: this });
+      const context = this.rustView.context;
+      this.rustView.frameworks = getAllFrameworkResolvers().filter((f) => f.languages?.includes('rust') && f.detect(context));
+      this.rustView.knownNames = this.knownNames;
+      this.rustView.knownFiles = this.knownFiles && new Set(files.allFiles([...this.knownFiles]));
+      this.rustView.cachesWarmed = this.cachesWarmed;
+    }
+    return this.rustView;
+  }
+
+  /** The project's Rattle files as the view reads them, null without Rattle; clearCaches drops both. */
+  private rattleFiles(): RattleAsRust | null {
+    if (this.view) return null;
+    if (this.rattle === undefined) {
+      this.rattle = RattleAsRust.of({
+        all: () => (this.knownFiles ? [...this.knownFiles] : this.queries.getAllFilePaths()),
+        read: (filePath) => this.readFileCached(filePath),
+        exists: (filePath) => this.context.fileExists(filePath),
+      });
+      for (const file of this.rattle?.manifests ?? []) this.moduleConfigFiles.add(path.join(this.projectRoot, file));
+    }
+    return this.rattle;
+  }
+
+  private rattle: RattleAsRust | null | undefined;
+  private rustView: ReferenceResolver | null = null;
+  /** The reference this view is resolving, as the index has it: what is deferred and answered. */
+  private viewed: UnresolvedRef | null = null;
+
+  /** A reference of the whole project resolved in this view of it by `resolve`. */
+  private inView(ref: UnresolvedRef, resolve: (asRust: UnresolvedRef) => ResolvedRef | null): ResolvedRef | null {
+    const outer = this.viewed;
+    this.viewed = ref;
+    try {
+      const resolved = resolve({ ...ref, filePath: this.view!.files.nameOf(ref.filePath), language: 'rust' });
+      return resolved && { ...resolved, original: ref };
+    } finally {
+      this.viewed = outer;
+    }
+  }
+
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
+    const rust = this.rustViewFor(ref);
+    if (rust) return rust.inView(ref, (asRust) => rust.resolveOne(asRust));
     // Production code is resolved as if the project's manual mocks were not
     // indexed (see mocklessContextFor), and code outside the named class
     // expressions as if their classes were not (classExpressionFreeContextFor);
@@ -2775,6 +2855,11 @@ export class ReferenceResolver {
   }
 
   private deferReference(ref: UnresolvedRef, queue: UnresolvedRef[]): void {
+    if (this.view) {
+      const whole = this.view.of;
+      whole.deferReference(this.viewed!, queue === this.deferredChainRefs ? whole.deferredChainRefs : whole.deferredThisMemberRefs);
+      return;
+    }
     if (this.deniedCallerRebinds.size > 0 && this.deniedCallerRebinds.has(ref.filePath)) return;
     queue.push(ref);
     if (ref.rowId != null) this.deferredRowIds.add(ref.rowId);
@@ -2951,22 +3036,28 @@ export class ReferenceResolver {
     const maybeYield = createYielder();
     const resolved: ResolvedRef[] = [];
     for (const ref of deferred) {
-      // PHP `this->prop.method` resolves via matchMethodCall (declared-type
-      // inference + resolveMethodOnType conformance walk); `::`-receiver
-      // languages (Rust) split on `::` (matchScopedCallChain); other
-      // dotted-receiver languages on `.` (matchDottedCallChain).
-      const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
-        ? matchMethodCall(ref, this.context)
-        : NEW_RECEIVER_SHAPE.test(ref.referenceName)
-        ? matchNewReceiverCall(ref, this.context)
-        : SCOPED_CHAIN_LANGUAGES.has(ref.language)
-        ? matchScopedCallChain(ref, this.context)
-        : matchDottedCallChain(ref, this.context);
-      const match = this.gateLanguage(chainMatch, ref);
+      const rust = this.rustViewFor(ref);
+      const match = rust ? rust.inView(ref, (asRust) => rust.matchDeferredChain(asRust)) : this.matchDeferredChain(ref);
       if (match) resolved.push(match);
       await maybeYield();
     }
     return this.persistDeferredReferences(deferred, resolved);
+  }
+
+  /** One deferred chained call, now that the supertype edges are there. */
+  private matchDeferredChain(ref: UnresolvedRef): ResolvedRef | null {
+    // PHP `this->prop.method` resolves via matchMethodCall (declared-type
+    // inference + resolveMethodOnType conformance walk); `::`-receiver
+    // languages (Rust) split on `::` (matchScopedCallChain); other
+    // dotted-receiver languages on `.` (matchDottedCallChain).
+    const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
+      ? matchMethodCall(ref, this.context)
+      : NEW_RECEIVER_SHAPE.test(ref.referenceName)
+      ? matchNewReceiverCall(ref, this.context)
+      : SCOPED_CHAIN_LANGUAGES.has(ref.language)
+      ? matchScopedCallChain(ref, this.context)
+      : matchDottedCallChain(ref, this.context);
+    return this.gateLanguage(chainMatch, ref);
   }
 
   /**
@@ -3314,6 +3405,7 @@ export class ReferenceResolver {
         parallel.beforePool,
         workerModuleConfigFiles,
         this.useIndexedShopifyOwners,
+        this.rattleFiles() !== null,
       );
       if (p && this.deferProbedCallerRebind) {
         p.reportReadDenials((files) => {
