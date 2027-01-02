@@ -3405,6 +3405,7 @@ export class ReferenceResolver {
         parallel.beforePool,
         workerModuleConfigFiles,
         this.useIndexedShopifyOwners,
+        this.rattleFiles() !== null,
       );
       if (p && this.deferProbedCallerRebind) {
         p.reportReadDenials((files) => {

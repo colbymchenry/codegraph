@@ -161,6 +161,13 @@ export async function poolStartSettled(start: Promise<void>): Promise<void> {
  */
 const WORKER_YOUNG_GENERATION_MB = 48;
 
+/**
+ * A worker's memory as a multiple of the database, when it reads the project in
+ * two views (Rattle as Rust, see ../rattle/as-rust). It then holds two resolvers
+ * with their caches: about 1 GB each at a database of 360 MB.
+ */
+const TWO_VIEWS_PER_DB_BYTE = 3;
+
 export class ResolverPool {
   private workers: PoolWorker[] = [];
   /** The worker that last resolved references of a file. */
@@ -187,7 +194,8 @@ export class ResolverPool {
    * kernel-scale DB — six of them OOM-killed a 7GB container once real
    * 8-core concurrency let them peak simultaneously). Estimate per-worker
    * cost from the DB size, keep 30% of the budget for the main thread, and
-   * let the smaller term win. Below 2 workers the pool isn't worth its boot
+   * let the smaller term win. A project read in two views costs a worker more
+   * (TWO_VIEWS_PER_DB_BYTE). Below 2 workers the pool isn't worth its boot
    * cost — callers get null and stay sequential.
    */
   static resolvePoolSize(opts: {
@@ -197,6 +205,8 @@ export class ResolverPool {
     dbSizeBytes: number;
     /** The workers the work is worth; left out, as many as the machine can carry. */
     worth?: number;
+    /** Whether the workers read the project in two views. */
+    twoViews?: boolean;
   }): number | null {
     if (opts.explicit !== undefined && opts.explicit !== '') {
       const n = Number.parseInt(opts.explicit, 10);
@@ -211,7 +221,7 @@ export class ResolverPool {
     // dominant pass (cFnPtrEdges 306s of 358s) so pooling it bought nothing.
     // ap−1 < 2 ⇒ sequential is the fast path, not a fallback.
     const cpuCap = Math.min(opts.availableParallelism - 1, MAX_RESOLVE_WORKERS);
-    const perWorker = Math.min(Math.max(opts.dbSizeBytes * 0.2, 256 * 1024 * 1024), 1.5 * 1024 * 1024 * 1024);
+    const perWorker = Math.min(Math.max(opts.dbSizeBytes * (opts.twoViews ? TWO_VIEWS_PER_DB_BYTE : 0.2), 256 * 1024 * 1024), 1.5 * 1024 * 1024 * 1024);
     const memCap = Math.floor((opts.memoryBudget * 0.7) / perWorker);
     const size = Math.min(cpuCap, memCap);
     return size >= 2 ? Math.min(size, Math.max(2, opts.worth ?? size)) : null;
@@ -234,6 +244,7 @@ export class ResolverPool {
     beforeStart?: () => void,
     moduleConfigFiles?: Set<string>,
     useIndexedShopifyOwners = false,
+    twoViews = false,
   ): ResolverPool | null {
     if (process.env.CODEGRAPH_NO_PARALLEL_RESOLVE === '1') return null;
     const workerScript = path.join(__dirname, 'resolver-worker.js');
@@ -250,6 +261,7 @@ export class ResolverPool {
       memoryBudget: budget,
       dbSizeBytes,
       worth,
+      twoViews,
     });
     // Both outcomes log under SYNTH_TIMINGS — a silent null is how §7a.1's
     // diagnostic run hid the memory-term misfire for a whole 25-minute cycle.
