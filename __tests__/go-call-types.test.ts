@@ -60,6 +60,21 @@ type Saver interface{ Save() error }
 `;
 
 describe('a Go call on a value', () => {
+
+  it('reads on past every way to write a number', async () => {
+    const graph = await index(`package app
+type Box struct{}
+func (Box) Open(...any) {}
+type Lid struct{}
+func (Lid) Open(...any) {}
+func use(box Box) {
+\tbox.Open(0x1.8p3, 0x.8P-1, 0X_FFp0, 0x1p-2i, 0b1_0, 0o17, 1_0.5e+3, .5e1, 6.)
+\tx := 0x1e+5; _ = x
+\tbox.Open(x)
+}
+`);
+    expect(calls(graph, 'use')).toEqual(['Box::Open']);
+  });
   it('goes to the method of the type that a range, an index, a channel or a map hands out', async () => {
     const graph = await index(`package app
 ${STORES}

@@ -98,7 +98,7 @@ const KEYWORDS: ReadonlySet<string> = new Set([
 /** The tokens a line break after which ends a statement. */
 const ENDS_STATEMENT: ReadonlySet<string> = new Set(['id', 'lit', 'str', 'break', 'continue', 'fallthrough', 'return', '++', '--', ')', ']', '}']);
 const IDENT = /[\p{L}_][\p{L}\p{Nd}_]*/uy;
-const NUMBER = /(?:0[xX](?:[\da-fA-F_]|\.(?=[\da-fA-FpP]))+(?:[pP][+-]?[\d_]+)?|0[bBoO][\d_]+|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?[\d_]+)?|\.\d[\d_]*(?:[eE][+-]?[\d_]+)?)i?/y;
+const NUMBER = /(?:0[xX][\da-fA-F_]*(?:\.[\da-fA-F_]*)?(?:[pP][+-]?[\d_]+)?|0[bBoO][\d_]+|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?[\d_]+)?|\.\d[\d_]*(?:[eE][+-]?[\d_]+)?)i?/y;
 const OPERATOR = /<<=|>>=|&\^=|\.\.\.|&&|\|\||<-|\+\+|--|==|!=|<=|>=|:=|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|<<|>>|&\^|[^]/y;
 const PRECEDENCE: Readonly<Record<string, number>> = {
   '||': 1, '&&': 2, '==': 3, '!=': 3, '<': 3, '<=': 3, '>': 3, '>=': 3,
