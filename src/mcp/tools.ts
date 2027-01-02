@@ -3698,19 +3698,21 @@ export class ToolHandler {
     // matched nothing — a filter value we advertise must work.
     const kind = rawKind === 'type' ? 'type_alias' : rawKind;
     const rawLimit = Number(args.limit) || 10;
-    const limit = clamp(rawLimit, 1, 100);
+    const limit = Math.floor(clamp(rawLimit, 1, 100));
 
-    const results = cg.searchNodes(query, {
-      limit,
+    const found = cg.searchNodes(query, {
+      // One extra row tells a cut list from a whole one, as in `codegraph query` (#1639).
+      limit: limit + 1,
       kinds: kind ? [kind as NodeKind] : undefined,
       // A field of an object literal with no node of its own (#3408) is a
       // match to list like any other: name, file and line.
       listedMembers: true,
     });
 
-    if (results.length === 0) {
+    if (found.length === 0) {
       return this.textResult(`No results found for "${query}"`);
     }
+    const results = found.slice(0, limit);
 
     // Down-rank generated files within the FTS-returned set so a search
     // for "Send" surfaces the hand-written keeper before .pb.go stubs
@@ -3722,7 +3724,11 @@ export class ToolHandler {
       return aGen - bGen;
     });
 
-    const formatted = this.formatSearchResults(ranked);
+    // A capped list with no marker reads as the complete set (#1639, #1674).
+    const cut = found.length > limit
+      ? `\n> Showing the first ${limit}; more symbols match${limit < 100 ? ' — pass `limit` (up to 100) to widen' : ''}.`
+      : '';
+    const formatted = this.formatSearchResults(ranked, cut !== '') + cut;
     return this.answerResult(cg, this.truncateOutput(formatted), ranked.map(r => r.node.filePath));
   }
 
@@ -9717,8 +9723,8 @@ export class ToolHandler {
   // Formatting helpers (compact by default to reduce context usage)
   // =========================================================================
 
-  private formatSearchResults(results: SearchResult[]): string {
-    const lines: string[] = [`**Search Results (${results.length} found)**`, ''];
+  private formatSearchResults(results: SearchResult[], cut = false): string {
+    const lines: string[] = [`**Search Results (${cut ? `first ${results.length}` : `${results.length} found`})**`, ''];
 
     for (const result of results) {
       const { node } = result;
