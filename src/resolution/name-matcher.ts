@@ -8280,7 +8280,8 @@ function rustGoCallShape(ref: UnresolvedRef, context: ResolutionContext): { shap
   if (start < 0) return null;
   const before = line.slice(0, start);
   if (/::\s*$/.test(before)) return { shape: 'path' };
-  if (!/\.\s*$/.test(before)) return { shape: 'bare' };
+  // `0..count()`: a range's dots, not a receiver's.
+  if (!/(?<!\.)\.\s*$/.test(before)) return { shape: 'bare' };
   const receiver = before.replace(/\?\s*\.\s*$/, '');
   return { shape: 'chained', receiver: isTupleReceiver(receiver) ? '()' : rustGoReceiverName(receiver) };
 }
@@ -13660,7 +13661,7 @@ function rustNameRead(ref: UnresolvedRef, context: ResolutionContext): RustNameR
 /** Whether a line writes the reference's name at or after its column, other than as a method. */
 function rustWrittenBare(line: string, name: string, ref: UnresolvedRef): boolean {
   const at = new RegExp(`(?<![\\w$])${escapeRegExp(name)}\\b`).exec(line.slice(Math.max(0, ref.column)));
-  return at !== null && !/\.\s*$/.test(line.slice(0, Math.max(0, ref.column) + at.index));
+  return at !== null && !/(?<!\.)\.\s*$/.test(line.slice(0, Math.max(0, ref.column) + at.index));
 }
 
 /** What a bare Rust name a `use` renames may be, by the reference's kind. */
