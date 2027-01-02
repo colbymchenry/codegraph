@@ -3609,9 +3609,11 @@ export class TreeSitterExtractor {
     const name = extractName(node, this.source, this.extractor);
 
     // Check for misparse artifacts (e.g. C++ "switch" inside macro-confused class body)
+    const initializers = this.extractor.constructorInitializers?.(node);
     if (this.extractor.isMisparsedFunction?.(name, node)) {
       const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
         ?? getChildByField(node, this.extractor.bodyField);
+      if (initializers) this.visitFunctionBody(initializers, '');
       if (body) {
         this.visitFunctionBody(body, '');
       }
@@ -3683,6 +3685,7 @@ export class TreeSitterExtractor {
       ?? getChildByField(node, this.extractor.bodyField);
     this.visitParameterDefaults(node, body);
     this.visitRelocatedRubyDefaults(node, !body);
+    if (initializers) this.visitFunctionBody(initializers, methodNode.id);
     if (body) {
       this.visitFunctionBody(body, methodNode.id);
     }

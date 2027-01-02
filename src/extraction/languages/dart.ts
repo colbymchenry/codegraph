@@ -138,6 +138,9 @@ function isDartFieldOrTopLevelEntry(node: SyntaxNode): boolean {
   return owner?.type === 'declaration' && owner.parent !== null && DART_MEMBER_BODIES.has(owner.parent.type);
 }
 
+/** What a constructor runs before its body: `: size = measure(x)`, and `: this(one())` of one that redirects. */
+const DART_INITIALIZERS: ReadonlySet<string> = new Set(['initializers', 'redirection']);
+
 /** The comments tree-sitter-dart keeps as named nodes: line and block comments, and dartdoc. */
 const DART_COMMENTS: ReadonlySet<string> = new Set(['comment', 'documentation_comment']);
 
@@ -744,6 +747,14 @@ function dartCallee(prev: SyntaxNode): string | undefined {
     }
   }
 
+  // `() => Box()..grow(3)`: the grammar ends the arrow function in front of
+  // the arguments, `(() => Box()..grow)(3)`.
+  if (prev.type === 'function_expression') {
+    const body = prev.namedChildren[prev.namedChildCount - 1];
+    const section = body?.type === 'function_expression_body' ? body.namedChildren[body.namedChildCount - 1] : undefined;
+    return section?.type === 'cascade_section' ? dartCascadeCallee(section, section.namedChildren[section.namedChildCount - 1]) : undefined;
+  }
+
   // super.method() / this.method(): prev is bare unconditional_assignable_selector
   if (prev.type === 'unconditional_assignable_selector' || prev.type === 'conditional_assignable_selector') {
     const methodId = prev.namedChildren.find((c: SyntaxNode) => c.type === 'identifier');
@@ -751,6 +762,27 @@ function dartCallee(prev: SyntaxNode): string | undefined {
   }
 
   return undefined;
+}
+
+/**
+ * The callee of a call in a cascade, `box..grow(3)`, from its argument part:
+ * `box.grow`, or `Box().grow` on a new Box, as the same call outside a cascade
+ * is written. Further along a section (`box..size.grow(3)`), or on any other
+ * value, it is the member's name alone. `callee` is what the argument part
+ * follows in `section`.
+ */
+function dartCascadeCallee(section: SyntaxNode, callee: SyntaxNode | null | undefined): string | undefined {
+  const member = callee?.namedChildren.find((c: SyntaxNode) => c.type === 'identifier')?.text;
+  if (!callee || !member) return undefined;
+  if (callee.type !== 'cascade_selector') return callee.type === 'selector' ? undefined : member;
+  let on = dartPrevNamed(section);
+  while (on?.type === 'cascade_section') on = dartPrevNamed(on);
+  if (on?.type === 'identifier') return `${on.text}.${member}`;
+  if (on?.type === 'selector' && on.namedChildren.some((c: SyntaxNode) => c.type === 'argument_part')) {
+    const inner = dartCalleeOfArgPart(on);
+    if (inner && /^[A-Z]/.test(inner)) return `${inner}().${member}`;
+  }
+  return member;
 }
 
 /** The URI a directive's `uri` node holds, quotes stripped: `x.g.dart` for `'x.g.dart'`. */
@@ -844,6 +876,29 @@ export const dartExtractor: LanguageExtractor = {
       ctx.walkInitializer(node);
       return true;
     }
+    // What a constructor with no body runs, `A(int x) : size = measure(x);`
+    // and `A.small() : this(one());`, is written after its signature in the
+    // same declaration. A named constructor is the node made last, from that
+    // signature; the unnamed one has none, so its class owns the code.
+    if (DART_INITIALIZERS.has(node.type) && (node.parent?.type === 'declaration' || node.parent?.type === 'primary_constructor_body_signature')) {
+      const signature = dartPrevNamed(node);
+      const ctor = signature ? dartCtorInfo(signature) : undefined;
+      const last = ctx.nodes[ctx.nodes.length - 1];
+      const named = ctor && ctor.ctorName !== ctor.className && last?.kind === 'method' && last.name === ctor.ctorName;
+      if (named) ctx.pushScope(last.id);
+      ctx.walkInitializer(node);
+      if (named) ctx.popScope();
+      return true;
+    }
+    // A top-level getter or setter mints no node, as a top-level variable
+    // doesn't: its body is the file's code.
+    if (node.type === 'function_body' && node.parent?.type === 'program') {
+      const signature = dartPrevNamed(node);
+      if (signature?.type === 'getter_signature' || signature?.type === 'setter_signature') {
+        ctx.walkInitializer(node);
+        return true;
+      }
+    }
     // A top-level variable's declared type is the file's — the grammar lays
     // it out directly under `program`.
     if (DART_TOP_LEVEL_TYPES.has(node.type) && node.parent?.type === 'program') {
@@ -885,6 +940,11 @@ export const dartExtractor: LanguageExtractor = {
     return node.namedChildren.find((c: SyntaxNode) =>
       c.type === 'class_body' || c.type === 'extension_body'
     ) || null;
+  },
+  // A constructor with a body keeps them in its signature.
+  constructorInitializers: (node) => {
+    const of = node.namedChildren.find((c: SyntaxNode) => c.type === 'primary_constructor_body_signature') ?? node;
+    return of.namedChildren.find((c: SyntaxNode) => DART_INITIALIZERS.has(c.type)) ?? null;
   },
   nameField: 'name',
   bodyField: 'body', // class_definition uses 'body' field
@@ -1077,6 +1137,11 @@ export const dartExtractor: LanguageExtractor = {
       if (typeId && nameId) return typeId.text + '.' + nameId.text;
       if (typeId) return typeId.text;
       return undefined;
+    }
+
+    // `box..grow(3)`: a call in a cascade, named at its argument part as any is.
+    if (node.type === 'argument_part') {
+      return node.parent?.type === 'cascade_section' ? dartCascadeCallee(node.parent, dartPrevNamed(node)) : undefined;
     }
 
     return undefined;

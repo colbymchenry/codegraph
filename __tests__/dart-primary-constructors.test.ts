@@ -182,12 +182,15 @@ describe('Dart primary constructors: extraction (#3270)', () => {
     expect(make?.returnType).toBe('Concise');
     expect(refsOf(result, ['references', 'calls', 'extends'])).toEqual([
       // The unnamed factory's body is the class's, as the unnamed
-      // constructor's is; so is the body of Label's primary constructor.
+      // constructor's is; so are the body of Label's primary constructor and
+      // what it runs before that (`: upper = text.toUpperCase(), super(Key(text))`).
       'Concise calls Concise 20:22',
       'Concise::make calls Concise.named 19:33',
       'Concise::make references Concise 19:20',
       'Concise::redirect references Concise 21:29',
+      'Label calls Key 5:46',
       'Label calls log 6:7',
+      'Label calls text.toUpperCase 5:33',
       'Label extends Widget 3:33',
       'Origin references Offset 25:30',
       // A primary constructor's parameter types are its class's (`String` is
