@@ -130,6 +130,7 @@ describe('stable symbol keys', { timeout: 60_000 }, () => {
   /** Takes the index back to the schema before keys existed. */
   const removeKeys = () => withDb(dir, (db) => db.exec(`
     DROP VIEW symbol_keys;
+    DROP INDEX idx_nodes_without_key;
     ALTER TABLE nodes DROP COLUMN key_name;
     ALTER TABLE nodes DROP COLUMN key_ordinal;
     ALTER TABLE nodes DROP COLUMN source_hash;
@@ -335,6 +336,18 @@ trait Own { fn own(&self); }
     expect(old.searchNodes('helper').map((r) => r.node.id)).toContain(node.id);
   });
 
+  it('gives keys to what an older version writes into an index that has them', async () => {
+    const cg = await index({ 'src/store.ts': TYPESCRIPT, 'src/failure.rs': RUST });
+    const fresh = allRows(dir);
+    expect(cg.symbolKeysPending()).toBe(false);
+    // As a server that was not restarted after an upgrade leaves the files it syncs.
+    withDb(dir, (db) => db.exec("UPDATE nodes SET key_name = NULL, key_ordinal = NULL, source_hash = NULL WHERE file_path = 'src/store.ts'"));
+    expect(cg.symbolKeysPending()).toBe(true);
+    await cg.sync();
+    expect(cg.symbolKeysPending()).toBe(false);
+    expect(allRows(dir)).toEqual(fresh);
+  });
+
   it('gives no keys from a text that is not the one indexed', async () => {
     const file = path.join(dir, 'src/store.ts');
     const then = new Date('2026-01-01T00:00:00Z');
@@ -355,6 +368,7 @@ trait Own { fn own(&self); }
     const of = (all: Map<string, string | null>, name: string) => [...all].filter(([key]) => key.startsWith(name));
     expect(of(keys(), 'src/store.ts#')).toEqual([]);
     expect(of(keys(), 'src/failure.rs#')).toEqual(of(before, 'src/failure.rs#'));
+    expect(old.symbolKeysPending()).toBe(true);
 
     fs.utimesSync(file, new Date(), new Date());
     await old.sync();
@@ -384,20 +398,23 @@ trait Own { fn own(&self); }
     expect(await answer('codegraph_callers', key)).toContain('code');
   });
 
-  it('is shown in the JSON of the CLI and taken by its commands', async () => {
+  it('is added to the JSON of the CLI by --keys, and taken by its commands', async () => {
     (await index({ 'src/failure.rs': RUST })).close();
     open = [];
     const run = (...args: string[]) => execFileSync(process.execPath, [CLI, ...args, '-p', dir], { encoding: 'utf8', env: { ...process.env, CODEGRAPH_TELEMETRY: '0' } });
     const helper = { stableKey: 'src/failure.rs#function:helper', sourceHash: expect.any(String) };
     const code = { stableKey: 'src/failure.rs#method:Failure::code', sourceHash: expect.any(String) };
 
-    expect(JSON.parse(run('query', 'helper', '--json'))[0].node).toMatchObject(helper);
-    const callers = JSON.parse(run('callers', helper.stableKey, '--json'));
+    expect(JSON.parse(run('query', 'helper', '--json', '--keys'))[0].node).toMatchObject(helper);
+    const callers = JSON.parse(run('callers', helper.stableKey, '--json', '--keys'));
     expect(callers.targets[0]).toMatchObject(helper);
     expect(callers.callers[0]).toMatchObject(code);
-    expect(JSON.parse(run('callees', code.stableKey, '--json')).callees[0]).toMatchObject(helper);
-    const impact = JSON.parse(run('impact', helper.stableKey, '--json'));
+    expect(JSON.parse(run('callees', code.stableKey, '--json', '--keys')).callees[0]).toMatchObject(helper);
+    const impact = JSON.parse(run('impact', helper.stableKey, '--json', '--keys'));
     expect(impact.affected.map((n: SymbolKey) => n.stableKey)).toContain(code.stableKey);
+    for (const command of ['query', 'callers', 'callees', 'impact', 'implementations']) {
+      expect(run(command, 'Failure', '--json')).not.toMatch(/stableKey|sourceHash|keyOrdinal/);
+    }
     expect(run('node', helper.stableKey)).toContain('n + 1');
     expect(run('callers', 'src/failure.rs#function:gone')).toContain('No symbol has the stable key');
     expect(run('callers', 'helper')).not.toContain('#function:');

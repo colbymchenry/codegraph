@@ -68,10 +68,10 @@ SELECT node_id FROM symbol_keys WHERE file_path = ? AND stable_key = ?;
 
 There is no index on `stable_key`, so give the file path as well, which is the part before the `#`. Without it, SQLite reads every node.
 
-Migration v18 adds the columns and the view, and touches no row. The next sync fills them in from the files on disk without parsing them. Until then the view leaves those symbols out, so a symbol has no key rather than a wrong one. A file whose text is no longer what was indexed waits for the sync that re-indexes it.
+Migration v18 adds the columns, the view and a partial index of the symbols that have no key, and touches no row. Each sync gives those symbols theirs from the files on disk, without parsing them. Usually there are none. There are after an upgrade, and when a server that was not restarted since, and so still runs the older version, writes to the index. Until then the view leaves those symbols out, so a symbol has no key rather than a wrong one. A file whose text is no longer what was indexed waits for the sync that re-indexes it.
 
 ## Using them
 
-- Library: `getSymbolKeys(ids)`, `getNodeByStableKey(key)`, and every method that takes a node id takes a key. `symbolKeysPending()` says that the index still waits for its first sync.
-- CLI: `--json` of `query`, `callers`, `callees`, `impact` and `implementations` shows `stableKey`, `sourceHash` and `keyOrdinal`. Those commands, except `query`, and `node` take a key in place of a name.
+- Library: `getSymbolKeys(ids)`, `getNodeByStableKey(key)`, and every method that takes a node id takes a key. `symbolKeysPending()` says that some symbols still wait for a sync to give them one.
+- CLI: `--keys` with `--json` adds `stableKey`, `sourceHash` and `keyOrdinal` to each symbol in the answers of `query`, `callers`, `callees`, `impact` and `implementations`. Without it the answer is as it was: most readers don't need them, and they make it about a quarter longer. Those commands, except `query`, and `node` take a key in place of a name.
 - The MCP tools take one too, but never print one. An agent pays for every character of an answer.

@@ -1140,12 +1140,12 @@ export class QueryBuilder {
   }
 
   /** The indexed files with a node that has no stable key yet, a page at a time in path order. */
-  getFilesWithoutSymbolKeys(after: string, limit: number): Array<{ path: string; contentHash: string }> {
+  getFilesWithoutSymbolKeys(after: string, limit: number): Array<{ path: string; contentHash: string | null }> {
     return this.db
-      .prepare(`SELECT path, content_hash AS contentHash FROM files
-        WHERE path > ? AND EXISTS (SELECT 1 FROM nodes WHERE file_path = files.path AND source_hash IS NULL)
-        ORDER BY path LIMIT ?`)
-      .all(after, limit) as Array<{ path: string; contentHash: string }>;
+      .prepare(`SELECT n.file_path AS path, f.content_hash AS contentHash
+        FROM (SELECT DISTINCT file_path FROM nodes WHERE source_hash IS NULL AND file_path > ? ORDER BY file_path LIMIT ?) n
+        LEFT JOIN files f ON f.path = n.file_path ORDER BY n.file_path`)
+      .all(after, limit) as Array<{ path: string; contentHash: string | null }>;
   }
 
   /** The stable keys of the nodes `ids` name. A node that has none yet is absent, as is a listed member (#3408), which has no row. */
@@ -1168,9 +1168,9 @@ export class QueryBuilder {
     return out;
   }
 
-  /** Whether the index still waits for its stable keys (ExtractionOrchestrator.backfillSymbolKeys). */
+  /** Whether symbols of the index still wait for their stable key (ExtractionOrchestrator.backfillSymbolKeys). */
   symbolKeysPending(): boolean {
-    return !this.hasSchema('nodes', 'source_hash') || this.getMetadata('symbol_keys_pending') === '1';
+    return !this.hasSchema('nodes', 'source_hash') || this.db.prepare('SELECT 1 FROM nodes WHERE source_hash IS NULL LIMIT 1').get() !== undefined;
   }
 
   /** The node a stable key names, or null. */

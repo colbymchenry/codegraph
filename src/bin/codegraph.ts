@@ -608,7 +608,16 @@ function formatSymbolNotFound(symbol: string, fuzzyNames: string[]): string {
   return `Symbol "${symbol}" not found — did you mean: ${suggestions.join(', ')}?`;
 }
 
-/** Compact node shape retained by the CLI's existing JSON lists, with the symbol's stable key. */
+/** What `--keys` adds to the symbols of a `--json` answer: nothing without it. */
+function cliKeys(cg: Awaited<ReturnType<typeof openIndexToRead>>, options: { json?: boolean; keys?: boolean }, ids: () => string[]): ReadonlyMap<string, SymbolKey> {
+  if (!options.json || !options.keys) return new Map();
+  if (cg.symbolKeysPending()) console.error(`${chalk.yellow(getGlyphs().warn)} ${NO_KEYS_YET}`);
+  return cg.getSymbolKeys(ids());
+}
+
+const NO_KEYS_YET = 'An older version of CodeGraph wrote symbols of this index, and they have no stable key yet. Run "codegraph sync" to add them.';
+
+/** Compact node shape retained by the CLI's existing JSON lists, with the symbol's stable key under `--keys`. */
 function cliNode(node: Node, keys: ReadonlyMap<string, SymbolKey>) {
   return { name: node.name, kind: node.kind, filePath: node.filePath, startLine: node.startLine, ...keys.get(node.id) };
 }
@@ -617,7 +626,7 @@ function cliNode(node: Node, keys: ReadonlyMap<string, SymbolKey>) {
 function symbolNotFound(cg: Awaited<ReturnType<typeof openIndexToRead>>, symbol: string): string {
   if (!isStableKey(symbol)) return formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name));
   return cg.symbolKeysPending()
-    ? 'This index was built before stable keys existed. Run "codegraph sync" to add them.'
+    ? NO_KEYS_YET
     : `No symbol has the stable key "${symbol}" now.`;
 }
 
@@ -1967,7 +1976,8 @@ program
   .option('-l, --limit <number>', 'Maximum results', '10')
   .option('-k, --kind <kind>', 'Filter by node kind (function, class, etc.)')
   .option('-j, --json', 'Output as JSON')
-  .action(async (search: string, options: { path?: string; limit?: string; kind?: string; json?: boolean }) => {
+  .option('--keys', "With --json: add each symbol's stable key and the hash of its text")
+  .action(async (search: string, options: { path?: string; limit?: string; kind?: string; json?: boolean; keys?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
 
     try {
@@ -2002,7 +2012,7 @@ program
       const truncationMessage = `Results truncated at ${limit}; pass --limit to widen.`;
 
       if (options.json) {
-        const keys = cg.getSymbolKeys(results.map((r) => r.node.id));
+        const keys = cliKeys(cg, options, () => results.map((r) => r.node.id));
         console.log(JSON.stringify(results.map((r) => ({ ...r, node: { ...r.node, ...keys.get(r.node.id) } })), null, 2));
         if (truncated) console.error(truncationMessage);
       } else {
@@ -3038,7 +3048,8 @@ for (const direction of ['callers', 'callees'] as const) {
     .option('-f, --file <path>', 'Narrow definitions by file path or suffix (no match: show all with a note)')
     .option('-l, --limit <number>', 'Maximum results per definition (also caps the JSON union)', '20')
     .option('-j, --json', 'Output as JSON')
-    .action(async (symbol: string, options: { path?: string; file?: string; limit?: string; json?: boolean }) => {
+    .option('--keys', "With --json: add each symbol's stable key and the hash of its text")
+    .action(async (symbol: string, options: { path?: string; file?: string; limit?: string; json?: boolean; keys?: boolean }) => {
       const projectPath = resolveProjectPath(options.path);
 
       try {
@@ -3093,9 +3104,7 @@ for (const direction of ['callers', 'callees'] as const) {
             if (lines.length > 0) return `:${formatCallSiteLines(lines, CLI_CALL_SITES_SHOWN)}`;
             return node.startLine ? `:${node.startLine}` : '';
           };
-          const keys = options.json
-            ? cg.getSymbolKeys([...groups.flat(), ...collected.flatMap(({ nodes }) => nodes)].map((node) => node.id))
-            : new Map<string, SymbolKey>();
+          const keys = cliKeys(cg, options, () => [...groups.flat(), ...collected.flatMap(({ nodes }) => nodes)].map((node) => node.id));
           const row = (node: Node, edges: Edge[], recursive: boolean) => ({
             ...cliNode(node, keys),
             relationships: relationships(node, edges),
@@ -3196,7 +3205,8 @@ program
   .option('-f, --file <path>', 'Narrow definitions by file path or suffix (no match: show all with a note)')
   .option('-d, --depth <number>', 'Traversal depth', '2')
   .option('-j, --json', 'Output as JSON')
-  .action(async (symbol: string, options: { path?: string; file?: string; depth?: string; json?: boolean }) => {
+  .option('--keys', "With --json: add each symbol's stable key and the hash of its text")
+  .action(async (symbol: string, options: { path?: string; file?: string; depth?: string; json?: boolean; keys?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
 
     try {
@@ -3240,7 +3250,7 @@ program
         warnChangedOnDisk(changedOnDisk, options.json);
 
         if (options.json) {
-          const keys = cg.getSymbolKeys([...new Set([...groups.flat().map((node) => node.id), ...collected.flatMap(({ nodes }) => [...nodes.keys()])])]);
+          const keys = cliKeys(cg, options, () => [...new Set([...groups.flat().map((node) => node.id), ...collected.flatMap(({ nodes }) => [...nodes.keys()])])]);
           const unionNodes = new Map<string, Node>();
           const unionEdges = new Map<string, Edge>();
           const definitions = collected.map(({ group, nodes, edges, truncated }) => {
@@ -3354,7 +3364,8 @@ program
   .option('-f, --file <path>', 'Narrow definitions by file path or suffix (no match: show all with a note)')
   .option('-d, --depth <number>', `Levels of subtypes to list, 1-${MAX_DESCENDANT_DEPTH} (1: direct implementors only)`, '1')
   .option('-j, --json', 'Output as JSON')
-  .action(async (symbol: string, options: { path?: string; file?: string; depth?: string; json?: boolean }) => {
+  .option('--keys', "With --json: add each symbol's stable key and the hash of its text")
+  .action(async (symbol: string, options: { path?: string; file?: string; depth?: string; json?: boolean; keys?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
 
     try {
@@ -3397,7 +3408,7 @@ program
           const entries = (hierarchy?.descendants ?? []).filter((e) => e.depth <= depth);
           const nameOf = new Map<string, string>([[focus.id, focus.name]]);
           for (const e of entries) nameOf.set(e.node.id, e.node.name);
-          const keys = cg.getSymbolKeys(entries.map((e) => e.node.id));
+          const keys = cliKeys(cg, options, () => entries.map((e) => e.node.id));
           const implementations = entries.map((e) => ({
             ...cliNode(e.node, keys),
             qualifiedName: e.node.qualifiedName,
@@ -3412,7 +3423,7 @@ program
         });
 
         if (options.json) {
-          const keys = cg.getSymbolKeys(groups.flat().map((node) => node.id));
+          const keys = cliKeys(cg, options, () => groups.flat().map((node) => node.id));
           console.log(JSON.stringify({
             symbol,
             depth,

@@ -2019,7 +2019,7 @@ export class CodeGraph {
           }
         } catch { /* vocab is advisory — never fail a sync over it */ }
 
-        // Likewise for the stable keys of an index built before they existed.
+        // Likewise for the symbols an older version wrote, which have no stable key.
         await this.orchestrator.backfillSymbolKeys();
 
         // A killed full index leaves this marker at `indexing`. Sync repairs
@@ -2555,7 +2555,7 @@ export class CodeGraph {
     return this.queries.getSymbolKeys(ids);
   }
 
-  /** Whether this index was built before stable keys existed and its next sync has yet to add them. */
+  /** Whether symbols that an older version wrote still wait for the sync that gives them their stable key. */
   symbolKeysPending(): boolean {
     return this.queries.symbolKeysPending();
   }

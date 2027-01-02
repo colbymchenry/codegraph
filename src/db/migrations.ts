@@ -360,10 +360,10 @@ const migrations: Migration[] = [
     version: 18,
     description: 'Add symbol_keys: a stable key and a text hash for every symbol',
     up: (db) => {
-      // DDL only, instant on a database of any size. A key is worked out of the
+      // DDL only. A key is worked out of the
       // file's text, which a migration doesn't have: the columns stay NULL, and
       // the view leaves those symbols out, until the next sync or index fills
-      // them in (ExtractionOrchestrator.backfillSymbolKeys, which the metadata row asks for).
+      // them in (ExtractionOrchestrator.backfillSymbolKeys).
       // Keep the definitions in lockstep with schema.sql.
       const cols = db.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>;
       for (const [name, type] of [['key_name', 'TEXT'], ['key_ordinal', 'INTEGER'], ['source_hash', 'TEXT']] as const) {
@@ -380,7 +380,7 @@ const migrations: Migration[] = [
             NULLIF(source_hash, '') AS source_hash
         FROM nodes
         WHERE source_hash IS NOT NULL;
-        INSERT OR REPLACE INTO project_metadata(key, value, updated_at) VALUES ('symbol_keys_pending', '1', 0);
+        CREATE INDEX IF NOT EXISTS idx_nodes_without_key ON nodes(file_path) WHERE source_hash IS NULL;
       `);
       // The text index takes no part in filling them in: its trigger fires only
       // for the columns it indexes. Absent during a bulk load, whose end creates

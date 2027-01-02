@@ -150,6 +150,9 @@ CREATE INDEX IF NOT EXISTS idx_nodes_file_path ON nodes(file_path);
 CREATE INDEX IF NOT EXISTS idx_nodes_language ON nodes(language);
 CREATE INDEX IF NOT EXISTS idx_nodes_file_line ON nodes(file_path, start_line);
 CREATE INDEX IF NOT EXISTS idx_nodes_lower_name ON nodes(lower(name));
+-- Partial, and empty but while symbols wait for their stable key: those of an
+-- index that an older version built, or wrote to since.
+CREATE INDEX IF NOT EXISTS idx_nodes_without_key ON nodes(file_path) WHERE source_hash IS NULL;
 
 -- Full-text search index on node names, docstrings, and signatures
 CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(

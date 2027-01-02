@@ -3845,14 +3845,14 @@ export class ExtractionOrchestrator {
   }
 
   /**
-   * Give the symbols of an index built before stable keys existed theirs: the
-   * migration asks for it (`symbol_keys_pending`), since a key is worked out of
-   * the file's text. No file is parsed, and one whose text is no longer what
-   * was indexed is left to the sync that re-indexes it. A run that is cut short
-   * is taken up by the next.
+   * Give a stable key to the symbols that have none: those of an index built
+   * before keys existed, and those that an older version, such as a server not
+   * restarted since the upgrade, has written since. Only these are looked at.
+   * No file is parsed, and one whose text is no longer what was indexed is left
+   * to the sync that re-indexes it. A run that is cut short is taken up by the
+   * next.
    */
   async backfillSymbolKeys(): Promise<void> {
-    if (this.queries.getMetadata('symbol_keys_pending') !== '1') return;
     const maybeYield = createYielder();
     const PAGE = 500;
     for (let after = ''; ;) {
@@ -3870,7 +3870,6 @@ export class ExtractionOrchestrator {
       if (files.length < PAGE) break;
       after = files[files.length - 1]!.path;
     }
-    this.queries.setMetadata('symbol_keys_pending', '0');
   }
 
   private async storeExtractionResult(
