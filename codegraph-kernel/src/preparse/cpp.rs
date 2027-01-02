@@ -7,7 +7,7 @@
 //! units).
 //!
 //! The composition is the reference's, each pass given the last one's
-//! output: the raw strings masked; `rewriteFoundationEnumMacros`,
+//! output: the raw strings masked; `blankCppAliasLinkage`, `rewriteFoundationEnumMacros`,
 //! `rewriteCppAccessMacros`, `flattenMidStatementConditionals` (that text is
 //! `source` from here on); then `normalizeCppComInterfaces`,
 //! `blankCppExportMacros`, `blankCppInlineMacros`, `blankCppApiPrefixMacros`,
@@ -22,8 +22,8 @@
 //!
 //! **The mask is carried.** `maskCppCode` keeps a one-entry memo, and
 //! `blankCppSpans` replaces it with the blanked text and the mask blanked the
-//! same way. Five passes here take their mask from the memo and hand it on
-//! (`blankCppExportMacros` and the pointer, trailing, declarator and leading
+//! same way. Six passes here take their mask from the memo and hand it on
+//! (the alias linkage, export, pointer, trailing, declarator and leading
 //! passes); a pass that changes the text another way leaves a memo of a text
 //! that is no longer the buffer's, and the next `maskCppCode` masks afresh.
 //! The port carries a [`CodeMask`] the same way: a span pass takes the mask
@@ -161,7 +161,7 @@ pub fn dialect_of(file_path: &str) -> Dialect {
 /// leading macros, a lone macro line, the CUDA specifiers and
 /// `looksLikeCudaSource`), `(` (the annotations, the annotation calls, C's
 /// leading macros, `__launch_bounds__`), `)` (the trailing macros), `#` (the
-/// mid-statement conditionals), `interface` (the COM interfaces), `class` or
+/// mid-statement conditionals), `extern` (alias linkage), `interface` (the COM interfaces), `class` or
 /// `struct` (the export macros), an inline macro without an underscore (each
 /// holds `INLINE`, `WINAPI`, `APIENTRY` or `STDMETHODCALLTYPE`), `[[` in a
 /// `.metal` file, `<<<` in a `.cu` or `.cuh` file (elsewhere CUDA needs a
@@ -174,7 +174,7 @@ pub fn may_change(file_path: &str, text: &str) -> bool {
     if super::find_first(b, |c| matches!(c, b'_' | b'(' | b')' | b'#')).is_some() {
         return true;
     }
-    for w in [&b"interface"[..], b"class", b"struct", b"INLINE", b"WINAPI", b"APIENTRY", b"STDMETHODCALLTYPE"] {
+    for w in [&b"extern"[..], b"interface", b"class", b"struct", b"INLINE", b"WINAPI", b"APIENTRY", b"STDMETHODCALLTYPE"] {
         if find_ascii(b, 0, w).is_some() {
             return true;
         }
@@ -225,6 +225,7 @@ pub fn pre_parse_cpp_source<T: Unit>(mut v: Vec<T>, dialect: Dialect, reuse_mask
         Some((source, v.clone()))
     };
     let mut cm = CodeMask::<T>::new(reuse_masks);
+    blank_cpp_alias_linkage(&mut v, &mut cm);
     // `source = flattenMidStatementConditionals(rewriteCppAccessMacros(rewriteFoundationEnumMacros(masked)))`.
     rewrite_foundation_enum_macros(&mut v, &mut cm);
     if rewrite_cpp_access_macros(&mut v) {
@@ -278,6 +279,177 @@ pub fn pre_parse_cpp_source<T: Unit>(mut v: Vec<T>, dialect: Dialect, reuse_mask
         Some((source, masked)) => restore_raw_strings(&source, &masked, &spans, v),
         None => v,
     }
+}
+
+/// A using-directive or a plain alias. Leave qualified using-declarations
+/// and their comma-separated lists under the linkage.
+fn linkage_using_head<T: Unit>(code: &[T], kw: usize) -> bool {
+    if !has(code, kw, b"using") || !space_at(code, kw + 5) {
+        return false;
+    }
+    let name = skip_space(code, kw + 5);
+    if has(code, name, b"namespace") && (space_at(code, name + 9) || has(code, name + 9, b"::")) {
+        return true;
+    }
+    let non_ascii = |c: u16| c >= 0x80 && !is_space(c);
+    if !ident_start_at(code, name) && !code.get(name).is_some_and(|c| non_ascii(c.u())) {
+        return false;
+    }
+    let end = run(code, name + 1, |c| is_word(c) || non_ascii(c));
+    let eq = skip_space(code, end);
+    is(code, eq, b'=') && !is(code, eq + 1, b'=')
+}
+
+fn linkage_identifier<T: Unit>(w: &[T]) -> bool {
+    !w.is_empty()
+        && (ident_start_at(w, 0) || w[0].u() >= 0x80)
+        && w.iter().all(|c| is_word(c.u()) || (c.u() >= 0x80 && !is_space(c.u())))
+}
+
+fn linkage_specifier<T: Unit>(w: &[T]) -> bool {
+    CPP_TYPE_KEYWORDS.iter().any(|t| eq_ascii(w, 0, w.len(), t))
+        || eq_ascii(w, 0, w.len(), b"const")
+        || eq_ascii(w, 0, w.len(), b"volatile")
+}
+
+/// The typedef reader handles a single declarator. Require a plain name
+/// after a single type name or a sequence of built-in type specifiers.
+fn plain_linkage_typedef<T: Unit>(body: &[T]) -> bool {
+    let mut words = body.split(|c| is_space(c.u())).filter(|w| !w.is_empty());
+    let Some(name) = words.next_back() else { return false };
+    if !linkage_identifier(name) || is_cpp_keyword(name, 0, name.len()) {
+        return false;
+    }
+    let Some(first) = words.next() else { return false };
+    if !linkage_specifier(first) {
+        return linkage_identifier(first) && words.next().is_none();
+    }
+    words.all(linkage_specifier)
+}
+
+/// A plain name, built-in type, or (*) with built-in return and parameter
+/// types. Even flat parentheses can hide a cast or an annotation macro.
+fn plain_linkage_using<T: Unit>(body: &[T]) -> bool {
+    let Some(eq) = find(body, 0, |c| c == 0x3D) else {
+        // using namespace
+        return find(body, 0, |c| matches!(c, 0x5B | 0x28 | 0x29)).is_none();
+    };
+    let (a, b) = trim_range(body, eq + 1, body.len());
+    let ty = &body[a..b];
+    let builtin = |part: &[T]| {
+        let mut words = part.split(|c| is_space(c.u())).filter(|w| !w.is_empty());
+        words.next().is_some_and(linkage_specifier) && words.all(linkage_specifier)
+    };
+    let Some(open) = find(ty, 0, |c| c == 0x28) else {
+        if builtin(ty) {
+            return true;
+        }
+        let mut start = if has(ty, 0, b"::") { 2 } else { 0 };
+        loop {
+            let end = find_ascii(ty, start, b"::").unwrap_or(ty.len());
+            let (a, b) = trim_range(ty, start, end);
+            if !linkage_identifier(&ty[a..b]) {
+                return false;
+            }
+            if end == ty.len() {
+                return true;
+            }
+            start = end + 2;
+        }
+    };
+    if !builtin(&ty[..open]) {
+        return false;
+    }
+    let star = skip_space(ty, open + 1);
+    let close = skip_space(ty, star + 1);
+    let args = skip_space(ty, close + 1);
+    if !is(ty, star, b'*') || !is(ty, close, b')') || !is(ty, args, b'(') || !is(ty, ty.len() - 1, b')') {
+        return false;
+    }
+    let params = &ty[args + 1..ty.len() - 1];
+    skip_space(params, 0) == params.len() || params.split(|c| c.u() == 0x2C).all(builtin)
+}
+
+/// blankCppAliasLinkage: hide just the two linkage tokens before a single
+/// typedef or using declaration. Read the language literal on the source,
+/// the declaration boundary and keywords on the mask. Keep directives intact.
+fn blank_cpp_alias_linkage<T: Unit>(v: &mut [T], cm: &mut CodeMask<T>) {
+    if find_ascii(v, 0, b"extern").is_none() || find_ascii(v, 0, b"\"C").is_none() {
+        return;
+    }
+    let mut code = cm.take(v);
+    let mut spans = Vec::new();
+    let mut i = 0;
+    let mut cursor = 0;
+    let mut parens = 0usize;
+    'candidates: while let Some(p) = find_ascii(&code, i, b"extern") {
+        i = p + 6;
+        let mut before = p;
+        while before > 0 && space_at(&code, before - 1) {
+            before -= 1;
+        }
+        if before > 0 && !matches!(code[before - 1].u(), 0x3B | 0x7B | 0x7D) {
+            continue;
+        }
+        let start = skip_space(&code, i);
+        let end = if has(v, start, b"\"C\"") {
+            start + 3
+        } else if has(v, start, b"\"C++\"") {
+            start + 5
+        } else {
+            continue;
+        };
+        let kw = skip_space(&code, end);
+        if kw == end || find(&v[..kw], p, |c| c == 0x23).is_some() {
+            continue;
+        }
+        let typedef = has(&code, kw, b"typedef") && space_at(&code, kw + 7);
+        if !typedef && !linkage_using_head(&code, kw) {
+            continue;
+        }
+        // Carry the depth across candidates so a macro argument cannot
+        // introduce a declaration, even following a semicolon or brace.
+        for k in cursor..p {
+            // A splice can change comment boundaries. A directive in an
+            // argument can hide a closing parenthesis. Stop at either risk.
+            if is(v, k, b'\\') {
+                let e = skip_blank(v, k + 1);
+                let delimiter = k > 0 && matches!(v[k - 1].u(), 0x2A | 0x2F);
+                if (delimiter || e > k + 1) && (is(v, e, b'\n') || has(v, e, b"\r\n")) {
+                    break 'candidates;
+                }
+            }
+            if parens != 0 && is(v, k, b'#') && is(&code, k, b' ') {
+                break 'candidates;
+            }
+            match code[k].u() {
+                0x28 => parens += 1,
+                0x29 => parens = parens.saturating_sub(1),
+                _ => {}
+            }
+        }
+        cursor = p;
+        if parens != 0 {
+            continue;
+        }
+        // Embedded bodies can expose lambda locals. Stop at the first
+        // boundary, at or before the next possible candidate.
+        let Some(stop) = find(&code, kw, |c| matches!(c, 0x3B | 0x7B | 0x7D)) else { break };
+        if !is(&code, stop, b';') || find(&v[..stop], kw, |c| c == 0x23).is_some() {
+            continue;
+        }
+        if typedef {
+            if !plain_linkage_typedef(&code[kw + 7..stop]) {
+                continue;
+            }
+        } else if !plain_linkage_using(&code[kw..stop]) {
+            continue;
+        }
+        spans.push((p, i));
+        spans.push((start, end));
+    }
+    blank_cpp_spans(v, &spans, Some(&mut code));
+    cm.keep(code);
 }
 
 // --- rewriteCppAccessMacros -----------------------------------------------------------
