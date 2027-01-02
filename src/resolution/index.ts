@@ -78,6 +78,7 @@ import { stripCommentsForRegex } from './strip-comments';
 import { lexicalPathWithinRoot, safeJsonParse } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
+import { isSqlDefinition, withoutSqlDefinitions } from './sql-nodes';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
 import { LRUCache } from './lru-cache';
 import { isTestPath } from '../search/query-utils';
@@ -507,6 +508,7 @@ export class ReferenceResolver {
   private reExportCache: LRUCache<string, ReExport[]>;
   private nameCache: LRUCache<string, Node[]>; // name → nodes cache
   private lowerNameCache: LRUCache<string, Node[]>; // lower(name) → nodes cache
+  private sqlNameCache: LRUCache<string, Node[]>; // lower(name) → what SQL defines by it
   private qualifiedNameCache: LRUCache<string, Node[]>; // qualified_name → nodes cache
   private fileLinesCache: LRUCache<string, string[] | null>; // file → split lines cache
   // id → node for the resolver's own point reads. Every resolved reference
@@ -625,6 +627,7 @@ export class ReferenceResolver {
     this.reExportCache = new LRUCache(limit);
     this.nameCache = new LRUCache(limit);
     this.lowerNameCache = new LRUCache(limit);
+    this.sqlNameCache = new LRUCache(limit);
     this.qualifiedNameCache = new LRUCache(limit);
     // Split-lines arrays are heavier than content strings; refs arrive
     // file-ordered, so a small cache still hits nearly always.
@@ -898,6 +901,7 @@ export class ReferenceResolver {
     this.reExportCache.clear();
     this.nameCache.clear();
     this.lowerNameCache.clear();
+    this.sqlNameCache.clear();
     this.qualifiedNameCache.clear();
     this.fileLinesCache.clear();
     this.nodeByIdCache.clear();
@@ -1261,7 +1265,7 @@ export class ReferenceResolver {
       getNodesByName: (name: string) => {
         const cached = this.nameCache.get(name);
         if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByName(name));
+        const result = withoutSqlDefinitions(withoutObjectDataMembers(this.queries.getNodesByName(name)));
         this.nameCache.set(name, result);
         return result;
       },
@@ -1334,7 +1338,7 @@ export class ReferenceResolver {
       getNodesByQualifiedName: (qualifiedName: string) => {
         const cached = this.qualifiedNameCache.get(qualifiedName);
         if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByQualifiedNameExact(qualifiedName));
+        const result = withoutSqlDefinitions(withoutObjectDataMembers(this.queries.getNodesByQualifiedNameExact(qualifiedName)));
         this.qualifiedNameCache.set(qualifiedName, result);
         return result;
       },
@@ -1434,8 +1438,16 @@ export class ReferenceResolver {
       getNodesByLowerName: (lowerName: string) => {
         const cached = this.lowerNameCache.get(lowerName);
         if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByLowerName(lowerName));
+        const result = withoutSqlDefinitions(withoutObjectDataMembers(this.queries.getNodesByLowerName(lowerName)));
         this.lowerNameCache.set(lowerName, result);
+        return result;
+      },
+
+      getSqlDefinitions: (lowerName: string) => {
+        const cached = this.sqlNameCache.get(lowerName);
+        if (cached !== undefined) return cached;
+        const result = this.queries.getNodesByLowerName(lowerName).filter(isSqlDefinition);
+        this.sqlNameCache.set(lowerName, result);
         return result;
       },
 

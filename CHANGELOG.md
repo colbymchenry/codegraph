@@ -63,6 +63,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- CodeGraph now indexes plain `.sql` files: tables, views and functions become searchable symbols, and the tables a query reads or writes, foreign keys and function calls link them together, so impact analysis follows a schema change through your views and functions. SQL links only to other SQL, never to same-named code, and files that need a templating engine (dbt/Jinja, Dataform) are not parsed yet. Needs a re-index to pick up existing `.sql` files.
+- SQL functions, procedures and triggers written in PL/pgSQL now show which tables they read and write and which functions they call.
+- A column, index, trigger, policy or foreign key that a later SQL migration gives a table is now listed as part of that table, whichever file the table was created in.
+- In a folder of numbered SQL migrations, a table or function name now links to the definition in force at that point, and tables of the same name in two schemas or two databases are kept apart.
 
 ### Fixes
 

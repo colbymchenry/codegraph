@@ -39,6 +39,7 @@ import {
 } from './languages/dart';
 import { cfmlConstructedComponent, cfmlCreatedComponent, isCfIncludeCall } from './languages/cfscript';
 import { LiquidExtractor } from './liquid-extractor';
+import { SqlExtractor } from './sql-extractor';
 import { RazorExtractor } from './razor-extractor';
 import { SvelteExtractor } from './svelte-extractor';
 import { AstroExtractor } from './astro-extractor';
@@ -12261,6 +12262,9 @@ export function extractFromSource(
       tryKernelExtract(filePath, source, detectedLanguage, 'cfml') ??
       new CfmlExtractor(filePath, source, detectedLanguage,
         (text, language) => extractWithGrammar(filePath, text, language)).extract();
+  } else if (detectedLanguage === 'sql') {
+    // Read from the text, not through the grammar (sql-statements.ts says why).
+    result = new SqlExtractor(filePath, source).extract();
   } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
     // No symbol extraction at this stage — files are tracked at the file-record
     // level only. Framework extractors (Drupal routing yml, Spring `@Value`

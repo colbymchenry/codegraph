@@ -1187,7 +1187,8 @@ export function preloadLanguagesForFiles(
   ) {
     languages.push('pascal');
   }
-  return languages;
+  // SQL is indexed from its text (sql-extractor.ts); only the viewer parses it.
+  return languages.filter((language) => language !== 'sql');
 }
 
 type EmbeddedGitScope = { root: string; matcher: Ignore };
@@ -5052,6 +5053,9 @@ export class ExtractionOrchestrator {
     const nameOf = (pair: string) => pair.slice(pair.indexOf('\0') + 1);
     for (const pair of pairsBefore) if (!pairsAfter.has(pair)) deltaNames.add(nameOf(pair));
     for (const pair of pairsAfter) if (!pairsBefore.has(pair)) deltaNames.add(nameOf(pair));
+    // SQL reads `Users` and `users` as one name.
+    const sqlNames = [...pairsBefore, ...pairsAfter].filter((pair) => /\.sql[\u0001\0]/i.test(pair)).map(nameOf).filter((name) => deltaNames.has(name));
+    if (sqlNames.length > 0) for (const name of this.queries.getSqlNameSpellings(sqlNames)) deltaNames.add(name);
     const definitionDelta = [...deltaNames];
 
     // Modified ES modules whose `export … from` statements changed (#2978): a
