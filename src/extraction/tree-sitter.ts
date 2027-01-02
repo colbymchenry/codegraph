@@ -30,7 +30,7 @@ import {
   RubyBlockParameters, rubyHeredocBindings,
 } from './languages/ruby';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
-import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
+import { rustDeclaredExpressionMacros, rustMacroArgRefs, type DeclaredMacros } from './languages/rust-macro-calls';
 import { joinSwiftCommentRuns } from './languages/swift';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
 import {
@@ -1408,8 +1408,8 @@ export class TreeSitterExtractor {
   // A Go candidate also keeps the value container it came from: the flush
   // reads its scope from there when the function shadows the name (#2596).
   private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string; goNode?: SyntaxNode }> = [];
-  /** The Rust macros this file declares to take Rust code (rustDeclaredExpressionMacros); null until a macro is met. */
-  private rustDeclaredMacros: ReadonlySet<string> | null = null;
+  /** The Rust macros this file declares, and whether they take Rust code (rustDeclaredExpressionMacros); null until a macro is met. */
+  private rustDeclaredMacros: DeclaredMacros | null = null;
   /**
    * Function values read from Rust macro tokens (#3484). They join
    * fnRefCandidates behind the syntax tree's own at the flush, which keeps
@@ -8852,7 +8852,8 @@ export class TreeSitterExtractor {
    * (rustMacroArgRefs), and the functions those arguments pass as values
    * (#3484), which join the file's other candidates, behind them, for the
    * gate at its end (flushFnRefCandidates). A macro the file declares to
-   * take Rust code is read like the listed ones. Mirrored by the kernel's
+   * take Rust code is read like the listed ones, and the calls alone in one
+   * declared elsewhere. Mirrored by the kernel's
    * extract_rust_macro_refs.
    */
   private extractRustMacroCalls(node: SyntaxNode): void {
@@ -8862,7 +8863,7 @@ export class TreeSitterExtractor {
     if (this.rustDeclaredMacros === null) {
       this.rustDeclaredMacros = this.tree && this.source.includes('macro_rules!')
         ? rustDeclaredExpressionMacros(this.tree.rootNode, this.source)
-        : new Set();
+        : new Map();
     }
     for (const r of rustMacroArgRefs(node, this.source, this.rustDeclaredMacros)) {
       if (r.kind === 'function_ref') {
