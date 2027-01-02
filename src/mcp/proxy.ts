@@ -260,6 +260,17 @@ export interface LocalHandshakeDeps {
   explicitProjectPath?: string;
 }
 
+function launchRootUri(launchPath: string): string {
+  // The daemon decodes only the pathname. Keep the UNC server there too,
+  // including its original case and a literal "localhost". Device paths
+  // (\\?\ and \\.\) aren't shares.
+  if (process.platform === 'win32' && launchPath.startsWith('\\\\') &&
+      !launchPath.startsWith('\\\\?\\') && !launchPath.startsWith('\\\\.\\')) {
+    return 'file://' + launchPath.split('\\').map(encodeURIComponent).join('/');
+  }
+  return pathToFileURL(launchPath).href;
+}
+
 /**
  * Local-handshake proxy (the cold-start fix).
  *
@@ -499,7 +510,7 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         pendingClientRootUri = initParams.rootUri || initParams.workspaceFolders?.[0]?.uri;
         worktreeStart = pendingClientRootUri ? undefined : deps.explicitProjectPath;
         clientInitLine = worktreeStart && worktreeStart !== deps.root
-          ? JSON.stringify({ ...msg, params: { ...initParams, rootUri: pathToFileURL(worktreeStart).href } })
+          ? JSON.stringify({ ...msg, params: { ...initParams, rootUri: launchRootUri(worktreeStart) } })
           : line;
         if (initParams.clientInfo) {
           clientInfo = {
