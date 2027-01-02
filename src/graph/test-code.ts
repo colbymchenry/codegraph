@@ -24,14 +24,25 @@ const CFG_TEST = /^#\[cfg\((?:test\)|all\((?:.*,\s*)?test\s*[,)])/;
 /** A project file's source, or undefined when it can't be read. */
 export type SourceReader = (filePath: string) => string | undefined;
 
+/** What a Rust file says of every symbol in it, so an answer over many of them can ask once a file. */
+interface RustReadings {
+  testModules(filePath: string, source: string): readonly LineRange[];
+  inTestFile(filePath: string, readSource: SourceReader): boolean;
+}
+
+const RUST_READINGS: RustReadings = {
+  testModules: (_filePath, source) => cfgTestModules(source),
+  inTestFile: (filePath, readSource) => inCfgTestFile(filePath, readSource),
+};
+
 /** `node` is test code. `readSource` reads project files, for the Rust readings; without it they are skipped. */
-export function isTestCode(node: Node, readSource?: SourceReader): boolean {
+export function isTestCode(node: Node, readSource?: SourceReader, rust: RustReadings = RUST_READINGS): boolean {
   if (isTestFile(node.filePath)) return true;
   if (node.qualifiedName && isTestScope(node.qualifiedName)) return true;
   if (node.language !== 'rust' || !readSource) return false;
   const source = readSource(node.filePath);
-  if (source !== undefined && inCfgTestModule(source, node.startLine)) return true;
-  return inCfgTestFile(node.filePath.replace(/\\/g, '/'), readSource);
+  if (source !== undefined && inLines(rust.testModules(node.filePath, source), node.startLine)) return true;
+  return rust.inTestFile(node.filePath.replace(/\\/g, '/'), readSource);
 }
 
 /**
@@ -54,10 +65,25 @@ export function testCodeReading(projectRoot: string): (node: Node) => boolean {
     }
     return sources.get(filePath);
   };
+  // Blanking a file costs its whole length: once a file, not once a symbol.
+  const modules = new Map<string, readonly LineRange[]>();
+  const testFiles = new Map<string, boolean>();
+  const rust: RustReadings = {
+    testModules: (filePath, source) => {
+      let ranges = modules.get(filePath);
+      if (!ranges) modules.set(filePath, (ranges = cfgTestModules(source)));
+      return ranges;
+    },
+    inTestFile: (filePath, read) => {
+      let v = testFiles.get(filePath);
+      if (v === undefined) testFiles.set(filePath, (v = inCfgTestFile(filePath, read)));
+      return v;
+    },
+  };
   const verdicts = new Map<string, boolean>();
   return (node) => {
     let v = verdicts.get(node.id);
-    if (v === undefined) verdicts.set(node.id, (v = isTestCode(node, readSource)));
+    if (v === undefined) verdicts.set(node.id, (v = isTestCode(node, readSource, rust)));
     return v;
   };
 }
@@ -110,16 +136,29 @@ function rustModDeclaration(source: string, name: string): 'cfg-test' | 'plain' 
   return found;
 }
 
-/**
- * `line` (1-based) is inside a module declared under a test `cfg`. The
- * module's extent is its brace block, counted with comments and the contents
- * of strings and characters blanked, which is as far as a module-level reading
- * needs to go.
- */
+/** First and last line (1-based) of a span. */
+type LineRange = readonly [first: number, last: number];
+
+function inLines(ranges: readonly LineRange[], line: number): boolean {
+  return ranges.some(([first, last]) => line >= first && line <= last);
+}
+
+/** `line` (1-based) is inside a module declared under a test `cfg`. */
 export function inCfgTestModule(source: string, line: number): boolean {
+  return inLines(cfgTestModules(source), line);
+}
+
+/**
+ * The lines inside each module declared under a test `cfg`, after the one that
+ * opens it. The module's extent is its brace block, counted with comments and
+ * the contents of strings and characters blanked, which is as far as a
+ * module-level reading needs to go.
+ */
+function cfgTestModules(source: string): LineRange[] {
   const lines = blankRustCode(source).split('\n');
+  const ranges: LineRange[] = [];
   let armed = false;
-  for (let i = 0; i < lines.length && i < line; i++) {
+  for (let i = 0; i < lines.length; i++) {
     const text = lines[i]!.trim();
     if (CFG_TEST.test(text)) { armed = true; continue; }
     if (!armed) continue;
@@ -134,11 +173,11 @@ export function inCfgTestModule(source: string, line: number): boolean {
         else if (ch === '}') depth--;
       }
       if (depth <= 0) {
-        if (line - 1 > i && line - 1 <= j) return true;
+        if (j > i) ranges.push([i + 2, j + 1]);
         i = j;
         break;
       }
     }
   }
-  return false;
+  return ranges;
 }

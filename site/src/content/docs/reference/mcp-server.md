@@ -29,7 +29,7 @@ Seven more tools exist and stay fully functional, but are **unlisted by default*
 
 | Tool | Purpose |
 |---|---|
-| `codegraph_node` | One symbol's source + caller/callee trail, or a whole file read with line numbers (Read-parity). Returns every overload's body for an ambiguous name. |
+| `codegraph_node` | One symbol's source + caller/callee trail (for a type, also what it extends and implements, and what extends or implements it), or a whole file read with line numbers (Read-parity). Returns every overload's body for an ambiguous name. |
 | `codegraph_search` | Find symbols by name across the codebase (locations only) |
 | `codegraph_callers` | Find what calls a function: each caller at every line it makes the call, and a function that calls itself, marked as such |
 | `codegraph_callees` | Find what a function calls |
