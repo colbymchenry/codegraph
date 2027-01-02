@@ -14,8 +14,8 @@
 //! reproduced byte-for-byte in the observed interleave; a "helpful" dedupe
 //! breaks parity. Other load-bearing oddities preserved on purpose:
 //! callTypes is EMPTY (all call refs ride extractBareCall's selector
-//! walking in the body walker — cascades are invisible, `?.` encodes like
-//! `.`); `ConfigT.load()` double-emits (calls + a static-member references
+//! walking in the body walker — a cascade's at its argument part, `?.`
+//! encodes like `.`); `ConfigT.load()` double-emits (calls + a static-member references
 //! ref — no callee-of-call skip in the dart branch); operator methods mint
 //! `method "<anonymous>"`; the unnamed constructor is skipped
 //! (isMisparsedFunction) while named ctors/factories — `const` ones and
@@ -182,6 +182,11 @@ struct MisparsedCtor<'t> {
     start: Node<'t>,
 }
 
+/// DART_INITIALIZERS (dart.ts) — what a constructor runs before its body.
+fn is_initializers(kind: &str) -> bool {
+    matches!(kind, "initializers" | "redirection")
+}
+
 /// DART_COMMENTS (dart.ts) — line and block comments, and dartdoc.
 fn is_comment(node: Node) -> bool {
     matches!(node.kind(), "comment" | "documentation_comment")
@@ -272,6 +277,8 @@ pub struct Walker<'t> {
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
+    /// The node made last: its row, kind and name.
+    last_node: Option<(u32, &'static str, String)>,
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -298,6 +305,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
+        last_node: None,
     };
 
     // File node (tree-sitter.ts:508-521).
@@ -469,6 +477,7 @@ impl<'t> Walker<'t> {
             extra_json: NONE_STR,
         });
         self.node_ids.push(id.clone());
+        self.last_node = Some((row, kind, name.to_string()));
         if kind == "function" || kind == "method" {
             self.defined_fn_names.insert(name.to_string());
         }
@@ -907,6 +916,34 @@ impl<'t> Walker<'t> {
             self.type_refs_dart(node, owner);
         }
 
+        // What a constructor with no body runs, and a top-level getter's or
+        // setter's body: the visitNode hook's `initializers` / `redirection`
+        // and `function_body` rows (dart.ts). A named constructor is the node
+        // made last; the unnamed one has none, so its class owns the code.
+        if is_initializers(node.kind()) && node.parent().is_some_and(|p| matches!(p.kind(), "declaration" | "primary_constructor_body_signature")) {
+            let named = prev_named(node).and_then(|s| self.ctor_info(s)).filter(|(class_name, ctor_name)| ctor_name != class_name);
+            let owner = match (named, &self.last_node) {
+                (Some((_, ctor_name)), Some((row, "method", name))) if *name == ctor_name => Some((*row, ctor_name)),
+                _ => None,
+            };
+            let pushed = owner.is_some();
+            if let Some((row, name)) = owner {
+                self.stack.push(Scope { row, kind: "method", name });
+            }
+            self.visit_body(node);
+            if pushed {
+                self.stack.pop();
+            }
+            return;
+        }
+        if node.kind() == "function_body" && node.parent().is_some_and(|p| p.kind() == "program") {
+            let signature = prev_named(node).map(|s| s.kind());
+            if matches!(signature, Some("getter_signature" | "setter_signature")) {
+                self.visit_body(node);
+                return;
+            }
+        }
+
         // maybeCaptureFnRefs (:990) — the double-walk fn-ref twin source.
         self.maybe_capture_fn_refs(node);
 
@@ -1029,7 +1066,11 @@ impl<'t> Walker<'t> {
         }
         let name = self.extract_name(node);
         // isMisparsedFunction — the unnamed ctor: body-only walk.
+        let initializers = self.constructor_initializers(node);
         if self.is_misparsed_function(node) {
+            if let Some(initializers) = initializers {
+                self.visit_body(initializers);
+            }
             if let Some(body) = self.resolve_body(node) {
                 self.visit_body(body);
             }
@@ -1062,6 +1103,9 @@ impl<'t> Walker<'t> {
         self.extract_type_annotations(node, row);
         self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "method", name });
+        if let Some(initializers) = initializers {
+            self.visit_body(initializers);
+        }
         if let Some(body) = body {
             self.visit_body(body);
         }
@@ -1392,9 +1436,61 @@ impl<'t> Walker<'t> {
         self.push_ref_at(from_row, &class_name, "instantiates", node);
     }
 
+    /// constructorInitializers (dart.ts) — what a constructor with a body runs
+    /// before it, which its signature keeps.
+    fn constructor_initializers(&self, node: Node<'t>) -> Option<Node<'t>> {
+        let mut cursor = node.walk();
+        let of = node
+            .named_children(&mut cursor)
+            .find(|c| c.kind() == "primary_constructor_body_signature")
+            .unwrap_or(node);
+        let mut cursor = of.walk();
+        let found = of.named_children(&mut cursor).find(|c| is_initializers(c.kind()));
+        found
+    }
+
+    /// dartCascadeCallee (dart.ts) — the callee of a call in a cascade,
+    /// `box..grow(3)`, from its argument part: `box.grow`, `Box().grow` on a
+    /// new Box, and the member's name alone on any other value. `callee` is
+    /// what the argument part follows in `section`.
+    fn cascade_callee(&self, section: Node<'t>, callee: Node<'t>) -> Option<String> {
+        let mut cc = callee.walk();
+        let member = callee.named_children(&mut cc).find(|c| c.kind() == "identifier")?;
+        let member = self.text(member);
+        if member.is_empty() || callee.kind() == "selector" {
+            return None;
+        }
+        if callee.kind() != "cascade_selector" {
+            return Some(member.to_string());
+        }
+        let mut on = prev_named(section);
+        while let Some(o) = on.filter(|o| o.kind() == "cascade_section") {
+            on = prev_named(o);
+        }
+        if let Some(on) = on {
+            if on.kind() == "identifier" {
+                return Some(format!("{}.{}", self.text(on), member));
+            }
+            let mut oc = on.walk();
+            if on.kind() == "selector" && on.named_children(&mut oc).any(|c| c.kind() == "argument_part") {
+                if let Some(inner) = self.callee_of_arg_part(on) {
+                    if starts_upper_re().is_match(&inner) {
+                        return Some(format!("{inner}().{member}"));
+                    }
+                }
+            }
+        }
+        Some(member.to_string())
+    }
+
     // --- extractBareCall (dart.ts:305-379) --------------------------------
 
-    fn bare_call_name(&self, node: Node<'t>) -> Option<String> {
+    fn bare_call_name(&self, node: Node<'t>, parent: Option<Node<'t>>) -> Option<String> {
+        if node.kind() == "argument_part" {
+            let section = parent.or_else(|| node.parent()).filter(|p| p.kind() == "cascade_section")?;
+            return self.cascade_callee(section, prev_named(node)?);
+        }
+
         if node.kind() == "selector" {
             let mut cursor = node.walk();
             let has_arg_part = node.named_children(&mut cursor).any(|c| c.kind() == "argument_part");
@@ -1525,6 +1621,14 @@ impl<'t> Walker<'t> {
                     return Some(self.text(method_id).to_string());
                 }
             }
+        }
+        // `() => Box()..grow(3)`: the grammar ends the arrow function in front
+        // of the arguments, `(() => Box()..grow)(3)`.
+        if prev.kind() == "function_expression" {
+            let last = |n: Node<'t>| n.named_child(n.named_child_count().checked_sub(1)?);
+            let body = last(prev).filter(|b| b.kind() == "function_expression_body")?;
+            let section = last(body).filter(|s| s.kind() == "cascade_section")?;
+            return self.cascade_callee(section, last(section)?);
         }
         // super.method() / this.method(): prev is a bare accessor.
         if matches!(
@@ -2334,7 +2438,7 @@ impl<'t> Walker<'t> {
             // INSTANTIATION branch fires first — extractBareCall's
             // new_expression arm is dead. Children still recursed.
             self.extract_instantiation(node);
-        } else if let Some(callee) = self.bare_call_name(node) {
+        } else if let Some(callee) = self.bare_call_name(node, parent) {
             // extractBareCall (:5159-5173) — ref at the MATCHED node, only
             // for a non-empty name (`if (calleeName && …)`: a callee that is a
             // zero-width MISSING identifier names nothing).

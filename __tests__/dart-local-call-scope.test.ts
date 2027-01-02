@@ -222,15 +222,22 @@ describe('Dart calls to a parameter or local', () => {
     expect(calls(node('lib/family.dart', 'Holder::run')))
       .toEqual([`Holder::create:${lineOf('lib/family.dart', 'this.create();')}`]);
 
-    // A local: a mock, a function-typed variable, a loop variable, a destructured one.
+    // A local: a mock, which its class's `call` answers for; a function-typed
+    // variable, a loop variable and a destructured one, which nothing does.
     expect(calls(node('test/listener_test.dart', 'main')))
-      .toEqual([`Listener:${lineOf('test/listener_test.dart', 'Listener<int>()')}`]);
+      .toEqual([
+        `Listener:${lineOf('test/listener_test.dart', 'Listener<int>()')}`,
+        `Listener::call:${lineOf('test/listener_test.dart', 'listener(0, 1);')}`,
+      ]);
     const otherTest = graph.getNodesInFile('test/other_test.dart').map((n) => n.id);
     expect(graph.getIncomingEdgesTo(otherTest, ['calls'])).toEqual([]);
 
-    // A handler's `Emitter` parameter is not `Bloc.emit`; a bare call of the inherited method is.
-    expect(calls(node('lib/bloc.dart', 'CounterBloc'))).toEqual([`Bloc::on:${lineOf('lib/bloc.dart', 'on<String>')}`]);
-    expect(calls(node('lib/bloc.dart', 'CounterBloc::onReset'))).toEqual([]);
+    // A handler's `Emitter` parameter is called by its own `call` and is not `Bloc.emit`; a bare call of the inherited method is.
+    expect(calls(node('lib/bloc.dart', 'CounterBloc'))).toEqual([
+      `Bloc::on:${lineOf('lib/bloc.dart', 'on<String>')}`,
+      `Emitter::call:${lineOf('lib/bloc.dart', 'on<String>')}`,
+    ]);
+    expect(calls(node('lib/bloc.dart', 'CounterBloc::onReset'))).toEqual([`Emitter::call:${lineOf('lib/bloc.dart', 'emit(0)')}`]);
     expect(calls(node('lib/bloc.dart', 'CounterBloc::bump'))).toEqual([`Bloc::emit:${lineOf('lib/bloc.dart', 'emit(2)')}`]);
 
     // A sibling closure's parameter and a finished loop's variable cover nothing after them.

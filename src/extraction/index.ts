@@ -131,10 +131,10 @@ const DEFERRED_CALLER_REBINDS = 'deferred_caller_rebinds';
 
 /**
  * Files a resolution answer's receiver type can be read from (`typeFrom`):
- * python modules and stubs, and TS/JS modules, whose signatures type the
- * callbacks other files pass them.
+ * python modules and stubs, Dart files, and TS/JS modules, whose signatures
+ * type the callbacks other files pass them.
  */
-const TYPE_FROM_FILE = /\.(?:pyi?|[mc]?[jt]sx?)$/;
+const TYPE_FROM_FILE = /\.(?:pyi?|dart|[mc]?[jt]sx?)$/;
 
 /**
  * Result of a sync operation
@@ -4286,6 +4286,8 @@ export class ExtractionOrchestrator {
    */
   resurrectTypeDependentEdges(
     touchedPaths: string[], changedFilePaths: string[], resolvePythonModule?: (source: string, importer: string) => string | null | undefined,
+    /** Whether what changed in the touched files `of` may bear on a call whose types were read from `from`. */
+    bears: (of: readonly string[], edge: Edge & { sourceFilePath: string; sourceLanguage: Language }, from: readonly string[]) => boolean = () => true,
   ): string[] {
     const touched = new Set(touchedPaths.filter((p) => TYPE_FROM_FILE.test(p)));
     if (touched.size === 0) return [];
@@ -4313,10 +4315,12 @@ export class ExtractionOrchestrator {
       }
       return resolved;
     };
-    for (const e of this.queries.getEdgesWithTypeFrom()) {
+    // A Python import may lead to a touched file that the edge doesn't name yet.
+    for (const e of this.queries.getEdgesWithTypeFrom(resolvePythonModule && changedModules.size > 0 ? undefined : [...touched])) {
       if (alreadyFresh.has(e.sourceFilePath)) continue;
       const from = e.metadata?.typeFrom;
-      if ((!Array.isArray(from) || !from.some((f) => typeof f === 'string' && touched.has(f))) &&
+      const of = Array.isArray(from) ? from.filter((f): f is string => typeof f === 'string' && touched.has(f)) : [];
+      if ((of.length === 0 || !bears(of, e, from as string[])) &&
         !classImportNowUsesTouchedFile(e.metadata?.missingClassImport, e.sourceFilePath)) continue;
       const ref = resurrectRefFromDroppedEdge(e);
       if (!ref) continue;

@@ -25,6 +25,8 @@ import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnres
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
+import { clearDartCalls, dartLinkStands, doubtDartGuess, isDartCall, resolveDartCall } from './dart/calls';
+import { dartChange, dartDeclared, DartRelinks, type DartChange } from './dart/declared';
 import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
 import { isRefusedDeepThisTarget } from './name-matcher';
 import { isLexicalBindingOfJsThisCall } from './name-matcher';
@@ -944,6 +946,7 @@ export class ReferenceResolver {
       clearCppIncluderMemos(this.context);
       clearCMacroRenames(this.context);
       clearCFeatureVariantMemos(this.context);
+      clearDartCalls(this.context);
       clearAmbientModuleMemos(this.context);
       clearPythonOverloadMemos(this.context);
       clearDeclaredDependencies(this.context);
@@ -1788,6 +1791,64 @@ export class ReferenceResolver {
     return imports.length > 0 && importsReadBy(imports, ref.referenceName).length > 0;
   }
 
+  /** What the Dart files of the index declare, for a sync to compare an edited one with. */
+  keepDartDeclarations(files: readonly string[]): void {
+    this.queries.keepDartDeclarations(files.map((f) => [f, this.context.readFile(f)] as const)
+      .map(([f, src]) => [f, src === null ? null : dartDeclared(src)]));
+  }
+
+  /** The names that changed in each of the `touched` Dart files; those where none did are left out. */
+  dartChanges(touched: readonly string[]): Map<string, DartChange> {
+    const out = new Map<string, DartChange>();
+    for (const f of touched) {
+      const change = dartChange(this.queries.getDartDeclarations(f), this.context.readFile(f));
+      if (change) out.set(f, change);
+    }
+    return out;
+  }
+
+  /**
+   * Whether an edit that made the `changes` may have given a failed Dart call
+   * somewhere to go. One in a file that wasn't edited still goes nowhere when
+   * nothing its function names was declared otherwise.
+   */
+  dartCallMayLinkNow(ref: UnresolvedReference, changes: ReadonlyMap<string, DartChange>, relinks: DartRelinks): boolean {
+    return !isDartCall(ref) || !ref.filePath || relinks.bears(changes.keys(), ref.filePath, ref.line, ref.column, []);
+  }
+
+  /** Whether linking again the Dart call that an edge was made of would make the same edge. */
+  dartLinkStands(e: Edge & { sourceFilePath: string; sourceLanguage: Language }): boolean {
+    return dartLinkStands(e, this.context);
+  }
+
+  /** Tells which calls the `changes` may bear on. */
+  dartRelinks(changes: ReadonlyMap<string, DartChange>): DartRelinks {
+    return new DartRelinks(changes, this.context);
+  }
+
+  /**
+   * The failed calls of Dart that one of the `changes` may have made a call
+   * of the project's, without declaring anything new: what `store.open()`
+   * returns was the SDK's, and is now one of the project's classes. They are
+   * looked for in the files that use something of a changed one. Null when
+   * there are more than `ceiling`; those wait for a full index.
+   */
+  dartCallRetryCandidates(changes: ReadonlyMap<string, DartChange>, relinks: DartRelinks, ceiling: number): UnresolvedReference[] | null {
+    const users = new Map<string, string[]>();
+    for (const f of changes.keys()) {
+      for (const user of this.queries.getDependentFilePaths(f)) {
+        if (changes.has(user)) continue;
+        const uses = users.get(user);
+        if (uses) uses.push(f); else users.set(user, [f]);
+      }
+    }
+    if (users.size === 0) return [];
+    const ids = this.queries.getFailedDartMethodCallIds([...users.keys()], ceiling + 1);
+    if (ids.length > ceiling) return null;
+    return this.queries.getUnresolvedReferencesByIds(ids).filter((ref) => ref.filePath && ref.language &&
+      relinks.bears(users.get(ref.filePath) ?? [], ref.filePath, ref.line, ref.column, []) && resolveDartCall(ref as UnresolvedRef, this.context));
+  }
+
   /**
    * Resolve a single reference.
    *
@@ -1914,7 +1975,13 @@ export class ReferenceResolver {
     const context = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
     this.lastResolved = { ref, context };
     // The native route's switches are read once for the whole reference.
-    return withRouteMode(() => this.resolveOneWith(context, ref));
+    return withRouteMode(() => {
+      // A Dart call is first settled by the types of the values where it is
+      // written (./dart/calls); what they don't say goes by names, and is as
+      // doubtful as that.
+      const typed = resolveDartCall(ref, context);
+      return typed !== undefined ? typed : doubtDartGuess(this.resolveOneWith(context, ref), context);
+    });
   }
 
   /** The reference resolveOne read last and the context it read it through, for parkable. */

@@ -621,58 +621,55 @@ function membersOf(library: string, context: ResolutionContext, memo: Memo): Rea
   return files;
 }
 
-function addFilter(namespace: Map<string, NameFilter[]>, file: string, filter: NameFilter): void {
+/** Whether that lets a name through that didn't get through before. */
+function addFilter(namespace: Map<string, NameFilter[]>, file: string, filter: NameFilter): boolean {
   const filters = namespace.get(file);
   if (!filters) namespace.set(file, [filter]);
-  else if (filters[0] === EVERY_NAME) return;
+  else if (filters[0] === EVERY_NAME) return false;
   else if (filter === EVERY_NAME) filters.splice(0, filters.length, EVERY_NAME);
-  else if (!filters.some((f) => f.key === filter.key)) filters.push(filter);
+  else if (filters.some((f) => f.key === filter.key)) return false;
+  else filters.push(filter);
+  return true;
 }
 
 /**
  * The files whose public names `library` exports, each with the filters on
- * the way: its own files, and what its `export`s reach. `low` is the
- * shallowest library still on `stack` that the walk came back to; a result
- * that leans on one is incomplete until that library finishes, so it is kept
- * only when the walk came back to nothing shallower than this library.
+ * the way: its own files, and what its `export`s reach. A library is walked
+ * once for each filter it is reached through, so libraries that export each
+ * other end the walk.
  */
-function exportsOf(
-  library: string,
-  context: ResolutionContext,
-  memo: Memo,
-  stack: Map<string, number>,
-): { namespace: ReadonlyMap<string, readonly NameFilter[]>; low: number } {
+function exportsOf(library: string, context: ResolutionContext, memo: Memo): ReadonlyMap<string, readonly NameFilter[]> {
   const hit = memo.exports.get(library);
-  if (hit) return { namespace: hit, low: Infinity };
-  const depth = stack.size;
-  stack.set(library, depth);
+  if (hit) return hit;
   const namespace = new Map<string, NameFilter[]>();
-  let low = Infinity;
-  const members = membersOf(library, context, memo);
-  for (const file of members) addFilter(namespace, file, EVERY_NAME);
-  for (const file of members) {
-    for (const directive of directivesOf(file, context, memo)?.exports ?? []) {
-      for (const uri of directive.uris) {
-        for (const target of resolveDartUri(file, uri, context, memo)) {
-          const exported = libraryOf(target, context, memo);
-          if (exported === null) continue;
-          const onStack = stack.get(exported);
-          if (onStack !== undefined) {
-            low = Math.min(low, onStack);
-            continue;
-          }
-          const inner = exportsOf(exported, context, memo, stack);
-          low = Math.min(low, inner.low);
-          for (const [f, filters] of inner.namespace) {
-            for (const filter of filters) addFilter(namespace, f, composeFilters(directive.filter, filter));
+  const reached = new Map<string, NameFilter[]>();
+  // The next one last: what the first export brings comes before the second's.
+  const stack: Array<readonly [string, NameFilter]> = [[library, EVERY_NAME]];
+  for (let at = stack.pop(); at; at = stack.pop()) {
+    const [lib, filter] = at;
+    const known = memo.exports.get(lib);
+    if (known) {
+      for (const [file, filters] of known) for (const inner of filters) addFilter(namespace, file, composeFilters(filter, inner));
+      continue;
+    }
+    if (!addFilter(reached, lib, filter)) continue;
+    const members = membersOf(lib, context, memo);
+    for (const file of members) addFilter(namespace, file, filter);
+    const next: Array<readonly [string, NameFilter]> = [];
+    for (const file of members) {
+      for (const directive of directivesOf(file, context, memo)?.exports ?? []) {
+        for (const uri of directive.uris) {
+          for (const target of resolveDartUri(file, uri, context, memo)) {
+            const exported = libraryOf(target, context, memo);
+            if (exported !== null) next.push([exported, composeFilters(filter, directive.filter)]);
           }
         }
       }
     }
+    stack.push(...next.reverse());
   }
-  stack.delete(library);
-  if (low >= depth) memo.exports.set(library, namespace);
-  return { namespace, low };
+  memo.exports.set(library, namespace);
+  return namespace;
 }
 
 /**
@@ -729,7 +726,7 @@ function importedFilters(scope: FileScope, prefix: string, declFile: string, con
   if (hit) return hit;
   const through = new Map<string, NameFilter[]>();
   for (const { filter, library } of libraries) {
-    for (const exported of exportsOf(library, context, memo, new Map()).namespace.get(declFile) ?? []) {
+    for (const exported of exportsOf(library, context, memo).get(declFile) ?? []) {
       addFilter(through, declFile, composeFilters(filter, exported));
     }
   }
@@ -808,4 +805,94 @@ export function dartPrivateVisible(fromFile: string, declFile: string, context: 
   const memo = memoFor(context);
   const library = libraryOf(fromFile, context, memo);
   return library !== null && membersOf(library, context, memo).has(declFile);
+}
+
+/** What the names written in a file can mean, before any is looked up. */
+export interface DartNamespace {
+  /** The files of its library, itself among them. */
+  readonly own: ReadonlySet<string>;
+  /** Whether everything else it imports was found: where it wasn't, a name found nowhere may be the project's. */
+  readonly whole: boolean;
+  /** The packages and `dart:` libraries it imports from outside, by URI. */
+  readonly foreign: ReadonlySet<string>;
+  /** Its import prefixes, '' among them. */
+  readonly prefixes: Iterable<string>;
+  /** The files an import prefix ('' for none) brings in, each with what lets a name of it through; null for no such prefix. */
+  from(prefix: string): ReadonlyArray<readonly [file: string, lets: (name: string) => boolean]> | null;
+}
+
+/**
+ * The names `file` can write: its library's own and what that imports. Unlike
+ * dartLibrarySees, which answers for one declaration, this lists where to look.
+ */
+export function dartNamespace(file: string, context: ResolutionContext): DartNamespace {
+  const memo = memoFor(context);
+  const library = libraryOf(file, context, memo);
+  const own = new Set(library === null ? [] : membersOf(library, context, memo));
+  own.add(file);
+  const packaged = packageOfDir(parentDir(file), context, memo) !== null;
+  const importers: string[] = [];
+  for (let f: string | undefined = file; f !== undefined && importers.length < 32; f = memo.parentOf.get(f)) {
+    importers.push(f);
+    if (f === library) break;
+  }
+  const libraries = new Map<string, Array<{ filter: NameFilter; library: string }>>();
+  const foreign = new Set<string>();
+  let whole = packaged && library !== null;
+  for (const f of own) {
+    for (const uri of directivesOf(f, context, memo)?.parts ?? []) {
+      if (!resolveDartUri(f, uri, context, memo).some((part) => directivesOf(part, context, memo) !== null)) whole = false;
+    }
+  }
+  const seen = new Set<string>();
+  /** What a library's exports bring from outside, or from a file that is not there. */
+  const follow = (from: string, directive: DartNamespaceDirective): string[] => {
+    const found: string[] = [];
+    for (const uri of directive.uris) {
+      const targets = resolveDartUri(from, uri, context, memo);
+      if (targets.length === 0) { foreign.add(uri); continue; }
+      for (const target of targets) {
+        const lib = libraryOf(target, context, memo);
+        if (lib === null) { if (uri === directive.uris[0]) whole = false; } else found.push(lib);
+      }
+    }
+    return found;
+  };
+  const exported = (lib: string): void => {
+    if (seen.has(lib)) return;
+    seen.add(lib);
+    for (const member of membersOf(lib, context, memo)) {
+      for (const directive of directivesOf(member, context, memo)?.exports ?? []) for (const inner of follow(member, directive)) exported(inner);
+    }
+  };
+  for (const importer of importers) {
+    for (const directive of directivesOf(importer, context, memo)?.imports ?? []) {
+      const key = directive.prefix ?? '';
+      const list = libraries.get(key) ?? [];
+      libraries.set(key, list);
+      for (const lib of follow(importer, directive)) {
+        list.push({ filter: directive.filter, library: lib });
+        exported(lib);
+      }
+    }
+  }
+  const listed = new Map<string, Array<readonly [string, (name: string) => boolean]>>();
+  return {
+    own, whole, foreign, prefixes: new Set(['', ...libraries.keys()]),
+    from(prefix) {
+      const hit = listed.get(prefix);
+      if (hit) return hit;
+      const from = libraries.get(prefix);
+      if (!from) return prefix === '' ? [] : null;
+      const through = new Map<string, NameFilter[]>();
+      for (const { filter, library: lib } of from) {
+        for (const [declFile, filters] of exportsOf(lib, context, memo)) {
+          for (const f of filters) addFilter(through, declFile, composeFilters(filter, f));
+        }
+      }
+      const out = [...through].map(([declFile, filters]) => [declFile, (name: string): boolean => !name.startsWith('_') && filters.some((f) => lets(f, name))] as const);
+      listed.set(prefix, out);
+      return out;
+    },
+  };
 }

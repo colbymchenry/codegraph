@@ -273,7 +273,8 @@ Grammar-shape facts the config leans on (all probed, `mini-cst.txt` /
   EXPRESSION position is a `const_object_expression`; in a `const x = …`
   declaration the const rides the declaration and the value is a plain flat
   chain. Cascades are `cascade_section > cascade_selector + argument_part`
-  (NO selector node → invisible to everything, §Calls). Assignments are
+  (NO selector node: the call is named at its argument part, §Calls).
+  Assignments are
   `assignment_expression` with `left:` (an `assignable_expression`) and
   `right:` fields. Locals are `local_variable_declaration >
   initialized_variable_definition` (even without initializer). Lambdas are
@@ -333,8 +334,8 @@ Hooks PRESENT (port each exactly — anchors into languages/dart.ts):
   `constructor_signature` — the declaration-wrapped bodiless ctor — takes the
   OTHER branch: childForFieldName('body') → null → find
   class_body/extension_body among children → null ⇒ named bodiless ctors
-  never walk a body, and their `initializers` sibling is left to plain
-  visitNode recursion). For class/mixin/extension nodes: standard `body`
+  walk no body; their `initializers` / `redirection` sibling is the
+  visitNode hook's, §Calls). For class/mixin/extension nodes: standard `body`
   field first (class_definition ✓, extension_declaration ✓), else the first
   namedChild of type `class_body` | `extension_body` (mixin_declaration has
   no body field → found by type). Used by extractClass/extractEnum body
@@ -487,8 +488,8 @@ Registration: `EXTRACTORS.dart` (languages/index.ts:56), `FN_REF_SPECS.dart`
 | `import_or_export`, `part_directive` | importTypes:1209 → extractImport:3170 | §Extractor config. No skipChildren: the directive's children are still recursed, so an annotated directive's arguments are fn-ref capture points (`@Tag(f) import 'a.dart';` captures `f`). The kernel arm recurses too — since 2026-10-06; before, its `import_or_export` arm returned and missed those (TortureDirectives.dart pins both) |
 | `new_expression` | INSTANTIATION_KINDS:1255 (`new_expression` ∈ :354-361) | extractInstantiation:4610 → ctor field lookups null → namedChild(0) = type_identifier → `instantiates` ref from stack top; `<`-strip + last-`.`-segment apply (`new p.Foo<T>()` → `Foo`). findAnonymousClassBody → always null for dart. Children still recursed |
 | `function_body` (sibling of a consumed signature) | **no branch** | recursed → THE DOUBLE-WALK (§below) |
-| `declaration` (fields, bodiless ctors) | no branch | recursed → constructor_signature, constant_constructor_signature and redirecting_factory_constructor_signature hit methodTypes; each field `initialized_identifier` hits the hook (body-walked for the class); initializers, annotations-in-place: nothing |
-| `getter_signature` / `setter_signature` BARE (top level) | no branch | **top-level getters/setters are INVISIBLE** (no node; their sibling function_body is visitNode-recursed where calls don't extract) — in classes they're method_signature-wrapped → methods |
+| `declaration` (fields, bodiless ctors) | no branch | recursed → constructor_signature, constant_constructor_signature and redirecting_factory_constructor_signature hit methodTypes; each field `initialized_identifier` hits the hook (body-walked for the class); a constructor's `initializers` / `redirection` too, walked for the named constructor, or the class for the unnamed one; annotations-in-place: nothing |
+| `getter_signature` / `setter_signature` BARE (top level) | no branch | **top-level getters/setters mint NO node**; the hook walks their sibling function_body for the FILE, as a top-level variable's initializer — in classes they're method_signature-wrapped → methods |
 | `const_object_expression`, `selector`, `cascade_section`, `assignment_expression`, `local_variable_declaration`, patterns, `extension_type_declaration`, `part_of_directive`, `library_name`, lambdas | no branch | recursed; calls only extract in the BODY walker (`extractBareCall` is not consulted by visitNode!) — §Calls for the consequences |
 | `property_signature`/`method_signature` TS branch (:1282) | **shadowed** | method_signature is consumed at :1027 first; property_signature isn't a dart kind — branch unreachable |
 
@@ -727,7 +728,8 @@ extract-mini.txt):
 | `lower().chain()` | innerCallee `lower` lowercase | bare `chain` + `lower` |
 | `xs.map((e) => …).toList()` | innerCallee `xs.map` lowercase | bare `toList` + `xs.map` |
 | `w?.render()` | conditional_assignable_selector | `w.render` — **`?.` is encoded exactly like `.`** |
-| `y2..add(1)..add(2)` (cascades) | cascade_section (argument_part NOT inside a selector) | **NOTHING — cascade calls are completely invisible** |
+| `y2..add(1)..add(2)` (cascades) | the argument_part itself, its parent a cascade_section (dartCascadeCallee) | `y2.add` twice; `Box()..grow(3)` → `Box().grow`; on any other value, or further along a section (`box..size.grow(3)`) → bare `grow` |
+| `() => Box()..grow(3)` | the grammar ends the arrow function before the arguments: args selector, prev = the function_expression | `Box().grow`, as above |
 | `new WidgetT(2)` | new_expression → INSTANTIATION branch :5145 FIRST | `instantiates WidgetT` (extractBareCall's new_expression arm :363-367 is DEAD — the else-if never reaches it); args still recursed |
 | `pad(const EdgeInsetsT.all(8.0))` | const_object_expression :369-376 | `EdgeInsetsT.all` at the CONST node position (typeId + '.' + nameId; type-only form → `EdgeInsetsT`); children recursed after. The FIRST type_identifier: `const p.X.named()` → `p.named` (prefix bug, preserved) |
 | `BlocProviderT<CounterT>.value(…);` as a statement | args selector; prev = `.value` selector; accessorPrev = a selector holding only `type_arguments`, whose prev is the identifier | `BlocProviderT.value` (dartTypeArgumentsReceiver, since 2026-10-06 — bare `value` before); the `.value().tail` re-encode reads it the same way |
@@ -739,7 +741,8 @@ extract-mini.txt):
 | `'sum ${a + compute()}'` | template_substitution recursion | `compute` (interpolation calls EMIT); `$name` → identifier_dollar_escaped → nothing |
 | local-lambda body `final lam = (int a) { helper(a); }` | function_expression recursed transparently | `helper` attributed to the ENCLOSING function; `lam(5)` → `lam` |
 | `final p = Provider((ref) => Repo(ref.watch(d)))`, `static var s = make()`, `final _c = Controller();` in a class, `var v = load();` | the hook's walkInitializer (§Constants) | the full matrix, from the constant / the class / the file |
-| ctor initializers (`: size = seed()`), enum-constant args (`ok(200)`), default param values | never body-walked | NOTHING |
+| ctor initializers (`: size = seed()`, `: this(one())`) | the hook for a ctor with no body, the extractor's constructorInitializers for one with a body (walked before it) | the full matrix, from the named ctor, or the class for the unnamed one |
+| enum-constant args (`ok(200)`), default param values | never body-walked | NOTHING |
 | `tester //` + newline + `.state(x)`, `box.grow /* by */ (3)` | comments are named SIBLINGS between the chain's parts | `tester.state` / `box.grow` — every sibling step skips `comment` and `documentation_comment` (dartPrevNamed / dartNextNamed; kernel `prev_named` / `next_named`), so a comment changes nothing |
 
 Every sibling step along a member chain goes past comments: the callee before
@@ -822,7 +825,7 @@ receiver (dartReceiverOf: the previous named sibling past comments) is an
   later selectors' prev = selectors).
 - `this.x` → prev is a `this` node → nothing. Case patterns (`case
   ColorT.blue:`) → `constant_pattern > qualified` shape, no selector →
-  NOTHING (pinned gap). Cascade sections → no selector → nothing.
+  NOTHING (pinned gap).
   visitNode contexts → never called; initializers are body-walked, so a
   read written in one emits from its constant / class / file.
 
@@ -1301,7 +1304,7 @@ NO unwrap, NO ungatedModes, NO addressOfOnly. Pins:
    function-typed, getter type-only, setter params-only, generic-return
    `Future ()`); external fn (position after keyword); the full ctor set
    (unnamed skipped; named bodied — no sig; named bodiless — `()` sig +
-   initializer-call invisibility; factory; **const factory + const ctor
+   its initializers' calls; factory; **const factory + const ctor
    invisible**); operator → `<anonymous>` method; private `_` names →
    visibility; class with extends+with+implements (ref kinds/order) +
    with-only class; mixin `on` (nothing) + mixin implements; named +
@@ -1313,7 +1316,7 @@ NO unwrap, NO ungatedModes, NO addressOfOnly. Pins:
    zero refs until 2026-10-21, the aliased types since; every form is in
    TortureTypedefs.dart); extension type (container invisible, **members
    leak as bare `function`s**); the FULL call matrix (§Calls rows verbatim — incl.
-   cascade invisibility, `?.`, const-object args, chain re-encodes,
+   cascades, `?.`, const-object args, chain re-encodes,
    interpolation calls, `$x` vs `${x}`); static reads (`X.member`,
    `X.method()` double-emission, 3-segment nothing, case-pattern GAP);
    local shapes (locals/uninit/lambdas/local fns — pinning the

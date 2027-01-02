@@ -99,6 +99,9 @@ export { Mutex, FileLock, processInBatches, debounce, throttle, MemoryMonitor } 
 export type { WatchOptions, PendingFile } from './sync';
 export { FileWatcher, MCPServer } from './lazy-engine';
 
+/** How many failed Dart calls a sync reads again at most (see dartCallRetryCandidates). */
+const DART_CALL_RETRY_CEILING = 10_000;
+
 /**
  * Options for initializing a new CodeGraph project
  */
@@ -937,6 +940,7 @@ export class CodeGraph {
         // extraction stamp (the bulk would still be stale). See extraction-version.ts.
         if (result.success) this.stampPythonRootFingerprint();
         if (result.success) this.stampPhpWebRoots();
+        if (result.success) this.stampDartDeclarations();
         if (result.success) this.stampWorkspaceFingerprint();
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
@@ -1057,6 +1061,13 @@ export class CodeGraph {
   private stampPythonRootFingerprint(fingerprint = this.resolver.getPythonRootFingerprint()): void {
     try {
       this.queries.setMetadata(PYTHON_ROOTS_METADATA_KEY, fingerprint);
+    } catch { /* metadata is advisory */ }
+  }
+
+  /** Record what the Dart files declare, for a sync to compare an edited one with. */
+  private stampDartDeclarations(): void {
+    try {
+      this.resolver.keepDartDeclarations(this.queries.getFilePathsByLanguage('dart'));
     } catch { /* metadata is advisory */ }
   }
 
@@ -1569,7 +1580,15 @@ export class CodeGraph {
             // the same edge, such as a route's lazily loaded class that its
             // layout also renders, the one written first names it, as it
             // does in a fresh index.
-            const readableRetries = retryable.filter((ref) => this.orchestrator.canRebindCaller(ref.filePath, ref.language));
+            // A Dart call is read with the types of its whole function, so the
+            // ones that an edit of Dart files can't have helped are left out.
+            const edited = new Set(result.changedFilePaths);
+            const onlyDart = result.changedFilePaths.every((p) => p.endsWith('.dart'));
+            const dartChanges = onlyDart ? this.resolver.dartChanges(result.changedFilePaths) : null;
+            const dartRelinks = dartChanges && this.resolver.dartRelinks(dartChanges);
+            const mayLinkNow = (ref: UnresolvedReference): boolean => !dartChanges || !dartRelinks || edited.has(ref.filePath!) ||
+              this.resolver.dartCallMayLinkNow(ref, dartChanges, dartRelinks);
+            const readableRetries = retryable.filter((ref) => this.orchestrator.canRebindCaller(ref.filePath, ref.language) && mayLinkNow(ref));
             readableRetries.sort((a, b) => (a.rowId ?? 0) - (b.rowId ?? 0));
             if (readableRetries.length > 0) {
               options.onProgress?.({
@@ -1934,7 +1953,8 @@ export class CodeGraph {
         // callback's parameter — change with a body-only edit the definition
         // delta above cannot see. Re-open the edges whose answer was read from a
         // touched file, and retry the failed Python attribute calls in files
-        // that import one; both resolve right here. After the orphan sweep, so
+        // that import one and the failed Dart calls in files that use one; all
+        // resolve right here. After the orphan sweep, so
         // the import edges this sync created (a caller whose `from f import
         // make` only now resolves) are there to find the importers by.
         if (process.env.CODEGRAPH_NO_REBIND !== '1') {
@@ -1942,17 +1962,28 @@ export class CodeGraph {
           const touchedPy = touched.filter((p) => /\.pyi?$/.test(p));
           if (touched.length > 0) {
             const tTypes = Date.now();
+            // Before the edges into the touched files are taken away: they say who uses one.
+            const touchedDart = touched.filter((p) => p.endsWith('.dart'));
+            const dartChanges = this.resolver.dartChanges(touchedDart);
+            const dartRelinks = this.resolver.dartRelinks(dartChanges);
+            const failedDart = this.resolver.dartCallRetryCandidates(dartChanges, dartRelinks, DART_CALL_RETRY_CEILING);
             const { resolveModuleFile } = this.resolver.getResolutionContext();
-            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? [],
-              resolveModuleFile ? (source, importer) => resolveModuleFile(source, importer, 'python') : undefined);
+            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(
+              touched.filter((p) => !p.endsWith('.dart') || dartChanges.has(p)),
+              result.changedFilePaths ?? [],
+              resolveModuleFile ? (source, importer) => resolveModuleFile(source, importer, 'python') : undefined,
+              (of, e, from) => e.sourceLanguage !== 'dart' ||
+                (dartRelinks.bears(of, e.sourceFilePath, e.line, e.column, from) && !this.resolver.dartLinkStands(e))
+            );
             // CODEGRAPH_PY_ATTR_RETRY_CEILING overrides the candidate ceiling (tests).
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;
             const failed = touchedPy.length > 0 ? this.resolver.pythonAttrRetryCandidates(touchedPy, ceiling) : [];
-            const retry = [...this.queries.getUnresolvedReferencesByFiles(reopenedFiles), ...(failed ?? [])];
+            const retry = [...this.queries.getUnresolvedReferencesByFiles(reopenedFiles), ...(failed ?? []), ...(failedDart ?? [])];
             if (retry.length > 0) await this.resolver.resolveAndPersistListYielding(retry);
+            this.resolver.keepDartDeclarations(touchedDart);
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(
-                `[phase-timing] sync-type-rebind: ${Date.now() - tTypes}ms (${retry.length} refs${failed ? '' : ', failed-ref fan-in over ceiling'})`
+                `[phase-timing] sync-type-rebind: ${Date.now() - tTypes}ms (${retry.length} refs${failed && failedDart ? '' : ', failed-ref fan-in over ceiling'})`
               );
             }
           }
