@@ -395,6 +395,13 @@ export interface LanguageExtractor {
   isMisparsedFunction?: (name: string, node: SyntaxNode) => boolean;
 
   /**
+   * The code a constructor runs before its body, where the grammar keeps that
+   * outside the body (Dart's `A(int x) : size = measure(x) { … }`). Walked as
+   * the body is, and before it.
+   */
+  constructorInitializers?: (node: SyntaxNode) => SyntaxNode | null;
+
+  /**
    * Detect bare method calls that don't use call expression syntax.
    * Used by Ruby where `reset` (no parens, no receiver) is a method call but
    * tree-sitter parses it as a plain `identifier` node instead of `call`/`method_call`.
