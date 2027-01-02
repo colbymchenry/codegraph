@@ -5352,17 +5352,18 @@ export class QueryBuilder {
    * when a changed file introduces a symbol that could satisfy them. name_tail
    * is (re)written here so rows inserted before the v8 migration get their
    * tail the first time they're attempted. A ref's own `nameTail`, when the
-   * resolver gave it one, replaces the tail its name gives.
+   * resolver gave it one, replaces the tail its name gives. A call's `typeFrom`
+   * takes the place of its candidates, which no call has.
    */
-  markReferencesFailed(refs: Array<{ fromNodeId: string; referenceName: string; referenceKind: string; nameTail?: string }>): number {
+  markReferencesFailed(refs: Array<{ fromNodeId: string; referenceName: string; referenceKind: string; nameTail?: string; typeFrom?: string[] }>): number {
     if (refs.length === 0) return 0;
     const stmt = this.db.prepare(
-      "UPDATE unresolved_refs SET status = 'failed', name_tail = ? WHERE from_node_id = ? AND reference_name = ? AND reference_kind = ?"
+      "UPDATE unresolved_refs SET status = 'failed', name_tail = ?, candidates = coalesce(?, candidates) WHERE from_node_id = ? AND reference_name = ? AND reference_kind = ?"
     );
     let changed = 0;
     const markMany = this.db.transaction((items: typeof refs) => {
       for (const ref of items) {
-        changed += stmt.run(ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind), ref.fromNodeId, ref.referenceName, ref.referenceKind).changes;
+        changed += stmt.run(ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind), ref.typeFrom ? JSON.stringify(ref.typeFrom) : null, ref.fromNodeId, ref.referenceName, ref.referenceKind).changes;
       }
     });
     markMany(refs);
@@ -5377,15 +5378,15 @@ export class QueryBuilder {
    * can differ per call site (receiver-type inference reads the ref's line),
    * so a sibling must not inherit this row's failure.
    */
-  markReferencesFailedByRowIds(refs: Array<{ rowId: number; referenceName: string; referenceKind: string; nameTail?: string }>): number {
+  markReferencesFailedByRowIds(refs: Array<{ rowId: number; referenceName: string; referenceKind: string; nameTail?: string; typeFrom?: string[] }>): number {
     if (refs.length === 0) return 0;
     const stmt = this.db.prepare(
-      "UPDATE unresolved_refs SET status = 'failed', name_tail = ? WHERE id = ?"
+      "UPDATE unresolved_refs SET status = 'failed', name_tail = ?, candidates = coalesce(?, candidates) WHERE id = ?"
     );
     let changed = 0;
     const markMany = this.db.transaction((items: typeof refs) => {
       for (const ref of items) {
-        changed += stmt.run(ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind), ref.rowId).changes;
+        changed += stmt.run(ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind), ref.typeFrom ? JSON.stringify(ref.typeFrom) : null, ref.rowId).changes;
       }
     });
     markMany(refs);
@@ -6091,9 +6092,10 @@ export class QueryBuilder {
    * Resolution edges whose answer was read from other files
    * (`metadata.typeFrom` — python attribute types, see
    * `resurrectTypeDependentEdges`), with the source file context a
-   * resurrection needs. One scan; only python attribute calls carry the key.
+   * resurrection needs. One scan, a row at a time: in a Go project most
+   * method calls carry the key.
    */
-  getEdgesWithTypeFrom(): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+  *getEdgesWithTypeFrom(): Generator<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
     const rows = this.db
       .prepare(
         `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
@@ -6101,13 +6103,8 @@ export class QueryBuilder {
            JOIN nodes src ON src.id = e.source
           WHERE e.metadata LIKE '%"typeFrom"%'`
       )
-      .all() as Array<EdgeRow & { source_file_path: string; source_language: Language }>;
-    return rows.map((row) => ({
-      ...rowToEdge(row),
-      edgeId: row.id,
-      sourceFilePath: row.source_file_path,
-      sourceLanguage: row.source_language,
-    }));
+      .iterate() as Iterable<EdgeRow & { source_file_path: string; source_language: Language }>;
+    for (const row of rows) yield { ...rowToEdge(row), edgeId: row.id, sourceFilePath: row.source_file_path, sourceLanguage: row.source_language };
   }
 
   /** What the parameter-flow pass reads and writes. */
@@ -6204,6 +6201,16 @@ export class QueryBuilder {
       for (const row of rows) ids.push(row.id);
     }
     return ids;
+  }
+
+  /** The failed Go calls whose receiver's type was read from one of `files` (their `typeFrom`), and the files they are in. */
+  getFailedGoCallsTypedFrom(files: ReadonlySet<string>): Array<{ id: number; filePath: string }> {
+    const rows = this.db
+      .prepare(`SELECT id, file_path, candidates FROM unresolved_refs WHERE status = 'failed' AND language = 'go' AND reference_kind = 'calls' AND candidates IS NOT NULL`)
+      .iterate() as Iterable<{ id: number; file_path: string; candidates: string }>;
+    const out: Array<{ id: number; filePath: string }> = [];
+    for (const r of rows) if (safeJsonParse<string[]>(r.candidates, []).some((f) => files.has(f))) out.push({ id: r.id, filePath: r.file_path });
+    return out;
   }
 
   /** Unresolved refs by row id. */

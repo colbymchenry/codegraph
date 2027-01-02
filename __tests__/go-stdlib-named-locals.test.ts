@@ -435,10 +435,10 @@ describe('a Go parameter or local named like a standard-library package', () => 
   });
 
   it('guesses no type by its name', () => {
-    // Two `PrintObj`s in printers, neither a `printer`, and kubeadm's unrelated `Printer`.
-    expect(reachedAt('printers/tableprinter_test.go', 'printer.PrintObj(nil)')).toEqual([]);
-    // A range variable calls only a method no other type declares.
-    expect(reachedAt('plugins/plugins.go', 'plugin.Name()')).toEqual([]);
+    // What `NewTablePrinter` returns, and not kubeadm's unrelated `Printer`.
+    expect(reachedAt('printers/tableprinter_test.go', 'printer.PrintObj(nil)')).toEqual(['printers/printers.go:ResourcePrinter::PrintObj']);
+    // A range variable has the type of what is ranged over.
+    expect(reachedAt('plugins/plugins.go', 'plugin.Name()')).toEqual(['plugins/plugins.go:Plugin::Name']);
     expect(reachedAt('plugins/plugins.go', 'plugin.CanSupportAttach()')).toEqual(['plugins/plugins.go:volumePlugin::CanSupportAttach']);
   });
 

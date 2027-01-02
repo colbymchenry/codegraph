@@ -301,7 +301,7 @@ describe('a Go receiver declared through a package', () => {
 
   it('types a method value and a field chain through it too', () => {
     expect(reachedAt('put := s.Put')).toEqual(['Store::Put (function-ref 0.9)']);
-    expect(reachedAt('cfg.Store.Put("chain")')).toEqual(['Store::Put (instance-method 0.85)']);
+    expect(reachedAt('cfg.Store.Put("chain")')).toEqual(['Store::Put (instance-method 0.9)']);
   });
 
   it('is not what a local of the same name declared without a type holds', () => {

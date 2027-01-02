@@ -33330,7 +33330,7 @@ function goPackageClause(filePath: string, context: ResolutionContext): string |
 }
 
 /** What `go build` is asked to build for. */
-interface GoBuildTarget {
+export interface GoBuildTarget {
   goos: string;
   goarch: string;
 }
@@ -33354,7 +33354,7 @@ const GO_UNIX_OS: ReadonlySet<string> = new Set([
  * typical first: a Linux server, a Mac, Windows, then every other system on
  * its usual architecture and Linux on every other architecture.
  */
-const GO_BUILD_TARGETS: readonly GoBuildTarget[] = (() => {
+export const GO_BUILD_TARGETS: readonly GoBuildTarget[] = (() => {
   const usual: Record<string, string> = { js: 'wasm', wasip1: 'wasm', ios: 'arm64', android: 'arm64', aix: 'ppc64', zos: 's390x', hurd: '386' };
   const targets: GoBuildTarget[] = [
     { goos: 'linux', goarch: 'amd64' }, { goos: 'darwin', goarch: 'arm64' }, { goos: 'windows', goarch: 'amd64' },
@@ -33388,7 +33388,7 @@ function goBuildTagHolds(tag: string, t: GoBuildTarget): boolean {
   }
 }
 
-type GoBuildConstraint = (t: GoBuildTarget) => boolean;
+export type GoBuildConstraint = (t: GoBuildTarget) => boolean;
 
 /** A `//go:build` expression (`unix && !(linux || darwin)`) as a test of a target, or null when it can't be read. */
 function goParseBuildExpr(text: string): GoBuildConstraint | null {
@@ -33448,7 +33448,7 @@ const GO_BUILD_CONSTRAINTS = new WeakMap<ResolutionContext, Map<string, GoBuildC
  * when it has none. Null for a file that builds everywhere, or whose
  * constraint can't be read.
  */
-function goFileConstraint(filePath: string, context: ResolutionContext): GoBuildConstraint | null {
+export function goFileConstraint(filePath: string, context: ResolutionContext): GoBuildConstraint | null {
   let memo = GO_BUILD_CONSTRAINTS.get(context);
   if (!memo) GO_BUILD_CONSTRAINTS.set(context, (memo = new Map()));
   if (memo.has(filePath)) return memo.get(filePath)!;
@@ -33999,7 +33999,7 @@ function goValuedHasNoProjectMethods(t: GoTypeText, context: ResolutionContext):
  * from the files' text, so a method that really is promoted, like the
  * `GetName` `ObjectMeta` gives `Pod`, still links.
  */
-function goUnreadFileDeclares(typeName: string, methodName: string, dir: string, context: ResolutionContext): boolean {
+export function goUnreadFileDeclares(typeName: string, methodName: string, dir: string, context: ResolutionContext): boolean {
   for (const f of goUnreadPackageFiles(dir, context)) {
     const methods = goUnreadFileMethods(f, context);
     if (methods === null || methods.has(`${typeName}::${methodName}`)) return true;

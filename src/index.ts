@@ -941,6 +941,7 @@ export class CodeGraph {
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
         if (result.success) this.stampIndexedFrameworks();
+        if (result.success) this.resolver.goFilesWithOtherTypes(this.resolver.getResolutionContext().getAllFiles());
 
         if (result.success && result.filesIndexed > 0) {
           try {
@@ -1932,8 +1933,9 @@ export class CodeGraph {
         // Types read from OTHER files — a Python factory's return, a base
         // class's `__init__`, the type a TS/JS callee's signature gives its
         // callback's parameter — change with a body-only edit the definition
-        // delta above cannot see. Re-open the edges whose answer was read from a
-        // touched file, and retry the failed Python attribute calls in files
+        // delta above cannot see. (Go's functions state theirs, so there only an
+        // edit to a declaration counts.) Re-open the edges whose answer was read
+        // from a touched file, and retry the failed Python attribute calls in files
         // that import one; both resolve right here. After the orphan sweep, so
         // the import edges this sync created (a caller whose `from f import
         // make` only now resolves) are there to find the importers by.
@@ -1943,7 +1945,8 @@ export class CodeGraph {
           if (touched.length > 0) {
             const tTypes = Date.now();
             const { resolveModuleFile } = this.resolver.getResolutionContext();
-            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? [],
+            const typesFrom = touched.filter((p) => !p.endsWith('.go')).concat(this.resolver.goFilesWithOtherTypes(touched));
+            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(typesFrom, result.changedFilePaths ?? [],
               resolveModuleFile ? (source, importer) => resolveModuleFile(source, importer, 'python') : undefined);
             // CODEGRAPH_PY_ATTR_RETRY_CEILING overrides the candidate ceiling (tests).
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;

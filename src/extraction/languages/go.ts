@@ -186,7 +186,8 @@ export const goExtractor: LanguageExtractor = {
   enumTypes: [],
   typeAliasTypes: ['type_spec', 'type_alias'], // `type A B` and `type A = B`
   importTypes: ['import_declaration'],
-  callTypes: ['call_expression'],
+  // `Map[int, string](xs)` is parsed as a conversion to a generic type (see extractCall).
+  callTypes: ['call_expression', 'type_conversion_expression'],
   variableTypes: ['var_declaration', 'short_var_declaration', 'const_declaration'],
   methodsAreTopLevel: true,
   nameField: 'name',

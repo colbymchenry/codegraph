@@ -59,6 +59,8 @@ import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
+import { clearGoCalls, doubtGoGuess, resolveGoCall } from './go/calls';
+import { goDeclarations } from './go/syntax';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
@@ -67,6 +69,8 @@ import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
 
+/** Where the index keeps what each Go file declares (see goFilesWithOtherTypes). */
+const GO_DECLARATIONS = 'go_declarations';
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
@@ -945,6 +949,7 @@ export class ReferenceResolver {
       clearCMacroRenames(this.context);
       clearCFeatureVariantMemos(this.context);
       clearAmbientModuleMemos(this.context);
+      clearGoCalls(this.context);
       clearPythonOverloadMemos(this.context);
       clearDeclaredDependencies(this.context);
     }
@@ -1799,6 +1804,27 @@ export class ReferenceResolver {
    * the alias names (see ./alias-binding), regardless of the strategy.
    */
   /**
+   * Keep what each Go file declares (as hashes, one for each part), and give
+   * those of `files` that no longer declare all they did, or weren't known: an
+   * edit inside a function, or a new one, changes no type that was read.
+   */
+  goFilesWithOtherTypes(files: string[]): string[] {
+    const go = files.filter((f) => f.endsWith('.go'));
+    if (go.length === 0) return [];
+    const kept = safeJsonParse<Record<string, string>>(this.queries.getMetadata(GO_DECLARATIONS) ?? '{}', {});
+    const changed = go.filter((f) => {
+      const src = this.context.readFile(f);
+      const before = kept[f];
+      if (src === null) { delete kept[f]; return true; }
+      const now = new Set(goDeclarations(src).map((part) => createHash('sha256').update(part).digest('base64url').slice(0, 8)));
+      kept[f] = [...now].join('');
+      return before === undefined || before.match(/.{8}/g)?.some((part) => !now.has(part));
+    });
+    this.queries.setMetadata(GO_DECLARATIONS, JSON.stringify(kept));
+    return changed;
+  }
+
+  /**
    * The failed python attribute-chain refs that an edit to `touched` makes
    * resolvable now — what a sync retries after a factory or a base class
    * changed in another file (`pythonAttrRefResolves` answers each one).
@@ -2000,6 +2026,10 @@ export class ReferenceResolver {
       const resolved = this.resolveOneIn(byName);
       return resolved && { ...resolved, original: ref };
     }
+    // A Go call is first settled by the types of the values where it is written
+    // (./go/calls); what they don't say goes by names.
+    const typed = resolveGoCall(ref, this.context);
+    if (typed !== undefined) return typed && this.throughAlias(typed, ref);
     // A C/C++ "call" whose name is a function-like macro visible in this
     // translation unit is a macro expansion, not a call — it must never bind
     // to a same-named function in another file (#1838).
@@ -2070,9 +2100,12 @@ export class ReferenceResolver {
     // A Pascal call to data runs only a routine the data holds, in scope, and
     // one to a routine nested in another comes only from inside that one (see
     // gatePascalCall).
-    const call = ref.language === 'pascal' ? gatePascalCall(resolved, ref, this.context) : resolved;
-    if (!call) return null;
+    const call = ref.language === 'pascal' ? gatePascalCall(resolved, ref, this.context) : doubtGoGuess(resolved, this.context);
+    return call && this.throughAlias(call, ref);
+  }
 
+  /** A call that lands on an alias binding goes to the callable the alias names (see ./alias-binding). */
+  private throughAlias(call: ResolvedRef, ref: UnresolvedRef): ResolvedRef | null {
     const target = this.nodeById(call.targetNodeId);
     if (!target) return call;
 
@@ -2736,18 +2769,19 @@ export class ReferenceResolver {
    * ref's line), so a sibling must not inherit this row's failure (#1269).
    */
   private static partitionFailedCleanup(unresolved: UnresolvedRef[]): {
-    byRowId: Array<{ rowId: number; referenceName: string; referenceKind: string; nameTail?: string }>;
-    legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string; nameTail?: string }>;
+    byRowId: Array<{ rowId: number; referenceName: string; referenceKind: string; nameTail?: string; typeFrom?: string[] }>;
+    legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string; nameTail?: string; typeFrom?: string[] }>;
   } {
-    const byRowId: Array<{ rowId: number; referenceName: string; referenceKind: string; nameTail?: string }> = [];
-    const legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string; nameTail?: string }> = [];
+    const byRowId: Array<{ rowId: number; referenceName: string; referenceKind: string; nameTail?: string; typeFrom?: string[] }> = [];
+    const legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string; nameTail?: string; typeFrom?: string[] }> = [];
     for (const r of unresolved) {
-      if (r.rowId != null) byRowId.push({ rowId: r.rowId, referenceName: r.referenceName, referenceKind: r.referenceKind, nameTail: r.nameTail });
+      if (r.rowId != null) byRowId.push({ rowId: r.rowId, referenceName: r.referenceName, referenceKind: r.referenceKind, nameTail: r.nameTail, typeFrom: r.typeFrom });
       else legacyKeys.push({
         fromNodeId: r.fromNodeId,
         referenceName: r.referenceName,
         referenceKind: r.referenceKind,
         nameTail: r.nameTail,
+        typeFrom: r.typeFrom,
       });
     }
     return { byRowId, legacyKeys };
