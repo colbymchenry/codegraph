@@ -127,6 +127,17 @@ describe('stable symbol keys', { timeout: 60_000 }, () => {
     }
   };
 
+  /** Takes the index back to the schema before keys existed. */
+  const removeKeys = () => withDb(dir, (db) => db.exec(`
+    DROP VIEW symbol_keys;
+    ALTER TABLE nodes DROP COLUMN key_name;
+    ALTER TABLE nodes DROP COLUMN key_ordinal;
+    ALTER TABLE nodes DROP COLUMN source_hash;
+    DROP TRIGGER nodes_au;
+    CREATE TRIGGER nodes_au AFTER UPDATE ON nodes BEGIN SELECT 1; END;
+    UPDATE schema_versions SET version = 17 WHERE version = (SELECT MAX(version) FROM schema_versions);
+  `));
+
   it('tells apart the methods of two impl blocks of one type', async () => {
     await index({ 'src/failure.rs': RUST });
     const found = [...keys().keys()];
@@ -243,6 +254,15 @@ trait Own { fn own(&self); }
     await expectSameAsFresh();
   });
 
+  it('never gives a symbol whose own name ends like a number the key of a numbered one', async () => {
+    const cg = await index({
+      'src/app.js': "const app = require('express')();\napp.get('/a', one);\napp.get('/a', two);\napp.get('/a~2', three);\nfunction one() {}\nfunction two() {}\nfunction three() {}\n",
+      'package.json': '{"dependencies":{"express":"4"}}',
+    });
+    const lineOf = (key: string) => cg.getNodeByStableKey(`src/app.js#route:${key}`)?.startLine;
+    expect(['GET:/a', 'GET:/a~2', 'GET:/a~2~1'].map(lineOf)).toEqual([2, 3, 4]);
+  });
+
   it('keeps the line out of the key of an anonymous class', async () => {
     await index({ 'src/Jobs.java': JAVA });
     const anonymous = [...keys().keys()].filter((key) => key.includes('$anon'));
@@ -301,15 +321,7 @@ trait Own { fn own(&self); }
     const fresh = allRows(dir);
     cg.close();
     open = [];
-    withDb(dir, (db) => db.exec(`
-      DROP VIEW symbol_keys;
-      ALTER TABLE nodes DROP COLUMN key_name;
-      ALTER TABLE nodes DROP COLUMN key_ordinal;
-      ALTER TABLE nodes DROP COLUMN source_hash;
-      DROP TRIGGER nodes_au;
-      CREATE TRIGGER nodes_au AFTER UPDATE ON nodes BEGIN SELECT 1; END;
-      UPDATE schema_versions SET version = 17 WHERE version = (SELECT MAX(version) FROM schema_versions);
-    `));
+    removeKeys();
 
     const old = CodeGraph.openSync(dir);
     open.push(old);
@@ -321,6 +333,32 @@ trait Own { fn own(&self); }
     expect(old.symbolKeysPending()).toBe(false);
     expect(allRows(dir)).toEqual(fresh);
     expect(old.searchNodes('helper').map((r) => r.node.id)).toContain(node.id);
+  });
+
+  it('gives no keys from a text that is not the one indexed', async () => {
+    const file = path.join(dir, 'src/store.ts');
+    const then = new Date('2026-01-01T00:00:00Z');
+    write('src/store.ts', TYPESCRIPT);
+    fs.utimesSync(file, then, then);
+    const cg = await index({ 'src/failure.rs': RUST });
+    const before = keys();
+    cg.close();
+    open = [];
+    removeKeys();
+    // An edit that a sync can't see: the same size, and the same time.
+    write('src/store.ts', TYPESCRIPT.replace('return 1;', 'return 7;'));
+    fs.utimesSync(file, then, then);
+
+    const old = CodeGraph.openSync(dir);
+    open.push(old);
+    await old.sync();
+    const of = (all: Map<string, string | null>, name: string) => [...all].filter(([key]) => key.startsWith(name));
+    expect(of(keys(), 'src/store.ts#')).toEqual([]);
+    expect(of(keys(), 'src/failure.rs#')).toEqual(of(before, 'src/failure.rs#'));
+
+    fs.utimesSync(file, new Date(), new Date());
+    await old.sync();
+    await expectSameAsFresh();
   });
 
   it('is taken by the library and the tools in place of a node id or a name', async () => {
