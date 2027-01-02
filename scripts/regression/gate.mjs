@@ -81,6 +81,18 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/php-react-parallel',
+    why: '#4001: a call through an imported namespace prefix',
+    url: 'https://raw.githubusercontent.com/reactphp/async/592c7b351f0d9adc7028686cf8d8e579a80eb824/tests/ParallelTest.php',
+    sha256: 'a89d473fc6b1a708f096f39947629f124bf059deec61e15474f4d78cae949945',
+  },
+  {
+    project: 'real/php-amp-timeout',
+    why: '#4001: a call relative to the current namespace',
+    url: 'https://raw.githubusercontent.com/amphp/amp/73c38b323ff8d790abf0f76c56fcc892bda4111a/src/TimeoutCancellation.php',
+    sha256: 'da2860989529bbd6d30178c4a3dae9801fb6713ff46558cb2d3581604592edd0',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
