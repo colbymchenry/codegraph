@@ -2565,7 +2565,7 @@ function unitFileNamed(lower: string, fromFile: string, context: ResolutionConte
     }
     m.unitsByName = units;
   }
-  const file = nearest(m.unitsByName.get(lower) ?? [], fromFile);
+  const file = nearestUnit(m.unitsByName.get(lower) ?? [], fromFile);
   m.unitFiles.set(key, file);
   return file;
 }
@@ -2633,7 +2633,29 @@ function classThroughAliases(simple: string, fromFile: string, context: Resoluti
 
 const ALIAS_KINDS: ReadonlySet<string> = new Set(['type_alias']);
 
-/** The file whose path shares the longest directory prefix with `from`. */
+/** Count folders up and down to each unit. On a tie prefer the shallower
+ * copy, so a nested test double needn't hide a sibling unit (#3873). */
+function nearestUnit(files: string[], from: string): string | null {
+  if (files.length <= 1) return files[0] ?? null;
+  const dirs = from.split('/').slice(0, -1);
+  let best: string | null = null;
+  let distance = Infinity;
+  let depth = Infinity;
+  for (const file of files) {
+    const parts = file.split('/').slice(0, -1);
+    let shared = 0;
+    while (shared < dirs.length && shared < parts.length && dirs[shared] === parts[shared]) shared++;
+    const steps = dirs.length + parts.length - 2 * shared;
+    if (steps < distance || (steps === distance && parts.length < depth)) {
+      best = file;
+      distance = steps;
+      depth = parts.length;
+    }
+  }
+  return best;
+}
+
+/** The include file whose path shares the longest directory prefix with `from`. */
 function nearest(files: string[], from: string): string | null {
   if (files.length <= 1) return files[0] ?? null;
   const dirs = from.split('/');

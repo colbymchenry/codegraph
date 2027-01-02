@@ -216,6 +216,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
 - In a long-running session, an edited Erlang module could keep the exported flags it had before the edit, and a module with a single function could lose that function and its calls when the file was synced again; an edited Erlang file is now indexed as if it were read for the first time.
 - Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
+- When Pascal units share a name, calls now link to the unit the fewest folders away, favoring the shallower copy on a tie.
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.

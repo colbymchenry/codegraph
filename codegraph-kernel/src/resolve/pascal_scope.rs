@@ -404,7 +404,23 @@ pub fn owner_raw(qn: &str) -> &str {
     }
 }
 
-/// `nearest(files, from)`: the file sharing the longest run of leading path
+/// `nearestUnit(files, from)`: fewest folders up and down, then shallowest
+/// unit, then first in project order (#3873).
+fn nearest_unit(files: &[String], from: &str) -> Option<String> {
+    if files.len() <= 1 {
+        return files.first().cloned();
+    }
+    let mut dirs: Vec<_> = from.split('/').collect();
+    dirs.pop();
+    files.iter().min_by_key(|file| {
+        let mut parts: Vec<_> = file.split('/').collect();
+        parts.pop();
+        let shared = dirs.iter().zip(&parts).take_while(|(a, b)| a == b).count();
+        (dirs.len() + parts.len() - 2 * shared, parts.len())
+    }).cloned()
+}
+
+/// `nearest(files, from)`: the include sharing the longest run of leading path
 /// segments with `from`, the first on a tie; null for none.
 pub fn nearest(files: &[String], from: &str) -> Option<String> {
     if files.len() <= 1 {
@@ -1453,7 +1469,7 @@ impl<'a> Cx<'a> {
                 u
             }
         };
-        let file = nearest(units_by_name.get(lower).map(|v| v.as_slice()).unwrap_or(&[]), from);
+        let file = nearest_unit(units_by_name.get(lower).map(|v| v.as_slice()).unwrap_or(&[]), from);
         self.m.set(M::UnitFiles, key, V::Str(file.clone()));
         Ok(file)
     }
