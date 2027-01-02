@@ -80,8 +80,13 @@ const FAILED_CALLS_OF_NAME = `${FAILED_CALL_SITE} AND name_tail = ?`;
 const FAILED_CALLS_BY = `${FAILED_CALL_COLUMNS} INDEXED BY idx_unresolved_from_node
   WHERE from_node_id = ? AND status = 'failed' AND reference_kind = 'calls' AND language = ?`;
 
+/**
+ * A flow finds a variable only through a constant's name, so a local (`count`,
+ * `_total`) isn't a fact: an edit that adds one changes nothing a flow reads.
+ */
 const FACT_NODES = `SELECT kind, name, qualified_name AS owner, start_line AS line, start_column AS col FROM nodes
-  WHERE file_path = ? AND kind IN ('class', 'module', 'variable', 'constant', 'method', 'function')`;
+  WHERE file_path = ? AND kind IN ('class', 'module', 'variable', 'constant', 'method', 'function')
+    AND NOT (kind = 'variable' AND name GLOB '[a-z_]*')`;
 const FACT_EDGES = `SELECT e.kind, json_extract(e.metadata, '$.refName') AS ref, e.line, e.col, n.qualified_name AS owner
   FROM nodes n CROSS JOIN edges e ON e.source = n.id
   WHERE n.file_path = ? AND e.kind IN ('calls', 'extends', 'implements') ORDER BY e.id`;
