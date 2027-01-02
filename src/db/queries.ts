@@ -4335,7 +4335,8 @@ export class QueryBuilder {
   getModuleImportsUnder(
     dir: string
   ): Array<Edge & { edgeId: number; targetFilePath: string; sourceFilePath: string; sourceLanguage: Language }> {
-    // `dir/` up to `dir0` ('0' is the byte after '/').
+    // `dir/` up to `dir0` ('0' is the byte after '/'); every file for the project's own folder, `''`.
+    const [from, to] = dir === '' ? ['', '\u{10FFFF}'] : [`${dir}/`, `${dir}0`];
     const rows = this.db
       .prepare(
         `SELECT e.*, tgt.file_path AS target_file_path, src.file_path AS source_file_path, src.language AS source_language
@@ -4344,7 +4345,7 @@ export class QueryBuilder {
            JOIN nodes src ON src.id = e.source
           WHERE tgt.kind = 'file' AND tgt.file_path >= ? AND tgt.file_path < ?`
       )
-      .all(`${dir}/`, `${dir}0`) as Array<
+      .all(from, to) as Array<
         EdgeRow & { target_file_path: string; source_file_path: string; source_language: Language }
       >;
     return rows.map((row) => ({

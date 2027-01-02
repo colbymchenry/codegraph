@@ -175,7 +175,7 @@ describe.each(['js', 'ts'])('a class expression\'s name reaches it from inside a
 
     expect(edgesFrom(graph, `src/widgets.${ext}`)).toEqual([
       'calls Panel::PanelImpl::go -> Base::run [instance-method 0.9]',
-      'calls Widget::extra -> Widget::run [exact-match 0.9]',
+      'calls Widget::extra -> Widget::run [instance-method 0.9]',
       'calls Widget::run -> Base::run [instance-method 0.9]',
       `calls src/widgets.${ext} -> register [import 0.9]`,
       'extends Panel::PanelImpl -> Base [import 0.9]',
@@ -185,6 +185,8 @@ describe.each(['js', 'ts'])('a class expression\'s name reaches it from inside a
       'instantiates panel -> Panel [exact-match 0.9]',
     ]);
     expect(edgesFrom(graph, `src/shadow.${ext}`)).toEqual([
+      // (`Tool.make()` is called through the constant.)
+      'calls helper -> Tool::Tool::make [instance-method 0.9]',
       'calls list::Gadget::run -> Base::run [instance-method 0.9]',
       'extends Tool::Tool -> Base [import 0.9]',
       'extends list::Gadget -> Base [import 0.9]',
@@ -275,9 +277,9 @@ it('a class a CommonJS module exports is reached through `require` as a declarat
     // module exports, `module.exports` or `exports.Store`; the class
     // expression neither exports stays out of reach.
     expect(targets).toEqual([
-      'calls method Router::make [import]',
+      'calls method Router::make [instance-method]',
       'calls method Router::route [instance-method]',
-      'calls method StoreImpl::open [import]',
+      'calls method StoreImpl::open [instance-method]',
       'instantiates class Router [import]',
     ]);
   } finally {

@@ -161,6 +161,6 @@ describe('new-expression receivers', () => {
     const refs = extractFromSource('t.ts', src, 'typescript').unresolvedReferences
       .filter((r) => r.referenceKind === 'calls')
       .map((r) => r.referenceName);
-    expect(refs).toEqual(['new RegExp().exec', 'new ns.Widget().draw', 'pick']);
+    expect(refs).toEqual(['new RegExp().exec', 'new ns.Widget().draw', '().go', 'pick', '().run']);
   });
 });

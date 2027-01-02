@@ -110,7 +110,7 @@ export class Holder {
     expect(cg.getNode(target!.target)!.filePath).toBe('two/bridge.ts');
   });
 
-  it('names nothing for a union, a function type or an array', async () => {
+  it('reaches each class of a union, and names nothing for a function type or an array', async () => {
     const cg = await indexProject({
       'types.ts': `export class One { run() {} }
 export class Two { run() {} }
@@ -124,6 +124,7 @@ export function b(x: Fn) { x.run(); }
 export function c(x: Many) { x.run(); }
 `,
     });
-    for (const fn of ['a', 'b', 'c']) expect(callees(cg, fn), fn).toEqual([]);
+    expect(callees(cg, 'a')).toEqual(['One::run', 'Two::run']);
+    for (const fn of ['b', 'c']) expect(callees(cg, fn), fn).toEqual([]);
   });
 });

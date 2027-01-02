@@ -311,6 +311,96 @@ describe('a package an npm `file:` dependency points at is imported by its name 
   }, 120_000);
 });
 
+describe("a package's own files import it by its name, through its `exports`", () => {
+  const PACKAGE = {
+    name: 'acme-shapes',
+    exports: {
+      // The custom condition names the source; the others, output nobody built.
+      './v2': { '@acme/source': './src/v2/index.ts', types: './v2/index.d.ts', import: './v2/index.js', require: './v2/index.cjs' },
+      '.': { import: { types: './index.d.mts', default: './index.mjs' }, '@acme/source': './src/main.ts' },
+      './locales/*': { '@acme/source': './src/locales/*.ts', import: './locales/*.js' },
+      './built': './dist/built.js',
+    },
+  };
+  const SOURCES = {
+    'src/main.ts': 'export function square(n: number): number { return n * n; }\n',
+    'src/v2/index.ts': 'import * as shapes from "./shapes";\nexport * from "./shapes";\nexport { shapes, shapes as default };\n',
+    'src/v2/shapes.ts': 'export function circle(r: number): number { return r; }\n',
+    'src/locales/de.ts': 'export function german(): string { return "de"; }\n',
+    'src/built.ts': 'export function built(): number { return 1; }\n',
+  };
+  const TEST = [
+    "import { square } from 'acme-shapes';",
+    "import * as s from 'acme-shapes/v2';",
+    "import shapes from 'acme-shapes/v2';",
+    "import { german } from 'acme-shapes/locales/de';",
+    "import { built } from 'acme-shapes/built';",
+    'export function all() { square(1); s.circle(2); german(); built(); }',
+    'export function byDefault() { shapes.circle(3); }',
+    '',
+  ].join('\n');
+  const REACHED = ['src/built.ts', 'src/locales/de.ts', 'src/main.ts', 'src/v2/index.ts'];
+
+  it('at the top of the project: subpaths, a pattern, conditions and built output', async () => {
+    const graph = await index({ 'package.json': JSON.stringify(PACKAGE), ...SOURCES, 'tests/all.test.ts': TEST });
+    expect(moduleImports(graph, 'tests/all.test.ts')).toEqual(REACHED);
+    expect(callsFrom(graph, 'tests/all.test.ts')).toEqual([
+      'built@src/built.ts', 'circle@src/v2/shapes.ts', 'circle@src/v2/shapes.ts', 'german@src/locales/de.ts', 'square@src/main.ts',
+    ]);
+  });
+
+  it('in a folder of a project that declares no workspace, for its own files only', async () => {
+    const inFolder = Object.fromEntries(Object.entries(SOURCES).map(([file, text]) => [`js/${file}`, text]));
+    const graph = await index({
+      'js/package.json': JSON.stringify(PACKAGE), ...inFolder, 'js/tests/all.test.ts': TEST, 'tools/other.ts': TEST,
+    });
+    expect(moduleImports(graph, 'js/tests/all.test.ts')).toEqual(REACHED.map((file) => `js/${file}`));
+    expect(moduleImports(graph, 'tools/other.ts')).toEqual([]);
+  });
+
+  it('by the package.json nearest the file: an example below it runs on the published package', async () => {
+    const graph = await index({
+      'package.json': JSON.stringify(PACKAGE), ...SOURCES,
+      'example/package.json': JSON.stringify({ name: 'example', dependencies: { 'acme-shapes': '^1.0.0' } }),
+      'example/main.ts': "import { square } from 'acme-shapes';\nexport const run = () => square(1);\n",
+    });
+    expect(moduleImports(graph, 'example/main.ts')).toEqual([]);
+  });
+
+  it('but not a name that only begins like it, nor without `exports`, as Node has it', async () => {
+    const main = { 'src/main.ts': SOURCES['src/main.ts'], 'src/extra.ts': 'export function square(): number { return 0; }\n' };
+    const graph = await index({
+      'package.json': JSON.stringify(PACKAGE), ...main,
+      'tests/near.test.ts': "import { square } from 'acme-shapes-extra';\nexport const run = () => square();\n",
+    });
+    expect(moduleImports(graph, 'tests/near.test.ts')).toEqual([]);
+    const plain = await index({
+      'package.json': JSON.stringify({ name: 'acme-shapes', main: './src/main.ts' }), ...main,
+      'tests/main.test.ts': "import { square } from 'acme-shapes';\nexport const run = () => square(1);\n",
+    });
+    expect(moduleImports(plain, 'tests/main.test.ts')).toEqual([]);
+  });
+
+  it('and sync follows: `exports` that appear, then an entry outranking the file an import fell back to', async () => {
+    const entry = { name: 'acme-shapes', exports: { './v2': ['./src/v2/index.ts', './src/v2/shapes.ts'] } };
+    const graph = await index({
+      'package.json': JSON.stringify({ name: 'acme-shapes' }), 'src/v2/shapes.ts': SOURCES['src/v2/shapes.ts'],
+      'tests/v2.test.ts': "import { circle } from 'acme-shapes/v2';\nexport const run = () => circle(1);\n",
+    });
+    const root = roots[roots.length - 1]!;
+    expect(moduleImports(graph, 'tests/v2.test.ts')).toEqual([]);
+
+    write(root, { 'package.json': JSON.stringify(entry) });
+    await graph.sync();
+    expect(moduleImports(graph, 'tests/v2.test.ts')).toEqual(['src/v2/shapes.ts']);
+
+    write(root, { 'src/v2/index.ts': SOURCES['src/v2/index.ts'] });
+    await graph.sync();
+    expect(moduleImports(graph, 'tests/v2.test.ts')).toEqual(['src/v2/index.ts']);
+    expect(callsFrom(graph, 'tests/v2.test.ts')).toEqual(['circle@src/v2/shapes.ts']);
+  }, 120_000);
+});
+
 describe('sync follows a manifest edit (#2456, #2502)', () => {
   it("re-links importers when a member's `main` or `exports` changes, as a fresh index would", async () => {
     const files = pnpm({ main: './dist/bundle.js' }, {

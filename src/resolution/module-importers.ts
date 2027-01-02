@@ -616,7 +616,7 @@ function outrankedImports(
     const { dir, name } = importedName(file.path);
     const edges = queries.getModuleImportsNamed(dir, name);
     const packageDir = packageDirOf?.(file.path);
-    if (packageDir) {
+    if (packageDir !== null && packageDir !== undefined) {
       let imports = packageImports.get(packageDir);
       if (!imports) {
         imports = queries.getModuleImportsUnder(packageDir).filter(byName);

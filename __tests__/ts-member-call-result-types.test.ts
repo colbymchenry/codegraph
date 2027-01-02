@@ -103,7 +103,7 @@ describe('a local a member call fills in takes the type the member returns (#342
     }
   });
 
-  it('reads nothing new where the member does not say one type exactly', async () => {
+  it('reads what the member says of its result, and nothing where it says nothing', async () => {
     const { graph } = await index({
       'src/shapes.ts': SHAPES +
         'export class Circle2 {\n\tarea(): number {\n\t\treturn 2;\n\t}\n}\n' +
@@ -138,11 +138,14 @@ describe('a local a member call fills in takes the type the member returns (#342
         'export function aliasNamed(m: LooseFn) {\n\tconst s = m.named();\n\treturn s.area();\n}\n' +
         'export function unknownReceiver(m: any) {\n\tconst s = m.make();\n\treturn s.area();\n}\n',
     });
-    // Three classes declare an `area`, so nothing guesses one by its name.
-    for (const fn of ['overloaded', 'generic', 'either', 'many', 'parameter', 'accessor', 'self', 'fixed', 'untyped', 'chained',
-      'aliasGeneric', 'aliasOverloaded', 'aliasNamed', 'unknownReceiver']) {
-      expect(calls(graph, fn, 'area'), fn).toEqual([]);
-    }
+    const shape = 'Shape::area (src/shapes.ts:2) 0.9';
+    const circle = 'Circle2::area (src/shapes.ts:16) 0.9';
+    const read = (names: string[]) => Object.fromEntries(names.map((fn) => [fn, calls(graph, fn, 'area')]));
+    expect(read(['overloaded', 'generic', 'either', 'many', 'parameter', 'accessor', 'self', 'fixed', 'untyped', 'chained',
+      'aliasGeneric', 'aliasOverloaded', 'aliasNamed', 'unknownReceiver'])).toEqual({
+      overloaded: [shape], generic: [shape], either: [circle, shape], many: [], parameter: [shape], accessor: [], self: [], fixed: [], untyped: [], chained: [circle, shape],
+      aliasGeneric: [shape], aliasOverloaded: [shape], aliasNamed: [shape], unknownReceiver: [],
+    });
   });
 
   it('still takes the one method of the name when the project has no other', async () => {

@@ -27,7 +27,9 @@
  *     workspace declaration at all: the root manifest's for every file, any
  *     other's for the files under it, as npm installs a package's
  *     dependencies for that package (#2456)
- *   - returns null when the project declares none of these, so single-
+ *   - reads the name a package's own files may import it by, where its
+ *     package.json has `exports` (`import { z } from "zod/v4"` in zod's tests)
+ *   - returns null when the project declares none of these, so other single-
  *     package repos pay nothing and see no behaviour change.
  */
 
@@ -68,6 +70,14 @@ export interface WorkspacePackages {
    * npm package for everyone else. The root manifest's are in `byName`.
    */
   scopedByName?: Map<string, Map<string, string>>;
+  /**
+   * The name a package's own files import it by, as Node and TypeScript read
+   * it: the directory of a package.json with a `name` and `exports` → that
+   * name (`''` is the project's own directory). It holds for the files whose
+   * nearest package.json that is, so a manifest below one that names no such
+   * package maps to `''`. Left out where `byName` says the same.
+   */
+  ownNames?: Map<string, string>;
   /**
    * Folders below the root whose package.json declares `workspaces` of its
    * own: a monorepo inside the repository, with an install of its own. Its
@@ -119,9 +129,9 @@ export interface WorkspaceImportTargets {
 
 /**
  * Load workspace member packages for `projectRoot`. Returns `null` when
- * the project declares no workspaces and no package depends on another by
- * path (the common single-package case) — callers then skip all workspace
- * logic.
+ * the project declares no workspaces, no package depends on another by path
+ * and none can be imported by its own files (the common single-package case)
+ * — callers then skip all workspace logic.
  *
  * Cheap to call repeatedly only via the resolver's per-instance cache;
  * this function itself touches the filesystem, so the resolver memoises it
@@ -187,12 +197,15 @@ function loadWithManifests(projectRoot: string, manifests: readonly string[]): W
   const members = new Set(byName.values());
   const nestedRoots = workspaceRoots.filter((dir) => !members.has(dir));
 
-  if (byName.size === 0 && npm.size === 0 && nestedRoots.length === 0) return null;
+  const ownNames = readOwnNames(projectRoot, manifests, byName);
+
+  if (byName.size === 0 && npm.size === 0 && ownNames.size === 0 && nestedRoots.length === 0) return null;
 
   // What each npm-style package's manifest declares for its importers.
   const entriesByDir = new Map<string, PackageEntries>();
   const packageDirs = new Set(byName.values());
   for (const names of npm.values()) for (const dir of names.values()) packageDirs.add(dir);
+  for (const [dir, name] of ownNames) if (name !== '') packageDirs.add(dir);
   for (const dir of packageDirs) {
     const entries = readPackageEntries(projectRoot, dir);
     if (entries) entriesByDir.set(dir, entries);
@@ -204,8 +217,45 @@ function loadWithManifests(projectRoot: string, manifests: readonly string[]): W
     entryByName: entryByName.size > 0 ? entryByName : undefined,
     entriesByDir: entriesByDir.size > 0 ? entriesByDir : undefined,
     scopedByName: npm.size > 0 ? npm : undefined,
+    ownNames: ownNames.size > 0 ? ownNames : undefined,
     nestedRoots: nestedRoots.length > 0 ? nestedRoots : undefined,
   };
+}
+
+/** The names packages are imported by in their own files (see WorkspacePackages.ownNames), from the manifests the walk found, outer ones first. */
+function readOwnNames(projectRoot: string, manifests: readonly string[], byName: ReadonlyMap<string, string>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const manifest of manifests) {
+    const slash = manifest.lastIndexOf('/');
+    if (manifest.slice(slash + 1) !== NPM_MANIFEST) continue;
+    const dir = slash < 0 ? '' : manifest.slice(0, slash);
+    const name = readOwnName(path.join(projectRoot, dir));
+    if (name !== null && byName.get(name) !== dir) out.set(dir, name);
+    else if (out.size > 0 && nearestOwnName(dir, out)) out.set(dir, '');
+  }
+  return out;
+}
+
+/** The name a package.json lets its own files import it by: its `name`, where it has `exports`. */
+function readOwnName(dirAbs: string): string | null {
+  try {
+    const pkg = JSON.parse(readRegularFileSync(path.join(dirAbs, NPM_MANIFEST), 'utf-8'));
+    return typeof pkg?.name === 'string' && pkg.name && pkg.exports !== undefined && pkg.exports !== null ? pkg.name : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The nearest entry of `ownNames` above `file`; null when there is none, or it says that the files there have no such name. */
+function nearestOwnName(file: string, ownNames: ReadonlyMap<string, string>): { name: string; dir: string } | null {
+  let dir = file;
+  while (dir !== '') {
+    const slash = dir.lastIndexOf('/');
+    dir = slash < 0 ? '' : dir.slice(0, slash);
+    const name = ownNames.get(dir);
+    if (name !== undefined) return name === '' ? null : { name, dir };
+  }
+  return null;
 }
 
 /**
@@ -697,8 +747,8 @@ function readOhpmFileDeps(manifestAbs: string): Array<[string, string]> {
  * WITHOUT an extension — the caller applies the language's extension/index
  * resolution. `@scope/ui/widgets` → `packages/ui/widgets`; the bare package
  * name `@scope/ui` → its directory, or the ohpm entry its manifest names.
- * `fromFile`, the importing file, sees the path dependencies the manifests
- * above it declare. Returns `null` when no package name matches.
+ * `fromFile`, the importing file, sees its own package and the path
+ * dependencies the manifests above it declare. Returns `null` when no package name matches.
  */
 export function resolveWorkspaceImport(
   importPath: string,
@@ -712,7 +762,12 @@ export function resolveWorkspaceImport(
   // file when the ohpm manifest names one — the caller's exact-path check
   // hits it without extension/index guessing.
   const ohpm = subpath ? undefined : ws.entryByName?.get(hit.name);
-  return ohpm ?? (hit.dir + subpath).replace(/\/{2,}/g, '/');
+  return ohpm ?? directoryOf(hit.dir, subpath);
+}
+
+/** A package's directory plus an import's subpath; `.` for the project's own directory. */
+function directoryOf(dir: string, subpath: string): string {
+  return dir === '' ? subpath.replace(/^\/+/, '') || '.' : (dir + subpath).replace(/\/{2,}/g, '/');
 }
 
 /**
@@ -728,7 +783,7 @@ export function workspaceImportTargets(
   const hit = matchPackage(importPath, ws, fromFile);
   if (!hit) return null;
   const subpath = importPath.slice(hit.name.length); // '' or '/widgets'
-  const directory = (hit.dir + subpath).replace(/\/{2,}/g, '/');
+  const directory = directoryOf(hit.dir, subpath);
   const ohpm = subpath ? undefined : ws.entryByName?.get(hit.name);
   const entries = ws.entriesByDir?.get(hit.dir);
   const declared = ohpm ? [ohpm] : declaredEntries(entries, subpath);
@@ -736,12 +791,14 @@ export function workspaceImportTargets(
 }
 
 /**
- * The package an import names: a path dependency of the nearest manifest
- * above `fromFile` that declares a matching name, else a workspace member or
- * a root path dependency. The longest name wins, so `@scope/ui/core` prefers
+ * The package an import names: the one `fromFile` is in, else a path
+ * dependency of the nearest manifest above it that declares a matching name,
+ * else a workspace member or a root path dependency. The longest name wins, so `@scope/ui/core` prefers
  * a `@scope/ui/core` package over a `@scope/ui` one when both exist.
  */
 function matchPackage(importPath: string, ws: WorkspacePackages, fromFile?: string): { name: string; dir: string } | null {
+  const own = fromFile && ws.ownNames ? nearestOwnName(fromFile.replace(/\\/g, '/'), ws.ownNames) : null;
+  if (own && longestName(importPath, [own.name]) !== null) return own;
   const scoped = scopedPackage(importPath, ws, fromFile);
   if (scoped) return scoped;
   const name = longestName(importPath, ws.byName.keys());
@@ -834,6 +891,7 @@ export function workspaceFingerprint(ws: WorkspacePackages | null): string {
     scoped: sorted(ws.scopedByName).map(([dir, names]) => [dir, sorted(names)]),
     entries: sorted(ws.entriesByDir).map(([dir, e]) => [dir, sorted(e.exports), sorted(e.browser), e.main ?? []]),
     nested: ws.nestedRoots ?? [],
+    ...(ws.ownNames ? { own: sorted(ws.ownNames) } : {}),
   });
   return createHash('sha256').update(canonical).digest('hex');
 }
@@ -842,8 +900,10 @@ export function workspaceFingerprint(ws: WorkspacePackages | null): string {
 const PACKAGE_DIRS = new WeakMap<WorkspacePackages, string[]>();
 
 /**
- * The folder of the package `file` is in — a workspace member, or a path
- * dependency's target — the outermost when packages nest, or null. Every
+ * The folder of the package `file` is in — a workspace member, a path
+ * dependency's target, or one its own files import by name — the outermost
+ * when packages nest, or null. The project's own folder is `''`, for a file
+ * in no other. Every
  * import of a package by its name lands in its folder, inner packages'
  * files included.
  */
@@ -852,10 +912,11 @@ export function workspacePackageDirOf(ws: WorkspacePackages, file: string): stri
   if (!dirs) {
     const all = new Set(ws.byName.values());
     for (const names of ws.scopedByName?.values() ?? []) for (const dir of names.values()) all.add(dir);
+    for (const [dir, name] of ws.ownNames ?? []) if (name !== '') all.add(dir);
     dirs = [...all].filter((dir) => dir !== '').sort((a, b) => a.length - b.length);
     PACKAGE_DIRS.set(ws, dirs);
   }
-  return dirs.find((dir) => file.startsWith(dir + '/')) ?? null;
+  return dirs.find((dir) => file.startsWith(dir + '/')) ?? (ws.ownNames?.get('') ? '' : null);
 }
 
 /** Read workspace glob patterns from package.json + pnpm-workspace.yaml. */

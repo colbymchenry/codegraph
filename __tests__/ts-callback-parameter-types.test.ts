@@ -140,7 +140,7 @@ describe("a callback's untyped parameter takes its callee's declared type", () =
     ]);
   }, 60_000);
 
-  it('reads each block its own helper of a name, and nothing for overloads in one block', async () => {
+  it('reads each block its own helper of a name, and the first of the overloads in one', async () => {
     const { graph } = await index({
       'package.json': JSON.stringify({ name: 'app' }),
       'src/common.ts': COMMON,
@@ -159,12 +159,10 @@ describe("a callback's untyped parameter takes its callee's declared type", () =
       '4 editor.getSelections -> IActiveCodeEditor::getSelections 0.9',
       '8 editor.getSelections -> IDiffEditor::getSelections 0.9',
     ]);
-    // The overloaded helper's call is no typed one: what main guesses.
-    expect(calls.slice(2).length).toBeGreaterThan(0);
-    expect(calls.slice(2).filter((c) => !c.startsWith('14 ') || c.endsWith(' 0.9'))).toEqual([]);
+    expect(calls.slice(2)).toEqual(['14 editor.getSelections -> IDiffEditor::getSelections 0.9']);
   }, 60_000);
 
-  it('reads nothing new for generics, rest parameters, overloads, member callees, written types, defaults and type arguments', async () => {
+  it('reads generics, rest parameters, overloads, member callees, written types, defaults and type arguments as the checker does', async () => {
     const { graph } = await index({
       'package.json': JSON.stringify({ name: 'app' }),
       'src/common.ts': COMMON,
@@ -173,7 +171,7 @@ describe("a callback's untyped parameter takes its callee's declared type", () =
       'src/use.test.ts':
         "import { ICodeEditor } from './browser';\n" +
         "import { withTestCodeEditor, withGeneric, withRest, withOverload, holder, ITestCodeEditor } from './helpers';\n" +
-        "test('abstains', () => {\n" +
+        "test('reads', () => {\n" +
         '  withGeneric(null as any as ITestCodeEditor, (editor) => editor.getSelections());\n' +
         '  withRest((editor) => editor.getSelections());\n' +
         '  withOverload((editor) => editor.getSelections());\n' +
@@ -184,10 +182,10 @@ describe("a callback's untyped parameter takes its callee's declared type", () =
         '});\n',
     });
     const calls = methodCalls(graph, 'src/use.test.ts');
-    // None is read from the callee: each is the guess or the written type main makes.
-    expect(calls.filter((c) => c.includes('IActiveCodeEditor'))).toEqual([]);
-    expect(calls).toContain('10 editor.getSelections -> IEditor::getSelections 0.9');
-    for (const call of calls.filter((c) => !c.startsWith('10 '))) expect(call).toMatch(/ 0\.65$/);
+    expect(calls).toEqual([
+      ...[4, 5, 6, 7, 8, 9].map((line) => `${line} editor.getSelections -> IActiveCodeEditor::getSelections 0.9`),
+      '10 editor.getSelections -> IEditor::getSelections 0.9',
+    ]);
   }, 60_000);
 
   it("links no project method when the callee's type for the parameter is from outside the project", async () => {

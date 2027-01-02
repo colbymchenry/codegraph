@@ -335,11 +335,11 @@ function nested(holder) {
     const nested = result.nodes.find((n) => n.name === 'nested' && n.kind === 'function');
     expect(nested).toBeDefined();
     expect(result.unresolvedReferences.filter((r) => r.referenceKind === 'calls' && r.fromNodeId === nested!.id)
-      // Qualified sites are retained for effects; computed keys still make no
-      // receiver claim. All four calls inside arguments must also survive.
+      // Qualified sites are retained for effects; a computed key's has no name,
+      // and its type alone can answer. All four calls inside arguments must also survive.
       .map((r) => r.referenceName)).toEqual([
         'holder.values.get', 'readKey', 'holder.values.get', 'readKey',
-        'readKey', 'holder.deep.values.get', 'readKey',
+        '().get', 'readKey', 'holder.deep.values.get', 'readKey',
       ]);
     expect(result.unresolvedReferences.some((r) => r.referenceName === 'values.get')).toBe(true);
   });
@@ -366,7 +366,7 @@ class Vault {
 
   it.each([
     ['ts', 'typescript'], ['tsx', 'tsx'], ['js', 'javascript'], ['jsx', 'jsx'],
-  ] as const)('peels transparent receivers and drops untyped expression receivers: %s', (ext, language) => {
+  ] as const)('peels transparent receivers and leaves other expression receivers unnamed: %s', (ext, language) => {
     const typed = language === 'typescript' || language === 'tsx';
     const result = assertParity(`fixture.${ext}`, `
 function list() { return []; }
@@ -398,10 +398,10 @@ async function exprReceivers(x, y) {
     expect(result.unresolvedReferences.filter((r) => r.referenceKind === 'calls' && r.fromNodeId === fn!.id)
       .map((r) => r.referenceName)).toEqual([
         'list().map', 'list', 'x.run',
-        ...(typed ? ['x.run', 'y.run', 'x.stop', 'getTarget().install', 'getTarget', 'has'] : []),
-        'f', 'run', 'this.listeners[].push', 'this.svc.start',
+        ...(typed ? ['x.run', 'y.run', 'x.stop', 'getTarget().install', 'getTarget', '().has', 'has'] : []),
+        '().map', '().run', '().map', 'f', '().call', 'run', 'this.listeners[].push', '().stop', 'this.svc.start',
         ...(typed ? ['this.items[].save', 'this.items[].save'] : []),
-        'stop', 'new Runner().go', 'new ns.Widget().draw', 'pick', 'copy', 'init', 'start',
+        'stop', 'new Runner().go', 'new ns.Widget().draw', '().go', 'pick', '().run', 'copy', 'init', 'start',
       ]);
   });
 

@@ -72,6 +72,18 @@ export function lineAt(text: string, idx: number): number {
   return entry.at(idx);
 }
 
+/** Where columnAt last looked, and where that line starts. */
+let COLUMN_AT = { text: '', idx: 0, start: 0 };
+
+/** The 0-based column of `idx` in `text`. Asked in the order of a scan, it reads on from the last answer, not back over a minified line. */
+export function columnAt(text: string, idx: number): number {
+  const last = COLUMN_AT.text === text && COLUMN_AT.idx <= idx ? COLUMN_AT : { idx: 0, start: 0 };
+  const newline = text.slice(last.idx, idx).lastIndexOf('\n');
+  const start = newline < 0 ? last.start : last.idx + newline + 1;
+  COLUMN_AT = { text, idx, start };
+  return idx - start;
+}
+
 /** The last few long texts linesOf split, each with its lines; the most recent last. */
 const LINES_OF_TEXTS: Array<{ text: string; lines: readonly string[] }> = [];
 
@@ -93,6 +105,7 @@ export function linesOf(text: string): readonly string[] {
 
 /** Let go of the texts lineAt and linesOf keep, once the scans that read them are over. */
 export function releaseLineAtTexts(): void {
+  COLUMN_AT = { text: '', idx: 0, start: 0 };
   LINE_AT_TEXTS.length = 0;
   LINES_OF_TEXTS.length = 0;
 }

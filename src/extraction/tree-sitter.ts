@@ -16,7 +16,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
-import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
+import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS, UNNAMED_RECEIVER } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
@@ -894,6 +894,7 @@ function peelTsJsReceiver(node: SyntaxNode): SyntaxNode {
  * parenthesized-callee normalization in extractCall reads it. `at` is where the
  * name starts, which is where the reference sits, as a plain `fn()` call's does:
  * scope checks read the name there (a parameter `fn` shadows a namesake).
+ * A dotted name split across lines instead points at its final property.
  */
 function tsJsCalleeName(func: SyntaxNode, source: string): { name: string; at: SyntaxNode } | null {
   let cur = peelTsJsReceiver(func);
@@ -905,7 +906,9 @@ function tsJsCalleeName(func: SyntaxNode, source: string): { name: string; at: S
   if (cur.type === 'identifier' || cur.type === 'super' || cur.type === 'import') return { name: getNodeText(cur, source), at: cur };
   if (cur.type !== 'member_expression') return null;
   const chain = getNodeText(cur, source).replace(/\s+/g, '');
-  return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(chain) ? { name: chain, at: cur } : null;
+  const property = getChildByField(cur, 'property');
+  const at = property && property.startPosition.row > cur.startPosition.row ? property : cur;
+  return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(chain) ? { name: chain, at } : null;
 }
 
 /**
@@ -7551,6 +7554,12 @@ export class TreeSitterExtractor {
             }
           }
           if (property) {
+            // A multiline member call belongs on the line naming the method,
+            // not on the earlier line where its receiver starts (#3614).
+            // Preserve existing columns for calls contained on a single line.
+            if (TS_JS_CHAIN_LANGUAGES.has(this.language) && property.startPosition.row > refStart.row) {
+              refStart = property.startPosition;
+            }
             const methodName = getNodeText(property, this.source);
             if (swiftNav && !methodName) return; // Missing identifier on an incomplete call.
             // Include receiver name for qualified resolution (e.g., console.print → "console.print")
@@ -7817,14 +7826,20 @@ export class TreeSitterExtractor {
               // it, and a chain resolver can later infer the receiver's type
               // from what the inner call returns. An inner callee that is not a
               // plain name or member chain (`(await x)()`, `arr[0]()`) has no
-              // static receiver at all — emit nothing: a silent miss, never a
-              // wrong edge. The inner call is visited on its own either way.
+              // static receiver at all: Python emits nothing, TS/JS the method
+              // on a receiver with no name (UNNAMED_RECEIVER). The inner call is
+              // visited on its own either way.
               // Mirrored in the kernel (tsjs/extractors.rs, python.rs).
               let innerFn = getChildByField(receiver, 'function');
               if (innerFn && (this.language === 'typescript' || this.language === 'tsx')) innerFn = peelTsPrefixedCallee(innerFn);
               const innerCallee = innerFn ? getNodeText(innerFn, this.source).replace(/\s+/g, '') : '';
-              if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(innerCallee)) return;
-              calleeName = `${innerCallee}().${methodName}`;
+              if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(innerCallee)) {
+                calleeName = `${innerCallee}().${methodName}`;
+              } else {
+                if (this.language === 'python') return;
+                calleeName = `${UNNAMED_RECEIVER}${methodName}`;
+                refStart = property.startPosition;
+              }
             } else if (
               this.language === 'go' &&
               receiver &&
@@ -7865,8 +7880,12 @@ export class TreeSitterExtractor {
               // it to a guessed method. The resolver only lets frameworks
               // with receiver evidence handle these qualified chains.
               const chain = getNodeText(func, this.source).replace(/\s+/g, '').replace(/\?\./g, '.');
-              if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){2,}$/.test(chain)) return;
-              calleeName = chain;
+              if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){2,}$/.test(chain)) {
+                calleeName = chain;
+              } else {
+                calleeName = `${UNNAMED_RECEIVER}${methodName}`;
+                refStart = property.startPosition;
+              }
             } else if (TS_JS_CHAIN_LANGUAGES.has(this.language) && receiver?.type === 'new_expression') {
               // Constructor receiver — `new Runner().run()`, `new RegExp(p).exec(s)`.
               // The class is written at the call, so keep it: `new Runner().run`
@@ -7876,28 +7895,32 @@ export class TreeSitterExtractor {
               // The bare method name this used to emit exact-matched any
               // same-named project method (`new RegExp(p).exec()` onto a
               // database wrapper's `exec`). A constructor that is not a plain
-              // name or member chain (`new (f())().m()`) emits nothing.
+              // name or member chain (`new (f())().m()`) names no receiver.
               // Mirrored in the kernel's extract_call (tsjs/extractors.rs).
               const ctor = getChildByField(receiver, 'constructor');
               const ctorName = ctor ? getNodeText(ctor, this.source).replace(/\s+/g, '') : '';
-              if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(ctorName)) return;
               // `new this.constructor().copy(this)`, a static `new this().init()`:
               // an instance of the enclosing class, which no name is written for,
               // keeps the bare method name, as a call on `this` does.
-              calleeName = ctorName === 'this' || ctorName === 'this.constructor' ? methodName : `new ${ctorName}().${methodName}`;
+              if (ctorName === 'this' || ctorName === 'this.constructor') calleeName = methodName;
+              else if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(ctorName)) calleeName = `new ${ctorName}().${methodName}`;
+              else {
+                calleeName = `${UNNAMED_RECEIVER}${methodName}`;
+                refStart = property.startPosition;
+              }
             } else if (
               TS_JS_CHAIN_LANGUAGES.has(this.language) &&
               receiver &&
               !keepsBareTsJsReceiver(receiver, this.source)
             ) {
-              // Any other TS/JS receiver is an expression with no static
-              // type here — `(a ?? b).map()`, `f().list.map()`,
-              // `arr[0].run()`, `this.a.b[k].run()`, `(() => {}).call()`. The bare method name this
+              // Any other TS/JS receiver is an expression with no name —
+              // `(a ?? b).map()`, `f().list.map()`, `arr[0].run()`,
+              // `this.a.b[k].run()`, `(() => {}).call()`. The bare method name this
               // used to emit exact-matched whichever project method shared the
               // name (`(await list()).map()` onto an adapter class's `map`).
-              // Emit nothing: a silent miss, never a wrong edge. Mirrored in
-              // the kernel's extract_call (tsjs/extractors.rs).
-              return;
+              // Mirrored in the kernel's extract_call (tsjs/extractors.rs).
+              calleeName = `${UNNAMED_RECEIVER}${methodName}`;
+              refStart = property.startPosition;
             } else if (this.language === 'python' && receiver) {
               // Any receiver shape the branches above do not claim — attribute
               // chain (`self.data.append`) and subscript (`d[k].append`). The

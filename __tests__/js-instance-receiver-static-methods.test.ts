@@ -60,13 +60,13 @@ describe('a value named like a class, and that class\'s static method (#3429)', 
     }
   });
 
-  it('links nothing for a receiver with another name, as before', async () => {
+  it('links the instance type\'s member alone for a receiver with another name', async () => {
     await index({ 'package.json': KY_PACKAGE, 'src/core.ts': KY_CORE, 'src/index.ts': KY_INDEX, 'src/use.ts': kyUse('client') });
-    for (const fn of ['selfImport', 'dynamicImport']) expect(methodsCalledBy(fn), fn).toEqual([]);
+    for (const fn of ['selfImport', 'dynamicImport']) expect(methodsCalledBy(fn), fn).toEqual(['KyInstance::create (src/index.ts:2)']);
   });
 
-  it('still finds the instance type\'s member when no class is named like the value', async () => {
-    await index({ 'package.json': KY_PACKAGE, 'src/index.ts': KY_INDEX, 'src/use.ts': kyUse('ky') });
+  it('still finds the instance type\'s member of a value named like it', async () => {
+    await index({ 'package.json': KY_PACKAGE, 'src/index.ts': KY_INDEX, 'src/use.ts': kyUse('kyInstance') });
     for (const fn of ['selfImport', 'dynamicImport']) expect(methodsCalledBy(fn), fn).toEqual(['KyInstance::create (src/index.ts:2)']);
   });
 
@@ -75,7 +75,7 @@ describe('a value named like a class, and that class\'s static method (#3429)', 
       'package.json': KY_PACKAGE,
       'src/core.ts': KY_CORE.replace('class Ky', 'class Engine'),
       'src/index.ts': KY_INDEX,
-      'src/use.ts': kyUse('ky'),
+      'src/use.ts': kyUse('kyInstance'),
     });
     for (const fn of ['selfImport', 'dynamicImport']) expect(methodsCalledBy(fn), fn).toEqual(['KyInstance::create (src/index.ts:2)']);
   });

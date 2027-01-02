@@ -78,6 +78,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Swift indexing can now continue past thousands of consecutive single-line block comments between simple function calls.
 - Swift caller searches now find both functions in expressions such as `subtotal() + tax()`.
 - ColdFusion now keeps later calls when an unfinished expression interrupts a nested SQL query.
+- TypeScript and JavaScript method calls now link to the method of the type they are called on, including through callback parameters, chained calls, awaited results, fields, objects that spread others, and interfaces added to in a `declare global` or `declare module` of another file, and calls on library or built-in objects no longer link to a project method of the same name.
+- A TypeScript or JavaScript package whose own files import it by its name, like `import { z } from "zod/v4"` in zod's tests, now has those imports and the calls made through them linked, by the `exports` of its `package.json`; projects outside a workspace had none of them.
+- JavaScript and TypeScript method calls split across lines now point to the line containing the method name.
 - Swift caller searches now find the right method when a comment appears before or after the dot in a call.
 - A direct server that has resumed answering after an interrupted rebuild keeps serving when the operating system reuses the old process ID.
 - CodeGraph now finds calls that supply values to a Swift tuple declared at file scope.
