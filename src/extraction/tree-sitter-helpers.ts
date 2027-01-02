@@ -327,3 +327,12 @@ function followsCodeOnItsLine(node: SyntaxNode, source: string): boolean {
   while (i > 0 && (source[i - 1] === ' ' || source[i - 1] === '\t')) i--;
   return i > 0 && source[i - 1] !== '\n' && source[i - 1] !== '\r';
 }
+
+/**
+ * What stands before the method's name in a TS/JS call on an expression that
+ * no name says: `a().b().run()`, `items[0].run()`, `(x ?? y).run()` are
+ * `().run`, placed at `run`. No symbol is called that, so nothing matches it
+ * by name; the type of the expression may say whose method it is
+ * (resolution/js-receiver-types.ts).
+ */
+export const UNNAMED_RECEIVER = '().';

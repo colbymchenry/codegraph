@@ -15,6 +15,7 @@ import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
 import { pythonOverloadImplementationInScope } from './python-overloads';
 import { routedGate } from './kernel-route';
+import { clearJsReceiverTypes, partlyReadJsReceiver } from './js-receiver-types';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
 import { SWIFT_TYPE_PATH_CALL, resolveSwiftTypePathCall } from './swift-type-visibility';
 import { dartImportPrefixes, dartLibrarySees, dartPrefixSees, dartPrivateVisible, inSameDartLibrary } from './dart-libraries';
@@ -3103,7 +3104,7 @@ function isFlowLibrary(file: string, scope: GlobalScopeScan): boolean {
  * files Flow reads (isFlowLibrary): TypeScript's own `ReadableStream` is no
  * `declare class` of a `flow-typed` folder beside it.
  */
-function isTsTypeInScope(n: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+export function isTsTypeInScope(n: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (n.filePath === ref.filePath || !TS_JS_FILE.test(n.filePath)) return true;
   const scope = tsGlobalScope(n.filePath, context);
   if (!scope) return true;
@@ -26280,6 +26281,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   TS_NAMED_CLASSES.delete(context);
   TS_AMBIENT_MODULE_FILES.delete(context);
   TS_GLOBAL_SCOPES.delete(context);
+  clearJsReceiverTypes(context);
   C_STATIC_MEMO.delete(context);
   CPP_TYPE_DECLS.delete(context);
   CPP_INCLUDE_LINES.delete(context);
@@ -31968,12 +31970,15 @@ function matchMethodCallOn(
           !(ref.language === 'php' && phpReceiverReaches(objectOrClass!, targetMethods[0]!, context)))) {
       if (throughCppNamespace() && !isCppConstructorThrough(objectOrClass!, targetMethods[0]!, context)) return null;
       if (isForeignReceiverSelfLoop(targetMethods[0]!, objectOrClass!, ref, context)) return null;
+      // (What was read of its type, a sync reads again.)
+      const partlyRead = ref.language === 'typescript' || ref.language === 'tsx' ? partlyReadJsReceiver(ref, context, isTsTypeInScope) : null;
       return {
         original: ref,
         targetNodeId: targetMethods[0]!.id,
         confidence: 0.7,
         resolvedBy: 'instance-method',
         byName: true,
+        ...(partlyRead !== null && partlyRead.length > 0 ? { metadata: { typeFrom: partlyRead } } : {}),
       };
     }
 

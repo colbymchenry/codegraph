@@ -26,6 +26,10 @@ pub(super) struct ConstructorMember {
     is_static: bool,
 }
 
+/// What stands before the method's name in a call on an expression that no
+/// name says, placed at that name. Mirrors tree-sitter.ts's UNNAMED_RECEIVER.
+const UNNAMED_RECEIVER: &str = "().";
+
 impl<'t> Walker<'t> {
     // --- extractFunction --------------------------------------------------------
 
@@ -2290,6 +2294,11 @@ impl<'t> Walker<'t> {
                     .or_else(|| func.child_by_field_name("field"))
                     .or_else(|| func.named_child(1));
                 if let Some(property) = property {
+                    // Locate multiline calls at the method name, while keeping
+                    // existing columns for calls on one line. Mirrors refStart.
+                    if property.start_position().row > at.start_position().row {
+                        at = property;
+                    }
                     let method_name = self.text(property);
                     let receiver = func
                         .child_by_field_name("object")
@@ -2321,10 +2330,12 @@ impl<'t> Walker<'t> {
                         // `.replace(/\s+/g, '').replace(/\?\./g, '.')`, in that
                         // order, then three links or more.
                         let chain = super::strip_js_space(self.text(func)).replace("?.", ".");
-                        if !is_member_chain(&chain, 3) {
-                            return;
-                        }
-                        callee_name = chain;
+                        callee_name = if is_member_chain(&chain, 3) {
+                            chain
+                        } else {
+                            at = property;
+                            format!("{UNNAMED_RECEIVER}{method_name}")
+                        };
                     } else if let Some(field) = receiver.and_then(|r| self.this_field_of(r)) {
                         // `this.<field>.<method>()` — keep the field so the
                         // resolver can read its declared type (#1496). Mirrors
@@ -2338,38 +2349,44 @@ impl<'t> Walker<'t> {
                         callee_name = format!("{element}.{method_name}");
                     } else if let Some(r) = receiver.filter(|r| r.kind() == "call_expression") {
                         // Call receiver — `make().run()` (#1683): keep the inner
-                        // callee as `<inner>().<method>`, or emit nothing when it
+                        // callee as `<inner>().<method>`, or no receiver when it
                         // is not a plain name / member chain. Mirrors
                         // TreeSitterExtractor.extractCall.
-                        let Some(inner) = self.plain_inner_callee(r) else { return };
-                        callee_name = format!("{inner}().{method_name}");
+                        callee_name = match self.plain_inner_callee(r) {
+                            Some(inner) => format!("{inner}().{method_name}"),
+                            None => {
+                                at = property;
+                                format!("{UNNAMED_RECEIVER}{method_name}")
+                            }
+                        };
                     } else if let Some(r) = receiver.filter(|r| r.kind() == "new_expression") {
                         // Constructor receiver — `new Runner().run()`: keep the
                         // class as `new <Class>().<method>` so the resolver
-                        // resolves the method on it or nowhere; emit nothing for
-                        // a constructor that is not a plain name / member chain.
+                        // resolves the method on it or nowhere; a constructor that
+                        // is not a plain name / member chain names no receiver.
                         // Mirrors TreeSitterExtractor.extractCall.
-                        let Some(ctor) = r
+                        let ctor = r
                             .child_by_field_name("constructor")
-                            .and_then(|c| Self::plain_member_name(self.text(c)))
-                        else {
-                            return;
-                        };
+                            .and_then(|c| Self::plain_member_name(self.text(c)));
                         // `new this.constructor().copy(this)`, a static
                         // `new this().init()`: an instance of the enclosing
                         // class keeps the bare method name, as a call on
                         // `this` does.
-                        callee_name = if ctor == "this" || ctor == "this.constructor" {
-                            method_name.to_string()
-                        } else {
-                            format!("new {ctor}().{method_name}")
+                        callee_name = match ctor.as_deref() {
+                            Some("this" | "this.constructor") => method_name.to_string(),
+                            Some(ctor) => format!("new {ctor}().{method_name}"),
+                            None => {
+                                at = property;
+                                format!("{UNNAMED_RECEIVER}{method_name}")
+                            }
                         };
                     } else if receiver.is_some_and(|r| !keeps_bare_receiver(r, self.src)) {
-                        // An expression receiver with no static type
-                        // (`(a ?? b).map()`, `f().list.map()`): emit nothing
-                        // rather than the bare method name. Mirrors
+                        // An expression receiver with no name
+                        // (`(a ?? b).map()`, `f().list.map()`), never the
+                        // bare method name. Mirrors
                         // TreeSitterExtractor.extractCall.
-                        return;
+                        at = property;
+                        callee_name = format!("{UNNAMED_RECEIVER}{method_name}");
                     } else {
                         callee_name = method_name.to_string();
                     }
@@ -2403,7 +2420,7 @@ impl<'t> Walker<'t> {
     /// `await` and a tag's type arguments (`css<Props>`), or None for one that
     /// names nothing: a call, a function, a subscript, `(0, fn)`. A dotted
     /// chain keeps its text, `(a.b)()` → `a.b`. The node is where the name
-    /// starts, which is where the reference sits. Mirrors tsJsCalleeName.
+    /// starts, or the final property when it spans lines. Mirrors tsJsCalleeName.
     fn callee_name_of(&self, func: Node<'t>) -> Option<(String, Node<'t>)> {
         let mut cur = peel_receiver(func);
         while cur.kind() == "instantiation_expression" {
@@ -2414,7 +2431,10 @@ impl<'t> Walker<'t> {
             "identifier" | "super" | "import" => Some((self.text(cur).to_string(), cur)),
             "member_expression" => {
                 let chain = super::strip_js_space(self.text(cur));
-                util::dotted_chain().is_match(&chain).then_some((chain, cur))
+                let at = cur.child_by_field_name("property")
+                    .filter(|p| p.start_position().row > cur.start_position().row)
+                    .unwrap_or(cur);
+                util::dotted_chain().is_match(&chain).then_some((chain, at))
             }
             _ => None,
         }

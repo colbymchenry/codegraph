@@ -4,8 +4,8 @@
  * `v.iter().map(...)` in Rust both reached the resolver as the bare `map`,
  * which exact-matched a TypeScript class's `map` — the Rust one across
  * languages. TS/JS now looks through wrappers that keep the receiver
- * (`(x)`, `x!`, `x as T`, `await`) and emits nothing for a receiver with no
- * static type; the resolver refuses a bare-named call into another language
+ * (`(x)`, `x!`, `x as T`, `await`) and leaves any other receiver unnamed
+ * (`().map`), for its type alone to answer; the resolver refuses a bare-named call into another language
  * family's class members.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -114,7 +114,7 @@ describe('expression receivers', () => {
     expect(calleesOf('stopTunnel', 'Tunnel.swift')).toEqual(['OpenFluxStop']);
   });
 
-  it('TS extraction: wrappers peel to the receiver, untyped expressions emit nothing', () => {
+  it('TS extraction: wrappers peel to the receiver, other expressions stay unnamed', () => {
     const src =
       'async function f(x: X, y: any) {\n' +
       '  (await list()).map(g);\n' +
@@ -138,7 +138,7 @@ describe('expression receivers', () => {
       .map((r) => r.referenceName);
     expect(refs).toEqual([
       'list().map', 'list', 'x.run', 'y.run', 'x.stop', 'getTarget().install', 'getTarget',
-      'f', 'run', 'this.listeners[].push', 'this.svc.start', 'new Runner().go', 'start',
+      '().map', '().run', '().map', 'f', '().call', 'run', 'this.listeners[].push', '().stop', 'this.svc.start', 'new Runner().go', 'start',
     ]);
   });
 });

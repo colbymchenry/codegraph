@@ -63,7 +63,13 @@ describe("a local holding a required module's call result", () => {
         "function one () { const server = require('../app')(); server.get('/'); server.listen() }\n" +
         "function two () { const server = App(); server.get('/') }\n",
     });
-    expect(callsFrom(graph, 'test/a.test.js')).toEqual(['two -> app.js:app']);
+    // They are calls of the object it returns.
+    expect(callsFrom(graph, 'test/a.test.js')).toEqual([
+      'one -> app.js:app::instance::get',
+      'one -> app.js:app::instance::listen',
+      'two -> app.js:app',
+      'two -> app.js:app::instance::get',
+    ]);
   }, 120_000);
 
   it("is typed by what the module's function returns, when that is known", async () => {

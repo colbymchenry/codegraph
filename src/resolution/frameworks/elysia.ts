@@ -41,7 +41,7 @@ import { resolveImportPath } from '../import-resolver';
 import { makeLineAt } from '../synth-utils';
 import { isTestPath } from '../../search/query-utils';
 import { dependsOn } from './package-deps';
-import { closesOnLine, handlerCallNames, handlerRefs, joinPaths, scanCall, topLevelArgs, type ScriptLanguage } from './express';
+import { closesOnLine, handlerCallRefs, handlerRefs, joinPaths, scanCall, topLevelArgs, type ScriptLanguage } from './express';
 
 const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?)$/;
 
@@ -576,13 +576,13 @@ function parameterNames(text: string): Set<string> {
 function routeRefs(safe: string, code: string, site: RouteSite, fromNodeId: string, filePath: string, language: ScriptLanguage): UnresolvedRef[] {
   const handler = site.handler;
   if (!handler) return [];
-  const refOf = (referenceName: string, referenceKind: 'references' | 'calls'): UnresolvedRef =>
-    ({ fromNodeId, referenceName, referenceKind, line: site.line, column: 0, filePath, language });
+  const named = (referenceName: string): UnresolvedRef =>
+    ({ fromNodeId, referenceName, referenceKind: 'references', line: site.line, column: 0, filePath, language });
   const unbound = (refs: UnresolvedRef[], params: ReadonlySet<string>): UnresolvedRef[] =>
     refs.filter((r) => r.referenceKind !== 'calls' || r.referenceName.includes('.') || !params.has(r.referenceName));
   if (!site.socket) {
     const text = handler.text.trim();
-    if (NAMED_HANDLER.test(text)) return [refOf(text.replace(/\s+/g, ''), 'references')];
+    if (NAMED_HANDLER.test(text)) return [named(text.replace(/\s+/g, ''))];
     return unbound(handlerRefs(code, handler.start, handler.text, fromNodeId, site.line, filePath, language), parameterNames(handler.text));
   }
   const lead = handler.text.search(/\S/);
@@ -610,7 +610,7 @@ function routeRefs(safe: string, code: string, site: RouteSite, fromNodeId: stri
       const braceAt = params ? safe.indexOf('{', params.close) : -1;
       const block = braceAt >= 0 && /^\s*(?::[^{]*)?$/.test(safe.slice(params!.close + 1, braceAt)) ? scanCall(safe, braceAt) : null;
       if (!block) continue;
-      const calls = handlerCallNames(code.slice(braceAt + 1, block.close)).map((name) => refOf(name, 'calls'));
+      const calls = handlerCallRefs(code, braceAt + 1, block.close, fromNodeId, filePath, language);
       out.push(...unbound(calls, parameterNames(params!.structure)));
       SOCKET_CALLBACK.lastIndex = block.close - (handler.start + lead);
     } else {
@@ -618,7 +618,7 @@ function routeRefs(safe: string, code: string, site: RouteSite, fromNodeId: stri
       const value = topLevelArgs(body.slice(keyAt + 1, body.length - 1))[0];
       if (!value) continue;
       const name = value.text.trim();
-      if (NAMED_HANDLER.test(name)) out.push(refOf(name.replace(/\s+/g, ''), 'references'));
+      if (NAMED_HANDLER.test(name)) out.push(named(name.replace(/\s+/g, '')));
       else out.push(...unbound(handlerRefs(code, at + 1, value.text, fromNodeId, site.line, filePath, language), parameterNames(value.text)));
     }
   }

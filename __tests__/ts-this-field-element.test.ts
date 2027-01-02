@@ -132,10 +132,10 @@ describe('a call on an element of a this-field', () => {
     for (const cls of ['Wide', 'Shaped']) expect(cg.getCallees(caller(cls).id).filter(({ edge }) => edge.kind === 'calls')).toEqual([]);
   });
 
-  it('a union of element types reaches none of them; `| null` keeps the one', () => {
-    expect(calleesOf('either', 'mixed.ts')).toEqual([]);
+  it('a union of element types reaches each of them; `| null` keeps the one', () => {
+    expect(calleesOf('either', 'mixed.ts')).toEqual(['decoy.ts:Other::save', 'model.ts:Item::save']);
     expect(calleesOf('nullable', 'mixed.ts')).toEqual(['model.ts:Item::save']);
-    expect(calleesOf('continued', 'mixed.ts')).toEqual([]);
+    expect(calleesOf('continued', 'mixed.ts')).toEqual(['model.ts:Item::save']);
     expect(calleesOf('both', 'mixed.ts')).toEqual([]);
   });
 });

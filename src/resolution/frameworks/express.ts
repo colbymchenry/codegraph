@@ -9,7 +9,7 @@ import { FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from
 import { REGEX_START_BEFORE, stripCommentsForRegex } from '../strip-comments';
 import { resolveImportPath } from '../import-resolver';
 import { dependsOn } from './package-deps';
-import { lineAt } from '../synth-utils';
+import { columnAt, lineAt } from '../synth-utils';
 import { escapeRegExp } from '../../utils';
 
 /** The languages a route file is read in here and by the Elysia resolver, which shares these readers. */
@@ -71,10 +71,11 @@ const JS_KEYWORDS = new Set([
  * A member call keeps its receiver (`userService.find`, `c.text`) so it
  * resolves as one: bare, hono's `c.text('…')` matched its client's
  * `ClientResponse.text` 423 times. A member of an expression (`a.b().c(`)
- * names nothing this can follow.
+ * names nothing this can follow. `at` is where the call stands in `body`, as
+ * the extractor places one: its start, or the method's name on a later line.
  */
-export function handlerCallNames(body: string): string[] {
-  const out: string[] = [];
+function handlerCalls(body: string): { name: string; at: number }[] {
+  const out: { name: string; at: number }[] = [];
   const seen = new Set<string>();
   const callRe = /((?:[A-Za-z_$][\w$]*\s*\??\.\s*)*)([A-Za-z_$][\w$]*)\s*\(/g;
   let cm: RegExpExecArray | null;
@@ -89,9 +90,20 @@ export function handlerCallNames(body: string): string[] {
     const name = receiver ? `${receiver}.${method}` : method;
     if (seen.has(name) || RESERVED_CALLS.has(method)) continue;
     seen.add(name);
-    out.push(name);
+    out.push({ name, at: cm[1]!.includes('\n') ? cm.index + cm[1]!.length : cm.index });
   }
   return out;
+}
+
+/** The calls of an inline handler, whose body starts at `bodyStart` of `safe`, as references at their own line and column. */
+export function handlerCallRefs(safe: string, bodyStart: number, bodyEnd: number, fromNodeId: string, filePath: string, language: ScriptLanguage): UnresolvedRef[] {
+  return handlerCalls(safe.slice(bodyStart, bodyEnd)).map((call) => {
+    const at = bodyStart + call.at;
+    return {
+      fromNodeId, referenceName: call.name, referenceKind: 'calls',
+      line: lineAt(safe, at), column: columnAt(safe, at), filePath, language,
+    };
+  });
 }
 
 /**
@@ -846,10 +858,7 @@ export function handlerRefs(
 
   // Positions came from the blanked structure; the calls are read from `safe`
   // at the same offsets, so a call inside a template interpolation counts.
-  const source = safe.slice(bodyStart, bodyStart + body.length);
-  const refs: UnresolvedRef[] = handlerCallNames(source).map((name) => (
-    { fromNodeId, referenceName: name, referenceKind: 'calls', line, column: 0, filePath, language }
-  ));
+  const refs = handlerCallRefs(safe, bodyStart, bodyStart + body.length, fromNodeId, filePath, language);
   refs.push(...replyRefs(safe, bodyStart, bodyStart + body.length, fromNodeId, filePath, language));
   return refs;
 }

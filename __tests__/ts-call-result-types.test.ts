@@ -122,7 +122,7 @@ describe('a local a call initializes takes the type the called function returns'
     expect(methodCalls(graph, 'src/use.ts')).toEqual(['4 built.getSelections -> Widget::getSelections 0.9']);
   }, 60_000);
 
-  it('reads nothing new for a generic function, several returns or a member of the result', async () => {
+  it('reads a generic function by what it is given, and each of several returns', async () => {
     const { graph } = await index({
       'package.json': JSON.stringify({ name: 'app' }),
       'src/lifecycle.ts': LIFECYCLE,
@@ -134,11 +134,14 @@ describe('a local a call initializes takes the type the called function returns'
         '  const either = twoReturns(true);\n  either.getSelections();\n' +
         '}\n',
     });
-    // Neither is typed: what main guesses by the method's name, never IActiveCodeEditor's at 0.9.
-    for (const call of methodCalls(graph, 'src/use.ts')) expect(call).not.toMatch(/ 0\.9$/);
+    expect(methodCalls(graph, 'src/use.ts')).toEqual([
+      '4 generic.getSelections -> IActiveCodeEditor::getSelections 0.9',
+      '6 either.getSelections -> IActiveCodeEditor::getSelections 0.9',
+      '6 either.getSelections -> Widget::getSelections 0.9',
+    ]);
   }, 60_000);
 
-  it('reads nothing new for a union of two types, returned or given to a callback, and reads one type beside null or undefined', async () => {
+  it('reads each of a union\'s types, returned or given to a callback, and one type beside null or undefined', async () => {
     const { graph } = await index({
       'package.json': JSON.stringify({ name: 'app' }),
       'src/types.ts':
@@ -157,14 +160,18 @@ describe('a local a call initializes takes the type the called function returns'
         '  some((item) => item?.m());\n' +
         '}\n',
     });
-    // `Foo | Bar` is no one type (the checker answers both `m`s): what main makes of the name, never Foo's at 0.9.
+    // (The checker answers both `m`s of `Foo | Bar`.)
     expect(methodCalls(graph, 'src/use.ts').filter((c) => / 0\.9$/.test(c))).toEqual([
+      '4 either.m -> Bar::m 0.9',
+      '4 either.m -> Foo::m 0.9',
       '6 one.m -> Foo::m 0.9',
+      '7 item.m -> Bar::m 0.9',
+      '7 item.m -> Foo::m 0.9',
       '8 item.m -> Foo::m 0.9',
     ]);
   }, 60_000);
 
-  it("reads nothing new for an imported overloaded function, whose implementation's signature no caller sees (vscode's `timeout`)", async () => {
+  it("reads the overload a call fits, and never the implementation's signature, which no caller sees (vscode's `timeout`)", async () => {
     const { graph } = await index({
       'package.json': JSON.stringify({ name: 'app' }),
       'src/lib.ts':
@@ -175,8 +182,7 @@ describe('a local a call initializes takes the type the called function returns'
         "export function make(kind: string): Base {\n  return kind === 'special' ? new Special() : new Base();\n}\n",
       'src/use.ts': "import { make } from './lib';\nexport function run() {\n  const made = make('special');\n  made.m();\n}\n",
     });
-    // The checker takes the first overload (`Special::m`); the implementation says `Base`: neither is read, so no 0.9 link.
-    for (const call of methodCalls(graph, 'src/use.ts')) expect(call).not.toMatch(/ 0\.9$/);
+    expect(methodCalls(graph, 'src/use.ts')).toEqual(['4 made.m -> Special::m 0.9']);
   }, 60_000);
 
   it("leaves a call to main when the type read declares the name as a function-typed property, never another file's namesake type (outline's `LazyComponent`)", async () => {
