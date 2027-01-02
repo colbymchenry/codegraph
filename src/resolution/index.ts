@@ -4379,9 +4379,10 @@ export class ReferenceResolver {
       return true;
     }
 
-    // React hooks from React itself
+    // React hooks from React itself, not the project's own of that name
     if (isJsTs && REACT_HOOKS.has(name)) {
-      return true;
+      return !importsBoundTo(this.context.getImportMappings(ref.filePath, ref.language), name)
+        .some((m) => resolveImportPath(m.source, ref.filePath, ref.language, this.context));
     }
 
     // Python built-ins (bare calls only — dotted calls like console.print are method calls)
