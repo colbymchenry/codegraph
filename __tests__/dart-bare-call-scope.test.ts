@@ -122,7 +122,7 @@ function callsFrom(file: string): string[] {
   const ids = cg.getNodesInFile(file).map((n) => n.id);
   return cg
     .getOutgoingEdgesFrom(ids)
-    .filter((e) => e.kind === 'calls')
+    .filter((e) => e.kind === 'calls' && !e.metadata?.synthesizedBy)
     .map((e) => `${cg.getNode(e.source)!.name} -> ${cg.getNode(e.target)!.qualifiedName}`)
     .sort();
 }
