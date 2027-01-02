@@ -14,6 +14,7 @@ import { parentPort } from 'worker_threads';
 import * as path from 'path';
 import { extractFromSource } from './tree-sitter';
 import { detectLanguage, loadGrammarsForLanguages, resetParser } from './grammars';
+import { mayHaveLuaFunctionValue } from './languages/lua';
 import { tryKernelExtractRaw } from './kernel';
 import { kernelMintsCppMacroMethods } from './kernel';
 import { commonJsRequireRefs } from './commonjs-requires';
@@ -114,6 +115,7 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
           : false;
       if (
         !frameworksNeedDecode &&
+        !mayHaveLuaFunctionValue(language, content!) &&
         !(language === 'cpp' && !kernelMintsCppMacroMethods(language) && mayDefineCppMacroMethods(content!)) &&
         language !== 'cfscript'
       ) {
