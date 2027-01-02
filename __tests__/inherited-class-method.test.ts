@@ -178,7 +178,7 @@ describe('Python subclass with an explicitly imported base', () => {
       expect(runTargets(graph)).toEqual(['z/real.py:Base::hit']);
       const caller = graph.getNodesInFile('child.py').find((node) => node.name === 'run')!;
       const calls = graph.getOutgoingEdgesFrom([caller.id], ['calls']);
-      expect(calls.map((edge) => edge.metadata?.confidence)).toEqual([0.85]);
+      expect(calls.map((edge) => edge.metadata?.confidence)).toEqual([0.9]);
     });
   });
 
@@ -380,14 +380,14 @@ describe('Python subclass with an explicitly imported base', () => {
     });
   });
 
-  it('preserves the nested-owner suffix check when deciding whether a subclass owns the method', async () => {
+  it('is no method of a nested class that is named like the subclass', async () => {
     const nested = baseWithHit.replace('class Base:', 'class Child:').trimEnd().split('\n').map(line => '    ' + line).join('\n');
     await withPythonProject({
       'z/__init__.py': '',
       'z/real.py': baseWithHit,
       'child.py': sourceImport + childClass + `class Holder:\n${nested}\n` + run,
     }, (graph) => {
-      expect(runTargets(graph)).toEqual(['child.py:Holder::Child::hit']);
+      expect(runTargets(graph)).toEqual(['z/real.py:Base::hit']);
     });
   });
 
@@ -645,7 +645,7 @@ describe('Python subclass with an explicitly imported base', () => {
     { label: 'a conditional import can rebind the base', source: sourceImport + 'if True: from a import Base\n' + childClass + run },
     { label: 'an import after a semicolon can rebind the base', source: sourceImport + 'foo = 7; from a import Base\n' + childClass + run },
     { label: 'a star import can rebind the receiver', source: sourceImport + childClass + 'from a import *\n' + run,
-      aSource: `${baseWithHit}class Child:\n    @classmethod\n    def hit(cls): return cls\n` },
+      aSource: `${baseWithHit}class Child:\n    @classmethod\n    def hit(cls): return cls\n`, expected: 'a.py:Child::hit' },
     { label: 'a star import can rebind the exported class', source: sourceImport + childClass + run,
       exported: `${baseWithHit}from a import *\n` },
     { label: 'a chained assignment can rebind the base', source: sourceImport + other + 'spare = Base = Other\n' + childClass + run },
@@ -660,24 +660,24 @@ describe('Python subclass with an explicitly imported base', () => {
     { label: 'a comment can split an assignment to the receiver', source: sourceImport + other + childClass + 'if (Child  # select\n    # on another line\n    := Other): pass\n' + run },
     { label: 'a one-line suite after a slice can rebind the base', source: sourceImport + other + 'if [1,2][:1]: Base, spare = Other, 0\n' + childClass + run },
     { label: 'a function can rebind the global receiver', source: sourceImport + other + childClass + 'def run():\n    global Child\n    Child = Other\n    return Child.hit()\n' },
-  ])('$label', async ({ source, aSource = baseWithHit, exported = baseWithHit }) => {
+  ])('$label', async ({ source, aSource = baseWithHit, exported = baseWithHit, expected = 'a.py:Base::hit' }) => {
     await withPythonProject({ 'a.py': aSource, 'z/__init__.py': '', 'z/real.py': exported, 'child.py': source }, (graph) => {
-      expect(runTargets(graph)).toEqual(['a.py:Base::hit']);
+      expect(runTargets(graph)).toEqual([expected]);
     });
   });
 
   it.each([
-    { label: 'an assigned method', body: '    @staticmethod\n    def other(): return 7\n    hit = other\n' },
-    { label: 'a lambda', body: '    hit = lambda: 123\n' },
-    { label: 'a nested class', body: '    class hit: pass\n' },
-  ])('$label shadows the inherited method', async ({ body }) => {
+    { label: 'an assigned method', body: '    @staticmethod\n    def other(): return 7\n    hit = other\n', expected: ['child.py:Child::other'] },
+    { label: 'a lambda', body: '    hit = lambda: 123\n', expected: [] },
+    { label: 'a nested class', body: '    class hit: pass\n', expected: [] },
+  ])('$label shadows the inherited method', async ({ body, expected }) => {
     await withPythonProject({
       'a.py': baseWithHit,
       'z/__init__.py': '',
       'z/real.py': baseWithHit,
       'child.py': `${alias}class Child(Parent):\n${body}${run}`,
     }, (graph) => {
-      expect(runTargets(graph)).toEqual([]);
+      expect(runTargets(graph)).toEqual(expected);
     });
   });
 
@@ -691,35 +691,36 @@ describe('Python subclass with an explicitly imported base', () => {
       'z/real.py': baseWithHit,
       'child.py': alias + child + run,
     }, (graph) => {
-      expect(runTargets(graph)).toEqual([]);
+      expect(runTargets(graph)).toEqual(['a.py:hit']);
     });
   });
 
   it.each([
-    { label: 'duplicate definitions', exported: baseWithHit + '    @classmethod\n    def hit(cls): return 2\n' },
-    { label: 'a dead branch', exported: 'class Base:\n    if False:\n        @classmethod\n        def hit(cls): return cls\n' },
-    { label: 'a type-checking branch', exported: 'from typing import TYPE_CHECKING\nclass Base:\n    if TYPE_CHECKING:\n        @classmethod\n        def hit(cls): return cls\n' },
-  ])('an aliased base leaves $label unresolved', async ({ exported }) => {
+    { label: 'the last of duplicate definitions', exported: baseWithHit + '    @classmethod\n    def hit(cls): return 2\n', expected: [6] },
+    { label: 'nothing in a dead branch', exported: 'class Base:\n    if False:\n        @classmethod\n        def hit(cls): return cls\n', expected: [] },
+    { label: 'what a type-checking branch declares', exported: 'from typing import TYPE_CHECKING\nclass Base:\n    if TYPE_CHECKING:\n        @classmethod\n        def hit(cls): return cls\n', expected: [5] },
+  ])('an aliased base gives $label', async ({ exported, expected }) => {
     await withPythonProject({
       'a.py': baseWithHit,
       'z/__init__.py': '',
       'z/real.py': exported,
       'child.py': alias + childClass.replace('Base', 'Parent') + run,
     }, (graph) => {
-      expect(runTargets(graph)).toEqual([]);
+      expect(runTargetNodes(graph).filter((node) => node.filePath === 'z/real.py').map((node) => node.startLine)).toEqual(expected);
+      expect(runTargetNodes(graph)).toHaveLength(expected.length);
     });
   });
 
   it.each([
-    ['lambda after a continued string', '', 'def run():\n    return ("a\\\nb", (lambda Child: Child.hit())(Other))\n'],
-    ['comprehension after a continued string', '', 'def run():\n    return ("a\\\nb", [Child.hit() for Child in [Other]])\n'],
-    ['local assignment after a continued string', '', 'def run():\n    word = "a\\\nb"; Child = Other\n    return Child.hit()\n'],
-    ['receiver tuple assignment after a continued string', 'word = "a\\\nb"; Child, _ = Other, 0\n', run],
-    ['base tuple assignment after a continued string', 'word = "a\\\nb"; Parent, _ = Other, 0\n', run],
-    ['enclosing class type parameter', '', 'class Holder[Child]:\n    def run(self):\n        return Child.hit()\n'],
-    ['receiver class type parameter', '', 'class Child[Child](Parent):\n    def run(self):\n        return Child.hit()\n'],
-    ['type parameter outside a nested function', '', 'class Holder[Child]:\n    def outer(self):\n        def run():\n            return Child.hit()\n        return run()\n'],
-  ])('preserves ambiguous dispatch for %s', async (_label, extra, body) => {
+    ['lambda after a continued string', '', 'def run():\n    return ("a\\\nb", (lambda Child: Child.hit())(Other))\n', []],
+    ['comprehension after a continued string', '', 'def run():\n    return ("a\\\nb", [Child.hit() for Child in [Other]])\n', ['a.py']],
+    ['local assignment after a continued string', '', 'def run():\n    word = "a\\\nb"; Child = Other\n    return Child.hit()\n', ['a.py']],
+    ['receiver tuple assignment after a continued string', 'word = "a\\\nb"; Child, _ = Other, 0\n', run, ['a.py']],
+    ['base tuple assignment after a continued string', 'word = "a\\\nb"; Parent, _ = Other, 0\n', run, ['a.py']],
+    ['enclosing class type parameter', '', 'class Holder[Child]:\n    def run(self):\n        return Child.hit()\n', []],
+    ['receiver class type parameter', '', 'class Child[Child](Parent):\n    def run(self):\n        return Child.hit()\n', []],
+    ['type parameter outside a nested function', '', 'class Holder[Child]:\n    def outer(self):\n        def run():\n            return Child.hit()\n        return run()\n', []],
+  ])('is to what the name holds, or to nothing, with a %s', async (_label, extra, body, expected) => {
     const declaration = 'class Child(Parent): pass\n';
     const declarations = body.startsWith('class Child[') ? body
       : extra.includes('Parent,') ? extra + declaration + body : declaration + extra + body;
@@ -730,7 +731,7 @@ describe('Python subclass with an explicitly imported base', () => {
       const nodes = graph.getNodesInFile('child.py');
       const hits = graph.getOutgoingEdgesFrom(nodes.map(node => node.id), ['calls'])
         .map(edge => graph.getNode(edge.target)!).filter(node => node.name === 'hit');
-      expect(hits).toEqual([]);
+      expect(hits.map(node => node.filePath)).toEqual(expected);
     });
   });
 
@@ -816,13 +817,13 @@ describe('Python subclass with an explicitly imported base', () => {
     ['returné, Child = 1, Other\n', false],
     ['yieldπ, Parent = 1, Other\n', true],
     ['lambdaé, Child = 1, Other\n', false],
-  ])('keeps existing dispatch after a Unicode tuple assignment %s', async (assignment, beforeClass) => {
+  ])('is to what a tuple assignment after a Unicode name gives, %s', async (assignment, beforeClass) => {
     const declaration = 'class Child(Parent): pass\n';
     await withPythonProject({
       'a.py': baseWithHit, 'z/__init__.py': '', 'z/real.py': baseWithHit,
       'child.py': alias + other + (beforeClass ? assignment + declaration : declaration + assignment) + run,
     }, (graph) => {
-      expect(runTargets(graph)).toEqual([]);
+      expect(runTargets(graph)).toEqual(['a.py:Base::hit']);
     });
   });
 
@@ -876,7 +877,7 @@ describe('Python subclass with an explicitly imported base', () => {
     const hitLines = (graph: CodeGraph) => runTargetNodes(graph).filter(node => node.name === 'hit').map(node => node.startLine);
     await withPythonProject(files, async (graph, project) => {
       expect(hitLines(graph)).toEqual([10]);
-      for (const [step, [module, expected]] of ([['custom', []], ['typing', [10]]] as const).entries()) {
+      for (const [step, [module, expected]] of ([['custom', [10]], ['typing', [10]]] as const).entries()) {
         const edited = library.replace('from typing', 'from ' + module) + '# decorator from ' + module + '\n';
         const file = path.join(project, 'library.py');
         const modified = new Date(1_600_000_000_000 + 1000 * step);
@@ -911,14 +912,16 @@ describe('Python subclass with an explicitly imported base', () => {
       before: fallbackOverload,
       after: fallbackOverload.replace('from typing', 'from custom'),
       beforeTarget: 'library.py:Base::hit:10',
+      afterTarget: 'library.py:Base::hit:10',
     },
     {
       label: 'an unaliased base gains and loses an imported parent',
       before: 'from b import Base as Grand\nclass Base(Grand): pass\n',
       after: 'class Base(object): pass\n',
       beforeTarget: 'b.py:Base::hit:3',
+      afterTarget: 'a.py:Base::hit:3',
     },
-  ])('refreshes the fallback when $label', async ({ before, after, beforeTarget }) => {
+  ])('refreshes the fallback when $label', async ({ before, after, beforeTarget, afterTarget }) => {
     const files = {
       'a.py': baseWithHit, 'b.py': baseWithHit, 'custom.py': 'def overload(fn): return fn\n',
       'library.py': before, 'child.py': 'from library import Base\n' + childClass + run,
@@ -927,7 +930,7 @@ describe('Python subclass with an explicitly imported base', () => {
       runTargetNodes(graph).filter(node => node.name === 'hit').map(node => node.filePath + ':' + node.qualifiedName + ':' + node.startLine);
     await withPythonProject(files, async (graph, project) => {
       expect(hits(graph)).toEqual([beforeTarget]);
-      for (const [step, [source, expected]] of [[after, 'a.py:Base::hit:3'], [before, beforeTarget]].entries()) {
+      for (const [step, [source, expected]] of [[after, afterTarget], [before, beforeTarget]].entries()) {
         const file = path.join(project, 'library.py');
         const modified = new Date(1_600_000_000_000 + 1000 * step);
         const edited = source + '# sync step ' + step + '\n';

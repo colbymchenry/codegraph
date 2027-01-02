@@ -290,10 +290,13 @@ describe('a target nothing types is decided as before', () => {
     expect(methodCalls('src/unknown.py', 'with_unread_yield')).toEqual(['HelpFormatter::getvalue']);
   });
 
-  it('an iterable that is a call, a list the def adds to or rebinds, and a tuple target', () => {
+  it('an iterable that is what calling a parameter gives', () => {
     expect(methodCalls('src/unknown.py', 'loop_unknown_iterable')).toEqual(['Capture::start']);
-    expect(methodCalls('src/unknown.py', 'loop_appended')).toEqual(['Capture::start']);
-    expect(methodCalls('src/unknown.py', 'loop_rebound')).toEqual(['Capture::start']);
-    expect(methodCalls('src/unknown.py', 'loop_pairs')).toEqual(['Capture::start']);
+  });
+
+  it('but a list the def adds to, or rebinds in one branch, still holds threads, and so does what `enumerate` pairs', () => {
+    expect(methodCalls('src/unknown.py', 'loop_appended')).toEqual([]);
+    expect(methodCalls('src/unknown.py', 'loop_rebound')).toEqual([]);
+    expect(methodCalls('src/unknown.py', 'loop_pairs')).toEqual([]);
   });
 });

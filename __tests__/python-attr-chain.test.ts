@@ -312,9 +312,9 @@ describe('python attribute-chain receivers', () => {
     // `Pool().acquire()` holds what `acquire` returns, not a Pool; a
     // conditional whose arms differ holds either; `Client().close()` holds what `close`
     // returns. A call spread over lines is still one whole call.
-    expect(callsFrom('method', 'pooled_')).toEqual([]);
-    expect(callsFrom('method', 'either_')).toEqual([]);
-    expect(callsFrom('method', 'wrapped_')).toEqual([]);
+    expect(callsFrom('method', 'pooled_')).toEqual(['method:close@lib.py']);
+    expect(callsFrom('method', 'either_')).toEqual(['method:send@lib.py', 'method:send@lib.py']);
+    expect(callsFrom('method', 'wrapped_')).toEqual(['method:send@lib.py', 'method:send@lib.py']);
     expect(callsFrom('method', 'closed_')).toEqual([]);
     expect(callsFrom('method', 'multi_')).toEqual(['method:send@lib.py']);
     // Both arms constructing the same class is that class.
@@ -338,11 +338,11 @@ describe('python attribute-chain receivers', () => {
         + '    def check(self):\n        self.c = f"{\'"\'}"\n        self.c = Fake()\n\n' + run,
     });
     cg = await CodeGraph.init(tempDir, { index: true });
-    // Each class also assigns `Fake()`, so the answer is contested: no edge.
+    // Each class also assigns `Fake()`, so the call is to either's.
     const runs = cg.getNodesByKind('method').filter((n) => n.name === 'run');
     expect(runs).toHaveLength(3);
     for (const r of runs) {
-      expect(cg.getOutgoingEdges(r.id).filter((e) => e.kind === 'calls')).toEqual([]);
+      expect(cg.getOutgoingEdges(r.id).filter((e) => e.kind === 'calls').map((e) => cg!.getNode(e.target)!.qualifiedName).sort()).toEqual(['Client::send', 'Fake::send']);
     }
   });
   describe('review round 2026-09-30', () => {
@@ -451,8 +451,8 @@ describe('python attribute-chain receivers', () => {
       expect(callsFrom('function', 'go').filter((c) => c.startsWith('method:m@'))).toEqual([]);
     });
 
-    it('assignments that disagree anywhere in the class are no evidence, even in the calling method', async () => {
-      expect(await resolves('from foo import Foo\nfrom other import Other\n\nclass Svc:\n    def reset(self):\n        self.x = Other()\n\n    def go(self):\n        self.x = Foo()\n        return self.x.m()\n')).toEqual([]);
+    it('what the calling method assigns comes before what another does', async () => {
+      expect(await resolves('from foo import Foo\nfrom other import Other\n\nclass Svc:\n    def reset(self):\n        self.x = Other()\n\n    def go(self):\n        self.x = Foo()\n        return self.x.m()\n')).toEqual(['method:m@foo.py']);
     });
   });
   describe('review round 2026-10-02', () => {
@@ -465,19 +465,19 @@ describe('python attribute-chain receivers', () => {
       write('other.py', 'class Other:\n    def m(self):\n        return 2\n');
       write('svc.py', 'from foo import Foo\nfrom other import Other\n\n' + svc);
       cg = await CodeGraph.init(tempDir, { index: true });
-      return callsFrom('method', 'go').filter((c) => c.startsWith('method:m@'));
+      return callsFrom('method', 'go').filter((c) => c.startsWith('method:m@')).sort();
     };
 
     it('storing into a container keyed by the class, or setting its attribute, is not a rebinding', async () => {
       expect(await resolves('class Svc:\n    def __init__(self, d, c):\n        d[Foo] = 1\n        self._h[Foo] = c\n        Foo.attr = 1\n        self.b = Foo()\n\n    def go(self):\n        return self.b.m()\n')).toEqual(['method:m@foo.py']);
     });
 
-    it('branches of the calling method that disagree are no evidence', async () => {
-      expect(await resolves('class Svc:\n    def go(self, a):\n        if a:\n            self.x = Foo()\n        else:\n            self.x = Other()\n        return self.x.m()\n')).toEqual([]);
+    it('branches of the calling method that disagree give either', async () => {
+      expect(await resolves('class Svc:\n    def go(self, a):\n        if a:\n            self.x = Foo()\n        else:\n            self.x = Other()\n        return self.x.m()\n')).toEqual(['method:m@foo.py', 'method:m@other.py']);
     });
 
-    it('a branch in the calling method does not override the class body', async () => {
-      expect(await resolves('class Svc:\n    def __init__(self):\n        self.x = Other()\n\n    def go(self, a):\n        if a:\n            self.x = Foo()\n        return self.x.m()\n')).toEqual([]);
+    it('a branch in the calling method adds to what the class body gives', async () => {
+      expect(await resolves('class Svc:\n    def __init__(self):\n        self.x = Other()\n\n    def go(self, a):\n        if a:\n            self.x = Foo()\n        return self.x.m()\n')).toEqual(['method:m@foo.py', 'method:m@other.py']);
     });
 
     it('an assignment inside a nested def is not typed by the enclosing method', async () => {

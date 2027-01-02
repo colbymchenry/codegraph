@@ -307,10 +307,10 @@ describe('method call binds to the receiver class itself, not a class whose name
     expect(callees).not.toContain('main.R#BankAccount::deposit');
   });
 
-  // Known limitation (see findOwnMethod): a same-named NESTED class can take a
-  // call that names the top-level class. Pinned with it.fails so a fix flips
-  // them; the "fixture indexed" checks keep a broken fixture from passing as
-  // the expected failure.
+  // Known limitation (see findOwnMethod): with no such method of the top-level
+  // class's own, a same-named NESTED class can take a call that names the
+  // former. Pinned with it.fails so a fix flips it; the "fixture indexed"
+  // checks keep a broken fixture from passing as the expected failure.
   it('Python nested-class fixtures are indexed and resolved', () => {
     expect(calleesOf('top_has_none', 'nested_only.py').length).toBeGreaterThan(0);
     expect(calleesOf('nested_first', 'nested.py').length).toBeGreaterThan(0);
@@ -318,7 +318,7 @@ describe('method call binds to the receiver class itself, not a class whose name
   it.fails("Python: a nested class's method is not the top-level class's own", () => {
     expect(calleesOf('top_has_none', 'nested_only.py')).not.toContain('nested_only.py#Box::Plain::log');
   });
-  it.fails('Python: a nested class declared first does not take a top-level call', () => {
+  it('Python: a nested class declared first does not take a top-level call', () => {
     const callees = calleesOf('nested_first', 'nested.py');
     expect(callees).toContain('nested.py#Logger::log');
     expect(callees).not.toContain('nested.py#Outer::Logger::log');

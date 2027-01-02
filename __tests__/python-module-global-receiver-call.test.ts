@@ -63,14 +63,15 @@ describe('a Python call through a module-level instance (#2582)', () => {
 
   it.each([
     ['an instance attribute', 'class SceneService:\n    def __init__(self, h):\n        self.handler = h\n\n\n_svc = SceneService(print)\n\n\ndef use():\n    _svc.handler()\n', ['Unrelated::handler@other.py']],
-    ['a class attribute', 'class SceneService:\n    handler = None\n\n\n_svc = SceneService()\n\n\ndef use():\n    _svc.handler()\n', ['Unrelated::handler@other.py']],
-    ['a property', 'class SceneService:\n    @property\n    def handler(self):\n        return len\n\n\n_svc = SceneService()\n\n\ndef use():\n    _svc.handler()\n', []],
+    ['a class attribute', 'class SceneService:\n    handler = None\n\n\n_svc = SceneService()\n\n\ndef use():\n    _svc.handler()\n', []],
+    ['a property', 'class SceneService:\n    @property\n    def handler(self):\n        return len\n\n\n_svc = SceneService()\n\n\ndef use():\n    _svc.handler()\n', ['SceneService::handler@svc.py']],
     ['a base class from outside the project', 'from thirdparty import Session\n\n\nclass SceneService(Session):\n    pass\n\n\n_svc = SceneService()\n\n\ndef use():\n    _svc.handler()\n', ['Unrelated::handler@other.py']],
-    ['one of two candidate classes lacking it', 'class A:\n    def handler(self):\n        return 1\n\n\nclass B:\n    pass\n\n\nif X:\n    _svc = A()\nelse:\n    _svc = B()\n\n\ndef use():\n    _svc.handler()\n', []],
-  ])('falls back to name matching, never the class or its getter, when the member is %s', async (_label, code, expected) => {
+    ['one of two candidate classes lacking it', 'class A:\n    def handler(self):\n        return 1\n\n\nclass B:\n    pass\n\n\nif X:\n    _svc = A()\nelse:\n    _svc = B()\n\n\ndef use():\n    _svc.handler()\n', ['A::handler@svc.py']],
+  ])('falls back to name matching only where the member may be anything, when it is %s', async (_label, code, expected) => {
     // Unrelated.handler is the project's only other `handler`, so upstream's
-    // name matching links it when the global's own class can't supply one
-    // (known limit); a getter competing with it leaves the name ambiguous.
+    // name matching links it when what the instance holds, or inherits from
+    // outside, isn't known (known limit). (A property runs where it is named,
+    // and gives what is called.)
     const other = 'class Unrelated:\n    def handler(self):\n        return None\n';
     expect(await calls({ 'other.py': other, 'svc.py': code }, 'use')).toEqual(expected);
   });

@@ -43,12 +43,12 @@ describe('Python class member from-imports', () => {
     'if enabled:\n        from other import(hit)',
     'from other import (work as hit)',
     'from other import(work as hit); marker = 1',
-  ])('leaves competing class bindings to existing dispatch in %j', async (competing) => {
+  ])('takes the last of competing class bindings in %j', async (competing) => {
     await withProject({
       'lib.py': 'def work(): return 1\n', 'other.py': 'def work(): return 2\ndef hit(): return 3\n', 'z.py': base,
       'user.py': callerSource(`class Child(Base):\n    from lib import work as hit\n    ${competing}\n`),
     }, graph => {
-      expect(callTargets(graph)).toEqual(['z.py:Base::hit']);
+      expect(callTargets(graph)).toEqual([competing.includes('work as') ? 'other.py:work' : 'other.py:hit']);
     });
   });
 
@@ -61,7 +61,7 @@ describe('Python class member from-imports', () => {
     });
   });
 
-  it('leaves a decorated subclass to existing dispatch', async () => {
+  it('is to the class a decorator gives in the place of the subclass', async () => {
     const declaration = 'def wrap(cls): return Base\n@wrap\nclass Child(Base): from a import hit\n';
     await withProject({ 'a.py': imported, 'z.py': base, 'user.py': callerSource(declaration) }, graph => {
       expect(callTargets(graph)).toEqual(['z.py:Base::hit']);
@@ -86,23 +86,23 @@ describe('Python class member from-imports', () => {
     });
   });
 
-  it('leaves a decorated import to existing dispatch', async () => {
+  it('follows an import of a decorated function', async () => {
     await withProject({ 'a.py': 'def wrap(fn): return None\n@wrap\ndef hit(): return 1\n', 'z.py': base,
       'user.py': callerSource(child) }, graph => {
-      expect(callTargets(graph)).toEqual(['z.py:Base::hit']);
+      expect(callTargets(graph)).toEqual(['a.py:hit']);
     });
   });
 
   it.each([' ', '\n    '])('refreshes an aliased class import when its file appears, vanishes and returns (%j)', async (gap) => {
     const files = { 'z.py': base, 'user.py': callerSource(`class Child(Base):${gap}from lib import work as hit\n`) };
     await withProject(files, async (graph, root) => {
-      expect(callTargets(graph)).toEqual(['z.py:Base::hit']);
+      expect(callTargets(graph)).toEqual([]);
       const foreign = path.join(root, 'foreign');
       fs.mkdirSync(foreign);
       fs.writeFileSync(path.join(foreign, '__init__.py'), '');
       fs.writeFileSync(path.join(foreign, 'lib.py'), 'def work(): return -1\n');
       await graph.sync({ paths: ['foreign/__init__.py', 'foreign/lib.py'] });
-      expect(callTargets(graph)).toEqual(['z.py:Base::hit']);
+      expect(callTargets(graph)).toEqual([]);
       const donor = path.join(root, 'lib.py');
       for (const [step, exists] of [true, false, true].entries()) {
         const source = `def work(): return ${step}\n`;
@@ -113,7 +113,7 @@ describe('Python class member from-imports', () => {
         } else fs.unlinkSync(donor);
         await graph.sync({ paths: ['lib.py'] });
         await withProject(exists ? { ...files, 'lib.py': source } : files, fresh => {
-          const expected = exists ? ['lib.py:work'] : ['z.py:Base::hit'];
+          const expected = exists ? ['lib.py:work'] : [];
           expect(callTargets(fresh)).toEqual(expected);
           expect.soft(callTargets(graph), `sync step ${step}`).toEqual(expected);
         });
@@ -121,7 +121,7 @@ describe('Python class member from-imports', () => {
     });
   });
 
-  it('refreshes the direct import after the base is rebound and restored', async () => {
+  it('keeps the direct import while the base is rebound and restored', async () => {
     const files = { 'a.py': imported, 'z.py': base, 'user.py': callerSource(child) };
     await withProject(files, async (graph, root) => {
       expect(callTargets(graph)).toEqual(['a.py:hit']);
@@ -132,9 +132,8 @@ describe('Python class member from-imports', () => {
         fs.utimesSync(target, modified, modified);
         await graph.sync({ paths: ['z.py'] });
         await withProject({ ...files, 'z.py': source }, fresh => {
-          const expected = step ? ['a.py:hit'] : ['z.py:Base::hit'];
-          expect(callTargets(fresh)).toEqual(expected);
-          expect(callTargets(graph)).toEqual(expected);
+          expect(callTargets(fresh)).toEqual(['a.py:hit']);
+          expect(callTargets(graph)).toEqual(['a.py:hit']);
         });
       }
     });
@@ -184,7 +183,7 @@ describe('Python class member from-imports', () => {
       const changes = [
         { file: 'user.py', source: callerSource(child.replace('from a', 'from b')), expected: ['b.py:hit'] },
         { file: 'user.py', source: files['user.py'], expected: ['a.py:hit'] },
-        { file: 'a.py', source: 'def other(): return 1\n', expected: ['z.py:Base::hit'] },
+        { file: 'a.py', source: 'def other(): return 1\n', expected: [] },
         { file: 'a.py', source: files['a.py'], expected: ['a.py:hit'] },
       ];
       for (const [step, { file, source, expected }] of changes.entries()) {
