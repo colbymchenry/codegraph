@@ -177,6 +177,12 @@ describe('names in a folder of migrations', () => {
   /** The files that hold what `node` names, one a link. */
   const linked = (node: Node, kind = 'references'): string[] =>
     cg!.getOutgoingEdges(node.id).filter((e) => e.kind === kind).map((e) => cg!.getNode(e.target)!.filePath);
+  /** What `node` names, as `file qualified.name confidence`. */
+  const surely = (node: Node, kind = 'references'): string[] =>
+    cg!.getOutgoingEdges(node.id).filter((e) => e.kind === kind).map((e) => {
+      const target = cg!.getNode(e.target)!;
+      return `${target.filePath} ${target.qualifiedName} ${e.metadata?.confidence}`;
+    });
   const parts = (table: Node): string[] =>
     cg!.getOutgoingEdges(table.id).filter((e) => e.kind === 'contains').map((e) => cg!.getNode(e.target)!.name).sort();
 
@@ -219,6 +225,16 @@ describe('names in a folder of migrations', () => {
     expect(target('d')).toEqual([]);
   });
 
+  it('takes `public` for the schema nobody wrote, and no schema for another when several have the name', async () => {
+    await index({
+      'migrations/1.sql': 'CREATE TABLE public.users (id int);\nCREATE TABLE auth.users (id int);\nCREATE TABLE auth.keys (id int);\nCREATE TABLE app.keys (id int);',
+      'migrations/2.sql': 'CREATE VIEW a AS SELECT 1 FROM users;\nCREATE VIEW b AS SELECT 1 FROM public.users;\nCREATE VIEW c AS SELECT 1 FROM keys;',
+    });
+    expect(surely(find('a', '2.sql'))).toEqual(['migrations/1.sql public.users 0.95']);
+    expect(surely(find('b', '2.sql'))).toEqual(['migrations/1.sql public.users 0.95']);
+    expect(surely(find('c', '2.sql'))).toEqual([]);
+  });
+
   it('keeps two databases apart, and guesses between none', async () => {
     await index({
       'shop/migrations/1_users.sql': 'CREATE TABLE users (id int);',
@@ -228,10 +244,79 @@ describe('names in a folder of migrations', () => {
       'shop/queries/all.sql': 'CREATE VIEW everyone AS SELECT * FROM users;',
       'reports/all.sql': 'CREATE VIEW anyone AS SELECT * FROM users;',
     });
-    expect(linked(find('users::shop_users', '2_index.sql'))).toEqual(['shop/migrations/1_users.sql']);
+    expect(surely(find('users::shop_users', '2_index.sql'))).toEqual(['shop/migrations/1_users.sql users 0.95']);
     expect(linked(find('users::blog_users', '2_index.sql'))).toEqual(['blog/migrations/1_users.sql']);
     expect(linked(find('everyone', 'all.sql'))).toEqual(['shop/migrations/1_users.sql']);
     expect(linked(find('anyone', 'all.sql'))).toEqual([]);
+  });
+
+  it('says how sure it is: of its own folder most, of a schema nobody wrote least', async () => {
+    await index({
+      'migrations/1.sql': 'CREATE TABLE users (id int);\nCREATE TABLE auth.keys (id int);',
+      'migrations/2.sql': 'CREATE VIEW a AS SELECT 1 FROM users;\nCREATE VIEW b AS SELECT 1 FROM auth.keys;\nCREATE VIEW c AS SELECT 1 FROM keys;',
+      'queries/all.sql': 'CREATE VIEW d AS SELECT 1 FROM users;\nCREATE VIEW e AS SELECT 1 FROM keys;',
+    });
+    expect(surely(find('a', '2.sql'))).toEqual(['migrations/1.sql users 0.95']);
+    expect(surely(find('b', '2.sql'))).toEqual(['migrations/1.sql auth.keys 0.95']);
+    expect(surely(find('c', '2.sql'))).toEqual(['migrations/1.sql auth.keys 0.7']);
+    expect(surely(find('d', 'all.sql'))).toEqual(['migrations/1.sql users 0.8']);
+    expect(surely(find('e', 'all.sql'))).toEqual(['migrations/1.sql auth.keys 0.7']);
+  });
+
+  it('looks outside a folder in the nearest one, and in migrations before a dump or a fixture', async () => {
+    await index({
+      'app/migrations/1_users.sql': 'CREATE TABLE users (id int);',
+      'app/fixtures/dump.sql': 'CREATE TABLE users (id int);',
+      'app/queries/all.sql': 'CREATE VIEW near AS SELECT 1 FROM users;',
+      'migrations/1_users.sql': 'CREATE TABLE users (id int);',
+      'two/a/schema.sql': 'CREATE TABLE things (id int);',
+      'two/b/schema.sql': 'CREATE TABLE things (id int);',
+      'two/c/query.sql': 'CREATE VIEW torn AS SELECT 1 FROM things;',
+    });
+    expect(linked(find('near', 'all.sql'))).toEqual(['app/migrations/1_users.sql']);
+    expect(linked(find('torn', 'query.sql'))).toEqual([]);
+  });
+
+  it('never takes a table that a folder of migrations lacks from another project', async () => {
+    await index({
+      'services/shop/migrations/1.sql': 'CREATE VIEW late AS SELECT 1 FROM orders;\nCREATE VIEW seeded AS SELECT 1 FROM countries;',
+      'services/shop/seed/countries.sql': 'CREATE TABLE countries (id int);',
+      'services/blog/migrations/1.sql': 'CREATE TABLE orders (id int);',
+    });
+    expect(linked(find('late', '1.sql'))).toEqual([]);
+    expect(linked(find('seeded', '1.sql'))).toEqual(['services/shop/seed/countries.sql']);
+  });
+
+  it('reads what undoes a migration after the migration', async () => {
+    await index({
+      'migrations/0001_make.up.sql': 'CREATE TABLE users (id int);',
+      'migrations/0002_again.up.sql': 'DROP TABLE users;\nCREATE TABLE users (id bigint);',
+      'migrations/0002_again.down.sql': 'DELETE FROM users;',
+      'other/2024-01-01_make/up.sql': 'CREATE TABLE jobs (id int);',
+      'other/2024-01-02_again/up.sql': 'DROP TABLE jobs;\nCREATE TABLE jobs (id bigint);',
+      'other/2024-01-02_again/down.sql': 'DELETE FROM jobs;',
+      'other/2024-01-03_last/up.sql': 'DROP TABLE jobs;\nCREATE TABLE jobs (id text);',
+      'other/2024-01-04_index/up.sql': 'CREATE INDEX jobs_id ON jobs (id);',
+      // Not a migration: it reads the database that all of them made, though its path sorts first.
+      'a/all.sql': 'CREATE VIEW everyone AS SELECT 1 FROM users;',
+    });
+    const file = (path: string): Node => cg!.getNodesByKind('file').find((n) => n.filePath === path)!;
+    expect(linked(file('migrations/0002_again.down.sql'))).toEqual(['migrations/0002_again.up.sql']);
+    expect(linked(file('other/2024-01-02_again/down.sql'))).toEqual(['other/2024-01-02_again/up.sql']);
+    expect(linked(find('jobs::jobs_id', 'up.sql'))).toEqual(['other/2024-01-03_last/up.sql']);
+    expect(linked(find('everyone', 'all.sql'))).toEqual(['migrations/0002_again.up.sql']);
+  });
+
+  it('calls the function that is in force when it runs, not the one of its day', async () => {
+    await index({
+      'migrations/1.sql': 'CREATE TABLE jobs (id int);\nCREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$;',
+      'migrations/2.sql': 'CREATE TRIGGER on_touch BEFORE UPDATE ON jobs FOR EACH ROW EXECUTE FUNCTION touch();\nCREATE FUNCTION depth(n int) RETURNS int LANGUAGE sql AS $$ SELECT depth(n - 1) $$;\nCREATE TABLE tree (id int, parent int REFERENCES tree);',
+      'migrations/3.sql': 'CREATE OR REPLACE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN new.at = now(); RETURN new; END $$;',
+    });
+    expect(linked(find('jobs::on_touch', '2.sql'), 'calls')).toEqual(['migrations/3.sql']);
+    // One that calls itself has that link; a table that refers to itself needs none.
+    expect(linked(find('depth', '2.sql'), 'calls')).toEqual(['migrations/2.sql']);
+    expect(linked(find('tree', '2.sql'))).toEqual([]);
   });
 
   it('leaves the links between code alone when a table has the name of a class', async () => {
@@ -268,4 +353,41 @@ describe('names in a folder of migrations', () => {
     expect(linked(find('users::users_id', '3.sql'))).toEqual(['migrations/1.sql']);
     expect(parts(find('users', '1.sql'))).toEqual(['users_id']);
   });
+
+  // A name a file already defined gains or loses a definition there: the sync
+  // has to look at the names of files it did not read again.
+  for (const [change, first, then, before, after] of [
+    ['a table of no schema beside one of another',
+      { 'db/1.sql': 'CREATE TABLE auth.users (id int);', 'db/5.sql': 'CREATE VIEW v AS SELECT 1 FROM users;' },
+      { 'db/1.sql': 'CREATE TABLE auth.users (id int);\nCREATE TABLE users (id int);' },
+      ['db/1.sql auth.users 0.7'], ['db/1.sql users 0.95']],
+    ['a table that moves to another schema',
+      { 'db/1.sql': 'CREATE TABLE auth.users (id int);', 'db/5.sql': 'CREATE VIEW v AS SELECT 1 FROM auth.users;' },
+      { 'db/1.sql': 'CREATE TABLE app.users (id int);' },
+      ['db/1.sql auth.users 0.95'], []],
+    ['a drop that makes a later IF NOT EXISTS count',
+      { 'db/1.sql': 'CREATE TABLE users (id int);', 'db/2.sql': 'CREATE TABLE IF NOT EXISTS users (id int);', 'db/5.sql': 'CREATE VIEW v AS SELECT 1 FROM users;' },
+      { 'db/2.sql': 'DROP TABLE users;\nCREATE TABLE IF NOT EXISTS users (id int);' },
+      ['db/1.sql users 0.95'], ['db/2.sql users 0.95']],
+    ['a table written in other letters',
+      { 'db/1.sql': 'CREATE TABLE users (id int);', 'db/5.sql': 'CREATE VIEW v AS SELECT 1 FROM users;' },
+      { 'db/2.sql': 'DROP TABLE users;\nCREATE TABLE Users (id int);' },
+      ['db/1.sql users 0.95'], ['db/2.sql Users 0.95']],
+    ['a table that was missing, written in other letters',
+      { 'db/1.sql': 'CREATE TABLE jobs (id int);', 'db/5.sql': 'CREATE VIEW v AS SELECT 1 FROM USERS;' },
+      { 'db/2.sql': 'CREATE TABLE Users (id int);' },
+      [], ['db/2.sql Users 0.95']],
+  ] as Array<[string, Record<string, string>, Record<string, string>, string[], string[]]>) {
+    it(`syncs to what a fresh index says: ${change}`, async () => {
+      await index(first);
+      expect(surely(find('v', '5.sql'))).toEqual(before);
+      write(then);
+      await cg!.sync();
+      expect(surely(find('v', '5.sql'))).toEqual(after);
+      cg!.close();
+      fs.rmSync(path.join(dir, '.codegraph'), { recursive: true, force: true });
+      await index({});
+      expect(surely(find('v', '5.sql'))).toEqual(after);
+    });
+  }
 });

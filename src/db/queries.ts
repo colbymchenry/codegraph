@@ -6317,7 +6317,55 @@ export class QueryBuilder {
         pairs.add(`${file}\0${row.name}`);
       }
     }
+    for (const pair of this.getSqlDefinitionPairs(filePaths)) pairs.add(pair);
     return pairs;
+  }
+
+  /**
+   * What the `.sql` files among `filePaths` define by each name, in the shape
+   * of {@link getNodeNamePairsByFiles}: behind a \u0001 in the file's half, the
+   * schemas and the `IF NOT EXISTS` of its tables and functions, in order.
+   * `CREATE TABLE users` added beside `auth.users` leaves the file's names as
+   * they were and moves every `FROM users` of the project.
+   */
+  private getSqlDefinitionPairs(filePaths: string[]): Set<string> {
+    const made = new Map<string, string[]>();
+    const sqlFiles = filePaths.filter((filePath) => /\.sql$/i.test(filePath));
+    for (let i = 0; i < sqlFiles.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = sqlFiles.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const rows = this.db
+        .prepare(`SELECT file_path, name, kind, qualified_name, decorators FROM nodes
+                   WHERE file_path IN (${chunk.map(() => '?').join(',')}) AND language = 'sql' AND kind IN ('struct', 'function')
+                   ORDER BY file_path, start_line, start_column`)
+        .all(...chunk) as Array<{ file_path: string; name: string; kind: string; qualified_name: string; decorators: string | null }>;
+      for (const row of rows) {
+        const key = `${row.file_path}\0${row.name}`;
+        const one = `${row.kind} ${row.qualified_name} ${row.decorators ?? ''}`;
+        const all = made.get(key);
+        if (all) all.push(one);
+        else made.set(key, [one]);
+      }
+    }
+    return new Set([...made].map(([key, all]) => key.replace('\0', () => `\u0001${all.join('\u0001')}\0`)));
+  }
+
+  /**
+   * Every spelling the index holds of the names `.sql` files define: those of
+   * other definitions, and of references that found none. SQL reads `Users`
+   * and `users` as one name, and the lookups of a sync go by exact name.
+   */
+  getSqlNameSpellings(names: readonly string[]): string[] {
+    const found = new Set<string>();
+    const lower = [...new Set(names.map((name) => name.toLowerCase()))];
+    for (let i = 0; i < lower.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = lower.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      for (const sql of [
+        `SELECT DISTINCT name FROM nodes WHERE lower(name) IN (${placeholders}) AND language = 'sql'`,
+        `SELECT DISTINCT name_tail AS name FROM unresolved_refs WHERE status = 'failed' AND lower(name_tail) IN (${placeholders})`,
+      ]) for (const row of this.db.prepare(sql).all(...chunk) as Array<{ name: string }>) found.add(row.name);
+    }
+    return [...found];
   }
 
   /**
