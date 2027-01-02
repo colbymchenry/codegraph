@@ -832,10 +832,13 @@ export function workspaceFingerprint(ws: WorkspacePackages | null): string {
     byName: sorted(ws.byName),
     entryByName: sorted(ws.entryByName),
     scoped: sorted(ws.scopedByName).map(([dir, names]) => [dir, sorted(names)]),
-    entries: sorted(ws.entriesByDir).map(([dir, e]) => [dir, sorted(e.exports), sorted(e.browser), e.main ?? []]),
+    // Equally specific patterns resolve in declaration order.
+    entries: sorted(ws.entriesByDir).map(([dir, e]) => [dir, [...(e.exports ?? [])], [...(e.browser ?? [])], e.main ?? []]),
     nested: ws.nestedRoots ?? [],
   });
-  return createHash('sha256').update(canonical).digest('hex');
+  // The prefix marks this form: earlier releases hashed the same JSON with
+  // `exports` and `browser` sorted, which a sorted declaration would match.
+  return createHash('sha256').update('declared-order\0').update(canonical).digest('hex');
 }
 
 /** Each map's package folders, outermost first. */
